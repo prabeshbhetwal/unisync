@@ -476,7 +476,7 @@ export interface TeamDiamondMarkProps extends Omit<SVGProps<SVGSVGElement>, "col
 
 /**
  * Invariant Aether Cyan ◆ Diamond Mark (CD-13 Plane 1 Team Circle Identity).
- * Defaults to CSS `--sig-cyan` and adapts automatically inside solid `.btn.cyan-pri`.
+ * Defaults to CSS `--sig-cyan` and adapts automatically inside solid `.btn.pri`.
  */
 export function TeamDiamondMark({ size = 10, color, className, style, ...rest }: TeamDiamondMarkProps) {
   const mergedStyle: CSSProperties = {

@@ -169,6 +169,9 @@ pub struct SpacesStateDto {
     pub routing_rules: Vec<SpaceRoutingRuleDto>,
     pub auto_detect_app_space: bool,
     pub require_biometric_personal_unlock: bool,
+    /// Higher is newer. Windows ignore a state older than the one they show.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -818,6 +821,7 @@ mod tests {
             }],
             auto_detect_app_space: true,
             require_biometric_personal_unlock: false,
+            revision: 7,
         };
         let val = serde_json::to_value(&state).unwrap();
         assert_eq!(val["enabled"], true);

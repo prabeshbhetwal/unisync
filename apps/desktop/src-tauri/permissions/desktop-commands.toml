@@ -88,6 +88,7 @@ commands.allow = [
     "request_notification_access",
     "request_team_nearby_join",
     "reset_pairing_lockout",
+    "request_paste_permission",
     "resize_quick_overlay_stack",
     "respond_team_nearby_join",
     "respond_team_offer",
@@ -147,6 +148,7 @@ commands.allow = [
     "test_imap_otp",
     "undo_paste_stack_pop",
     "upsert_space_routing_rule",
+    "delete_space_routing_rule",
     "validate_otp_regex",
 ]
 
@@ -198,6 +200,7 @@ commands.allow = [
     "promote_team_item",
     "restore_item",
     "reveal_path",
+    "request_paste_permission",
     "resize_quick_overlay_stack",
     "run_ocr",
     "run_ocr_image_bytes",
@@ -236,6 +239,7 @@ commands.allow = [
     "paste_item",
     "paste_otp_item",
     "paste_stack_next",
+    "resize_ambient_hud",
     "respond_team_offer",
     "set_paste_stack_mode",
     "undo_paste_stack_pop",

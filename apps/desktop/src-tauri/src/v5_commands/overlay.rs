@@ -65,11 +65,8 @@ pub async fn set_content_hidden(
 pub async fn open_quick_overlay(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
-    mut payload: OverlayOpenPayload,
+    payload: OverlayOpenPayload,
 ) -> Result<(), String> {
-    if payload.work_safe.is_none() {
-        payload.work_safe = Some(state.engine.get_spaces_state().work_safe);
-    }
     let _ = overlay_windows::open_quick_overlay(&app, &state.overlays, payload)?;
     Ok(())
 }
@@ -88,6 +85,34 @@ pub async fn resize_quick_overlay_stack(
 }
 
 #[tauri::command]
+pub async fn resize_ambient_hud(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    logical_height: f64,
+) -> Result<(), String> {
+    if !logical_height.is_finite() || !(1.0..=5000.0).contains(&logical_height) {
+        return Err("Invalid pop-up height.".into());
+    }
+    overlay_windows::resize_ambient_hud(&app, &state.overlays, logical_height);
+    Ok(())
+}
+
+/// Shows the macOS prompt that lets UniSync paste. Returns whether pasting is already allowed.
+#[tauri::command]
+pub async fn request_paste_permission() -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(|| unisync_platform_macos::is_accessibility_trusted(true))
+            .await
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(true)
+    }
+}
+
+#[tauri::command]
 pub fn hide_quick_overlay(app: AppHandle, state: State<'_, Arc<AppState>>) {
     overlay_windows::hide_quick_overlay(&app, &state.overlays);
 }
@@ -99,11 +124,7 @@ pub async fn switch_quick_overlay_mode(
     mode: OverlayMode,
     payload: Option<OverlayOpenPartialPayload>,
 ) -> Result<(), String> {
-    let mut partial = payload.unwrap_or_default();
-    if partial.work_safe.is_none() {
-        partial.work_safe = Some(state.engine.get_spaces_state().work_safe);
-    }
-    let _ = overlay_windows::switch_quick_overlay_mode(&app, &state.overlays, mode, Some(partial))?;
+    let _ = overlay_windows::switch_quick_overlay_mode(&app, &state.overlays, mode, payload)?;
     Ok(())
 }
 

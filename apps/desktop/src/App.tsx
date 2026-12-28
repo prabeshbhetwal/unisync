@@ -69,6 +69,7 @@ import {
   type ScrollAnchor,
   type VisibleRowRect,
 } from "./history-paging";
+import { extensionLetters, languageName } from "./KindBadge";
 import {
   AlertTriangleIcon,
   CheckIcon,
@@ -82,6 +83,7 @@ import {
   ExternalLinkIcon,
   EyeIcon,
   EyeOffIcon,
+  FileIcon,
   FolderIcon,
   ForbiddenIcon,
   HardDriveIcon,
@@ -168,6 +170,7 @@ import type {
   UpdateCheckDto,
   UpdateProgressDto,
 } from "./types";
+import { isOlderSpacesState } from "./types";
 
 interface Confirmation {
   title: string;
@@ -183,7 +186,7 @@ interface MainClipContextMenuState {
   trigger: ContextMenuTrigger;
   restoreFocusEl: HTMLElement | null;
 }
-type ContentFilterId = "all" | "otp" | "image" | "link" | "code" | "file" | "color" | "text" | "pinned";
+type ContentFilterId = "all" | "otp" | "image" | "link" | "code" | "file" | "color" | "text";
 
 const OS = detectOs();
 const IS_MAC = OS === "mac";
@@ -286,7 +289,7 @@ export function HistoryStreamFooter({
       <div className="history-stream-footer" role="status" aria-live="polite" data-paging-state="loading">
         <span className="history-load-dot" aria-hidden="true" />
         <span>{view.text}</span>
-        {view.countText && <span className="mono history-stream-count">{view.countText}</span>}
+        {view.countText && <span className="history-stream-count">{view.countText}</span>}
       </div>
     );
   }
@@ -297,7 +300,7 @@ export function HistoryStreamFooter({
           <AlertTriangleIcon size={12} color="var(--sig-rose)" aria-hidden="true" />
           <span className="trunc">{view.text}</span>
         </span>
-        <button type="button" className="btn xs rose" onClick={onRetryLoadMore}>
+        <button type="button" className="btn xs" onClick={onRetryLoadMore}>
           <RefreshIcon size={11} aria-hidden="true" />
           <span>{view.actionLabel}</span>
         </button>
@@ -307,7 +310,7 @@ export function HistoryStreamFooter({
   if (view.kind === "manual-fallback") {
     return (
       <div className="history-stream-footer" data-paging-state="manual-fallback">
-        <span className="mono history-stream-count">{view.text}</span>
+        <span className="history-stream-count">{view.text}</span>
         <button type="button" className="btn xs" onClick={onLoadMoreManual}>
           {view.actionLabel}
         </button>
@@ -317,13 +320,13 @@ export function HistoryStreamFooter({
   if (view.kind === "more-available") {
     return (
       <div className="history-stream-footer is-subtle" data-paging-state="more-available">
-        <span className="mono history-stream-count">{view.text}</span>
+        <span className="history-stream-count">{view.text}</span>
       </div>
     );
   }
   return (
     <div className="history-stream-footer is-end" data-paging-state="end">
-      <span className="mono history-stream-count">{view.text}</span>
+      <span className="history-stream-count">{view.text}</span>
     </div>
   );
 }
@@ -369,7 +372,7 @@ function SplitFlapOtpHero({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 9, alignItems: "center", padding: "4px 0" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", justifyContent: "center" }}>
-        <span style={{ fontSize: 12, color: "var(--ink-2)", fontWeight: 590 }}>
+        <span style={{ fontSize: 12, color: "var(--ink-2)", fontWeight: 600 }}>
           {otp.service_name || otp.domain_hint || "Verification code"}
         </span>
         <span className="kbd">{otpChannelLabel(otp.channel)}</span>
@@ -405,13 +408,13 @@ function SplitFlapOtpHero({
             width: `${Math.round(countdown.progress * 100)}%`,
             height: "100%",
             borderRadius: 99,
-            background: countdown.urgent ? "var(--sig-rose)" : "linear-gradient(90deg, var(--sig-amber), var(--sig-em))",
+            background: countdown.urgent ? "var(--sig-rose)" : "var(--sig-amber)",
             transition: "width 900ms linear",
           }}
         />
       </div>
 
-      <div className="mono" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
+      <div style={{ fontSize: 12, color: "var(--sig-amber)" }}>
         {countdown.label} · Left out of team sends
       </div>
 
@@ -430,7 +433,7 @@ function SplitFlapOtpHero({
           </button>
         ) : (
           <button type="button" className="btn sm rose" onClick={onRemove}>
-            <TrashIcon size={12} /> Remove
+            <TrashIcon size={12} /> Delete
           </button>
         )}
         <button type="button" className="btn sm" onClick={() => onDismissOtp(false)}>
@@ -479,6 +482,14 @@ export default function App() {
 
   // Popovers & Modals
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const devicesButton = useRef<HTMLButtonElement>(null);
+  // Closing the devices panel removes the field that had focus. Put focus back on its button.
+  useEffect(() => {
+    if (!devicesOpen) return;
+    return () => {
+      if (!document.activeElement || document.activeElement === document.body) devicesButton.current?.focus({ preventScroll: true });
+    };
+  }, [devicesOpen]);
   const [deviceSearch, setDeviceSearch] = useState("");
   const [deviceStatusTab, setDeviceStatusTab] = useState<"all" | "online" | "offline">("all");
   const [activity, setActivity] = useState(emptyActivity);
@@ -528,7 +539,16 @@ export default function App() {
     bare_digits_fast_paste: false,
     experimental_auto_pop: false,
   });
-  const spacesReadSeqRef = useRef(0);
+  const latestSpacesRef = useRef<SpacesStateDto | null>(null);
+  /** Shows `next` unless something newer is already on screen. Returns what is shown. */
+  const applySpacesState = useCallback((next: SpacesStateDto): SpacesStateDto => {
+    const shown = latestSpacesRef.current;
+    if (shown && isOlderSpacesState(next, shown)) return shown;
+    latestSpacesRef.current = next;
+    setSpacesState(next);
+    if (next.work_safe) setActiveSpace("work");
+    return next;
+  }, []);
   const hotkeySeqRef = useRef(0);
   const hotkeyAppliedSeqRef = useRef(0);
   const pendingHotkeyReadSeqsRef = useRef(new Set<number>());
@@ -1097,10 +1117,8 @@ export default function App() {
 
   useEffect(() => {
     let disposed = false;
-    const spacesSeq = ++spacesReadSeqRef.current;
     void api.getSpacesState().then(st => {
-      if (disposed || spacesSeq !== spacesReadSeqRef.current) return;
-      setSpacesState(st);
+      if (disposed || applySpacesState(st) !== st) return;
       setActiveSpace(st.work_safe ? "work" : st.active_scope);
     }, () => {});
     void refreshHotkeyPrefs(() => disposed);
@@ -1226,7 +1244,7 @@ export default function App() {
       if (plan.clearOriginDeviceId) {
         setDeviceFilterId(null);
       }
-      if (plan.clearKind || plan.clearSmartLens || plan.clearPinned) {
+      if (plan.clearKind || plan.clearSmartLens) {
         setContentFilter("all");
         setMoreFiltersOpen(false);
       }
@@ -1325,10 +1343,7 @@ export default function App() {
         focusMainItemRef.current(itemId);
       }),
       api.onSpacesChanged(st => {
-        if (disposed) return;
-        spacesReadSeqRef.current += 1;
-        setSpacesState(st);
-        if (st.work_safe) setActiveSpace("work");
+        if (!disposed) applySpacesState(st);
       }),
       api.onRemoteSettingsChanged(change => {
         if (disposed) return;
@@ -1337,12 +1352,8 @@ export default function App() {
         }
         scheduleRefresh();
         void refreshHotkeyPrefs(() => disposed);
-        const spacesSeq = ++spacesReadSeqRef.current;
         void api.getSpacesState().then(st => {
-          if (!disposed && spacesSeq === spacesReadSeqRef.current) {
-            setSpacesState(st);
-            if (st.work_safe) setActiveSpace("work");
-          }
+          if (!disposed) applySpacesState(st);
         }, () => {});
       }),
       api.onPasteStackChanged(nextStack => {
@@ -1444,11 +1455,9 @@ export default function App() {
     setContentFilter(nextFilter);
     setMoreFiltersOpen(false);
     if (nextFilter === "all") {
-      history.filters({ kind: null, smartLens: null, pinned: false });
+      history.filters({ kind: null, smartLens: null });
     } else if (nextFilter === "otp") {
-      history.filters({ kind: null, smartLens: "codes", pinned: false });
-    } else if (nextFilter === "pinned") {
-      history.filters({ kind: null, smartLens: null, pinned: true });
+      history.filters({ kind: null, smartLens: "codes" });
     } else {
       const map: Record<string, ClipKind> = {
         image: "Image",
@@ -1458,7 +1467,7 @@ export default function App() {
         color: "Color",
         text: "Text",
       };
-      history.filters({ kind: map[nextFilter] ?? null, smartLens: null, pinned: false });
+      history.filters({ kind: map[nextFilter] ?? null, smartLens: null });
     }
   }, [history]);
 
@@ -1619,7 +1628,7 @@ export default function App() {
               enabled: true,
             }).then(
               next => {
-                setSpacesState(next);
+                applySpacesState(next);
                 notify(`Clips from ${appName} will go to ${name}`);
               },
               error => notify("Couldn't save the rule", String(error), { tone: "error" }),
@@ -1645,11 +1654,11 @@ export default function App() {
   const toggleWorkSafe = useCallback(async () => {
     if (!spacesState.enabled) return;
     try {
-      const next = await api.setWorkSafe(!spacesState.work_safe);
-      spacesReadSeqRef.current += 1;
-      setSpacesState(next);
-      if (next.work_safe) {
-        setActiveSpace("work");
+      const wanted = !spacesState.work_safe;
+      const shown = applySpacesState(await api.setWorkSafe(wanted));
+      // Changed again somewhere else before the answer came. The switch already shows that.
+      if (shown.work_safe !== wanted) return;
+      if (wanted) {
         notify("Work Safe is on", "Personal clips are hidden");
       } else {
         notify("Work Safe is off", "Personal clips are visible again");
@@ -1778,7 +1787,8 @@ export default function App() {
     }
 
     // Layered Escape
-    if (key === "escape" && (!inInput || inSearch)) {
+    const inPanelField = Boolean(target?.closest(".device-popover, [data-clip-editor]"));
+    if (key === "escape" && (!inInput || inSearch || inPanelField)) {
       event.preventDefault();
       if (devicesOpen) setDevicesOpen(false);
       else if (moreFiltersOpen) setMoreFiltersOpen(false);
@@ -1930,7 +1940,6 @@ export default function App() {
       { id: "file", label: "Files" },
       { id: "code", label: "Code" },
       { id: "color", label: "Colors" },
-      { id: "pinned", label: "Pinned" },
     ];
     return { primaryChips: chips.slice(0, chipRoom), overflowChips: chips.slice(chipRoom) };
   }, [chipRoom, activeOtpCount, contentFilter]);
@@ -2256,7 +2265,7 @@ export default function App() {
               setOcrLiveText(text || "No text found in this image.");
               setOcrLensOpen(true);
             }
-            notify(text ? "Text extracted (OCR)" : "No text detected");
+            notify(text ? "Text extracted" : "No text detected");
             refresh();
           } catch (err) {
             if (ctxOcrReqRef.current === reqSeq) {
@@ -2551,7 +2560,7 @@ export default function App() {
       pendingTeamSelection.current = null;
       setTeamNotice("Request cancelled.");
     } catch {
-      setTeamNotice("Couldn’t cancel the request. Check your circle list.");
+      setTeamNotice("Couldn’t cancel the request. Check your teams.");
     }
     await refreshTeams();
   }
@@ -2567,7 +2576,7 @@ export default function App() {
     }} />
   ) : null;
   const teamStatus = (waiting || teamNotice || teamsError) && (
-    <div className="dash-toolbar" role="status" style={{ justifyContent: "center", flexWrap: "wrap" }}>
+    <div className="dash-toolbar is-flexible" role="status" style={{ justifyContent: "center" }}>
       {teamsError ? "Teams couldn’t refresh." : waiting ?
         `Waiting for ${waiting.device_name} · Compare code ${waiting.verification_code}` : teamNotice}
       {teamsError ? <button className="btn xs" onClick={() => void refreshTeams()}>Retry</button> :
@@ -2613,7 +2622,7 @@ export default function App() {
             // Before anything is saved, so the first clips already land in the right Space.
             // Off is saved too: a failed try may already have turned them on. A switch left alone
             // changes nothing, as it may only be showing that the saved setting isn't known yet.
-            if (spaces !== null) setSpacesState(await api.setSpacesEnabled(spaces));
+            if (spaces !== null) applySpacesState(await api.setSpacesEnabled(spaces));
             await api.completeSetup(name, capture, auto);
           }, undefined, "Couldn't finish setup")}
         />
@@ -2646,7 +2655,7 @@ export default function App() {
           <main className="veil-stage">
             <div className="veil-card" id="privacyVeilCard">
               <ShieldCheckIcon size={24} active color="var(--sig-amber)" />
-              <h1 ref={hiddenHeading} tabIndex={-1} style={{ fontSize: 16, fontWeight: 630 }}>Content hidden</h1>
+              <h1 ref={hiddenHeading} tabIndex={-1} style={{ fontSize: 15, fontWeight: 600 }}>Content hidden</h1>
               {privacy.failed ? (
                 <div role="alert">
                   {privacy.failed === "show" ? "Couldn’t show content. Your clips are still hidden."
@@ -2674,6 +2683,7 @@ export default function App() {
   }
 
   const pendingIncomingTransfers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
+  const filtersActive = Boolean(history.query || contentFilter !== "all" || deviceFilterId || history.pinned);
   const overflowFilterActive = overflowChips.some(c => c.id === contentFilter);
   const selectedSpaceId: SpaceId = selectedItem ? resolveClipSpace(selectedItem) : "personal";
   const stackShortcut = formatShortcut(hotkeyPrefs.copied_stack, OS);
@@ -2681,8 +2691,8 @@ export default function App() {
   const reachablePeers = sortedPeers.filter(p => p.is_self || p.connected).length;
   const lightTheme = document.documentElement.dataset.theme === "light";
   const openOverlay = (mode: "stack" | "shelf") =>
-    api.openQuickOverlay({ mode, initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })
-      .catch(error => notify(mode === "stack" ? "Couldn't open recent clips" : "Couldn't open Quick Shelf", String(error), { tone: "error" }));
+    api.openQuickOverlay({ mode, initial_space: effectiveSpaceScope })
+      .catch(error => notify(mode === "stack" ? "Couldn't open Copied Stack" : "Couldn't open Quick Shelf", String(error), { tone: "error" }));
   const resumeCapture = () => void run(() => api.setCaptureEnabled(true), "UniSync is saving what you copy again", "Couldn't resume capture");
   const selectedEditable = Boolean(
     selectedItem &&
@@ -2716,7 +2726,7 @@ export default function App() {
                       type="button"
                       className={
                         splitScope === "clips" && effectiveSpaceScope === "personal"
-                          ? "on-em"
+                          ? "on"
                           : spacesState.work_safe
                             ? "locked-tab"
                             : ""
@@ -2741,7 +2751,7 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      className={splitScope === "clips" && effectiveSpaceScope === "work" ? "on-work" : ""}
+                      className={splitScope === "clips" && effectiveSpaceScope === "work" ? "on" : ""}
                       aria-pressed={splitScope === "clips" && effectiveSpaceScope === "work"}
                       title={`Work clips (${SPACE_KBD.work})`}
                       onClick={() => {
@@ -2786,7 +2796,7 @@ export default function App() {
 
                   <button
                     type="button"
-                    className={splitScope === "team-inbox" ? "on-cyan" : ""}
+                    className={splitScope === "team-inbox" ? "on" : ""}
                     aria-pressed={splitScope === "team-inbox"}
                     aria-label={inboxItemCount > 0 ? `Teams, ${inboxItemCount} waiting` : "Teams"}
                     title={`Teams (${TEAMS_VIEW_KBD})`}
@@ -2800,22 +2810,25 @@ export default function App() {
           </div>
 
           <div className="top-right" onClick={e => e.stopPropagation()}>
-            {spacesState.enabled && (
-              <button
-                type="button"
-                className={`btn pill ${spacesState.work_safe ? "work" : ""}`}
-                aria-pressed={spacesState.work_safe}
-                title="Hides Personal clips, for example while you share your screen"
-                onClick={() => void toggleWorkSafe()}
-              >
-                <LockIcon size={11} active={spacesState.work_safe} />
-                <span>{spacesState.work_safe ? "Work Safe on" : "Work Safe"}</span>
-              </button>
-            )}
-
             <button
               type="button"
-              className={`btn pill ${devicesOpen ? "pri" : ""}`}
+              className="btn pill"
+              aria-label="Transfers"
+              title="Send files to your devices and see what is arriving"
+              onClick={() => {
+                setDevicesOpen(false);
+                setSettingsTab("transfers");
+                setSettingsOpen(true);
+              }}
+            >
+              <SendIcon size={12} />
+              <span className="hide-md">Transfers</span>
+            </button>
+
+            <button
+              ref={devicesButton}
+              type="button"
+              className={`btn pill ${devicesOpen ? "accent" : ""}`}
               title={`${others.label} (${formatShortcut("Mod+D", OS)})`}
               aria-expanded={devicesOpen}
               onClick={() => {
@@ -2882,11 +2895,11 @@ export default function App() {
                     </span>
                     <button
                       type="button"
-                      style={{ color: "var(--ink-3)", lineHeight: 1 }}
+                      className="chip-clear"
                       onClick={() => setDeviceFilterId(null)}
                       aria-label="Clear device filter"
                     >
-                      ×
+                      <CloseIcon size={10} />
                     </button>
                   </span>
                 )}
@@ -2901,8 +2914,7 @@ export default function App() {
                 {history.query && (
                   <button
                     type="button"
-                    className="btn xs icon-only"
-                    style={{ width: 18, height: 18, border: "none" }}
+                    className="btn xs icon-only ghost"
                     onClick={() => history.filters({ query: "" })}
                     aria-label="Clear search"
                   >
@@ -2957,6 +2969,16 @@ export default function App() {
                     ))}
                   </div>
                 )}
+                <button
+                  type="button"
+                  className={`fchip ${history.pinned ? "on" : ""}`}
+                  aria-pressed={history.pinned}
+                  aria-label="Pinned only"
+                  title="Show only pinned clips"
+                  onClick={() => history.filters({ pinned: !history.pinned })}
+                >
+                  <PinIcon size={13} active={history.pinned} />
+                </button>
               </div>
             </div>
 
@@ -2976,7 +2998,7 @@ export default function App() {
                     style={{
                       margin: "8px 8px 0",
                       padding: "8px 10px",
-                      borderRadius: 10,
+                      borderRadius: 8,
                       background: "var(--us-accent-subtle)",
                       border: "1px dashed var(--us-accent-border)",
                       color: "var(--us-accent-fg)",
@@ -3013,37 +3035,45 @@ export default function App() {
                     <div className="history-initial-error" role="alert" data-paging-state="initial-error">
                       <AlertTriangleIcon size={16} color="var(--sig-rose)" aria-hidden="true" />
                       <span>Couldn&apos;t load clipboard history</span>
-                      <small className="mono" style={{ color: "var(--ink-3)", wordBreak: "break-word" }}>
+                      <small style={{ color: "var(--ink-3)", wordBreak: "break-word" }}>
                         {history.listError}
                       </small>
-                      <button type="button" className="btn xs rose" onClick={history.retry}>
+                      <button type="button" className="btn xs" onClick={history.retry}>
                         <RefreshIcon size={11} aria-hidden="true" /> Retry
                       </button>
                     </div>
                   ) : history.items.length === 0 && !history.hasMore && !history.loadMoreError ? (
-                    <div style={{ padding: "32px 14px", textAlign: "center", color: "var(--ink-3)", fontSize: 12, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
+                    <div className="empty-state">
+                      {history.query ? <SearchIcon size={22} aria-hidden="true" /> : <ClipboardIcon size={22} aria-hidden="true" />}
                       <span>
                         {history.query
                           ? `No clips match “${history.query}”`
                           : deviceFilterId
                             ? "No clips from this device"
+                            : history.pinned
+                              ? "No pinned clips here. Pin a clip to keep it at the top."
                             : contentFilter !== "all"
                               ? `No ${([...primaryChips, ...overflowChips].find(chip => chip.id === contentFilter)?.label ?? "matching").toLowerCase()} clips yet`
                               : effectiveSpaceScope !== "both" && spacesState.enabled
                                 ? `No clips in ${effectiveSpaceScope === "work" ? "Work" : "Personal"} yet`
                                 : "Copy something and it will show up here."}
                       </span>
-                      {(history.query || contentFilter !== "all" || deviceFilterId) && (
+                      {filtersActive && (
                         <button
                           type="button"
                           className="btn xs"
                           onClick={() => {
                             setDeviceFilterId(null);
                             applyContentFilter("all");
-                            history.filters({ query: "" });
+                            history.filters({ query: "", pinned: false });
                           }}
                         >
                           Show all clips
+                        </button>
+                      )}
+                      {!filtersActive && remotePeers.length === 0 && (
+                        <button type="button" className="btn sm" onClick={() => setPairModalOpen(true)}>
+                          <PlusIcon size={12} /> Pair a device
                         </button>
                       )}
                     </div>
@@ -3109,8 +3139,12 @@ export default function App() {
               {/* RIGHT: REFRACTIVE DETAIL STAGE (Flex 1) */}
               <section className="detail-pane" aria-label="Clip details">
                 {!selectedItem ? (
-                  <div style={{ margin: "auto", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
-                    Select a clip to see it here.
+                  <div className="empty-state" style={{ margin: "auto" }}>
+                    {history.items.length > 0
+                      ? "Select a clip to see it here."
+                      : stackShortcut && !filtersActive
+                        ? `Press ${stackShortcut} in any app to paste from your recent clips.`
+                        : null}
                   </div>
                 ) : (
                   <>
@@ -3127,7 +3161,7 @@ export default function App() {
                             flexShrink: 0,
                           }}
                         />
-                        <span className="caps" style={{ color: "var(--ink-2)" }}>{clipTypeLabel(selectedItem)}</span>
+                        <span style={{ fontWeight: 600, flexShrink: 0 }}>{clipTypeLabel(selectedItem)}</span>
                         <span style={{ opacity: 0.3 }}>·</span>
                         <span className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                           {[selectedItem.origin_device_name, selectedItem.source_app_name, timeAgo(selectedItem.updated_ms, history.now)].filter(Boolean).join(" · ")}
@@ -3139,6 +3173,7 @@ export default function App() {
                     <div className="detail-hero-card">
                       {editDraft ? (
                         <form
+                          data-clip-editor
                           style={{ display: "flex", flexDirection: "column", gap: 8 }}
                           onSubmit={async e => {
                             e.preventDefault();
@@ -3213,8 +3248,8 @@ export default function App() {
                         >
                           {ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
                             <div className="ocr-lens-box">
-                              <span className="caps" style={{ color: "var(--sig-em)" }}>Text in image</span>
-                              <span className="mono ocr-lens-text" tabIndex={0}>
+                              <strong>Text in image</strong>
+                              <span className="ocr-lens-text" tabIndex={0}>
                                 {ocrLiveText ?? selectedItem.ocr_text}
                               </span>
                               <div style={{ display: "flex", gap: 5, marginTop: 4 }}>
@@ -3232,20 +3267,7 @@ export default function App() {
                             </div>
                           )}
                           {!ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
-                            <span
-                              className="mono"
-                              style={{
-                                position: "absolute",
-                                right: 8,
-                                bottom: 7,
-                                fontSize: 12,
-                                padding: "2px 7px",
-                                borderRadius: 6,
-                                background: "rgba(7,9,12,0.82)",
-                                border: "1px solid var(--sig-iris-bdr)",
-                                color: "var(--sig-iris)",
-                              }}
-                            >
+                            <span className="media-tag">
                               Has text
                             </span>
                           )}
@@ -3253,26 +3275,26 @@ export default function App() {
                       ) : kindOf(selectedItem) === "Color" && selectedColorBundle && selectedColorVals ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                           <div
-                            className="color-swatch-hero"
+                            className="color-swatch-hero alpha-checker"
                             style={{
-                              background: selectedColorVals.RGB,
+                              ["--swatch" as string]: selectedColorVals.RGB,
                               color: selectedColorContrast && selectedColorContrast.vsBlack >= selectedColorContrast.vsWhite ? "#05140E" : "#F8FAFC",
                             }}
                           >
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                              <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", opacity: 0.85, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                              <span style={{ fontSize: 12, fontWeight: 600, opacity: 0.85, display: "inline-flex", alignItems: "center", gap: 5 }}>
                                 <PaletteIcon size={12} /> Color
                               </span>
-                              {selectedColorContrast && (
-                                <span className="mono" style={{ fontSize: 12, fontWeight: 700, padding: "2px 7px", borderRadius: 99, background: "rgba(255,255,255,0.34)" }}>
-                                  White text {selectedColorContrast.whiteGrade} · Black text {selectedColorContrast.blackGrade}
-                                </span>
-                              )}
                             </div>
-                            <div className="mono" style={{ fontSize: 23, fontWeight: 720, letterSpacing: "-0.02em" }}>
+                            <div className="mono" style={{ fontSize: 22, fontWeight: 600 }}>
                               {selectedColorBundle.hex}
                             </div>
                           </div>
+                          {selectedColorContrast && (
+                            <span style={{ fontSize: 12, color: "var(--ink-2)" }}>
+                              Contrast: white text {selectedColorContrast.whiteGrade}, black text {selectedColorContrast.blackGrade}
+                            </span>
+                          )}
                           <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
                             {(
                               [
@@ -3301,29 +3323,27 @@ export default function App() {
                               style={{
                                 width: 44,
                                 height: 52,
-                                borderRadius: 9,
+                                borderRadius: 8,
                                 background: "var(--sig-rose-sub)",
                                 border: "1px solid var(--sig-rose-bdr)",
                                 display: "flex",
                                 alignItems: "center",
                                 justifyContent: "center",
-                                fontFamily: "var(--font-mono)",
-                                fontSize: 12,
-                                fontWeight: 700,
+                                fontSize: 13,
+                                fontWeight: 600,
                                 color: "var(--sig-rose)",
                                 flexShrink: 0,
                               }}
                             >
-                              {fileName(selectedItem).split(".").pop()?.toUpperCase().slice(0, 4) || "FILE"}
+                              {extensionLetters(fileName(selectedItem)) ?? <FileIcon size={18} />}
                             </div>
                             <div style={{ minWidth: 0, flex: 1 }}>
-                              <div style={{ fontSize: 13.5, fontWeight: 620 }} className="trunc">{fileName(selectedItem)}</div>
-                              <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
+                              <div style={{ fontSize: 14, fontWeight: 600 }} className="trunc">{fileName(selectedItem)}</div>
+                              <div style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
                                 {formatSize(selectedItem.total_size_bytes)}
                                 {selectedItem.file_entries.length > 1 ? ` · ${selectedItem.file_entries.length} items` : ""}
                               </div>
                               <div
-                                className="mono"
                                 style={{
                                   fontSize: 12,
                                   color: selectedItem.blob_cached_locally ? "var(--sig-em)" : "var(--sig-amber)",
@@ -3371,7 +3391,7 @@ export default function App() {
                               <summary style={{ cursor: "pointer" }}>{selectedItem.file_entries.length} items</summary>
                               <div style={{ display: "flex", flexDirection: "column", gap: 3, marginTop: 6, maxHeight: 110, overflowY: "auto" }}>
                                 {selectedItem.file_entries.map((fe, idx) => (
-                                  <div key={idx} style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }} className="mono">
+                                  <div key={idx} style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
                                     <span className="trunc">{fe.relative_path}</span>
                                     <span style={{ color: "var(--ink-3)" }}>{fe.is_dir ? "Folder" : formatSize(fe.size_bytes)}</span>
                                   </div>
@@ -3384,7 +3404,7 @@ export default function App() {
                         <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                             <span style={{ fontSize: 12, fontWeight: 600 }} className="trunc">
-                              {selectedJwt ? `Sign-in token (JWT${selectedJwt.alg ? `, ${selectedJwt.alg}` : ""})` : selectedJson ? selectedJson.summary : selectedItem.code_language || "Code"}
+                              {selectedJwt ? `Sign-in token (JWT${selectedJwt.alg ? `, ${selectedJwt.alg}` : ""})` : selectedJson ? selectedJson.summary : languageName(selectedItem.code_language)}
                             </span>
                             <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
                               {selectedJson && (
@@ -3404,14 +3424,16 @@ export default function App() {
                               {JSON.stringify({ header: selectedJwt.header, claims: selectedJwt.claims }, null, 2)}
                             </pre>
                           ) : selectedJson ? (
-                            <PreviewText className="detail-code-pre mono" text={jsonPrettyView ? selectedJson.formatted : selectedJson.minified} />
+                            <div className="detail-code-pre">
+                              <CodePreview item={{ ...selectedItem, preview_text: jsonPrettyView ? selectedJson.formatted : selectedJson.minified }} full wrap={codeWrap} />
+                            </div>
                           ) : (
                             <div className="detail-code-pre">
                               <CodePreview item={selectedItem} full wrap={codeWrap} />
                             </div>
                           )}
                           {selectedShieldFindings.length > 0 && (
-                            <div className="mono" style={{ fontSize: 12, color: "var(--sig-amber)", display: "flex", alignItems: "center", gap: 5 }}>
+                            <div style={{ fontSize: 12, color: "var(--sig-amber)", display: "flex", alignItems: "center", gap: 5 }}>
                               <ShieldWarningIcon size={12} />
                               May be sensitive: {selectedShieldFindings[0].label}
                             </div>
@@ -3420,7 +3442,7 @@ export default function App() {
                       ) : kindOf(selectedItem) === "Url" && selectedCleanUrl ? (
                         <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)", display: "flex", flexDirection: "column", gap: 6 }}>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                            <span className="mono" style={{ fontSize: 12, color: selectedCleanUrl.changed ? "var(--sig-em)" : "var(--ink-3)" }}>
+                            <span style={{ fontSize: 12, color: selectedCleanUrl.changed ? "var(--sig-em)" : "var(--ink-3)" }}>
                               {selectedCleanUrl.changed
                                 ? `Copy leaves out ${selectedCleanUrl.removedParams.length} tracking ${selectedCleanUrl.removedParams.length === 1 ? "tag" : "tags"} (${selectedCleanUrl.removedParams.slice(0, 3).join(", ")})`
                                 : "No tracking tags found"}
@@ -3434,13 +3456,13 @@ export default function App() {
                             </button>
                           </div>
                           {selectedItem.url_title && (
-                            <div style={{ fontSize: 13.5, fontWeight: 620, lineHeight: 1.3 }}>{selectedItem.url_title}</div>
+                            <div style={{ fontSize: 14, fontWeight: 600, lineHeight: 1.3 }}>{selectedItem.url_title}</div>
                           )}
-                          <div className="mono" style={{ fontSize: 12, color: "var(--sig-em)", wordBreak: "break-all" }}>
+                          <div style={{ fontSize: 12, color: "var(--sig-em)", wordBreak: "break-all" }}>
                             {selectedCleanUrl.cleanUrl}
                           </div>
                           {selectedCleanUrl.changed && (
-                            <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textDecoration: "line-through", wordBreak: "break-all" }}>
+                            <div style={{ fontSize: 12, color: "var(--ink-3)", textDecoration: "line-through", wordBreak: "break-all" }}>
                               {selectedItem.preview_text}
                             </div>
                           )}
@@ -3448,9 +3470,9 @@ export default function App() {
                       ) : hasRichFormatting(selectedItem) ? (
                         <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)" }}>
                           {richPlainView ? (
-                            <PreviewText className="mono" text={selectedItem.preview_text} />
+                            <PreviewText className="" text={selectedItem.preview_text} />
                           ) : (
-                            <div style={{ fontSize: 12.5, lineHeight: 1.52 }}>
+                            <div style={{ fontSize: 13, lineHeight: 1.52 }}>
                               <RichPreview htmlContent={selectedItem.html_content} previewText={selectedItem.preview_text} />
                             </div>
                           )}
@@ -3467,7 +3489,7 @@ export default function App() {
                           <span className="meta-k">Space</span>
                           <span className="meta-v" style={{ display: "flex", alignItems: "center", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
                             <span className={`space-pip ${selectedSpaceId}`}>
-                              {selectedSpaceId === "work" ? "■ Work" : "● Personal"}
+                              <SpaceGlyph space={selectedSpaceId} size={9} /> {selectedSpaceId === "work" ? "Work" : "Personal"}
                             </span>
                             <button
                               type="button"
@@ -3489,7 +3511,7 @@ export default function App() {
                       )}
                       <div className="meta-row">
                         <span className="meta-k">Copied</span>
-                        <span className="meta-v mono" style={{ fontSize: 12 }}>
+                        <span className="meta-v" style={{ fontSize: 12 }}>
                           {new Date(selectedItem.updated_ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
                         </span>
                       </div>
@@ -3520,7 +3542,7 @@ export default function App() {
                               aria-label={`Remove tag ${t}`}
                               onClick={() => void run(() => api.setTags(selectedItem.id, selectedItem.tags.filter(x => x !== t)), undefined, "Couldn't remove the tag")}
                             >
-                              <TagIcon size={10} /> {t} ×
+                              <TagIcon size={10} /> {t} <CloseIcon size={10} />
                             </button>
                           ))}
                           <form
@@ -3536,7 +3558,7 @@ export default function App() {
                           >
                             <input
                               className="focusable-input"
-                              style={{ width: 92, height: 24, padding: "0 6px", borderRadius: 6, background: "var(--surface-well)", fontSize: 12 }}
+                              style={{ width: 92, height: 24, padding: "0 6px", borderRadius: 8, background: "var(--surface-well)", fontSize: 12 }}
                               value={tagDraft}
                               onChange={e => setTagDraft(e.target.value)}
                               placeholder="+ Tag"
@@ -3577,10 +3599,7 @@ export default function App() {
 
                     {/* Send to a device or teammate */}
                     <div className="quick-beam-strip">
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <span className="caps">Send to</span>
-                        <span style={{ fontSize: 12, color: "var(--ink-3)" }}>{others.label}</span>
-                      </div>
+                      <span className="caps">Send to</span>
                       <div className="qb-pills">
                         {remotePeers.slice(0, 3).map(peer => (
                           <button
@@ -3627,8 +3646,8 @@ export default function App() {
                     {/* Always visible, whatever the clip's length */}
                     <div className="detail-actions">
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <button type="button" className="btn pri" onClick={() => copyClip(selectedItem)}>
-                          <CopyIcon size={12} /> {selectedCleanUrl?.changed ? "Copy clean link" : "Copy"} <span className="mono" style={{ opacity: 0.65 }}>↵</span>
+                        <button type="button" className={history.multi.length > 0 ? "btn" : "btn pri"} onClick={() => copyClip(selectedItem)}>
+                          <CopyIcon size={12} /> {selectedCleanUrl?.changed ? "Copy clean link" : "Copy"} <span className="mono" style={{ opacity: 0.8 }}>↵</span>
                         </button>
                         {(hasRichFormatting(selectedItem) || selectedItem.is_code_snippet) && (
                           <button
@@ -3636,7 +3655,7 @@ export default function App() {
                             className="btn"
                             onClick={() => history.actions.copy(selectedItem, true, false)}
                           >
-                            Plain text <span className="mono" style={{ opacity: 0.65 }}>⇧↵</span>
+                            Plain text <span className="mono" style={{ opacity: 0.8 }}>⇧↵</span>
                           </button>
                         )}
                         {selectedEditable && !editDraft && (
@@ -3679,7 +3698,7 @@ export default function App() {
                             }}
                           >
                             <ScannerIcon size={12} />
-                            {ocrBusy ? "Reading…" : ocrLensOpen ? "Hide text" : "Text in image"}
+                            {ocrBusy ? "Reading…" : ocrLensOpen ? "Hide text" : "Extract text"}
                           </button>
                         )}
                         {selectedJwt && (
@@ -3715,84 +3734,83 @@ export default function App() {
                   </>
                 )}
               </section>
+            </div>
 
-              {/* FLOATING SELECTION DOCK (42px · ONLY when selectedCount >= 1) */}
-              {history.multi.length > 0 && (
-                <div className="selection-dock" role="region" aria-label="Selected clips">
-                  <span className="dot accent" />
-                  <span className="mono" style={{ fontSize: 12, fontWeight: 660, color: "var(--ink-1)" }}>
-                    {history.multi.length} selected
-                    {history.hasMore && history.allVisibleSelected ? " (loaded)" : ""}
-                  </span>
+            {/* Selection bar: its own row, only while clips are selected */}
+            {history.multi.length > 0 && (
+              <div className="selection-dock" role="region" aria-label="Selected clips">
+                <span style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
+                  {history.multi.length} selected
+                  {history.hasMore && history.allVisibleSelected ? " (loaded)" : ""}
+                </span>
+                <button
+                  type="button"
+                  className="btn xs"
+                  onClick={() => history.selectAllVisible(history.items)}
+                >
+                  {formatSelectToggleLabel({
+                    visibleCount: history.items.length,
+                    allVisibleSelected: history.allVisibleSelected,
+                    hasMore: history.hasMore,
+                    variant: "dock",
+                  })}
+                </button>
+                <button type="button" className="btn xs" onClick={history.clearSelection}>
+                  Clear
+                </button>
+                {history.multi.length >= 2 && (
                   <button
                     type="button"
-                    className="btn xs"
-                    onClick={() => history.selectAllVisible(history.items)}
+                    className="btn sm"
+                    onClick={() => void history.loadSelectedToStack(history.multi)}
                   >
-                    {formatSelectToggleLabel({
-                      visibleCount: history.items.length,
-                      allVisibleSelected: history.allVisibleSelected,
-                      hasMore: history.hasMore,
-                      variant: "dock",
-                    })}
+                    <LayersIcon size={12} /> Add to paste queue <span className="mono hide-md">{LOAD_STACK_KBD}</span>
                   </button>
-                  <button type="button" className="btn xs" onClick={history.clearSelection}>
-                    Clear
-                  </button>
-                  {history.multi.length >= 2 && (
-                    <button
-                      type="button"
-                      className="btn sm accent"
-                      onClick={() => void history.loadSelectedToStack(history.multi)}
-                    >
-                      <LayersIcon size={12} /> Add to paste queue <span className="mono hide-sm" style={{ opacity: 0.7 }}>{LOAD_STACK_KBD}</span>
-                    </button>
-                  )}
-                  {spacesState.enabled && (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => {
-                        const target: SpaceId = effectiveSpaceScope === "work" ? "personal" : "work";
-                        const chosen = history.items.filter(i => history.multi.includes(i.id) && resolveClipSpace(i) !== target);
-                        void moveClipsToSpace(chosen, target).then(done => { if (done) history.clearSelection(); });
-                      }}
-                    >
-                      <SwapIcon size={12} /> Move to {effectiveSpaceScope === "work" ? "Personal" : "Work"}
-                    </button>
-                  )}
+                )}
+                {spacesState.enabled && (
                   <button
                     type="button"
                     className="btn sm"
                     onClick={() => {
-                      const chosen = history.items.filter(i => history.multi.includes(i.id));
-                      const allPinned = chosen.length > 0 && chosen.every(i => i.is_pinned);
-                      void history.setPinnedBatch(chosen, !allPinned);
+                      const target: SpaceId = effectiveSpaceScope === "work" ? "personal" : "work";
+                      const chosen = history.items.filter(i => history.multi.includes(i.id) && resolveClipSpace(i) !== target);
+                      void moveClipsToSpace(chosen, target).then(done => { if (done) history.clearSelection(); });
                     }}
                   >
-                    <PinIcon size={12} /> {history.items.filter(i => history.multi.includes(i.id)).every(i => i.is_pinned) ? "Unpin" : "Pin"}
+                    <SwapIcon size={12} /> Move to {effectiveSpaceScope === "work" ? "Personal" : "Work"}
                   </button>
-                  <button
-                    type="button"
-                    className="btn sm rose"
-                    onClick={() => {
-                      const chosen = history.items.filter(i => history.multi.includes(i.id));
-                      history.actions.remove(chosen);
-                    }}
-                  >
-                    <TrashIcon size={12} /> Delete
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm cyan-pri"
-                    onClick={() => openDispatchWithIds(history.multi)}
-                  >
-                    <TeamDiamondMark size={9} /> Send to team…{" "}
-                    <span className="mono hide-sm" style={{ opacity: 0.78 }}>{TEAM_KBD}</span>
-                  </button>
-                </div>
-              )}
-            </div>
+                )}
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    const chosen = history.items.filter(i => history.multi.includes(i.id));
+                    const allPinned = chosen.length > 0 && chosen.every(i => i.is_pinned);
+                    void history.setPinnedBatch(chosen, !allPinned);
+                  }}
+                >
+                  <PinIcon size={12} /> {history.items.filter(i => history.multi.includes(i.id)).every(i => i.is_pinned) ? "Unpin" : "Pin"}
+                </button>
+                <button
+                  type="button"
+                  className="btn sm rose"
+                  onClick={() => {
+                    const chosen = history.items.filter(i => history.multi.includes(i.id));
+                    history.actions.remove(chosen);
+                  }}
+                >
+                  <TrashIcon size={12} /> Delete
+                </button>
+                <button
+                  type="button"
+                  className="btn sm pri"
+                  onClick={() => openDispatchWithIds(history.multi)}
+                >
+                  <TeamDiamondMark size={9} color="currentColor" /> Send to team…{" "}
+                  <span className="mono hide-md">{TEAM_KBD}</span>
+                </button>
+              </div>
+            )}
           </>
         )}
 
@@ -3802,14 +3820,12 @@ export default function App() {
         {devicesOpen && (
           <div className="device-popover" role="dialog" aria-label="Your devices" onClick={e => e.stopPropagation()}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-              <span className="caps">
-                Your devices
-              </span>
+              <strong style={{ fontSize: 15 }}>Your devices</strong>
               <button type="button" className="btn xs icon-only" aria-label="Close devices" onClick={() => setDevicesOpen(false)}>
                 <CloseIcon size={12} />
               </button>
             </div>
-            <label className="search-box" style={{ height: 28 }}>
+            <label className="search-box" style={{ flex: "none" }}>
               <SearchIcon size={12} color="var(--ink-3)" />
               <input
                 type="text"
@@ -3820,7 +3836,7 @@ export default function App() {
                 aria-label="Search your devices"
               />
             </label>
-            <div style={{ display: "flex", gap: 4 }}>
+            <div className="seg" role="group" aria-label="Which devices" style={{ alignSelf: "flex-start" }}>
               {(
                 [
                   ["all", `All (${sortedPeers.length})`],
@@ -3831,7 +3847,7 @@ export default function App() {
                 <button
                   key={k}
                   type="button"
-                  className={`btn xs ${deviceStatusTab === k ? "pri" : ""}`}
+                  className={deviceStatusTab === k ? "on" : ""}
                   aria-pressed={deviceStatusTab === k}
                   onClick={() => setDeviceStatusTab(k)}
                 >
@@ -3868,7 +3884,7 @@ export default function App() {
                       />
                       <span className={`dot ${summary.online ? "" : "off"}`} />
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12, fontWeight: 580, display: "flex", alignItems: "center", gap: 5 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}>
                           <span className="trunc">{peer.device_name}</span>
                           {spacesState.enabled && (
                             <span className={`space-pip ${role}`}>
@@ -3876,7 +3892,7 @@ export default function App() {
                             </span>
                           )}
                         </div>
-                        <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                        <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                           {summary.detail}
                         </div>
                       </div>
@@ -3884,7 +3900,7 @@ export default function App() {
                     {!peer.is_self && selectedItem && (
                       <button
                         type="button"
-                        className={`btn xs ${summary.online ? "em" : "amb"}`}
+                        className="btn xs"
                         onClick={() => void syncToDevice(selectedItem.id, peer)}
                       >
                         {summary.online ? "Send" : "Send later"}
@@ -3931,6 +3947,11 @@ export default function App() {
               <>
                 <span className={`dot ${others.online ? "" : "off"}`} aria-hidden="true" />
                 <span className="trunc" style={{ color: "var(--ink-2)" }}>{others.label}</span>
+                {remotePeers.length > 0 && (
+                  <span className="hide-md trust-chip" title="Clips are encrypted on this device and only your own devices can read them">
+                    <LockIcon size={11} aria-hidden="true" /> End-to-end encrypted
+                  </span>
+                )}
               </>
             ) : (
               <button type="button" className="btn xs amb" onClick={resumeCapture}>Capture paused · Resume</button>
@@ -3940,14 +3961,14 @@ export default function App() {
                 <span>· Tip: press {stackShortcut} in any app to paste from your recent clips</span>
                 <button
                   type="button"
-                  style={{ color: "var(--ink-3)" }}
+                  className="chip-clear"
                   aria-label="Dismiss tip"
                   onClick={() => {
                     setWhisperDismissed(true);
                     try { window.localStorage.setItem(WHISPER_KEY, "1"); } catch { /* ignore */ }
                   }}
                 >
-                  ×
+                  <CloseIcon size={10} />
                 </button>
               </span>
             )}
@@ -3980,22 +4001,19 @@ export default function App() {
             <div className="hide-md" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-3)" }}>
               <button
                 type="button"
-                className="mono"
-                style={{ fontSize: 12, color: "var(--ink-3)" }}
-                title="Open recent clips over any app"
+                className="foot-link"
+                title="Open Copied Stack over any app"
                 onClick={() => void openOverlay("stack")}
               >
-                {[stackShortcut, "Recent clips"].filter(Boolean).join(" ")}
+                Copied Stack {stackShortcut && <span className="kbd">{stackShortcut}</span>}
               </button>
-              <span>·</span>
               <button
                 type="button"
-                className="mono"
-                style={{ fontSize: 12, color: "var(--ink-3)" }}
+                className="foot-link"
                 title="Open Quick Shelf over any app"
                 onClick={() => void openOverlay("shelf")}
               >
-                {[shelfShortcut, "Shelf"].filter(Boolean).join(" ")}
+                Quick Shelf {shelfShortcut && <span className="kbd">{shelfShortcut}</span>}
               </button>
             </div>
           )}
@@ -4005,7 +4023,7 @@ export default function App() {
             {pendingIncomingTransfers.length > 0 && (
               <button
                 type="button"
-                className="btn xs em"
+                className="btn xs accent"
                 onClick={() => {
                   setSettingsTab("transfers");
                   setSettingsOpen(true);
@@ -4029,6 +4047,18 @@ export default function App() {
                     ? `Sending to ${minimizedBeam.activeDevices} of ${minimizedBeam.totalDevices} devices · ${minimizedBeam.percent}%`
                     : minimizedBeam.percent >= 100 ? "Sent to team" : "Waiting for team devices"}
                 </span>
+              </button>
+            )}
+            {spacesState.enabled && (
+              <button
+                type="button"
+                className={`btn sm ${spacesState.work_safe ? "work" : ""}`}
+                aria-pressed={spacesState.work_safe}
+                title="Hides Personal clips, for example while you share your screen"
+                onClick={() => void toggleWorkSafe()}
+              >
+                <LockIcon size={12} active={spacesState.work_safe} />
+                <span>{spacesState.work_safe ? "Work Safe on" : "Work Safe"}</span>
               </button>
             )}
             <PrivacyToggle hidden={false} isMac={IS_MAC} buttonRef={hideButton} onToggle={hideContent} />
@@ -4100,11 +4130,7 @@ export default function App() {
           appearance={appearance}
           changeAppearance={changeAppearance}
           spacesState={spacesState}
-          onSpacesStateChange={next => {
-            spacesReadSeqRef.current += 1;
-            setSpacesState(next);
-            if (next.work_safe) setActiveSpace("work");
-          }}
+          onSpacesStateChange={applySpacesState}
           hotkeyPrefs={hotkeyPrefs}
           onHotkeyPrefsChange={handleHotkeyPrefsChange}
           onSaveHotkeyPrefs={saveHotkeyPrefs}

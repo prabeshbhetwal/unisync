@@ -76,6 +76,14 @@ export interface SpacesStateDto {
   routing_rules: SpaceRoutingRuleDto[];
   auto_detect_app_space: boolean;
   require_biometric_personal_unlock: boolean;
+  /** Goes up with every change. See `isOlderSpacesState`. */
+  revision?: number;
+}
+
+/** Answers and events travel separately, so an older state can arrive last. Showing it could say
+ *  Work Safe is on after it was turned off. */
+export function isOlderSpacesState(next: SpacesStateDto | undefined, shown: SpacesStateDto | null): boolean {
+  return (next?.revision ?? 0) < (shown?.revision ?? 0);
 }
 
 // =============================================================================
@@ -407,11 +415,14 @@ export interface OverlayOpenPayload {
   target_app_id?: string | null;
   target_is_elevated?: boolean;
   can_auto_paste?: boolean;
+  /** macOS only: the permission to paste is missing, whatever the target app is. */
+  needs_paste_permission?: boolean;
   initial_query?: string;
   initial_device_id?: string | null;
   initial_space?: SpaceScope;
   peek_side?: "right" | "left";
-  work_safe?: boolean;
+  /** Filled in by the app itself. */
+  spaces?: SpacesStateDto;
   privacy_veil?: boolean;
 }
 

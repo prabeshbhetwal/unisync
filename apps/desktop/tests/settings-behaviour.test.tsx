@@ -279,3 +279,121 @@ test("saving copies from unknown apps is offered only where Wayland hides the ap
   expect(toggle()!.checked).toBe(true);
   expect(document.body.textContent).toContain("Copies from these apps are saved too.");
 });
+
+test("a deleted routing rule can be brought back unchanged", async () => {
+  answers.delete_space_routing_rule = { enabled: true, device_roles: {}, routing_rules: [] };
+  answers.upsert_space_routing_rule = { enabled: true, device_roles: {}, routing_rules: [RULE] };
+  await mount({ initialTab: "spaces" });
+  await click("Delete the rule for linear.app");
+  expect(calls.find(c => c.command === "delete_space_routing_rule")!.args).toEqual({ ruleId: RULE.rule_id });
+  // Undo is inside Settings and has focus, so the keyboard can reach it.
+  expect(document.querySelector('.settings-modal [role="status"]')!.textContent).toContain("linear.app");
+  expect(document.activeElement).toBe(button("Undo"));
+  await click("Undo");
+  expect(calls.find(c => c.command === "upsert_space_routing_rule")!.args.rule).toEqual(RULE);
+  expect(button("Undo")).toBeUndefined();
+  expect(document.activeElement).toBe(field("Routing match pattern"));
+});
+
+const FIGMA: SpaceRoutingRuleDto = { ...RULE, rule_id: "rule-2", match_kind: "app_id", pattern: "Figma" };
+type Spaces = SettingsModalProps["spacesState"];
+const spacesWith = (routing_rules: SpaceRoutingRuleDto[], revision: number) =>
+  ({ enabled: true, work_safe: false, device_roles: {}, routing_rules, revision }) as unknown as Spaces;
+
+/** Settings with Spaces kept by its owner, the way the main window does it. */
+function LiveSettings({ start }: { start: Spaces }) {
+  const [spaces, setSpaces] = useState(start);
+  return <Settings initialTab="spaces" spacesState={spaces} onSpacesStateChange={setSpaces} />;
+}
+
+test("a rule can't be switched, edited or deleted again while it is being deleted", async () => {
+  let finish!: (next: unknown) => void;
+  answers.delete_space_routing_rule = new Promise(done => { finish = done; });
+  await act(async () => root.render(<LiveSettings start={spacesWith([RULE, FIGMA], 1)} />));
+  await click("Edit the rule for linear.app");
+  await click("Delete the rule for linear.app");
+  // Its form closes too, so Save can't bring it back.
+  expect(field("Routing match pattern").value).toBe("");
+  expect(field("Use the rule for linear.app").disabled).toBe(true);
+  expect(button("Edit the rule for linear.app").disabled).toBe(true);
+  expect(button("Delete the rule for linear.app").disabled).toBe(true);
+  expect(field("Use the rule for Figma").disabled).toBe(false);
+  await act(async () => { finish(spacesWith([FIGMA], 2)); await Bun.sleep(5); });
+  expect(field("Use the rule for linear.app")).toBeNull();
+  expect(calls.some(c => c.command === "upsert_space_routing_rule")).toBe(false);
+});
+
+test("each deleted rule keeps its own Undo", async () => {
+  await act(async () => root.render(<LiveSettings start={spacesWith([RULE, FIGMA], 1)} />));
+  answers.delete_space_routing_rule = spacesWith([FIGMA], 2);
+  await click("Delete the rule for linear.app");
+  answers.delete_space_routing_rule = spacesWith([], 3);
+  await click("Delete the rule for Figma");
+  expect(document.activeElement).toBe(button("Undo deleting the rule for Figma"));
+  answers.upsert_space_routing_rule = spacesWith([FIGMA], 4);
+  await click("Undo deleting the rule for Figma");
+  answers.upsert_space_routing_rule = spacesWith([FIGMA, RULE], 5);
+  await click("Undo deleting the rule for linear.app");
+  expect(calls.filter(c => c.command === "upsert_space_routing_rule").map(c => c.args.rule)).toEqual([FIGMA, RULE]);
+  expect(button("Undo")).toBeUndefined();
+});
+
+test("a late answer is not announced in Settings when something newer is shown", async () => {
+  answers.set_work_safe = { ...spacesWith([RULE], 2), work_safe: true };
+  await mount({ initialTab: "spaces", spacesState: spacesWith([RULE], 1), onSpacesStateChange: () => spacesWith([RULE], 3) });
+  const box = [...document.querySelectorAll("label.setting-row")].find(l => l.textContent?.startsWith("Work Safe"))!.querySelector("input")!;
+  await act(async () => box.click());
+  expect(calls.some(c => c.command === "set_work_safe")).toBe(true);
+  expect(notes).toEqual([]);
+});
+
+test("switching a rule right after editing it keeps the edit", async () => {
+  let finish!: (next: unknown) => void;
+  answers.upsert_space_routing_rule = new Promise(done => { finish = done; });
+  await act(async () => root.render(<LiveSettings start={spacesWith([RULE], 1)} />));
+  await click("Edit the rule for linear.app");
+  await type("Routing match pattern", "github.com");
+  await click("Save");
+  await act(async () => field("Use the rule for linear.app").click());
+  await act(async () => { finish(spacesWith([{ ...RULE, pattern: "github.com" }], 2)); await Bun.sleep(5); });
+  expect(calls.filter(c => c.command === "upsert_space_routing_rule").at(-1)!.args.rule)
+    .toEqual({ ...RULE, pattern: "github.com", enabled: true });
+});
+
+test("every setting can be found by the name it shows", async () => {
+  const tabs = ["general", "transfers", "clipboard", "hotkeys", "spaces", "otp", "updates", "developer"] as const;
+  answers.get_otp_config = {
+    enabled: true, auto_copy_incoming: true, auto_clear_clipboard_on_expiry: true, burn_after_paste: true, mask_by_default: true, default_ttl_secs: 300,
+    dedup_window_secs: 5, suppressed_senders: [], suppressed_apps: [], allowlist_senders: [], custom_rules: [],
+  };
+  answers.get_otp_capture_status = {
+    platform: "windows", notification_access: "allowed", native_host_browsers: [], native_host_extension_ids: [],
+    imap_summary: { enabled: false, has_password: false, host: "", port: 993, username: "", mailbox: "INBOX", use_tls: true, use_idle: true },
+  };
+  const missing: string[] = [];
+  for (const tab of tabs) {
+    await act(async () => root.render(<Settings key={tab} initialTab={tab} />));
+    const name = document.querySelector('.settings-nav-item[aria-current]')!.textContent!;
+    const labels = [...document.querySelectorAll(".settings-card strong, .settings-card .setting-label > span:first-child")]
+      .map(label => label.textContent!.trim());
+    expect(labels.length).toBeGreaterThan(0);
+    for (const label of labels) {
+      await type("Find a setting", label.replace(/\s*\(.*?\)/g, ""));
+      const found = [...document.querySelectorAll(".settings-nav-item")].map(item => item.textContent);
+      if (!found.includes(name)) missing.push(`${tab}: ${label}`);
+    }
+  }
+  expect(missing).toEqual([]);
+});
+
+test("finding a setting looks past tab names and says when nothing matches", async () => {
+  await mount({});
+  const tabs = () => [...document.querySelectorAll(".settings-nav-item")].map(item => item.textContent);
+  await type("Find a setting", "backup");
+  expect(tabs()).toEqual(["Updates and backup"]);
+  await type("Find a setting", "accent");
+  expect(tabs()).toEqual(["General"]);
+  await type("Find a setting", "zzz");
+  expect(tabs()).toEqual([]);
+  expect(document.querySelector('.settings-sidebar [role="status"]')!.textContent).toContain("zzz");
+});

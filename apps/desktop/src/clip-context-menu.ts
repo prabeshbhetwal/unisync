@@ -481,7 +481,7 @@ function getSafeSingleHeader(item: PasteItemDto): ContextMenuHeader {
         : "";
     return {
       title: safeService ? `${safeService} · ${maskedCode}` : `Verification code · ${maskedCode}`,
-      subtitle: "2FA code · Shielded",
+      subtitle: "Verification code · Hidden",
       sensitive: true,
       shieldLabel: "2FA / OTP",
     };
@@ -494,14 +494,14 @@ function getSafeSingleHeader(item: PasteItemDto): ContextMenuHeader {
       if (item.primary_type === "Image") {
         return {
           title: "Protected screenshot",
-          subtitle: "Sensitive text detected in OCR",
+          subtitle: "It may show private text",
           sensitive: true,
           shieldLabel: "Shielded",
         };
       }
       return {
         title: "Protected file",
-        subtitle: "Sensitive filename redacted",
+        subtitle: "Name hidden",
         sensitive: true,
         shieldLabel: "Sensitive file",
       };
@@ -525,7 +525,7 @@ function getSafeSingleHeader(item: PasteItemDto): ContextMenuHeader {
     if (primary?.rule_id === "PasswordHeuristic") {
       return {
         title: "Protected password",
-        subtitle: "Redacted by Shield",
+        subtitle: "Hidden because it looks private",
         sensitive: true,
         shieldLabel: primary.label,
       };
@@ -533,14 +533,14 @@ function getSafeSingleHeader(item: PasteItemDto): ContextMenuHeader {
     if (primary?.rule_id === "OtpCode" || item.expires_at_ms) {
       return {
         title: "Verification code · ••• •••",
-        subtitle: "Ephemeral sensitive clip",
+        subtitle: "Deleted when it expires",
         sensitive: true,
         shieldLabel: "2FA / OTP",
       };
     }
     return {
       title: "Protected clip",
-      subtitle: "Redacted by Shield",
+      subtitle: "Hidden because it looks private",
       sensitive: true,
       shieldLabel: "Shielded",
     };
@@ -591,7 +591,7 @@ function getSafeSingleHeader(item: PasteItemDto): ContextMenuHeader {
   if (item.primary_type === "Color" && item.color_info) {
     return {
       title: item.color_info.hex.toUpperCase(),
-      subtitle: "Color token",
+      subtitle: "Color",
       sensitive: false,
       shieldLabel: null,
     };
@@ -670,7 +670,7 @@ export function getSafeTeamContextMenuHeader(
 
   if (item.marked_sensitive && !revealed) {
     return {
-      title: "Shielded team clip",
+      title: "Private team item",
       subtitle: `From ${sender} · Hidden`,
       sensitive: true,
       shieldLabel: "Sensitive",
@@ -961,7 +961,7 @@ function buildSingleOtpSections(
   if (capabilities.nativeClipboard) {
     primaryEntries.push({
       id: "paste-otp",
-      label: "Auto-paste code",
+      label: "Paste code",
       icon: "paste",
     });
   }
@@ -974,7 +974,7 @@ function buildSingleOtpSections(
     const masked = capabilities.otpMasked ?? true;
     primaryEntries.push({
       id: "toggle-otp-mask",
-      label: masked ? "Reveal code" : "Mask code",
+      label: masked ? "Show code" : "Hide code",
       icon: masked ? "eye" : "eye-off",
     });
   }
@@ -989,13 +989,13 @@ function buildSingleOtpSections(
         }
       : {
           id: "remove",
-          label: item.is_pinned ? "Remove pinned…" : "Remove",
+          label: item.is_pinned ? "Delete pinned…" : "Delete",
           icon: "trash",
           danger: true,
         },
     {
       id: "dismiss-otp",
-      label: "Not an OTP",
+      label: "Not a code",
       icon: "clear",
     },
     {
@@ -1007,7 +1007,7 @@ function buildSingleOtpSections(
 
   return [
     { id: "otp-actions", label: "Verification code", entries: primaryEntries },
-    { id: "otp-cleanup", label: "Code lifecycle", entries: cleanupEntries },
+    { id: "otp-cleanup", label: "This code", entries: cleanupEntries },
   ];
 }
 
@@ -1022,7 +1022,7 @@ function buildMultiClipSections(
   if (capabilities.canPasteStack) {
     pasteEntries.push({
       id: "load-paste-stack",
-      label: `Load ${count} into Paste Stack`,
+      label: `Add ${count} to paste queue`,
       icon: "stack",
     });
   }
@@ -1051,7 +1051,7 @@ function buildMultiClipSections(
     if (hasNonWork) {
       organizeEntries.push({
         id: "batch-move-work",
-        label: `Move ${count} to Work Space`,
+        label: `Move ${count} to Work`,
         icon: "work-space",
         meta: { targetSpace: "work" },
       });
@@ -1059,7 +1059,7 @@ function buildMultiClipSections(
     if (!capabilities.workSafe && hasNonPersonal) {
       organizeEntries.push({
         id: "batch-move-personal",
-        label: `Move ${count} to Personal Space`,
+        label: `Move ${count} to Personal`,
         icon: "personal-space",
         meta: { targetSpace: "personal" },
       });
@@ -1069,7 +1069,7 @@ function buildMultiClipSections(
   if (capabilities.canTeamDispatch) {
     organizeEntries.push({
       id: "batch-team-dispatch",
-      label: `Send ${count} to LAN Team…`,
+      label: `Send ${count} to team…`,
       icon: "send",
     });
   }
@@ -1086,11 +1086,11 @@ function buildMultiClipSections(
 
   sections.push({
     id: "batch-danger",
-    label: "Remove",
+    label: "Delete",
     entries: [
       {
         id: "batch-remove",
-        label: `Remove ${count} clips…`,
+        label: `Delete ${count} clips…`,
         icon: "trash",
         danger: true,
       },
@@ -1143,7 +1143,7 @@ export function buildClipContextMenuSections({
   if (capabilities.canAutoPaste) {
     clipboardEntries.push({
       id: "auto-paste",
-      label: "Auto-paste",
+      label: "Paste",
       icon: "paste",
       shortcut: isOverlay ? "↵" : undefined,
     });
@@ -1199,7 +1199,7 @@ export function buildClipContextMenuSections({
     }
     smartEntries.push({
       id: "copy-markdown-link",
-      label: "Copy Markdown link",
+      label: "Copy as Markdown link",
       icon: "link",
       meta: { copyValue: `[${mdTitle}](${linkTarget})` },
     });
@@ -1216,7 +1216,7 @@ export function buildClipContextMenuSections({
     if (capabilities.canOcr && !item.ocr_text) {
       smartEntries.push({
         id: "run-ocr",
-        label: "Extract text (OCR)",
+        label: "Extract text",
         icon: "ocr",
       });
     }
@@ -1295,7 +1295,7 @@ export function buildClipContextMenuSections({
       },
       {
         id: "copy-json-minify",
-        label: "Copy minified JSON",
+        label: "Copy compact JSON",
         icon: "code",
         meta: { copyValue: jsonInfo.minified },
       },
@@ -1307,13 +1307,13 @@ export function buildClipContextMenuSections({
     if (capabilities.canToggleJwtDecode) {
       smartEntries.push({
         id: "toggle-jwt-decode",
-        label: capabilities.jwtDecoded ? "Hide decoded JWT" : "Decode JWT locally",
+        label: capabilities.jwtDecoded ? "Hide token contents" : "Read token",
         icon: "key",
       });
     }
     smartEntries.push({
       id: "copy-jwt-claims",
-      label: "Copy JWT claims",
+      label: "Copy token contents",
       icon: "key",
       meta: {
         copyValue: JSON.stringify(jwtInfo.claims ?? jwtInfo.header ?? {}, null, 2),
@@ -1325,7 +1325,7 @@ export function buildClipContextMenuSections({
     const lang = (item.code_language || "").trim().toLowerCase();
     smartEntries.push({
       id: "copy-code-fence",
-      label: "Copy Markdown fence",
+      label: "Copy as Markdown code block",
       icon: "code",
       meta: { copyValue: `\`\`\`${lang}\n${item.preview_text}\n\`\`\`` },
     });
@@ -1353,7 +1353,7 @@ export function buildClipContextMenuSections({
   if (rich && capabilities.canTogglePlainDiff) {
     smartEntries.push({
       id: "toggle-plain-diff",
-      label: capabilities.richPlainView ? "Show formatted view" : "Show plain text diff",
+      label: capabilities.richPlainView ? "Show formatted view" : "Show plain text",
       icon: "diff",
     });
   }
@@ -1387,7 +1387,7 @@ export function buildClipContextMenuSections({
   if (capabilities.canPasteStack) {
     organizeEntries.push({
       id: "toggle-paste-stack",
-      label: capabilities.inPasteStack ? "Remove from Paste Stack" : "Add to Paste Stack",
+      label: capabilities.inPasteStack ? "Remove from paste queue" : "Add to paste queue",
       icon: "stack",
       shortcut: isOverlay ? (isMac ? "⌘E" : "Ctrl+E") : undefined,
     });
@@ -1398,7 +1398,7 @@ export function buildClipContextMenuSections({
     if (currentSpace !== "work") {
       organizeEntries.push({
         id: "move-space-work",
-        label: "Move to Work Space",
+        label: "Move to Work",
         icon: "work-space",
         meta: { targetSpace: "work" },
       });
@@ -1406,7 +1406,7 @@ export function buildClipContextMenuSections({
     if (!capabilities.workSafe && currentSpace !== "personal") {
       organizeEntries.push({
         id: "move-space-personal",
-        label: "Move to Personal Space",
+        label: "Move to Personal",
         icon: "personal-space",
         meta: { targetSpace: "personal" },
       });
@@ -1417,7 +1417,7 @@ export function buildClipContextMenuSections({
         id: "bridge-space-once",
         label:
           bridgeTarget === "work"
-            ? "Bridge to Work (15m)"
+            ? "Share once for 15 min"
             : "Bridge to Personal (15m)",
         icon: "bridge",
         meta: { targetSpace: bridgeTarget },
@@ -1428,7 +1428,7 @@ export function buildClipContextMenuSections({
   if (capabilities.canQuickLook) {
     organizeEntries.push({
       id: "quick-look",
-      label: "Quick Look",
+      label: "Preview",
       icon: "eye",
       shortcut: isOverlay ? "Space" : undefined,
     });
@@ -1446,7 +1446,7 @@ export function buildClipContextMenuSections({
   if (capabilities.canDeliveryProof) {
     organizeEntries.push({
       id: "delivery-proof",
-      label: "Delivery proof",
+      label: "Delivery details",
       icon: "shield",
     });
   }
@@ -1463,7 +1463,7 @@ export function buildClipContextMenuSections({
   if (capabilities.canTeamDispatch) {
     organizeEntries.push({
       id: "team-dispatch",
-      label: "Send to LAN Team…",
+      label: "Send to team…",
       icon: "send",
     });
   }
@@ -1477,11 +1477,11 @@ export function buildClipContextMenuSections({
   // 4. Destructive
   sections.push({
     id: "danger",
-    label: "Remove",
+    label: "Delete",
     entries: [
       {
         id: "remove",
-        label: item.is_pinned ? "Remove pinned…" : "Remove",
+        label: item.is_pinned ? "Delete pinned…" : "Delete",
         icon: "trash",
         shortcut: isMac ? "⌘⌫" : "Del",
         danger: true,

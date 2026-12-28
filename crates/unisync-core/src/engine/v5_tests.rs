@@ -2373,3 +2373,69 @@ async fn mixed_version_revocation_forgets_hello_before_same_key_readmission() {
     assert!(!restarted.last_known_spaces_support(&older));
     restarted.shutdown();
 }
+
+/// Windows drop a state older than the one they show, so every change must be numbered higher.
+#[tokio::test]
+async fn every_spaces_change_is_numbered_higher_than_the_last() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(loopback_config(dir.path(), "Desktop")).await.unwrap();
+    let mut last = engine.get_spaces_state().revision;
+    let mut check = |name: &str, state: SpacesState| {
+        assert!(state.revision > last, "{name}");
+        last = state.revision;
+        assert_eq!(engine.get_spaces_state().revision, last, "{name}");
+    };
+    check("spaces on", engine.set_spaces_enabled(true).unwrap());
+    check("scope", engine.set_active_space_scope(SpaceScope::Both).unwrap());
+    check("work safe on", engine.set_work_safe(true).unwrap());
+    check("work safe off", engine.set_work_safe(false).unwrap());
+    check("preferences", engine.update_spaces_preferences(Some(false), None).unwrap());
+    check("role", engine.set_device_space_role(engine.device_id(), DeviceSpaceRole::Dual).await.unwrap());
+    let rule = SpaceRoutingRule {
+        rule_id: "a".into(),
+        match_kind: SpaceRuleMatchKind::AppId,
+        pattern: "a.exe".into(),
+        target_space: SpaceId::Work,
+        priority: 100,
+        enabled: true,
+    };
+    check("rule saved", engine.upsert_space_routing_rule(rule).unwrap());
+    check("rule deleted", engine.delete_space_routing_rule("a").unwrap());
+    engine.shutdown();
+}
+
+/// A deleted rule must stop sorting clips even when other rules change at the same moment.
+#[tokio::test]
+async fn rule_changes_at_the_same_moment_leave_memory_matching_storage() {
+    let dir = tempdir().unwrap();
+    let engine = UniSyncEngine::start(loopback_config(dir.path(), "Desktop")).await.unwrap();
+    let rule = |id: &str| SpaceRoutingRule {
+        rule_id: id.into(),
+        match_kind: SpaceRuleMatchKind::AppId,
+        pattern: format!("{id}.exe"),
+        target_space: SpaceId::Work,
+        priority: 100,
+        enabled: true,
+    };
+    for round in 0..50 {
+        for id in ["a", "b", "c"] {
+            engine.upsert_space_routing_rule(rule(id)).unwrap();
+        }
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for id in ["a", "b", "c"] {
+                let (engine, start) = (&engine, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    engine.delete_space_routing_rule(id).unwrap();
+                });
+            }
+            start.wait();
+            engine.upsert_space_routing_rule(rule("d")).unwrap();
+        });
+        let saved = engine.storage.list_space_routing_rules().unwrap();
+        assert_eq!(engine.get_spaces_state().routing_rules, saved, "round {round}");
+        assert_eq!(saved.len(), 1);
+    }
+    engine.shutdown();
+}

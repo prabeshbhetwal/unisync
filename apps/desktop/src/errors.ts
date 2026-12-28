@@ -22,7 +22,10 @@ const KNOWN: readonly [RegExp, string][] = [
 
 export function describeError(error: unknown): ErrorDescription {
   const raw = (error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "")).trim();
-  const text = raw.replace(/^(error:\s*)+/i, "").replace(/\s*\((CD|PRO)-\d+[^)]*\)/g, "");
+  const text = raw.replace(/^(error:\s*)+/i, "").replace(/\s*\((CD|PRO)-\d+[^)]*\)/g, "")
+    // The engine's own name for the devices someone has linked.
+    .replace(/\bin Personal Circle\b/g, "in your device group")
+    .replace(/\b(?:Personal |Device )?Circle\b/g, "device group");
   const known = KNOWN.find(([pattern]) => pattern.test(text));
   return { message: known ? known[1] : text || "Something went wrong. Try again.", raw: raw || text };
 }

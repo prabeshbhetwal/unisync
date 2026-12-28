@@ -324,8 +324,8 @@ describe("PRO-62: initial selection", () => {
     expect(markup).not.toContain("<img");
     expect(markup).toContain("Image not downloaded. Choose Full Size to fetch it.");
     expect(markup).toContain("Retry preview");
-    expect(markup).toContain("Full Size");
-    expect(markup).toContain("Keep Offline");
+    expect(markup).toContain("Full size");
+    expect(markup).toContain("Keep offline");
 
     await flushMicrotasks();
     expect(getImage).not.toHaveBeenCalled();
@@ -963,8 +963,8 @@ describe("PRO-62: received Windows screenshot on Mac", () => {
     expect(markup).toContain("image-1744468222000.png");
     expect(markup).toContain("1920 × 1080");
     expect(markup).toContain("PNG");
-    expect(markup).toContain("Full Size");
-    expect(markup).toContain("Keep Offline");
+    expect(markup).toContain("Full size");
+    expect(markup).toContain("Keep offline");
     expect(markup).toContain("OCR Indexed");
 
     const loaded = await requestInlineOnce(winShot.id);
@@ -1070,7 +1070,7 @@ describe("PRO-62: received Windows screenshot on Mac", () => {
     const htmlBefore = renderInlineCard(beforeSync);
     expect(htmlBefore).toContain("Image not downloaded. Choose Full Size to fetch it.");
     expect(htmlBefore).toContain("Retry preview");
-    expect(htmlBefore).toContain("Keep Offline");
+    expect(htmlBefore).toContain("Keep offline");
     expect(htmlBefore).not.toContain("<img");
 
     // Manual retry before blob lands fails cleanly with null
@@ -1107,7 +1107,7 @@ describe("PRO-62: received Windows screenshot on Mac", () => {
     expect(markup).toContain("Loading preview…");
     expect(markup).toContain("3840 × 2160");
     expect(markup).toContain("6.0 MB");
-    expect(markup).toContain("Full Size");
+    expect(markup).toContain("Full size");
 
     // Cache-only inline read hits Rust's 4 MiB limit -> delivers null and releases slot
     expect(await requestInlineOnce(big4kWinShot.id)).toBeNull();
@@ -1129,8 +1129,8 @@ describe("PRO-62: received Windows screenshot on Mac", () => {
 
     const markup = renderInlineCard(keptShot);
     expect(markup).toContain("Loading preview…");
-    expect(markup).toContain("Full Size");
-    expect(markup).not.toContain("Keep Offline");
+    expect(markup).toContain("Full size");
+    expect(markup).not.toContain("Keep offline");
   });
 
   test("Windows Explorer .png screenshot file (primary_type File) stays File across WinShot -> WinFileShot -> WinShot", async () => {

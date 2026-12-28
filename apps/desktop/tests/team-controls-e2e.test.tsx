@@ -93,8 +93,8 @@ const modalProps = () => ({ open: true, nearby: [], onRefreshNearby: mock(async 
   initialTab: "create" as const, circles: [circle], activeCircleId: "circle", onClose: mock(),
   onCircleCreatedOrJoined: mock(), notify: mock() });
 
-for (const [ttlLabel, ttlMode] of [["4h", "ephemeral_4h"], ["12 hours", "today"], ["Until closed", "persistent"]] as const) {
-  for (const [policyLabel, joinPolicy] of [["Code + Nearby", "code_and_nearby"], ["Code/QR", "code_or_qr_only"], ["Locked", "locked"]] as const) {
+for (const [ttlLabel, ttlMode] of [["4 hours", "ephemeral_4h"], ["12 hours", "today"], ["Until closed", "persistent"]] as const) {
+  for (const [policyLabel, joinPolicy] of [["Invite or nearby", "code_and_nearby"], ["Invite only", "code_or_qr_only"], ["Nobody", "locked"]] as const) {
     test(`create circle sends ${ttlMode} and ${joinPolicy} with network switches`, async () => {
       const props = modalProps();
       await mount(<TeamCircleModal {...props} />);
@@ -103,8 +103,8 @@ for (const [ttlLabel, ttlMode] of [["4h", "ephemeral_4h"], ["12 hours", "today"]
       await act(async () => document.querySelector<HTMLElement>("details summary")!.click());
       await click(policyLabel);
       const toggle = (text: string) => [...document.querySelectorAll("label")].find(label => label.textContent?.includes(text))!.querySelector<HTMLInputElement>('input[role="switch"]')!;
-      await act(async () => { toggle("Allow a private network").click(); toggle("Hide this circle nearby").click(); });
-      await click("Create circle");
+      await act(async () => { toggle("Allow a private network").click(); toggle("Hide this team nearby").click(); });
+      await click("Create team");
       expect(calls).toContainEqual({ command: "create_team_circle", args: {
         name: "Design", monogram: null, ttlMode, joinPolicy, lanOnly: false, allowMeshVpn: true, stealthMdns: true,
       } });
@@ -117,7 +117,7 @@ for (const [ttlLabel, ttlMode] of [["4h", "ephemeral_4h"], ["12 hours", "today"]
 test("join by code or URI submits trimmed input and only closes after success", async () => {
   const props = modalProps();
   await mount(<TeamCircleModal {...props} initialTab="join" />);
-  await change(document.querySelector<HTMLInputElement>('[aria-label="Team Circle code or URI"]')!, "  unisync://team/example  ");
+  await change(document.querySelector<HTMLInputElement>('[aria-label="Team invite code or link"]')!, "  unisync://team/example  ");
   rejected = "join_team_circle_code";
   await click("Join");
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t join");
@@ -134,7 +134,7 @@ test("nearby join requests target the selected device and scan again refreshes d
   const nearby = [{ device_id: "nearby-phone", device_name: "Phone", platform: "Android" }] as Parameters<typeof TeamCircleModal>[0]["nearby"];
   await mount(<TeamCircleModal {...props} initialTab="join" nearby={nearby} />);
   expect(props.onRefreshNearby).toHaveBeenCalledTimes(1);
-  await click("Scan again");
+  await click("Look again");
   expect(props.onRefreshNearby).toHaveBeenCalledTimes(2);
   await click("Ask to join");
   expect(calls).toContainEqual({ command: "ask_to_join_team", args: { deviceId: "nearby-phone" } });
@@ -147,19 +147,19 @@ test("a failed circle creation preserves the entered name and permits retry", as
   const input = document.querySelector<HTMLInputElement>('input[placeholder="e.g. Design Sprint"]')!;
   await change(input, "Design");
   rejected = "create_team_circle";
-  await click("Create circle");
+  await click("Create team");
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t create");
   expect(input.value).toBe("Design");
   expect(props.onCircleCreatedOrJoined).not.toHaveBeenCalled();
   rejected = null;
-  await click("Create circle");
+  await click("Create team");
   expect(props.onCircleCreatedOrJoined).toHaveBeenCalledWith(circle);
 });
 
 test("invite code copy invokes the clipboard bridge with the room code", async () => {
   const props = modalProps();
   await mount(<TeamCircleModal {...props} initialTab="invite" />);
-  await click("Copy Code");
+  await click("Copy code");
   expect(calls).toContainEqual({ command: "copy_value", args: { value: "123456", promoteItemId: null } });
   expect(button("Copied")).toBeDefined();
 });
@@ -173,7 +173,7 @@ test("host confirms device removal and circle closing with distinct payloads", a
   expect(calls).not.toContainEqual(expect.objectContaining({ command: "revoke_team_member" }));
   await click("Confirm removal");
   expect(calls).toContainEqual({ command: "revoke_team_member", args: { teamCircleId: "circle", userId: "alex", deviceId: "phone" } });
-  await click("Close this circle"); await click("Confirm closing for everyone");
+  await click("Close this team"); await click("Close for everyone");
   expect(calls).toContainEqual({ command: "leave_team_circle", args: { teamCircleId: "circle", dissolve: true } });
   expect(refresh).toHaveBeenCalledTimes(2);
 });
@@ -182,9 +182,9 @@ test("request approval chooses an eligible circle and decline never approves", a
   const request = { request_id: "request", team_circle_id: "0".repeat(32), display_name: "Alex", device_name: "Phone", verification_code: "123456" } as TeamNearbyJoinRequestDto;
   const decision = mock();
   await mount(<TeamRequestDialog request={request} circles={[circle]} onDecision={decision} onFailure={mock()} />);
-  expect(button("Add to circle").disabled).toBe(true);
-  await change(document.querySelector<HTMLSelectElement>('[aria-label="Choose a circle"]')!, "circle");
-  await click("Add to circle");
+  expect(button("Add to team").disabled).toBe(true);
+  await change(document.querySelector<HTMLSelectElement>('[aria-label="Choose a team"]')!, "circle");
+  await click("Add to team");
   expect(calls).toContainEqual({ command: "respond_team_nearby_join", args: { requestId: "request", approve: true, verificationCode: "123456", teamCircleId: "circle" } });
   expect(decision).toHaveBeenCalledWith("circle");
   await click("Decline");
@@ -194,14 +194,14 @@ test("request approval chooses an eligible circle and decline never approves", a
 test("sensitive incoming share requires confirmation and native failures remain visible", async () => {
   const refresh = mock(async () => {});
   await mount(<IncomingShare offer={offer} refresh={refresh} />);
-  await click("Accept into inbox");
+  await click("Accept");
   expect(calls).not.toContainEqual(expect.objectContaining({ command: "respond_team_offer" }));
   rejected = "respond_team_offer";
-  await click("Confirm receipt");
+  await click("Accept anyway");
   expect(document.querySelector('[role="alert"]')).not.toBeNull();
   expect(refresh).not.toHaveBeenCalled();
   rejected = null;
-  await click("Confirm receipt");
+  await click("Accept anyway");
   expect(calls).toContainEqual({ command: "respond_team_offer", args: { dispatchId: "offer", action: "accept_all", acceptedItemIds: null, autoAcceptSender: false } });
   await click("Decline");
   expect(calls).toContainEqual({ command: "respond_team_offer", args: { dispatchId: "offer", action: "decline", acceptedItemIds: null, autoAcceptSender: false } });
@@ -246,7 +246,7 @@ test("OTP rules accept the advertised Rust case-insensitive syntax, reject malfo
   expect(saved.custom_rules[0]).toMatchObject({ name: "Bank", pattern: "(?i)netcode[:\\s]+(\\d{6})", enabled: true });
   await act(async () => document.querySelector<HTMLInputElement>('[aria-label="Toggle rule Bank"]')!.click());
   expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof saved }).config.custom_rules[0].enabled).toBe(false);
-  await click("Remove rule Bank");
+  await click("Delete rule Bank");
   expect((calls.filter(c => c.command === "set_otp_config").at(-1)!.args as { config: typeof saved }).config.custom_rules).toEqual([]);
 });
 
@@ -313,10 +313,10 @@ test("an incoming share names what is offered and stays accepted when the list c
   await mount(<IncomingShare offer={share} refresh={async () => { throw new Error("offline"); }} />);
   expect(document.body.textContent).toContain("plan.pdf, Private item and 2 more");
   expect(document.body.textContent).not.toContain("secret words");
-  await click("Accept into inbox");
+  await click("Accept");
   expect(calls.filter(c => c.command === "respond_team_offer")).toHaveLength(1);
   expect(document.querySelector('[role="alert"]')).toBeNull();
-  expect(button("Accept into inbox").disabled).toBe(true);
+  expect(button("Accept").disabled).toBe(true);
 });
 
 test("Team Inbox hides private previews until reveal and dispatches copy, save and dismiss", async () => {
@@ -325,7 +325,7 @@ test("Team Inbox hides private previews until reveal and dispatches copy, save a
   const refresh = mock(async () => {}), history = mock();
   await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="work" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={mock()} />);
   expect(document.body.textContent).not.toContain("private text");
-  expect(button("Save All").disabled).toBe(true);
+  expect(button("Save all").disabled).toBe(true);
   await click("Reveal item");
   expect(document.body.textContent).toContain("private text");
   await click("Copy");
@@ -388,17 +388,17 @@ test("Team Inbox says when text is cut short and copies all of it from the saved
   expect(document.body.textContent).not.toContain("only the beginning");
 });
 
-test("Team Inbox Save All promotes each item into Personal and preserves history on native failure", async () => {
+test("Team Inbox Save all promotes each item into Personal and preserves history on native failure", async () => {
   const item = { team_item_id: "first", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "one", total_size_bytes: 3, marked_sensitive: false, promoted_paste_id: null };
   const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [item, { ...item, team_item_id: "second", preview_text: "two" }] } as TeamInboxBundleDto;
   const refresh = mock(async () => {}), history = mock(), notify = mock();
   await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="personal" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={notify} />);
   rejected = "promote_team_item";
-  await click("Save All");
+  await click("Save all");
   expect(history).not.toHaveBeenCalled();
   expect(notify).toHaveBeenCalledWith("Couldn't save these items", expect.any(String));
   rejected = null;
-  await click("Save All");
+  await click("Save all");
   const promotions = calls.filter(c => c.command === "promote_team_item").slice(-2);
   expect(promotions).toEqual([
     { command: "promote_team_item", args: { teamItemId: "first", targetSpace: "personal" } },

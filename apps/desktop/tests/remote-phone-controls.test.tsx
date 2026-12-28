@@ -407,7 +407,7 @@ describe("RemotePhoneControlsCard pure helpers", () => {
 });
 
 describe("Trusted Phone Controls (Opt-In) UI", () => {
-  test("opt-in default off: newly paired phone shows Not authorized, 5 unchecked scopes, no Revoke Access button", async () => {
+  test("opt-in default off: newly paired phone shows Not allowed, 5 unchecked scopes, no Revoke Access button", async () => {
     await mount(
       <RemotePhoneControlsCard
         personalPeers={[SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER]}
@@ -415,8 +415,8 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     );
 
     const card = getCard(PERSONAL_IPHONE_PEER.device_id);
-    expect(document.body.textContent).toContain("Trusted Phone Controls (Opt-In)");
-    expect(card.textContent).toContain("Not authorized");
+    expect(document.body.textContent).toContain("Control this computer from your phone");
+    expect(card.textContent).toContain("Not allowed");
     expect(card.textContent).toContain("iOS");
     expect(card.textContent).toContain("Online");
     expect(getButtonInCard(PERSONAL_IPHONE_PEER.device_id, "Revoke Access")).toBeUndefined();
@@ -502,14 +502,14 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     ]);
 
     const card = getCard(PERSONAL_IPHONE_PEER.device_id);
-    expect(card.textContent).toContain("Authorized · 3 permissions");
-    expect(card.textContent).not.toContain("Not authorized");
+    expect(card.textContent).toContain("Allowed · 3 permissions");
+    expect(card.textContent).not.toContain("Not allowed");
     expect(getButtonInCard(PERSONAL_IPHONE_PEER.device_id, "Save Permissions")).toBeDefined();
     expect(getButtonInCard(PERSONAL_IPHONE_PEER.device_id, "Revoke Access")).toBeDefined();
     expect(notify).toHaveBeenCalled();
   });
 
-  test("updating existing scopes and one-click Revoke Access returns cleanly to Not authorized", async () => {
+  test("updating existing scopes and one-click Revoke Access returns cleanly to Not allowed", async () => {
     const existingGrant: RemoteControlGrantDto = {
       controller_device_id: PERSONAL_ANDROID_PEER.device_id,
       granted_scopes: ["startup", "sync_policy"],
@@ -528,7 +528,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     );
 
     const id = PERSONAL_ANDROID_PEER.device_id;
-    expect(getCard(id).textContent).toContain("Authorized · 2 permissions");
+    expect(getCard(id).textContent).toContain("Allowed · 2 permissions");
     expect(getScopeCheckbox(id, "startup").checked).toBe(true);
     expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
     expect(getScopeCheckbox(id, "diagnostics_read").checked).toBe(false);
@@ -550,7 +550,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
         label: "Pixel 9 Pro",
       },
     ]);
-    expect(getCard(id).textContent).toContain("Authorized · 2 permissions");
+    expect(getCard(id).textContent).toContain("Allowed · 2 permissions");
 
     // One-click Revoke Access
     await act(async () => {
@@ -558,7 +558,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     });
 
     expect(revokeGrantCalls).toEqual([{ controllerDeviceId: id }]);
-    expect(getCard(id).textContent).toContain("Not authorized");
+    expect(getCard(id).textContent).toContain("Not allowed");
     expect(getButtonInCard(id, "Revoke Access")).toBeUndefined();
     expect(getButtonInCard(id, "Authorize Phone")!.disabled).toBe(true);
     for (const opt of REMOTE_CONTROL_SCOPE_OPTIONS) {
@@ -630,9 +630,9 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       getButtonInCard(id, "Authorize Phone")!.click();
     });
 
-    expect(getCard(id).textContent).toContain("Not authorized");
+    expect(getCard(id).textContent).toContain("Not allowed");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "Device is no longer in Personal Circle",
+      "Device is no longer in your device group",
     );
   });
 
@@ -736,7 +736,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
   test("the login switch follows OS status and identifies an unavailable probe", async () => {
     const props = settingsProps();
     const toggle = () => [...document.querySelectorAll("label")]
-      .find(label => label.textContent?.includes("Launch at login"))!.querySelector("input")!;
+      .find(label => label.textContent?.includes("Open at login"))!.querySelector("input")!;
     for (const autostart of [true, false, null]) {
       await mount(<SettingsModal {...props} initialTab="general" status={{ ...props.status, autostart }} />);
       expect(toggle().checked).toBe(autostart === true);
@@ -745,14 +745,14 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(document.body.textContent).toContain("Login status unavailable");
   });
 
-  test("SettingsModal renders Trusted Phone Controls in Devices & Transfers tab and refreshes on remote-settings-changed", async () => {
+  test("SettingsModal renders Trusted Phone Controls in Devices and transfers tab and refreshes on remote-settings-changed", async () => {
     const modalProps = settingsProps();
     const { onHotkeyPrefsChange } = modalProps;
 
     // Static markup check verifies tab placement right between Personal Circle Devices and File Transfers
     const ssrHtml = renderToStaticMarkup(<SettingsModal {...modalProps} />);
     const personalIdx = ssrHtml.indexOf("Your devices (");
-    const remoteIdx = ssrHtml.indexOf("Trusted Phone Controls (Opt-In)");
+    const remoteIdx = ssrHtml.indexOf("Control this computer from your phone");
     const transfersIdx = ssrHtml.indexOf("Send files to your devices");
     expect(personalIdx).toBeGreaterThan(-1);
     expect(remoteIdx).toBeGreaterThan(personalIdx);
@@ -760,7 +760,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
 
     // Mounted interactive & live-event check
     await mount(<SettingsModal {...modalProps} />);
-    expect(document.body.textContent).toContain("Trusted Phone Controls (Opt-In)");
+    expect(document.body.textContent).toContain("Control this computer from your phone");
     expect(document.body.textContent).toContain(REMOTE_CONTROLS_SECURITY_NOTICE);
     expect(listGrantsCalls).toBe(1);
 
@@ -799,7 +799,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(listGrantsCalls).toBe(2);
     expect(getHotkeyCalls).toBe(1);
     expect(onHotkeyPrefsChange).toHaveBeenCalledWith(updatedHotkeys);
-    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain("Allowed · 1 permission");
   });
 
   test("React.StrictMode updates checkbox .checked state on external grant update and revocation", async () => {
@@ -812,7 +812,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       </StrictMode>,
     );
 
-    expect(getCard(id).textContent).toContain("Not authorized");
+    expect(getCard(id).textContent).toContain("Not allowed");
     for (const opt of REMOTE_CONTROL_SCOPE_OPTIONS) {
       expect(getScopeCheckbox(id, opt.scope).checked).toBe(false);
     }
@@ -835,7 +835,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       </StrictMode>,
     );
 
-    expect(getCard(id).textContent).toContain("Authorized · 2 permissions");
+    expect(getCard(id).textContent).toContain("Allowed · 2 permissions");
     expect(getScopeCheckbox(id, "startup").checked).toBe(false);
     expect(getScopeCheckbox(id, "hotkeys").checked).toBe(true);
     expect(getScopeCheckbox(id, "work_safe").checked).toBe(true);
@@ -854,7 +854,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       </StrictMode>,
     );
 
-    expect(getCard(id).textContent).toContain("Not authorized");
+    expect(getCard(id).textContent).toContain("Not allowed");
     for (const opt of REMOTE_CONTROL_SCOPE_OPTIONS) {
       expect(getScopeCheckbox(id, opt.scope).checked).toBe(false);
     }
@@ -865,7 +865,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     const peers = [SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER];
 
     await mount(<RemotePhoneControlsCard personalPeers={peers} />);
-    expect(getCard(id).textContent).toContain("Not authorized");
+    expect(getCard(id).textContent).toContain("Not allowed");
 
     // Trigger a slow refresh returning stale unauthorized state while user authorizes
     const staleLoadBeforeSave = Promise.withResolvers<RemoteControlGrantsStateDto>();
@@ -895,7 +895,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       await Promise.resolve();
     });
 
-    expect(getCard(id).textContent).toContain("Authorized · 2 permissions");
+    expect(getCard(id).textContent).toContain("Allowed · 2 permissions");
     expect(getScopeCheckbox(id, "startup").checked).toBe(true);
     expect(getScopeCheckbox(id, "work_safe").checked).toBe(true);
     expect(refreshBtn.disabled).toBe(false);
@@ -925,7 +925,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       await Promise.resolve();
     });
 
-    expect(getCard(id).textContent).toContain("Not authorized");
+    expect(getCard(id).textContent).toContain("Not allowed");
     expect(getScopeCheckbox(id, "startup").checked).toBe(false);
     expect(getScopeCheckbox(id, "work_safe").checked).toBe(false);
     expect(refreshBtn.disabled).toBe(false);
@@ -950,17 +950,17 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     const cardEl = document.querySelector<HTMLElement>(
       '[data-testid="remote-phone-controls-card"]',
     )!;
-    expect(cardEl.textContent).toContain("1 authorized");
-    expect(cardEl.textContent).not.toContain("Default off");
+    expect(cardEl.textContent).toContain("1 allowed");
+    expect(cardEl.textContent).not.toContain("No phones allowed");
 
     const orphanEl = document.querySelector<HTMLElement>(
       `[data-orphan-grant-id="${orphanId}"]`,
     )!;
     expect(orphanEl).not.toBeNull();
     expect(orphanEl.textContent).toContain("Old Travel Phone");
-    expect(orphanEl.textContent).toContain("Authorized · 2 permissions");
-    expect(orphanEl.textContent).toContain("Startup");
-    expect(orphanEl.textContent).toContain("Read-only diagnostics");
+    expect(orphanEl.textContent).toContain("Allowed · 2 permissions");
+    expect(orphanEl.textContent).toContain("Open at login");
+    expect(orphanEl.textContent).toContain("See status");
     // No scope-granting checkboxes or Authorize/Save button on orphaned grants
     expect(orphanEl.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
 
@@ -975,7 +975,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
 
     expect(revokeGrantCalls).toEqual([{ controllerDeviceId: orphanId }]);
     expect(document.querySelector(`[data-orphan-grant-id="${orphanId}"]`)).toBeNull();
-    expect(cardEl.textContent).toContain("Default off");
+    expect(cardEl.textContent).toContain("No phones allowed");
     expect(document.querySelector('[data-testid="remote-phone-empty"]')).not.toBeNull();
   });
 
@@ -1017,11 +1017,11 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
 
     await act(async () => { getScopeCheckbox(id, "hotkeys").click(); });
     expect(getCard(id).textContent).toContain("Not saved yet. This phone still has its earlier permissions.");
-    expect(getCard(id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(id).textContent).toContain("Allowed · 1 permission");
 
     await act(async () => { getButtonInCard(id, "Save Permissions")!.click(); });
     expect(getCard(id).textContent).not.toContain("Not saved yet");
-    expect(getCard(id).textContent).toContain("Authorized · 2 permissions");
+    expect(getCard(id).textContent).toContain("Allowed · 2 permissions");
   });
 
   test("a partially initialized Tauri bridge cannot simulate a grant or a revocation", async () => {
@@ -1037,7 +1037,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     listGrantsOverride = async () => ({ eligible_peers: [] } as unknown as RemoteControlGrantsStateDto);
     await mount(<RemotePhoneControlsCard />);
     expect(document.body.textContent).toContain("incomplete permissions list");
-    expect(document.body.textContent).not.toContain("Default off");
+    expect(document.body.textContent).not.toContain("No phones allowed");
   });
 
   test("a mismatched save or missing revocation receipt cannot change confirmed permissions", async () => {
@@ -1057,10 +1057,10 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     await act(async () => { getScopeCheckbox(id, "hotkeys").click(); });
     await act(async () => { getButtonInCard(id, "Save Permissions")!.click(); });
     expect(document.body.textContent).toContain("did not confirm the requested permissions");
-    expect(getCard(id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(id).textContent).toContain("Allowed · 1 permission");
     await act(async () => { getButtonInCard(id, "Revoke Access")!.click(); });
     expect(document.body.textContent).toContain("did not confirm revocation");
-    expect(getCard(id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(id).textContent).toContain("Allowed · 1 permission");
   });
 
   test("native Tauri missing-command rejection is never replaced with fake in-memory security grants", async () => {
@@ -1102,8 +1102,8 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       <RemotePhoneControlsCard personalPeers={[SELF_DESKTOP_PEER, phoneA, phoneB]} />,
     );
 
-    expect(getCard(phoneA.device_id).textContent).toContain("Authorized · 1 permission");
-    expect(getCard(phoneB.device_id).textContent).toContain("Not authorized");
+    expect(getCard(phoneA.device_id).textContent).toContain("Allowed · 1 permission");
+    expect(getCard(phoneB.device_id).textContent).toContain("Not allowed");
 
     // Start an authoritative refresh that will arrive carrying phone B's active grant
     const inFlightRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
@@ -1122,7 +1122,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     });
 
     expect(revokeGrantCalls).toEqual([{ controllerDeviceId: phoneA.device_id }]);
-    expect(getCard(phoneA.device_id).textContent).toContain("Not authorized");
+    expect(getCard(phoneA.device_id).textContent).toContain("Not allowed");
 
     // Now the in-flight refresh finishes carrying phone B's active grant (and pre-revoke phone A)
     await act(async () => {
@@ -1136,18 +1136,18 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     const cardRoot = document.querySelector<HTMLElement>(
       '[data-testid="remote-phone-controls-card"]',
     )!;
-    // Phone A stays revoked; phone B's active grant is preserved and NOT dropped to "Default off"
-    expect(getCard(phoneA.device_id).textContent).toContain("Not authorized");
+    // Phone A stays revoked; phone B's active grant is preserved and NOT dropped to "No phones allowed"
+    expect(getCard(phoneA.device_id).textContent).toContain("Not allowed");
     expect(getScopeCheckbox(phoneA.device_id, "startup").checked).toBe(false);
     expect(getButtonInCard(phoneA.device_id, "Revoke Access")).toBeUndefined();
 
-    expect(getCard(phoneB.device_id).textContent).toContain("Authorized · 2 permissions");
+    expect(getCard(phoneB.device_id).textContent).toContain("Allowed · 2 permissions");
     expect(getScopeCheckbox(phoneB.device_id, "hotkeys").checked).toBe(true);
     expect(getScopeCheckbox(phoneB.device_id, "work_safe").checked).toBe(true);
     expect(getButtonInCard(phoneB.device_id, "Revoke Access")).toBeDefined();
 
-    expect(cardRoot.textContent).toContain("1 authorized");
-    expect(cardRoot.textContent).not.toContain("Default off");
+    expect(cardRoot.textContent).toContain("1 allowed");
+    expect(cardRoot.textContent).not.toContain("No phones allowed");
     expect(refreshBtn.disabled).toBe(false);
   });
 
@@ -1216,11 +1216,11 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       await Promise.resolve();
     });
 
-    expect(getCard(phoneA.device_id).textContent).toContain("Authorized · 1 permission");
-    expect(getCard(phoneB.device_id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(phoneA.device_id).textContent).toContain("Allowed · 1 permission");
+    expect(getCard(phoneB.device_id).textContent).toContain("Allowed · 1 permission");
     expect(
       document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
-    ).toBe("2 authorized");
+    ).toBe("2 allowed");
 
     // Overlapping refreshes: newer refresh #2 finishes first; slower older refresh #1 must not clobber #2
     const olderRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
@@ -1264,11 +1264,11 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
       await Promise.resolve();
     });
 
-    expect(getCard(phoneA.device_id).textContent).toContain("Authorized · 1 permission");
-    expect(getCard(phoneB.device_id).textContent).toContain("Authorized · 3 permissions");
+    expect(getCard(phoneA.device_id).textContent).toContain("Allowed · 1 permission");
+    expect(getCard(phoneB.device_id).textContent).toContain("Allowed · 3 permissions");
   });
 
-  test("M2: initial list failure shows Authorization status unavailable + Retry and never renders Default off or empty state", async () => {
+  test("M2: initial list failure shows Authorization status unavailable + Retry and never renders No phones allowed or empty state", async () => {
     listGrantsOverride = async () => {
       throw new Error("Remote control store locked");
     };
@@ -1290,7 +1290,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(unavailableEl!.getAttribute("role")).toBe("alert");
     expect(cardRoot.textContent).toContain("Authorization status unavailable");
     expect(cardRoot.textContent).toContain("Remote control store locked");
-    expect(cardRoot.textContent).not.toContain("Default off");
+    expect(cardRoot.textContent).not.toContain("No phones allowed");
     expect(cardRoot.textContent).not.toContain("No paired personal phones yet");
     expect(document.querySelector('[data-testid="remote-phone-empty"]')).toBeNull();
     expect(
@@ -1323,9 +1323,9 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(document.querySelector('[data-testid="remote-phone-unavailable"]')).toBeNull();
     expect(
       document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
-    ).toBe("1 authorized");
+    ).toBe("1 allowed");
     expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain(
-      "Authorized · 1 permission",
+      "Allowed · 1 permission",
     );
   });
 
@@ -1349,7 +1349,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
 
     expect(
       document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
-    ).toBe("1 authorized");
+    ).toBe("1 allowed");
     expect(document.querySelector('[data-testid="remote-phone-stale-banner"]')).toBeNull();
 
     // Trigger a subsequent refresh failure
@@ -1373,12 +1373,12 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
 
     expect(
       document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
-    ).toBe("1 authorized · Unverified");
+    ).toBe("1 allowed · Unverified");
     expect(document.querySelector('.remote-phone-list[data-stale="true"]')).not.toBeNull();
 
     // Previously verified phone permissions remain visible and intact
     const phoneCard = getCard(PERSONAL_IPHONE_PEER.device_id);
-    expect(phoneCard.textContent).toContain("Authorized · 2 permissions");
+    expect(phoneCard.textContent).toContain("Allowed · 2 permissions");
     expect(getScopeCheckbox(PERSONAL_IPHONE_PEER.device_id, "startup").checked).toBe(true);
     expect(getScopeCheckbox(PERSONAL_IPHONE_PEER.device_id, "work_safe").checked).toBe(true);
 
@@ -1397,7 +1397,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(document.querySelector('.remote-phone-list[data-stale="true"]')).toBeNull();
     expect(
       document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
-    ).toBe("1 authorized");
+    ).toBe("1 allowed");
   });
 
   test("M1/M2: slower older refresh resolving after a newer refresh fails cannot clear stale/unverified state or apply stale grants", async () => {
@@ -1414,7 +1414,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     const peers = [SELF_DESKTOP_PEER, PERSONAL_IPHONE_PEER];
 
     await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={0} />);
-    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain("Allowed · 1 permission");
 
     const olderRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
     const newerRefresh = Promise.withResolvers<RemoteControlGrantsStateDto>();
@@ -1441,7 +1441,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(staleBanner!.textContent).toContain("Backend disconnected");
     expect(
       document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
-    ).toBe("1 authorized · Unverified");
+    ).toBe("1 allowed · Unverified");
 
     // Slower older refresh (#1) resolves afterwards with stale unauthorized data
     await act(async () => {
@@ -1466,8 +1466,8 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(document.querySelector('.remote-phone-list[data-stale="true"]')).not.toBeNull();
     expect(
       document.querySelector('[data-testid="remote-phone-status-badge"]')?.textContent,
-    ).toBe("1 authorized · Unverified");
-    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain("Authorized · 1 permission");
+    ).toBe("1 allowed · Unverified");
+    expect(getCard(PERSONAL_IPHONE_PEER.device_id).textContent).toContain("Allowed · 1 permission");
   });
 
   test("M3: SettingsModal remote-settings-changed preserves confirmed hotkey prefs when native get_hotkey_prefs fails", async () => {
@@ -1542,7 +1542,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
 
     await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={0} />);
 
-    expect(getCard(id).textContent).toContain("Not authorized");
+    expect(getCard(id).textContent).toContain("Not allowed");
     expect(getScopeCheckbox(id, "startup").checked).toBe(false);
     expect(getScopeCheckbox(id, "sync_policy").checked).toBe(false);
 
@@ -1574,7 +1574,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     };
 
     await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={1} />);
-    expect(getCard(id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(id).textContent).toContain("Allowed · 1 permission");
 
     // Now the in-flight save of Startup fails
     await act(async () => {
@@ -1586,7 +1586,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
       "Save rejected: grant updated concurrently",
     );
-    expect(getCard(id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(id).textContent).toContain("Allowed · 1 permission");
     expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
     expect(getScopeCheckbox(id, "startup").checked).toBe(false);
 
@@ -1594,7 +1594,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     // and Startup unchecked (never leaving Startup falsely checked with no error)
     await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={2} />);
     expect(document.querySelector('[role="alert"]')).toBeNull();
-    expect(getCard(id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(id).textContent).toContain("Allowed · 1 permission");
     expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
     expect(getScopeCheckbox(id, "startup").checked).toBe(false);
 
@@ -1654,7 +1654,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     // Subsequent identical refresh clears the error and reconciles the failed draft
     await mount(<RemotePhoneControlsCard personalPeers={peers} refreshSignal={2} />);
     expect(document.querySelector('[role="alert"]')).toBeNull();
-    expect(getCard(id).textContent).toContain("Authorized · 1 permission");
+    expect(getCard(id).textContent).toContain("Allowed · 1 permission");
     expect(getScopeCheckbox(id, "sync_policy").checked).toBe(true);
     expect(getScopeCheckbox(id, "startup").checked).toBe(false);
   });

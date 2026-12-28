@@ -181,10 +181,10 @@ test("native rejection on an offline target preserves staged UUIDs and recipient
   await click("Send to 1 device");
   await expire();
   expect(plans[1]).toEqual(plans[0]);
-  expect(text()).toContain("Queued");
+  expect(text()).toContain("Sends when the device is online");
   await click("Cancel");
   expect(text()).toContain("Couldn't cancel");
-  expect(text()).toContain("Queued");
+  expect(text()).toContain("Sends when the device is online");
   expect(text()).not.toContain("Cancelled");
 });
 
@@ -248,7 +248,7 @@ test("minimized deliveries still receive live updates and reopen on the latest r
   await update(batch(plans[0], "first", "AcceptedVerified"));
   expect(minimize).toHaveBeenLastCalledWith({ batchId: "first", activeDevices: 0, totalDevices: 1, percent: 100 });
   await render({ open: true, circles: [structuredClone(circle)], stagedItemIds: [clip.id] });
-  expect(text()).toContain("Accepted 1/1");
+  expect(text()).toContain("Delivered");
   expect(plans).toHaveLength(1);
 });
 
@@ -266,7 +266,7 @@ test("unexpected targets or missing verification cannot show successful delivery
   };
   await key("Enter");
   await expire();
-  expect(text()).toContain("Verification unavailable");
+  expect(text()).toContain("Delivered, not confirmed");
   expect(text()).not.toContain("Accepted");
   expect(props.onBatchCreated).not.toHaveBeenCalled();
 });
@@ -275,7 +275,7 @@ test("closing, replacing a selection or changing teams invalidates a pending sen
   await render();
   await click("Select Alex");
   await key("Enter");
-  await click("Close sender");
+  await click("Close");
   expect(timers.size).toBe(0);
   expect(props.onClose).toHaveBeenCalled();
   await key("Enter");
@@ -395,8 +395,8 @@ test("a circle switch clears notes and routes, and membership or item changes ca
   await render({ circles: [circle, other] });
   await click("Select Alex");
   await change(document.querySelector<HTMLInputElement>(".person-card input")!, "A note");
-  await click("STStudy · 1 online");
-  await click("STMusic1 on");
+  await click("Study · 1 online");
+  await click("Music1 online");
   expect(button("Send").disabled).toBe(true);
   expect(document.querySelector<HTMLInputElement>(".person-card input")!.value).toBe("");
   await click("Select Alex");
@@ -416,7 +416,7 @@ test("OTP overrides require fresh confirmation on send and retry, without showin
   dispatch = plan => batch(plan, "otp", "Failed");
   const item = { ...clip, preview_text: "123456", otp_info: { code: "123456" } } as PasteItemDto;
   await render({ items: [item] });
-  await click("1 Secret excluded · Review");
+  await click("1 Secret left out · Review");
   await click("Include anyway");
   await click("Include sensitive item?");
   await click("Select Alex");

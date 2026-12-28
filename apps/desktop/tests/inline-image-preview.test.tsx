@@ -29,8 +29,8 @@ describe("desktop inline image preview", () => {
     expect(markup).not.toContain("<img");
     expect(markup).not.toContain("tracking.png");
     expect(markup).toContain("Retry preview");
-    expect(markup).toContain("Full Size");
-    expect(markup).toContain("Keep Offline");
+    expect(markup).toContain("Full size");
+    expect(markup).toContain("Keep offline");
   });
 
   test("disposing the card before the read starts skips native access", async () => {

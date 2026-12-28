@@ -29,13 +29,13 @@ export const REMOTE_CONTROL_SCOPE_OPTIONS: readonly {
 }[] = [
   {
     scope: "startup",
-    label: "Startup",
-    description: "Toggle launch at login on this computer",
+    label: "Open at login",
+    description: "Choose if UniSync opens at login on this computer",
   },
   {
     scope: "hotkeys",
-    label: "Hotkey presets",
-    description: "Switch between the shortcut sets",
+    label: "Shortcut sets",
+    description: "Switch to another set of shortcuts",
   },
   {
     scope: "work_safe",
@@ -44,13 +44,13 @@ export const REMOTE_CONTROL_SCOPE_OPTIONS: readonly {
   },
   {
     scope: "sync_policy",
-    label: "Sync policy",
+    label: "Sync settings",
     description: "Change clipboard sync and what downloads automatically",
   },
   {
     scope: "diagnostics_read",
-    label: "Read-only diagnostics",
-    description: "See this computer's session and status details",
+    label: "See status",
+    description: "See if this computer is online and how it syncs",
   },
 ] as const;
 
@@ -59,11 +59,11 @@ const VALID_SCOPES = new Set<RemoteControlScope>(
 );
 
 const SCOPE_LABELS_BY_ID: Record<RemoteControlScope, string> = {
-  startup: "Startup",
-  hotkeys: "Hotkey presets",
+  startup: "Open at login",
+  hotkeys: "Shortcut sets",
   work_safe: "Work Safe",
-  sync_policy: "Sync policy",
-  diagnostics_read: "Read-only diagnostics",
+  sync_policy: "Sync settings",
+  diagnostics_read: "See status",
 };
 
 const MAX_LABEL_UTF8_BYTES = 128;
@@ -533,7 +533,7 @@ export function RemotePhoneControlsCard({
         }));
         const count = normalizedGrant.granted_scopes.length;
         notify?.(
-          peer.grant ? "Phone permissions updated" : "Trusted phone authorized",
+          peer.grant ? "Phone permissions updated" : "Phone allowed",
           `${peer.device_name} · ${count} ${count === 1 ? "scope" : "scopes"}`,
         );
         onGrantsChanged?.();
@@ -634,26 +634,26 @@ export function RemotePhoneControlsCard({
       : "Checking…"
     : isStale
       ? authorizedCount > 0
-        ? `${authorizedCount} authorized · Unverified`
+        ? `${authorizedCount} allowed · Unverified`
         : "Unverified · Stale"
       : authorizedCount > 0
-        ? `${authorizedCount} authorized`
-        : "Default off";
+        ? `${authorizedCount} allowed`
+        : "No phones allowed";
 
   return (
     <section
       className="settings-card"
-      aria-label="Trusted Phone Controls (Opt-In)"
+      aria-label="Control this computer from your phone"
       data-testid="remote-phone-controls-card"
     >
       <div className="ws-section-head">
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
           <ShieldKeyholeIcon size={14} active color="var(--sig-em)" />
-          <strong>Trusted Phone Controls (Opt-In)</strong>
+          <strong>Control this computer from your phone</strong>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span
-            className={`kbd${isUnavailable ? " remote-status-unavailable" : isStale ? " remote-status-stale" : ""}`}
+            className={`status-tag${isUnavailable ? " remote-status-unavailable" : isStale ? " remote-status-stale" : ""}`}
             data-testid="remote-phone-status-badge"
           >
             {statusBadgeText}
@@ -753,14 +753,14 @@ export function RemotePhoneControlsCard({
         >
           <SmartphoneIcon size={16} color="var(--ink-3)" />
           <div>
-            <div style={{ fontSize: 12, fontWeight: 590, color: "var(--ink-1)" }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-1)" }}>
               {isStale
                 ? "Last verified: no paired personal phones (unverified)"
                 : "No paired personal phones yet"}
             </div>
             <div style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
               {isStale
-                ? "Refresh failed — retry to confirm whether any personal phones are paired or authorized."
+                ? "Refresh failed — retry to confirm whether any personal phones are paired or allowed."
                 : "Pair your iPhone or Android phone under Your devices above first."}
             </div>
           </div>
@@ -818,9 +818,9 @@ export function RemotePhoneControlsCard({
                         <strong style={{ fontSize: 12 }} className="trunc">
                           {peer.device_name}
                         </strong>
-                        <span className="kbd">{formatMobilePlatformLabel(peer.platform)}</span>
+                        <span className="status-tag">{formatMobilePlatformLabel(peer.platform)}</span>
                       </div>
-                      <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                      <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                         {statusText}
                       </div>
                     </div>
@@ -829,10 +829,10 @@ export function RemotePhoneControlsCard({
                   {isAuthorized ? (
                     <span className="btn xs em" style={{ cursor: "default" }}>
                       <ShieldCheckIcon size={11} />
-                      Authorized · {grantedCount} {grantedCount === 1 ? "permission" : "permissions"}
+                      Allowed · {grantedCount} {grantedCount === 1 ? "permission" : "permissions"}
                     </span>
                   ) : (
-                    <span className="kbd">Not authorized</span>
+                    <span className="status-tag">Not allowed</span>
                   )}
                 </div>
 
@@ -934,18 +934,18 @@ export function RemotePhoneControlsCard({
                         <strong style={{ fontSize: 12 }} className="trunc">
                           {displayLabel}
                         </strong>
-                        <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                        <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                           {grant.controller_device_id}
                         </div>
                       </div>
                       <span className="btn xs amb" style={{ cursor: "default" }}>
-                        Authorized · {scopeCount} {scopeCount === 1 ? "permission" : "permissions"}
+                        Allowed · {scopeCount} {scopeCount === 1 ? "permission" : "permissions"}
                       </span>
                     </div>
 
                     <div className="remote-orphan-scopes">
                       {grant.granted_scopes.map((scope) => (
-                        <span key={scope} className="kbd">
+                        <span key={scope} className="status-tag">
                           {SCOPE_LABELS_BY_ID[scope]}
                         </span>
                       ))}

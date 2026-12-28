@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, getDeviceTint } from "./api";
+import { platformName } from "./clips";
 import { useSyncedAppearance } from "./appearance";
 import { clipTypeLabel, contentAccentColor } from "./ClipRow";
 import { describeError } from "./errors";
@@ -30,17 +31,9 @@ import type {
   ShelfTabStateDto,
 } from "./types";
 
-function isLightDocument(): boolean {
-  if (typeof document === "undefined") return false;
-  const theme = document.documentElement.dataset.theme;
-  if (theme === "light") return true;
-  if (theme === "dark") return false;
-  return typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches;
-}
-
+/** A CSS color that follows the theme on its own, so a switch to light or dark never leaves old tints behind. */
 export function resolveDeviceTintColor(slot: number): string {
-  const spec = getDeviceTint(slot);
-  return isLightDocument() ? spec.light : spec.dark;
+  return `var(--us-device-tint-slot${getDeviceTint(slot).slot})`;
 }
 
 function formatSizeCompact(bytes: number): string {
@@ -94,6 +87,8 @@ export interface DeviceOverflowPickerProps {
   onTogglePin: (device: DeviceTabDto) => void;
   onClose: () => void;
   standalone?: boolean;
+  /** Left edge of the button that opened it. */
+  left?: number;
 }
 
 export function DeviceOverflowPicker({
@@ -107,6 +102,7 @@ export function DeviceOverflowPicker({
   onTogglePin,
   onClose,
   standalone = false,
+  left = 12,
 }: DeviceOverflowPickerProps) {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -139,15 +135,10 @@ export function DeviceOverflowPicker({
     return (
       <div
         key={d.device_id}
-        className={`dev-row${isActive ? " is-active" : ""}`}
-        style={{
-          cursor: "pointer",
-        }}
-        role="option"
-        aria-selected={isActive}
-        onClick={() => onSelectDevice(d)}
+        className={`dev-row dev-pick${isActive ? " is-active" : ""}`}
+        role="listitem"
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+        <button type="button" className="dev-pick-main" aria-pressed={isActive} onClick={() => onSelectDevice(d)}>
           <span
             style={{
               color: tint,
@@ -160,14 +151,14 @@ export function DeviceOverflowPicker({
           </span>
           <span className={`dot${d.online ? "" : " off"}`} aria-hidden="true" />
           <div style={{ minWidth: 0 }}>
-            <div className="trunc" style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)" }}>
+            <div className="trunc" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-1)" }}>
               {d.display_name}
             </div>
-            <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+            <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
               {subtitle}
             </div>
           </div>
-        </div>
+        </button>
         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
           {!d.is_revoked && (
             <button
@@ -197,7 +188,7 @@ export function DeviceOverflowPicker({
   return (
     <div
       className={standalone ? "qs-overflow-pop shelf-popover-standalone" : "qs-overflow-pop qs-pop-inside"}
-      style={standalone ? undefined : { left: 120 }}
+      style={standalone ? undefined : { left: `clamp(8px, ${Math.round(left)}px, calc(100% - 328px))` }}
       role="dialog"
       aria-label="Devices"
       onClick={(e) => e.stopPropagation()}
@@ -228,7 +219,7 @@ export function DeviceOverflowPicker({
           <button
             type="button"
             className="btn xs icon-only"
-            style={{ width: 18, height: 18, border: "none" }}
+            style={{ border: "none" }}
             aria-label="Clear filter"
             onClick={() => onSearchChange("")}
           >
@@ -237,19 +228,17 @@ export function DeviceOverflowPicker({
         )}
       </label>
 
-      <div className="dev-list" role="listbox" style={standalone ? { maxHeight: 320 } : { flex: 1, minHeight: 0 }}>
+      <div className="dev-list" role="list" style={standalone ? { maxHeight: 320 } : { flex: 1, minHeight: 0 }}>
         {onlineWithClips.length > 0 && (
           <>
             <div className="group-lbl" style={{ padding: "2px 4px" }}>
               <span>Online</span>
-              <span className="mono">{onlineWithClips.length}</span>
+              <span>{onlineWithClips.length}</span>
             </div>
             {onlineWithClips.map((d) =>
               renderDeviceRow(
                 d,
-                `${d.platform} · ${d.total_clips} clip${d.total_clips === 1 ? "" : "s"}${
-                  d.latency_ms != null ? ` · ${d.latency_ms.toFixed(1)} ms` : ""
-                }`,
+                `${platformName(d.platform)} · ${d.total_clips} clip${d.total_clips === 1 ? "" : "s"}`,
               ),
             )}
           </>
@@ -259,12 +248,12 @@ export function DeviceOverflowPicker({
           <>
             <div className="group-lbl" style={{ padding: "6px 4px 2px" }}>
               <span>Offline with clips</span>
-              <span className="mono">{offlineWithClips.length}</span>
+              <span>{offlineWithClips.length}</span>
             </div>
             {offlineWithClips.map((d) =>
               renderDeviceRow(
                 d,
-                `${d.platform} · ${d.total_clips} clip${d.total_clips === 1 ? "" : "s"} · ${formatSeenAgo(d.last_seen_ms, nowMs)}`,
+                `${platformName(d.platform)} · ${d.total_clips} clip${d.total_clips === 1 ? "" : "s"} · ${formatSeenAgo(d.last_seen_ms, nowMs)}`,
               ),
             )}
           </>
@@ -274,12 +263,12 @@ export function DeviceOverflowPicker({
           <>
             <div className="group-lbl" style={{ padding: "6px 4px 2px" }}>
               <span>Connected · No clips yet</span>
-              <span className="mono">{zeroClipFiltered.length}</span>
+              <span>{zeroClipFiltered.length}</span>
             </div>
             {zeroClipFiltered.map((d) =>
               renderDeviceRow(
                 d,
-                `${d.platform} · ${d.online ? "Ready" : formatSeenAgo(d.last_seen_ms, nowMs)}`,
+                `${platformName(d.platform)} · ${d.online ? "Ready" : formatSeenAgo(d.last_seen_ms, nowMs)}`,
               ),
             )}
           </>
@@ -296,7 +285,7 @@ export function DeviceOverflowPicker({
             >
               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 <ArchiveIcon size={11} />
-                <span>Archived Devices ({archivedFiltered.length})</span>
+                <span>Removed devices ({archivedFiltered.length})</span>
               </span>
               {archivedOpen ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
             </button>
@@ -305,7 +294,7 @@ export function DeviceOverflowPicker({
                 {archivedFiltered.map((d) =>
                   renderDeviceRow(
                     d,
-                    `${d.platform} · Archived · ${d.total_clips} historical clip${d.total_clips === 1 ? "" : "s"}`,
+                    `${platformName(d.platform)} · Removed · ${d.total_clips} clip${d.total_clips === 1 ? "" : "s"}`,
                   ),
                 )}
               </div>
@@ -429,20 +418,20 @@ function QuickLookMagnifierBody({
       const mid = Math.ceil(digits.length / 2);
       return (
         <div style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "center", padding: "6px 0" }}>
-          <div className="mono" style={{ fontSize: 12, color: "var(--sig-amber)", fontWeight: 620 }}>
+          <div style={{ fontSize: 12, color: "var(--sig-amber)", fontWeight: 600 }}>
             {item.otp_info.service_name || "Verification code"} · {countdown.label}
           </div>
           <div className="split-flap-row" style={{ padding: 0 }}>
             <div className="flap-grp">
               {digits.slice(0, mid).map((d, i) => (
-                <span key={`a-${i}`} className="mini-flap" style={{ width: 28, height: 36, fontSize: 17 }}>
+                <span key={`a-${i}`} className="mini-flap" style={{ width: 28, height: 36, fontSize: 18 }}>
                   {d}
                 </span>
               ))}
             </div>
             <div className="flap-grp">
               {digits.slice(mid).map((d, i) => (
-                <span key={`b-${i}`} className="mini-flap" style={{ width: 28, height: 36, fontSize: 17 }}>
+                <span key={`b-${i}`} className="mini-flap" style={{ width: 28, height: 36, fontSize: 18 }}>
                   {d}
                 </span>
               ))}
@@ -461,7 +450,7 @@ function QuickLookMagnifierBody({
           <div
             style={{
               height: 168,
-              borderRadius: 10,
+              borderRadius: 8,
               overflow: "hidden",
               background: "var(--surface-well)",
               border: "1px solid var(--rim-lo)",
@@ -479,29 +468,15 @@ function QuickLookMagnifierBody({
                 onError={handleImageError}
               />
             ) : (
-              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+              <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                 {loadingImage ? "Loading preview…" : "Image preview unavailable"}
               </span>
             )}
             {item.ocr_text && (
-              <span
-                className="mono"
-                style={{
-                  position: "absolute",
-                  right: 6,
-                  bottom: 6,
-                  fontSize: 12,
-                  padding: "2px 6px",
-                  borderRadius: 5,
-                  background: "rgba(7,9,12,0.82)",
-                  color: "var(--sig-iris)",
-                }}
-              >
-                Has text
-              </span>
+              <span className="media-tag">Has text</span>
             )}
           </div>
-          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-2)" }}>
+          <div className="trunc" style={{ fontSize: 12, color: "var(--ink-2)" }}>
             {item.file_name || "Image"}
             {item.image_width && item.image_height ? ` · ${item.image_width}×${item.image_height}` : ""}
             {item.total_size_bytes > 0 ? ` · ${formatSizeCompact(item.total_size_bytes)}` : ""}
@@ -517,7 +492,7 @@ function QuickLookMagnifierBody({
           <div
             style={{
               height: 76,
-              borderRadius: 10,
+              borderRadius: 8,
               background: tokens.hex,
               border: "1px solid var(--rim)",
               display: "flex",
@@ -527,10 +502,10 @@ function QuickLookMagnifierBody({
               color: item.color_info.r * 0.299 + item.color_info.g * 0.587 + item.color_info.b * 0.114 > 150 ? "#0A0C10" : "#F3F5FA",
             }}
           >
-            <span className="mono" style={{ fontSize: 18, fontWeight: 700 }}>
+            <span className="mono" style={{ fontSize: 18, fontWeight: 600 }}>
               {tokens.hex}
             </span>
-            <span className="mono" style={{ fontSize: 12, opacity: 0.85 }}>
+            <span style={{ fontSize: 12, opacity: 0.85 }}>
               Alpha {Math.round((item.color_info.a / 255) * 100)}%
             </span>
           </div>
@@ -561,7 +536,6 @@ function QuickLookMagnifierBody({
         <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
           <div className="pdf-folio" style={{ padding: "10px 12px" }}>
             <span
-              className="mono"
               style={{
                 width: 38,
                 height: 44,
@@ -573,22 +547,21 @@ function QuickLookMagnifierBody({
                 alignItems: "center",
                 justifyContent: "center",
                 fontSize: 12,
-                fontWeight: 700,
+                fontWeight: 600,
                 flexShrink: 0,
               }}
             >
               <FileIcon size={16} color="var(--sig-rose)" />
             </span>
             <div style={{ minWidth: 0 }}>
-              <div className="trunc" style={{ fontSize: 12.5, fontWeight: 620 }}>
+              <div className="trunc" style={{ fontSize: 13, fontWeight: 600 }}>
                 {item.file_name || item.preview_text || "File"}
               </div>
-              <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
+              <div style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
                 {formatSizeCompact(item.total_size_bytes)}
                 {entries.length > 0 ? ` · ${entries.length} item${entries.length === 1 ? "" : "s"}` : ""}
               </div>
               <div
-                className="mono"
                 style={{
                   fontSize: 12,
                   marginTop: 2,
@@ -603,7 +576,6 @@ function QuickLookMagnifierBody({
           </div>
           {entries.length > 1 && (
             <div
-              className="mono"
               style={{
                 maxHeight: 92,
                 overflowY: "auto",
@@ -634,7 +606,7 @@ function QuickLookMagnifierBody({
         <div
           style={{
             padding: "10px 12px",
-            borderRadius: 10,
+            borderRadius: 8,
             background: "var(--surface-well)",
             border: "1px solid var(--rim-lo)",
             display: "flex",
@@ -643,10 +615,9 @@ function QuickLookMagnifierBody({
           }}
         >
           {item.url_title && (
-            <div style={{ fontSize: 13, fontWeight: 620, lineHeight: 1.3 }}>{item.url_title}</div>
+            <div style={{ fontSize: 13, fontWeight: 600, lineHeight: 1.3 }}>{item.url_title}</div>
           )}
           <div
-            className="mono"
             style={{ fontSize: 12, color: "var(--sig-em)", wordBreak: "break-all", lineHeight: 1.45 }}
           >
             {item.preview_text}
@@ -664,7 +635,7 @@ function QuickLookMagnifierBody({
           maxHeight: 196,
           overflowY: "auto",
           padding: "10px 11px",
-          borderRadius: 10,
+          borderRadius: 8,
           background: "var(--surface-well)",
           border: "1px solid var(--rim-lo)",
           fontSize: 12,
@@ -684,7 +655,7 @@ function QuickLookMagnifierBody({
     <div
       className={standalone ? "qs-ql-pop shelf-popover-standalone" : "qs-ql-pop qs-pop-inside qs-pop-centered"}
       role="dialog"
-      aria-label="Quick Look"
+      aria-label="Preview"
       onClick={(e) => e.stopPropagation()}
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -701,7 +672,7 @@ function QuickLookMagnifierBody({
           <span className="caps trunc" style={{ color: "var(--ink-2)" }}>
             Quick Look · {clipTypeLabel(item)}
           </span>
-          <span className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+          <span className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
             {item.origin_device_name}
           </span>
         </div>
@@ -920,7 +891,7 @@ export function ShelfPopoverWindow() {
         />
       ) : (
         <div className="qs-ql-pop shelf-popover-standalone">
-          <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textAlign: "center", padding: 18 }}>
+          <div style={{ fontSize: 12, color: "var(--ink-3)", textAlign: "center", padding: 18 }}>
             This clip is no longer available
           </div>
         </div>

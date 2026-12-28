@@ -13,6 +13,7 @@ use crate::storage::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
 use unisync_protocol::{
     BridgedItemEnvelope, DeviceId, PasteMutation, PasteRecord, PasteType, PlatformKind, SpaceId,
     SpaceRole, SPACE_MASK_DUAL, SPACE_MASK_PERSONAL, SPACE_MASK_WORK,
@@ -147,6 +148,20 @@ pub struct SpacesState {
     pub routing_rules: Vec<SpaceRoutingRule>,
     pub auto_detect_app_space: bool,
     pub require_biometric_personal_unlock: bool,
+    /// Goes up with every change while the app runs. Copies travel to windows by several routes and
+    /// can arrive out of order, so a window ignores one that is older than what it already shows.
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Shared by every engine in this process, so a restarted engine never starts numbering again.
+static SPACES_REVISION: AtomicU64 = AtomicU64::new(0);
+
+impl SpacesState {
+    /// Call while holding the Spaces write lock, after the change.
+    fn mark_changed(&mut self) {
+        self.revision = SPACES_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    }
 }
 
 impl Default for SpacesState {
@@ -159,6 +174,7 @@ impl Default for SpacesState {
             routing_rules: Vec::new(),
             auto_detect_app_space: true,
             require_biometric_personal_unlock: false,
+            revision: 0,
         }
     }
 }
@@ -349,6 +365,7 @@ impl SpacesRuntime {
                 routing_rules: routing_rules.clone(),
                 auto_detect_app_space: cfg.auto_detect_app_space,
                 require_biometric_personal_unlock: cfg.require_biometric_personal_unlock,
+                revision: 0,
             })
             .unwrap_or_else(|| SpacesState {
                 routing_rules,
@@ -357,6 +374,7 @@ impl SpacesRuntime {
         if state.work_safe && state.enabled {
             state.active_scope = SpaceScope::Work;
         }
+        state.mark_changed();
 
         let now = now_unix_ms();
         let bridged_grants: HashMap<Uuid, BridgedItemEnvelope> = storage
@@ -441,6 +459,7 @@ impl UniSyncEngine {
             if !enabled {
                 st.work_safe = false;
             }
+            st.mark_changed();
             SpacesRuntime::persist_state(&self.storage, &st)?;
             st.clone()
         };
@@ -458,6 +477,7 @@ impl UniSyncEngine {
                 ));
             }
             st.active_scope = scope;
+            st.mark_changed();
             SpacesRuntime::persist_state(&self.storage, &st)?;
             st.clone()
         };
@@ -479,6 +499,7 @@ impl UniSyncEngine {
             st.enabled = true;
             st.active_scope = SpaceScope::Work;
         }
+        st.mark_changed();
         SpacesRuntime::persist_state(&self.storage, &st)?;
         Ok(st.clone())
     }
@@ -505,6 +526,7 @@ impl UniSyncEngine {
             if let Some(v) = require_biometric_personal_unlock {
                 st.require_biometric_personal_unlock = v;
             }
+            st.mark_changed();
             SpacesRuntime::persist_state(&self.storage, &st)?;
             st.clone()
         };
@@ -548,6 +570,7 @@ impl UniSyncEngine {
             let mut state = self.spaces_runtime.state.write().expect("spaces lock");
             let mut next = state.clone();
             next.device_roles.insert(device_id.to_hex(), role);
+            next.mark_changed();
             if let Some(circle) = replacement {
                 let json = serde_json::to_string(&PersistedSpacesConfig::from(&next))
                     .map_err(|e| EngineError::State(e.to_string()))?;
@@ -589,28 +612,28 @@ impl UniSyncEngine {
         if rule.enabled && matches!(rule.match_kind, SpaceRuleMatchKind::WifiSsid | SpaceRuleMatchKind::OsFocus) {
             return Err(EngineError::State("this device cannot observe Wi-Fi or OS Focus changes for clipboard routing".into()));
         }
-        self.storage.upsert_space_routing_rule(&rule)?;
-        let rules = self.storage.list_space_routing_rules()?;
-        let next = {
-            let mut st = self.spaces_runtime.state.write().expect("spaces lock");
-            st.routing_rules = rules;
-            st.clone()
-        };
+        self.change_routing_rules(|storage| storage.upsert_space_routing_rule(&rule).map(|_| ()))
+    }
+
+    /// Saves a rule change, reloads the rules and publishes them under one lock. Without it, two
+    /// changes at once could leave an older list in memory, and a deleted rule would keep sorting clips.
+    fn change_routing_rules(
+        &self,
+        change: impl FnOnce(&Storage) -> Result<(), StorageError>,
+    ) -> Result<SpacesState, EngineError> {
+        let mut st = self.spaces_runtime.state.write().expect("spaces lock");
+        change(&self.storage)?;
+        st.routing_rules = self.storage.list_space_routing_rules()?;
+        st.mark_changed();
+        let next = st.clone();
+        // Sent under the lock too, so listeners see the changes in the order they were saved.
         let _ = self.events.send(EngineEvent::SpacesChanged(next.clone()));
         Ok(next)
     }
 
     /// Deletes a Space auto-routing rule by `rule_id` and emits `SpacesChanged`.
     pub fn delete_space_routing_rule(&self, rule_id: &str) -> Result<SpacesState, EngineError> {
-        self.storage.delete_space_routing_rule(rule_id)?;
-        let rules = self.storage.list_space_routing_rules()?;
-        let next = {
-            let mut st = self.spaces_runtime.state.write().expect("spaces lock");
-            st.routing_rules = rules;
-            st.clone()
-        };
-        let _ = self.events.send(EngineEvent::SpacesChanged(next.clone()));
-        Ok(next)
+        self.change_routing_rules(|storage| storage.delete_space_routing_rule(rule_id).map(|_| ()))
     }
 
     /// Moves an existing clipboard item to `space_id` (`Personal` or `Work`) via CRDT `PasteMutation::SetSpace`

@@ -17,6 +17,8 @@ use crate::paste_stack::{
     now_unix_ms, paste_entry_from_record, PasteStackEntry, PasteStackItemMeta, PasteStackMode,
     PasteStackState, PasteStackStateDto,
 };
+use crate::v5_commands::dtos::{SpacesStateDto, EVENT_SPACES_CHANGED};
+use crate::v5_commands::spaces::spaces_state_to_dto;
 use crate::positioning::{
     compute_ambient_hud_placement, compute_peek_placement, compute_shelf_placement,
     compute_shelf_popover_placement, preserve_vertical_edge, resolve_monitor_and_place_stack,
@@ -130,6 +132,9 @@ pub struct OverlayOpenPayload {
     pub target_is_elevated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_auto_paste: Option<bool>,
+    /// macOS only: pasting is blocked by the missing permission, not by a missing target app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_paste_permission: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,8 +143,9 @@ pub struct OverlayOpenPayload {
     pub initial_space: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peek_side: Option<PeekSide>,
+    /// Always the engine's own state, so an overlay kept warm never opens on what it last knew.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_safe: Option<bool>,
+    pub spaces: Option<SpacesStateDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy_veil: Option<bool>,
 }
@@ -153,11 +159,12 @@ impl OverlayOpenPayload {
             target_app_id: None,
             target_is_elevated: None,
             can_auto_paste: None,
+            needs_paste_permission: None,
             initial_query: None,
             initial_device_id: None,
             initial_space: None,
             peek_side: None,
-            work_safe: None,
+            spaces: None,
             privacy_veil: None,
         }
     }
@@ -175,7 +182,6 @@ pub struct OverlayOpenPartialPayload {
     pub initial_device_id: Option<String>,
     pub initial_space: Option<String>,
     pub peek_side: Option<PeekSide>,
-    pub work_safe: Option<bool>,
     pub privacy_veil: Option<bool>,
 }
 
@@ -317,6 +323,8 @@ pub struct OverlayRuntimeState {
     summon_anchor: Mutex<Option<(AnchorRect, Option<WorkAreaRect>)>>,
     ambient_hud_gc_pending: AtomicBool,
     ambient_hud_page_loaded: AtomicBool,
+    /// Height estimated from the queued cards, then the height the page measured.
+    ambient_hud_heights: Mutex<(f64, f64)>,
     last_target: Mutex<TargetAppContext>,
     paste_target: Mutex<Option<crate::paste_target::PasteTarget>>,
     current_theme: Mutex<Option<WindowTheme>>,
@@ -340,6 +348,7 @@ impl OverlayRuntimeState {
             summon_anchor: Mutex::new(None),
             ambient_hud_gc_pending: AtomicBool::new(false),
             ambient_hud_page_loaded: AtomicBool::new(false),
+            ambient_hud_heights: Mutex::new((0.0, 0.0)),
             last_target: Mutex::new(TargetAppContext::default()),
             paste_target: Mutex::new(None),
             current_theme: Mutex::new(None),
@@ -1046,6 +1055,19 @@ fn present_overlay(
     .map_err(|err| err.to_string())
 }
 
+/// Whether macOS still has to allow UniSync to paste. Never asks; other systems have no such setting.
+fn needs_paste_permission() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    return Some(!unisync_platform_macos::is_accessibility_trusted(false));
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+fn current_spaces(app: &AppHandle) -> Option<SpacesStateDto> {
+    app.try_state::<Arc<crate::AppState>>()
+        .map(|state| spaces_state_to_dto(state.engine.get_spaces_state()))
+}
+
 /// Summons the pre-warmed `quick-overlay` window in either `"stack"` (Copied Stack) or `"shelf"`
 /// (Quick Shelf) mode, capturing the active external app + caret/cursor anchor, positioning via
 /// `positioning.rs`, and emitting `"unisync://overlay-open"`.
@@ -1084,6 +1106,7 @@ pub fn open_quick_overlay(
     if payload.can_auto_paste.is_none() {
         payload.can_auto_paste = Some(target.can_auto_paste);
     }
+    payload.needs_paste_permission = needs_paste_permission();
 
     let win = match app.get_webview_window(QUICK_OVERLAY_LABEL) {
         Some(existing) => existing,
@@ -1110,6 +1133,12 @@ pub fn open_quick_overlay(
 
     *lock_unpoisoned(&runtime.active_mode) = payload.mode;
 
+    payload.spaces = current_spaces(app);
+    // The window is shown before it gets `EVENT_OVERLAY_OPEN`, so tell it about Work Safe first.
+    // Otherwise it could show the Personal clips it still holds from last time.
+    if let Some(spaces) = &payload.spaces {
+        let _ = app.emit_to(QUICK_OVERLAY_LABEL, EVENT_SPACES_CHANGED, spaces);
+    }
     let event = payload.clone();
     present_overlay(app, runtime, win, move |app| {
         #[cfg(target_os = "linux")]
@@ -1140,11 +1169,12 @@ pub fn switch_quick_overlay_mode(
         target_app_id: partial.target_app_id.or(target.app_id),
         target_is_elevated: partial.target_is_elevated.or(Some(target.is_elevated)),
         can_auto_paste: partial.can_auto_paste.or(Some(target.can_auto_paste)),
+        needs_paste_permission: needs_paste_permission(),
         initial_query: partial.initial_query,
         initial_device_id: partial.initial_device_id,
         initial_space: partial.initial_space,
         peek_side: partial.peek_side,
-        work_safe: partial.work_safe,
+        spaces: current_spaces(app),
         privacy_veil: partial.privacy_veil,
     };
 
@@ -1364,6 +1394,21 @@ fn position_ambient_hud(win: &WebviewWindow, logical_height: f64) {
     apply_native_window_bounds(win, rect.x, rect.y, rect.width, rect.height, space);
 }
 
+/// Grows the pop-up cards' window to the height its page measured, so an opened card is not cut
+/// off. It never shrinks below the estimate, which leaves room for the queue's menu.
+pub fn resize_ambient_hud(app: &AppHandle, runtime: &OverlayRuntimeState, measured: f64) {
+    let logical_h = {
+        let mut heights = lock_unpoisoned(&runtime.ambient_hud_heights);
+        heights.1 = measured;
+        heights.0.max(heights.1)
+    };
+    if let Some(win) = app.get_webview_window(AMBIENT_HUD_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            position_ambient_hud(&win, logical_h);
+        }
+    }
+}
+
 /// Lazily instantiates (if needed), positions on the right edge without stealing focus, shows
 /// `ambient-hud`, cancels any pending `60s` auto-GC countdown, and emits `"unisync://ambient-hud"`.
 pub fn show_ambient_hud(
@@ -1379,7 +1424,11 @@ pub fn show_ambient_hud(
         .ambient_hud_gc_pending
         .store(false, Ordering::Release);
     cancel_auto_gc_generation(&runtime.ambient_hud_gc_gen);
-    let logical_h = state.estimated_logical_height();
+    let logical_h = {
+        let mut heights = lock_unpoisoned(&runtime.ambient_hud_heights);
+        heights.0 = state.estimated_logical_height();
+        heights.0.max(heights.1)
+    };
 
     let win = match app.get_webview_window(AMBIENT_HUD_LABEL) {
         Some(existing) => existing,
@@ -1431,6 +1480,7 @@ pub fn update_ambient_hud(
 /// Hides `ambient-hud` and schedules its **`60s` auto-GC** background task so the WebView is
 /// destroyed if it remains hidden/idle for 60 seconds (`CD-12`).
 pub fn hide_ambient_hud(app: &AppHandle, runtime: &OverlayRuntimeState) {
+    lock_unpoisoned(&runtime.ambient_hud_heights).1 = 0.0;
     if let Some(win) = app.get_webview_window(AMBIENT_HUD_LABEL) {
         if runtime.ambient_hud_gc_pending.swap(true, Ordering::AcqRel) {
             return;
@@ -2221,11 +2271,12 @@ mod tests {
             target_app_id: Some("Code.exe".into()),
             target_is_elevated: Some(false),
             can_auto_paste: Some(true),
+            needs_paste_permission: None,
             initial_query: Some("token".into()),
             initial_device_id: None,
             initial_space: Some("work".into()),
             peek_side: Some(PeekSide::Right),
-            work_safe: Some(true),
+            spaces: None,
             privacy_veil: Some(false),
         };
         let json = serde_json::to_string(&open).expect("serialize OverlayOpenPayload");
