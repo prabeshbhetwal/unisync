@@ -1264,8 +1264,13 @@ function render() {
 
     const rowR = el("div", "row-r");
     const qa = getPrimaryQuickAction(item);
-    const quickBtn = el("button", "row-quick-act", qa.label);
+    const quickBtn = el("button", "row-quick-act");
     quickBtn.type = "button";
+    quickBtn.title = qa.label;
+    quickBtn.setAttribute("aria-label", qa.label);
+    const quickIcon = qa.id === "download" ? "download-minimalistic"
+      : qa.id === "desktop-only" ? "monitor" : "copy";
+    quickBtn.append(createSolarIcon(quickIcon, { size: 14, weight: "Linear" }));
     quickBtn.onclick = (e) => {
       e.stopPropagation();
       void guard(runQuickAction)(item);

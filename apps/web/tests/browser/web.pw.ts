@@ -170,6 +170,7 @@ test("resuming after suspension locks before a focus-triggered fetch", async ({ 
 test("an unfocused tab receives a burst under simulated hidden visibility and renders JSON controls", async ({ page }) => {
   const relay = await startRelay(origin);
   try {
+    await page.clock.install();
     const peer = await openMailbox(page, relay);
     // Chromium normally emulates focus for every automation target.
     const cdp = await page.context().newCDPSession(page);
@@ -178,7 +179,7 @@ test("an unfocused tab receives a burst under simulated hidden visibility and re
     await foreground.bringToFront();
     await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(false);
     // Headless Chromium can keep unfocused tabs visible. Exercise the page
-    // visibility listener with the production timer, network and storage.
+    // visibility listener with the production scheduler, network and storage.
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
       document.dispatchEvent(new Event("visibilitychange"));
@@ -187,7 +188,8 @@ test("an unfocused tab receives a burst under simulated hidden visibility and re
     const json = clip('{"name":"test","count":42}');
     const others = Array.from({ length: 10 }, (_, i) => clip("Hidden browser clip " + i));
     await Promise.all([json, ...others].map((item) => send(peer, item)));
-    await expect(page.getByText("Received up to item 11")).toHaveCount(1, { timeout: 30_000 });
+    await page.clock.runFor(16_000);
+    await expect(page.getByText("Received up to item 11")).toHaveCount(1);
     expect(await page.evaluate(() => document.visibilityState)).toBe("hidden");
     expect(await page.evaluate(() => document.hasFocus())).toBe(false);
     await page.evaluate(() => {

@@ -24,20 +24,20 @@ const test = base.extend<{ optionsPage: Page }>({
   },
 });
 
-async function popup(options: Page) {
+async function popup(options: Page, captureText = "Synthetic browser note") {
   const page = await options.context().newPage();
   await page.goto(new URL("popup.html", options.url()).href);
   // Keep this tab open for assertions and never read or replace the OS clipboard.
-  await page.evaluate(() => {
+  await page.evaluate((captureText) => {
     window.close = () => {};
-    let buffer = "Synthetic browser note";
+    let buffer = captureText;
     Object.defineProperty(navigator, "clipboard", {
       value: {
         readText: async () => buffer,
         writeText: async (text: string) => { buffer = text; },
       },
     });
-  });
+  }, captureText);
   return page;
 }
 
@@ -151,7 +151,7 @@ test("a real Chrome alarm restarts the stopped MV3 worker and preserves OTP acti
   expect((await state()).items).toHaveLength(2);
   const page = await popup(options);
   const otp = page.locator("#list .otp-card");
-  await otp.locator(".card-hit").click();
+  await otp.getByRole("button", { name: "Expand clip" }).click();
   const action = (name: string) => otp.getByRole("button", { name, exact: true });
   await action("Reveal").click();
   await action("Mask").click();
@@ -162,7 +162,7 @@ test("a real Chrome alarm restarts the stopped MV3 worker and preserves OTP acti
   await expect(otp).toHaveCount(0);
   expect((await state()).items.map((item) => item.text)).toEqual(["Persistent synthetic clip"]);
   await options.evaluate(() => chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your verification code is 804297." }));
-  await otp.locator(".card-hit").click();
+  await otp.getByRole("button", { name: "Expand clip" }).click();
   await action("Not an OTP").click();
   await expect(otp).toHaveCount(0);
   const dismissed = (await state()).items.find((item) => item.otpDismissed);
@@ -175,9 +175,9 @@ test("the content script keeps codes private until keyboard acceptance and burns
     await options.locator("#otp-burn").check();
     await expect(options.locator("#otp-status")).toContainText("deleted after pasting");
   }
-  await options.evaluate(async () => {
-    await chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your GitHub verification code is 617394." });
-  });
+  const capturePage = await popup(options, "Your GitHub verification code is 617394.");
+  await capturePage.locator("#capture").click();
+  await expect(capturePage.locator("#list .otp-card")).toHaveCount(1);
   const tab = await options.context().newPage();
   const url = "https://github.com/synthetic-otp";
   await tab.route(url, (route) => route.fulfill({

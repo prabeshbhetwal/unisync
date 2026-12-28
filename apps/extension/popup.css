@@ -763,9 +763,12 @@ button.card-hit:hover:not(:disabled) {
 }
 
 .row-quick-act {
+  width: 24px;
   min-height: 24px;
-  padding: 2px 7px;
-  border-radius: var(--us-radius-xs);
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  border-radius: var(--us-radius-sm);
   border: 1px solid var(--us-rim);
   background: var(--us-surface-2);
   color: var(--us-ink-1);

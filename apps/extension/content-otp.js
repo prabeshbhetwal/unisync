@@ -786,7 +786,7 @@
     return svg;
   }
 
-  function createChipController(doc, win, bridge) {
+  function createChipController(doc, win, bridge, onAccept) {
     let host = null;
     let shadow = null;
     let chipEl = null;
@@ -797,6 +797,7 @@
     let countdownTimer = null;
     let primaryButton = null;
     let announcement = null;
+    let accepting = false;
 
     function destroyCountdown() {
       if (countdownTimer) {
@@ -861,7 +862,7 @@
     }
 
     async function acceptOtp() {
-      if (!currentTarget || !currentOtp) return;
+      if (accepting || !currentTarget || !currentOtp) return;
       const otp = currentOtp;
       const expiresAt = otp.expires_at_ms ?? otp.expiresAtMs;
       if (expiresAt && expiresAt <= Date.now()) {
@@ -871,14 +872,22 @@
       const target = currentTarget;
       const info = otp.otp_info || otp.otpInfo;
       const code = info?.normalized_code || info?.normalizedCode || info?.code || "";
-      const result = fillOtpTarget(target, code);
-      hide();
-      if (result.filled && bridge?.consumeOtp) {
-        try {
-          await bridge.consumeOtp(otp.id, Boolean(currentSettings.burnAfterPaste));
-        } catch {
-          /* non-fatal */
+      accepting = true;
+      onAccept?.();
+      try {
+        // Filling may focus the field again. Ignore that focus until the code
+        // has been consumed so a stale candidate cannot reopen the prompt.
+        const result = fillOtpTarget(target, code);
+        hide();
+        if (result.filled && bridge?.consumeOtp) {
+          try {
+            await bridge.consumeOtp(otp.id, Boolean(currentSettings.burnAfterPaste));
+          } catch {
+            /* non-fatal */
+          }
         }
+      } finally {
+        accepting = false;
       }
     }
 
@@ -1073,6 +1082,7 @@
       acceptOtp,
       focusPrimary: () => primaryButton?.focus?.(),
       isVisible: () => Boolean(chipEl && host && host.parentNode),
+      isAccepting: () => accepting,
       getCurrentTarget: () => currentTarget,
       getShadowRoot: () => shadow,
       getHostElement: () => host,
@@ -1134,10 +1144,11 @@
     const bridge = customBridge || (extensionApi?.runtime?.sendMessage ? createRuntimeBridge(extensionApi, hostname) : null);
     if (!bridge) return null;
 
-    const chip = createChipController(doc, win, bridge);
     let requestSeq = 0;
+    const chip = createChipController(doc, win, bridge, () => { requestSeq += 1; });
 
     async function handleTargetInteraction(eventTarget) {
+      if (chip.isAccepting()) return;
       const target = detectOtpTarget(eventTarget);
       if (!target) {
         if (chip.isVisible()) {
