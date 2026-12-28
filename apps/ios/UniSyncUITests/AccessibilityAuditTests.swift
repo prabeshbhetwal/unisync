@@ -30,8 +30,11 @@ final class AccessibilityAuditTests: XCTestCase {
         for title in Self.tabs { app.buttons["dock.\(title)"].tap() }
         for title in Self.tabs {
             app.buttons["dock.\(title)"].tap()
-            XCTAssertTrue(app.navigationBars.firstMatch.waitForExistence(timeout: 5))
-            XCTAssertEqual(app.navigationBars.count, 1, "\(title) shares the screen with a hidden tab")
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5), title)
+            // Counted by name: a wide iPad also has a title bar for the clip beside the list.
+            for hidden in Self.tabs where hidden != title {
+                XCTAssertFalse(app.navigationBars[hidden].exists, "\(hidden) is reachable from \(title)")
+            }
         }
     }
 
@@ -46,14 +49,24 @@ final class AccessibilityAuditTests: XCTestCase {
                     guard let element = issue.element else { return false }
                     // The system draws these and shortens what does not fit in one line.
                     if issue.auditType == .textClipped, [.searchField, .textField].contains(element.elementType) { return true }
+                    // A clip row is a preview of up to three lines by design, and opening it shows everything.
+                    if issue.auditType == .textClipped, Self.clipRows(in: app).contains(where: { $0.contains(element.frame) }) { return true }
                     if issue.auditType == .contrast {
-                        // Controls that are off are allowed to be faint, and rows pass behind the dock while scrolling.
-                        let inDock = element.frame.minY >= dock.minY && element.frame.maxY <= dock.maxY
-                        return !element.isEnabled || (element.frame.maxY > dock.minY && !inDock)
+                        // Controls that are off are allowed to be faint. Rows pass behind the dock and its shadow
+                        // while scrolling, so only the dock's own names are checked there.
+                        let behindDock = element.frame.maxY > dock.minY - 24 && !(Self.tabs + ["More"]).contains(element.label)
+                        if !element.isEnabled || behindDock { return true }
                     }
-                    return false
+                    XCTFail("\(tab): \(issue.compactDescription): \(element.label) \(element.frame)")
+                    return true
                 }
             }
         }
+    }
+
+    @MainActor
+    private static func clipRows(in app: XCUIApplication) -> [CGRect] {
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "clipboard.row."))
+            .allElementsBoundByIndex.map(\.frame)
     }
 }

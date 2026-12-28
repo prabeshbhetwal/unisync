@@ -45,6 +45,7 @@ struct ClipboardFeedView: View {
     @State private var timeline = EdgeTimelineState()
     @State private var timelineVisible = false
     @Environment(\.dockTabIsActive) private var active
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var scrubDate: Date?
@@ -91,7 +92,8 @@ struct ClipboardFeedView: View {
     private var timelineEnabled: Bool { active && !selecting && drag == nil && store.filtered.count > 1 }
 
     /// Room for the list and the open clip side by side. Split View and Slide Over fall back to the sheet.
-    private var showsDetailPane: Bool { horizontalSizeClass == .regular && width >= 760 }
+    /// Accessibility text sizes need the full width, or the list breaks words in half.
+    private var showsDetailPane: Bool { horizontalSizeClass == .regular && width >= 760 && !dynamicTypeSize.isAccessibilitySize }
 
     var body: some View {
         HStack(spacing: 0) {

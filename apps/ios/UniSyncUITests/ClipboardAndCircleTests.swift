@@ -577,15 +577,19 @@ final class ClipboardAndCircleTests: XCTestCase {
         if !element.exists {
             _ = element.waitForExistence(timeout: 5)
         }
+        // A sheet that is still sliding in is not hittable yet. Swiping then would scroll past the element.
+        let settled = Date().addingTimeInterval(2)
+        while element.exists, !element.isHittable, Date() < settled { usleep(200_000) }
         // The clip details keep their main actions at the bottom, over the rows that scroll.
         let bar = app.descendants(matching: .any)["detail.actions"].firstMatch
         let limit = bar.exists ? bar.frame.minY : .infinity
         for _ in 0..<maxSwipes where !element.isHittable || element.frame.maxY > limit {
             app.swipeUp()
         }
-        // A long swipe can leave the element under the title bar, where a tap misses it.
+        // A long swipe can leave the element under the title bar, where a tap misses it. Only the clip details
+        // need this. In a short sheet the same drag would close it.
         let title = app.navigationBars.allElementsBoundByIndex.map(\.frame.maxY).max() ?? 0
-        for _ in 0..<3 where element.exists && element.frame.minY < title {
+        for _ in 0..<3 where bar.exists && element.exists && element.frame.minY < title {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
             start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 160)),
                         withVelocity: .slow, thenHoldForDuration: 0.2)
