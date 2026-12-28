@@ -34,7 +34,7 @@
       "component": "TeamDiamondMark",
       "file": "apps/desktop/src/icons.tsx",
       "plane": "plane1_trust_team",
-      "color": { "dark": "#67E3F9", "light": "#0D799E" },
+      "color": { "dark": "#67E3F9", "light": "#0A6687" },
       "description": "Invariant Aether Cyan diamond emblem encoding LAN Team Circle firewall (CD-13)"
     },
     "SpaceGlyph": {
@@ -42,7 +42,7 @@
       "file": "apps/desktop/src/icons.tsx",
       "plane": "plane1_spaces",
       "encoding": {
-        "personal": { "shape": "circle", "dark": "#2FE39A", "light": "#0E8A58" },
+        "personal": { "shape": "circle", "dark": "#2FE39A", "light": "#076B44" },
         "work": { "shape": "square-briefcase", "solarIcon": "case-minimalistic", "dark": "#60A5FA", "light": "#1D4ED8" },
         "both": { "shape": "circle+square" }
       }

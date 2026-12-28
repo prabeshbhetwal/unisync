@@ -21,8 +21,9 @@ class SurfaceTokens(
     val floating: Color
 )
 
+/** [strong] outlines floating surfaces. [control] is the 3:1 edge for checkboxes, radios and empty fields. */
 @Immutable
-class BorderTokens(val subtle: Color, val default: Color, val strong: Color)
+class BorderTokens(val subtle: Color, val default: Color, val strong: Color, val control: Color)
 
 @Immutable
 class TextTokens(

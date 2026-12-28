@@ -10,11 +10,11 @@ export const accents = [
 ] as const;
 
 export const accentLabels: Record<(typeof accents)[number], string> = {
-  indigo: "Cobalt",
-  teal: "Aether Cyan",
+  indigo: "Blue",
+  teal: "Teal",
   sky: "Sky",
   violet: "Violet",
-  emerald: "Emerald",
+  emerald: "Green",
   amber: "Amber",
 };
 

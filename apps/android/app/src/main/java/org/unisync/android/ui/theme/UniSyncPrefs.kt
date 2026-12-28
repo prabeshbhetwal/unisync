@@ -39,11 +39,11 @@ enum class EdgeTimelineSide(val label: String) {
 
 /** `accent ∈ { indigo (default), teal, sky, violet, emerald, amber }` — DESIGN.md $3.6. */
 enum class AccentName(val label: String) {
-    INDIGO("Cobalt"),
-    TEAL("Aether Cyan"),
+    INDIGO("Blue"),
+    TEAL("Teal"),
     SKY("Sky"),
     VIOLET("Violet"),
-    EMERALD("Emerald"),
+    EMERALD("Green"),
     AMBER("Amber");
 
     companion object {

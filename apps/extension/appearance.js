@@ -4,11 +4,11 @@ const extension = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
 const accents = ["indigo", "teal", "sky", "violet", "emerald", "amber"];
 const accentLabels = {
-  indigo: "Cobalt",
-  teal: "Aether Cyan",
+  indigo: "Blue",
+  teal: "Teal",
   sky: "Sky",
   violet: "Violet",
-  emerald: "Emerald",
+  emerald: "Green",
   amber: "Amber",
 };
 const mediaLight = matchMedia("(prefers-color-scheme: light)");

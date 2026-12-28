@@ -377,11 +377,11 @@ describe("Appearance State, Storage, Hydration & Swatch Controls (appearance.tsx
       expect(accentLabels[accent].trim().length).toBeGreaterThan(0);
     }
     expect(accentLabels).toEqual({
-      indigo: "Cobalt",
-      teal: "Cyan",
+      indigo: "Blue",
+      teal: "Teal",
       sky: "Sky",
       violet: "Violet",
-      emerald: "Emerald",
+      emerald: "Green",
       amber: "Amber",
     });
   });
@@ -1214,12 +1214,12 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
     expect(darkTokens["--sig-iris"]).toBe("#93A8FF");
     expect(darkTokens["--sig-violet"]).toBe("#C49BFF");
 
-    expect(lightTokens["--sig-em"]).toBe("#0E8A58");
+    expect(lightTokens["--sig-em"]).toBe("#076B44");
     expect(lightTokens["--sig-work"]).toBe("#1D4ED8");
-    expect(lightTokens["--sig-cyan"]).toBe("#0D799E");
-    expect(lightTokens["--sig-amber"]).toBe("#A66109");
-    expect(lightTokens["--sig-rose"]).toBe("#BE3B58");
-    expect(lightTokens["--sig-iris"]).toBe("#4353D8");
+    expect(lightTokens["--sig-cyan"]).toBe("#0A6687");
+    expect(lightTokens["--sig-amber"]).toBe("#8C5006");
+    expect(lightTokens["--sig-rose"]).toBe("#A92F4C");
+    expect(lightTokens["--sig-iris"]).toBe("#3C4BCB");
     expect(lightTokens["--sig-violet"]).toBe("#6D3CC9");
 
     const semanticRules: Array<{ selector: string; mustContain: string[] }> = [

@@ -107,6 +107,10 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock', 'apps/web/bun.lock') }}
+      - name: Check generated design files
+        run: |
+          node apps/web/scripts/sync-design.mjs --check
+          node apps/ios/tools/generate-palette.mjs --check
       - name: Verify desktop frontend
         working-directory: apps/desktop
         run: |
