@@ -35,7 +35,7 @@ On mobile, open **Teams → Teams & members** to create or join a room. Review o
 
 The same tab contains **Spaces**, **Quick Shelf** and **Copied Stack**. Work Safe hides Personal clips. App-based routing works only when the capture source supplies an app identifier. To paste several items, copy the next item from the stack and paste it in the destination app. Long-press the Android launcher icon or use iOS Shortcuts to open the shelf, inbox or stack directly.
 
-In **Settings**, manage retention, email codes and encrypted backups. Email codes go to Personal even when the foreground filter is Work. Work Safe and Work-only devices pause mail capture. Restoring a history backup merges clips into the current profile. Archives omit Space assignments, so new records enter Personal. The backup does not replace device credentials or Team membership.
+In **Settings**, manage retention, email codes and encrypted backups. Email codes go to Personal even when the foreground filter is Work. Work Safe and Work-only devices pause mail capture. Restoring a history backup merges clips into the current profile. Each clip returns to the space it came from. Archives made by older versions do not record it, so those clips enter Personal. The backup does not replace device credentials or Team membership.
 
 Desktop integrations that run external programs, host a local MCP server, register browser native messaging, intercept system-wide keys or simulate paste into other apps remain desktop features. Mobile clients use the system share sheet and shortcuts. Opening a tool or revealing hidden content does not change capture and sync preferences.
 
