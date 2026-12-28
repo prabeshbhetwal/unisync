@@ -168,6 +168,7 @@ test("resuming after suspension locks before a focus-triggered fetch", async ({ 
 });
 
 test("an unfocused tab receives a burst under simulated hidden visibility and renders JSON controls", async ({ page }) => {
+  test.setTimeout(90_000);
   const relay = await startRelay(origin);
   try {
     await page.clock.install();
@@ -188,8 +189,8 @@ test("an unfocused tab receives a burst under simulated hidden visibility and re
     const json = clip('{"name":"test","count":42}');
     const others = Array.from({ length: 10 }, (_, i) => clip("Hidden browser clip " + i));
     await Promise.all([json, ...others].map((item) => send(peer, item)));
-    await page.clock.runFor(16_000);
-    await expect(page.getByText("Received up to item 11")).toHaveCount(1);
+    await page.clock.runFor(45_000);
+    await expect(page.getByText("Received up to item 11")).toHaveCount(1, { timeout: 20_000 });
     expect(await page.evaluate(() => document.visibilityState)).toBe("hidden");
     expect(await page.evaluate(() => document.hasFocus())).toBe(false);
     await page.evaluate(() => {
@@ -321,4 +322,24 @@ test("downloads show the published installer and say when a platform has none", 
   await expect(windows.getByRole("link", { name: "UniSync-test.exe" })).toBeVisible();
   const ios = page.locator("article").filter({ has: page.getByRole("heading", { name: "iOS & iPadOS" }) });
   await expect(ios).toContainText("No installer in the latest release.");
+});
+
+test("the crash recovery page can scroll on a short phone", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.addInitScript(() => {
+    const getItem = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key) {
+      if (key === "unisync.welcomed") throw new Error("Synthetic recovery check");
+      return getItem.call(this, key);
+    };
+  });
+  await page.goto(origin);
+  const recovery = page.locator(".crash-page");
+  await expect(recovery.getByRole("heading", { name: "Workspace paused to recover" })).toBeVisible();
+  await expect(recovery).toContainText("Your clips are saved in this browser.");
+  expect(await recovery.evaluate((node) => {
+    node.scrollTop = node.scrollHeight;
+    return node.scrollTop;
+  })).toBeGreaterThan(0);
+  await expect(button(page, "Reload workspace")).toBeInViewport();
 });

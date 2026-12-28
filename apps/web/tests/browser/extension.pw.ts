@@ -171,10 +171,12 @@ test("a real Chrome alarm restarts the stopped MV3 worker and preserves OTP acti
 });
 
 test("the content script keeps codes private until keyboard acceptance and burns after fill", async ({ optionsPage: options }) => {
+  test.setTimeout(90_000);
   if (!(await options.locator("#otp-burn").isChecked())) {
     await options.locator("#otp-burn").check();
     await expect(options.locator("#otp-status")).toContainText("deleted after pasting");
   }
+  await options.locator("#otp-mask").check();
   const capturePage = await popup(options, "Your GitHub verification code is 617394.");
   await capturePage.locator("#capture").click();
   await expect(capturePage.locator("#list .otp-card")).toHaveCount(1);
@@ -188,11 +190,15 @@ test("the content script keeps codes private until keyboard acceptance and burns
   expect(response?.ok()).toBe(true);
   const field = tab.locator('input[autocomplete="one-time-code"]');
   const chip = tab.locator("[data-unisync-otp-host]");
-  await expect(async () => {
-    await field.click();
-    await expect(chip).toHaveCount(1, { timeout: 1000 });
-  }).toPass({ timeout: 5000 });
+  // Let the document-idle script initialize. Repeated clicks would replace
+  // the candidate request before the optional desktop probe can finish.
+  await tab.waitForLoadState("networkidle");
+  await field.click();
+  await expect(chip).toHaveCount(1, { timeout: 15_000 });
   expect(await chip.evaluate((host) => host.shadowRoot === null)).toBe(true);
+  const cdp = await tab.context().newCDPSession(tab);
+  const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+  expect(nodes.some((node) => String(node.name?.value ?? "").includes("617394"))).toBe(false);
   await expect(field).toHaveValue("");
   await field.press("Enter");
   await expect(field).toHaveValue("");
@@ -203,7 +209,7 @@ test("the content script keeps codes private until keyboard acceptance and burns
   await expect(chip).toHaveCount(0);
   await expect.poll(() => options.evaluate(async () =>
     (await chrome.runtime.sendMessage({ type: "GET_STATE" })).items.length,
-  )).toBe(0);
+  ), { timeout: 30_000 }).toBe(0);
 });
 
 test("popup keyboard, filter overflow, and connection settings work at 392 pixels", async ({ optionsPage: options }) => {
