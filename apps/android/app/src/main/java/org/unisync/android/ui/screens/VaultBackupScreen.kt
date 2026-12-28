@@ -256,7 +256,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 val restored = withContext(Dispatchers.IO) { mergeVaultBackup(source, secret) }
                 source.file.discardStagedBackup()
                 selected = null
-                VaultWork.success = "${restored.message} New clips were added to Personal, including any from Work."
+                VaultWork.success = "${restored.message} Any new clips went into Personal, including those from Work."
             } finally {
                 if (!VaultWork.visible) source.file.discardStagedBackup()
             }
