@@ -6,6 +6,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use unisync_core::{
     now_unix_ms, EngineConfig, Storage, TransferStatus, UniSyncEngine, MAX_PAIRING_FAILURES,
@@ -16,6 +17,7 @@ use uuid::Uuid;
 const POLICY_FILE: &str = "storage_controls.json";
 const DAY: u64 = 86_400_000;
 const MIB: u64 = 1_048_576;
+const CLEANUP_PATIENCE: Duration = Duration::from_secs(5);
 const INVALID_POLICY: &str = "Use 1–365 days and 128–102400 MiB.";
 const UNAVAILABLE: &str = "Saved storage settings are unreadable or unsupported.";
 const LOCKED: &str = "Turn off Work Safe to manage retention across all Spaces.";
@@ -227,8 +229,9 @@ fn apply(engine: &UniSyncEngine, op: &str, args: &Value) -> Result<Value, &'stat
                 // Use the same protected-item rules as automatic GC. The independent
                 // expiry worker handles expiring codes even when pinned.
                 engine
-                    .run_gc()
-                    .map_err(|_| "Cleanup was interrupted. Refresh storage to check the result.")?;
+                    .run_gc_within(CLEANUP_PATIENCE)
+                    .map_err(|_| "Cleanup was interrupted. Refresh storage to check the result.")?
+                    .ok_or("UniSync is saving or downloading a clip. Try again in a moment.")?;
                 json!({"wal_checkpointed": engine.checkpoint_wal().is_ok()})
             }
         }

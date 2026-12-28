@@ -5059,15 +5059,39 @@ impl UniSyncEngine {
         self.run_gc_with_policy(ttl, max_bytes)
     }
 
+    /// Runs the clean-up a user asked for. Saving a clip or another clean-up can be in the way, so
+    /// this tries for up to `patience` and returns `None` when nothing was cleaned. It never queues
+    /// for the lock: a download can hold it for long, and copying would have to wait as well.
+    /// Blocks the calling thread.
+    pub fn run_gc_within(
+        &self,
+        patience: std::time::Duration,
+    ) -> Result<Option<usize>, EngineError> {
+        let (ttl, max_bytes) = self.gc_policy();
+        let deadline = Instant::now() + patience;
+        loop {
+            let cleaned = self.try_gc_with_policy(ttl, max_bytes)?;
+            if cleaned.is_some() || Instant::now() >= deadline {
+                return Ok(cleaned);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     fn gc_policy(&self) -> (u64, u64) {
         let cfg = self.config.read().expect("cfg lock");
         (cfg.media_ttl_ms, cfg.max_storage_bytes)
     }
 
     fn run_gc_with_policy(&self, ttl: u64, max_bytes: u64) -> Result<usize, EngineError> {
+        Ok(self.try_gc_with_policy(ttl, max_bytes)?.unwrap_or(0))
+    }
+
+    /// Returns `None` when stored files are in use, so nothing was cleaned.
+    fn try_gc_with_policy(&self, ttl: u64, max_bytes: u64) -> Result<Option<usize>, EngineError> {
         let now = now_unix_ms();
         self.expire_otp_badges(now)?;
-        let Ok(_guard) = self.blob_lifecycle.try_write() else { return Ok(0); };
+        let Ok(_guard) = self.blob_lifecycle.try_write() else { return Ok(None); };
         let gc = self.storage.run_gc_with_expirations(now, ttl, max_bytes, Some(self.device_id()))?;
         self.notify_expired_items(&gc.expired);
         if let Ok((circle, epoch)) = self.circle_id_and_epoch() {
@@ -5088,7 +5112,7 @@ impl UniSyncEngine {
             }
         }
         self.clean_clipboard_cache()?;
-        Ok(count)
+        Ok(Some(count))
     }
 
     fn delete_unreferenced_blobs(&self, hashes: Vec<[u8; 32]>) -> Result<usize, EngineError> {
@@ -7143,6 +7167,29 @@ async fn a_backup_waits_for_a_running_clean_up() {
     assert!(!backup.is_finished(), "the backup waits for the clean-up");
     drop(cleaning);
     assert!(!backup.await.unwrap().unwrap().is_empty());
+    engine.shutdown();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_requested_clean_up_waits_for_its_turn_or_says_it_did_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = UniSyncEngine::start(transfer_recovery_tests::config(dir.path(), "Clean-up"))
+        .await
+        .unwrap();
+    let clean_up = |patience| {
+        let worker = engine.clone();
+        tokio::task::spawn_blocking(move || worker.run_gc_within(patience))
+    };
+    let saving = engine.blob_lifecycle.read().await;
+    let skipped = clean_up(std::time::Duration::from_millis(100)).await.unwrap();
+    assert!(skipped.unwrap().is_none());
+    let waiting = clean_up(std::time::Duration::from_secs(10));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "the clean-up waits for the clip");
+    assert!(engine.blob_lifecycle.try_read().is_ok(), "other clips can still be saved");
+    drop(saving);
+    assert!(waiting.await.unwrap().unwrap().is_some());
     engine.shutdown();
 }
 
