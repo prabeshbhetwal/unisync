@@ -37,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
@@ -105,8 +106,7 @@ fun OtpClipCard(
     }
     val shownCode = if (revealed) formatOtpCode(otp.code) else maskOtpCode(otp.code)
     val a11ySummary = buildString {
-        append(serviceTitle)
-        append(" verification code from ")
+        append(if (otp.serviceName.isNullOrBlank()) "Verification code from " else "$serviceTitle verification code from ")
         append(otp.channel.displayLabel)
         if (remote) append(" on ").append(item.originDeviceName)
         append(", expires in ").append(countdownText)
@@ -150,7 +150,7 @@ fun OtpClipCard(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .semantics(mergeDescendants = true) { contentDescription = a11ySummary },
+                        .clearAndSetSemantics { contentDescription = a11ySummary },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {

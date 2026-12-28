@@ -526,7 +526,7 @@ fun ClipboardScreen(
         ExtendedFloatingActionButton(
             onClick = actions::captureNow,
             expanded = fabExpanded,
-            icon = { Icon(UniSyncIcons.Capture, contentDescription = if (fabExpanded) null else "Sync clipboard") },
+            icon = { Icon(UniSyncIcons.Capture, contentDescription = "Sync clipboard") },
             text = { Text("Sync clipboard", style = MaterialTheme.typography.labelLarge) },
             containerColor = c.accent.solid,
             contentColor = c.accent.onSolid,

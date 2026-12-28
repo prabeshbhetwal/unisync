@@ -90,7 +90,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
@@ -3625,12 +3627,15 @@ private fun ShelfTabPill(
                 onLongClick = onLongClick
             )
             .padding(horizontal = 10.dp, vertical = 6.dp)
-            .semantics {
+            // The parts below repeat this label, so only the whole tab is read, once.
+            .clearAndSetSemantics {
+                this.selected = selected
                 contentDescription = buildString {
                     append(label)
                     if (showOnlineDot) append(if (online) ", online" else ", offline")
-                    if (count != null) append(", $count items")
-                    if (selected) append(", selected")
+                    if (count != null) append(if (count == 1) ", 1 item" else ", $count items")
+                    if (pinned) append(", pinned tab")
+                    if (hasOtp) append(", has a verification code")
                 }
             },
         verticalAlignment = Alignment.CenterVertically,
