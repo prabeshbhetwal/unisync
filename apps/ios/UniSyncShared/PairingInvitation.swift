@@ -116,11 +116,11 @@ struct PairingRequest: Identifiable, Equatable, Sendable {
 
     var replacesCircle: Bool { !circle.members.isEmpty && !isNearby }
 
-    var title: String { isNearby ? "Pair with this device?" : "Join a Circle?" }
+    var title: String { isNearby ? "Pair with this device?" : "Join these devices?" }
 
     var confirmTitle: String {
-        if isNearby { return "Ask to Pair" }
-        return replacesCircle ? "Replace and Join" : "Join"
+        if isNearby { return "Ask to pair" }
+        return replacesCircle ? "Replace and join" : "Join"
     }
 
     func sharing(on device: String) -> String {
@@ -131,11 +131,11 @@ struct PairingRequest: Identifiable, Equatable, Sendable {
     var consequence: String? {
         guard !circle.members.isEmpty else { return nil }
         let names = circle.members.map(\.name).formatted(.list(type: .and))
-        if isNearby { return "It will be added to your Circle with \(names). Your Circle stays as it is." }
+        if isNearby { return "It will be added to your devices: \(names). They stay paired." }
         if let deviceID = invitation.deviceID, circle.members.contains(where: { $0.id == deviceID }) {
-            return "It is already in your Circle with \(names). Joining replaces that Circle with the one it is in now."
+            return "It is already one of your devices: \(names). Joining replaces these with the devices it is paired with now."
         }
-        return "This replaces your Circle with \(names). Those devices stop syncing with this one."
+        return "This replaces your paired devices: \(names). They stop syncing with this one."
     }
 
     /// Returns the request to show again when the Circle is no longer the one that was confirmed.
@@ -151,6 +151,7 @@ struct PairingRequest: Identifiable, Equatable, Sendable {
 
     /// The engine compares the Circle once more while it joins, and then answers with this error.
     static func isCircleChange(_ error: Error) -> Bool {
+        // The engine's own text, not wording for the screen.
         error.localizedDescription.hasPrefix("Your Circle changed.")
     }
 }

@@ -89,19 +89,19 @@ final class PairingInvitationTests: XCTestCase {
 
         let paired = PairingRequest(invitation: invitation, circle: circle("circle", [("a", "MacBook"), ("b", "Pixel")]))
         XCTAssertTrue(paired.replacesCircle)
-        XCTAssertEqual(paired.confirmTitle, "Replace and Join")
-        XCTAssertEqual(try XCTUnwrap(paired.consequence).hasPrefix("This replaces your Circle with MacBook and Pixel."), true)
+        XCTAssertEqual(paired.confirmTitle, "Replace and join")
+        XCTAssertEqual(try XCTUnwrap(paired.consequence).hasPrefix("This replaces your paired devices: MacBook and Pixel."), true)
 
         let known = PairingRequest(invitation: invitation, circle: circle("circle", [(host, "Studio Mac")]))
         XCTAssertTrue(known.replacesCircle)
-        XCTAssertEqual(try XCTUnwrap(known.consequence).hasPrefix("It is already in your Circle"), true)
+        XCTAssertEqual(try XCTUnwrap(known.consequence).hasPrefix("It is already one of your devices: Studio Mac."), true)
     }
 
     func testNearbyPairingKeepsTheCurrentCircle() throws {
         let invitation = PairingInvitation(route: .nearby(deviceID: host), name: "Pixel")
         let request = PairingRequest(invitation: invitation, circle: circle("circle", [("a", "MacBook")]))
         XCTAssertFalse(request.replacesCircle)
-        XCTAssertEqual(try XCTUnwrap(request.consequence).hasSuffix("Your Circle stays as it is."), true)
+        XCTAssertEqual(try XCTUnwrap(request.consequence).hasSuffix("They stay paired."), true)
     }
 
     func testConfirmationExpiresWhenTheCircleChanges() throws {

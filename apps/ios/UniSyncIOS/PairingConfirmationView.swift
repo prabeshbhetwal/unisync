@@ -37,7 +37,7 @@ private struct PairingConfirmationView: View {
         List {
             Section {
                 if request.circleChanged {
-                    Label("Your Circle changed. Check this again before you continue.",
+                    Label("Your devices changed. Check this again before you continue.",
                           systemImage: "exclamationmark.triangle")
                         .font(.subheadline)
                 }
@@ -48,7 +48,7 @@ private struct PairingConfirmationView: View {
                     if request.invitation.name != nil {
                         Text("This is the name the invitation gives.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     }
                 }
                 Text(request.sharing(on: UIDevice.current.localizedModel))
