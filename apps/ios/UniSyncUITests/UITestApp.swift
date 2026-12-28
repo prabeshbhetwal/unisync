@@ -14,7 +14,7 @@ enum UITestApp {
         test.addTeardownBlock { @MainActor in app.terminate() }
         app.launch()
 
-        let startLocal = app.buttons["Start Local"]
+        let startLocal = app.buttons["onboarding.local"]
         if startLocal.waitForExistence(timeout: 5) { startLocal.tap() }
         let guide = app.navigationBars["What’s new in UniSync"]
         let clips = app.buttons["dock.Clips"]

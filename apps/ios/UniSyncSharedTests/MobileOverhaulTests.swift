@@ -494,12 +494,21 @@ final class MobileOverhaulTests: XCTestCase {
         return (max(a, b) + 0.05) / (min(a, b) + 0.05)
     }
 
-    func testActiveDockPillMeetsAAForEveryAccentAndScheme() {
+    func testSelectedStyleAndPrimaryButtonMeetAAForEveryAccentAndScheme() {
         XCTAssertEqual(AccentPalette.allCases.count, 6)
         for scheme in [ColorScheme.light, .dark] {
             for accent in AccentPalette.allCases {
-                let pill = accent.activeDockPill(for: scheme)
-                XCTAssertGreaterThanOrEqual(ratio(pill.foreground, pill.background), 4.5, "\(scheme) \(accent)")
+                // The tint is see-through, so measure it over the page and the bar it sits on.
+                for surface in ["surface.canvas", "surface.raised"] {
+                    let tint = accent.color("subtle", for: scheme).resolve(in: EnvironmentValues())
+                    let base = UniSyncTokens.color(surface, scheme).resolve(in: EnvironmentValues())
+                    func mix(_ top: Float, _ bottom: Float) -> Double { Double(top * tint.opacity + bottom * (1 - tint.opacity)) }
+                    let selected = Color(red: mix(tint.red, base.red), green: mix(tint.green, base.green), blue: mix(tint.blue, base.blue))
+                    XCTAssertGreaterThanOrEqual(ratio(accent.fg(for: scheme), selected), 4.5, "\(scheme) \(accent) \(surface)")
+                }
+                XCTAssertGreaterThanOrEqual(ratio(accent.onSolid(for: scheme), accent.solid(for: scheme)), 4.5, "\(scheme) \(accent)")
+                // The system draws white text on swipe actions and the Paste button.
+                XCTAssertGreaterThanOrEqual(ratio(.white, accent.whiteTextFill(for: scheme)), 4.5, "\(scheme) \(accent)")
             }
         }
     }
@@ -598,9 +607,13 @@ final class MobileOverhaulTests: XCTestCase {
         var state = DockNavigation()
         XCTAssertEqual(DockTab.allCases.map(\.rawValue), ["Clips","Codes","Transfers","Settings"])
         state.tab = .transfers
-        state.pullUp(distance: 10)
+        state.pullUp(CGSize(width: 0, height: -10))
         XCTAssertNil(state.panel)
-        state.pullUp(distance: 40)
+        state.pullUp(CGSize(width: 60, height: -60))
+        XCTAssertNil(state.panel, "A sideways or diagonal scroll is not a pull")
+        state.pullUp(CGSize(width: 0, height: 60))
+        XCTAssertNil(state.panel)
+        state.pullUp(CGSize(width: 4, height: -40))
         XCTAssertEqual(state.panel, .shelf)
         state.open(.circle)
         XCTAssertEqual(state.panel, .circle)

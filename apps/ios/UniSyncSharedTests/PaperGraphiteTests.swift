@@ -16,8 +16,8 @@ final class PaperGraphiteTests: XCTestCase {
     }
 
     func testThemeNamesKeepExistingPreferenceValues() {
-        XCTAssertEqual(ThemeMode(rawValue: "light")?.displayName, "Paper")
-        XCTAssertEqual(ThemeMode(rawValue: "dark")?.displayName, "Graphite")
+        XCTAssertEqual(ThemeMode(rawValue: "light")?.displayName, "Light")
+        XCTAssertEqual(ThemeMode(rawValue: "dark")?.displayName, "Dark")
         XCTAssertEqual(ThemeMode(rawValue: "system")?.displayName, "System")
     }
 }

@@ -34,7 +34,7 @@ final class PairingConfirmationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["pairing.host"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["pairing.host"].label, "Studio Mac")
         XCTAssertTrue(app.buttons["pairing.confirm"].isEnabled, "Nothing may start before the person confirms")
-        XCTAssertFalse(app.navigationBars["Circle"].exists, "The Circle screen must not open behind the question")
+        XCTAssertFalse(app.navigationBars["Devices"].exists, "The Devices screen must not open behind the question")
         XCTAssertFalse(probe.received(within: 3), "No join may be attempted before the person confirms")
 
         app.buttons["pairing.cancel"].tap()

@@ -549,16 +549,16 @@ final class UniSyncSharedTests: XCTestCase {
         let imageItem = PasteItem(type: .image, text: "Screenshot.png")
         let fileItem = PasteItem(type: .file, text: "report.pdf", fileName: "report.pdf")
 
-        XCTAssertTrue(FeedFilter.codes.matches(otpItem))
-        XCTAssertFalse(FeedFilter.notes.matches(otpItem))
-        XCTAssertTrue(FeedFilter.notes.matches(richNote))
-        XCTAssertTrue(FeedFilter.pinned.matches(richNote))
-        XCTAssertTrue(FeedFilter.webContacts.matches(linkItem))
-        XCTAssertTrue(FeedFilter.webContacts.matches(emailNote))
-        XCTAssertTrue(FeedFilter.devDesign.matches(colorItem))
-        XCTAssertTrue(FeedFilter.devDesign.matches(codeItem))
-        XCTAssertTrue(FeedFilter.media.matches(imageItem))
-        XCTAssertTrue(FeedFilter.files.matches(fileItem))
+        XCTAssertEqual(ShelfTypeFilter.allCases.map(\.title), ["All", "Codes", "Text", "Links", "Images", "Files", "Code", "Colors"])
+        let expected: [(ShelfTypeFilter, PasteItem)] = [
+            (.otp, otpItem), (.text, richNote), (.text, emailNote), (.link, linkItem),
+            (.color, colorItem), (.code, codeItem), (.image, imageItem), (.file, fileItem),
+        ]
+        for (filter, item) in expected {
+            XCTAssertEqual(ShelfTypeFilter.allCases.filter { $0.matches(item) }, [.all, filter], "\(filter)")
+        }
+        XCTAssertEqual(otpItem.otpInfo?.spokenLabel.contains("  "), false)
+        XCTAssertEqual(OtpInfo(code: "482-913").spokenLabel, "Verification code 4 8 2 9 1 3")
 
         // Backwards-compatible decoding of legacy PasteItem JSON missing OTP/SmartLens fields.
         let legacyJSON = """
@@ -856,7 +856,7 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertNil(UniSyncURLCleaner.cleanURLString(from: "ftp://files.example.com/a?utm_source=x"))
 
         let urlItem = PasteItem(type: .url, text: bareUtm)
-        XCTAssertEqual(urlItem.primarySmartActionTitle(), "Copy Clean URL")
+        XCTAssertEqual(urlItem.primarySmartActionTitle(), "Copy clean URL")
         XCTAssertEqual(urlItem.cleanURLString, "https://linear.app/changelog")
 
         // Verify local JSON & JWT helpers.
