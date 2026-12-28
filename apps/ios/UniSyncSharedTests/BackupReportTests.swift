@@ -9,7 +9,7 @@ final class BackupReportTests: XCTestCase {
         XCTAssertNil(BackupReport.leftOut(try result(#"{"imported":2}"#), during: .restore))
         XCTAssertNil(BackupReport.leftOut(try result(#"{"skippedCount":0,"skipped":[]}"#), during: .export))
         XCTAssertEqual(BackupReport.restored(0, leftOut: nil), "No clips needed to be added or updated.")
-        XCTAssertEqual(BackupReport.restored(2, leftOut: nil), "Restored 2 clips.")
+        XCTAssertEqual(BackupReport.restored(2, leftOut: nil), "Restored 2 clips to Personal.")
     }
 
     func testLeftOutClipsAreCountedWithTheirReasons() throws {

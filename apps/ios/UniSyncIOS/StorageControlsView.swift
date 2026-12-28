@@ -96,14 +96,14 @@ struct StorageControlsView: View {
     var body: some View {
         List {
             if !store.nativeReady {
-                Text("Storage controls are available when the vault is open.")
-                    .foregroundStyle(.secondary)
+                Text("Storage controls appear once UniSync has opened your history.")
+                    .foregroundStyle(.secondaryText)
             } else {
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(UniSyncTokens.color("status.danger.fg", colors))
                 }
-                Section("On this device") {
+                TitledSection("On this device") {
                     if let state = snapshot, !state.workSafe, let disk = state.storage {
                         LabeledContent("Database", value: Self.size(disk.databaseBytes))
                         LabeledContent("Encrypted attachments", value: Self.size(disk.blobsBytes))
@@ -127,7 +127,7 @@ struct StorageControlsView: View {
                         .listRowBackground(surface)
                     historySection(state)
                         .listRowBackground(surface)
-                    Section("Transfer history") {
+                    TitledSection("Transfer history") {
                         LabeledContent("Finished", value: String(state.transfers.finishedCount))
                         LabeledContent("Failed", value: String(state.transfers.failedCount))
                         LabeledContent("Active", value: String(state.transfers.activeCount))
@@ -136,10 +136,10 @@ struct StorageControlsView: View {
                     }
                     .listRowBackground(surface)
 
-                    Section("Pairing security") {
+                    TitledSection("Pairing security") {
                         Text("After \(state.maxPairingFailures) failed attempts, reset locally to pair again.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                         actionButton(.reset)
                     }
                     .listRowBackground(surface)
@@ -149,6 +149,7 @@ struct StorageControlsView: View {
         .disabled(busy)
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .readableWidth()
         .background(UniSyncTokens.color("surface.canvas", colors))
         .scrollDismissesKeyboard(.interactively)
         .toolbar {
@@ -194,13 +195,13 @@ struct StorageControlsView: View {
     }
 
     private func historySection(_ state: StorageSnapshot) -> some View {
-        Section("Clipboard history") {
+        TitledSection("Clipboard history") {
             if state.workSafe {
                 Text("Turn off Work Safe to clear history.")
             } else if let space = state.clearSpace, space == "Personal" || space == "Work" {
                 Text("\(space) on this device. Pinned clips and one-time codes are kept.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                 Button("Clear unpinned history…") {
                     focused = nil
                     Task { await clearHistory() }
@@ -232,7 +233,7 @@ struct StorageControlsView: View {
                 guard store.nativeReady, result["space"] as? String == space,
                       let count = result["count"] as? Int, count >= 0,
                       let token = result["token"] as? String, token.count == 64 else {
-                    store.showToast("Refresh and review the current Space again.", kind: .warning)
+                    store.showToast("Refresh and review the current space again.", kind: .warning)
                     return
                 }
                 if count == 0 {
@@ -242,12 +243,12 @@ struct StorageControlsView: View {
                 }
             }
         } catch {
-            store.showToast("Couldn’t clear history. Refresh and review the current Space again.", kind: .warning)
+            store.showToast("Couldn’t clear history. Refresh and review the current space again.", kind: .warning)
         }
     }
 
     private func retentionSection(_ state: StorageSnapshot) -> some View {
-        Section("Vault retention") {
+        TitledSection("Keep history for") {
             if state.workSafe {
                 Text("Turn off Work Safe to manage retention across all Spaces.")
             } else if state.policy == nil {
@@ -255,11 +256,11 @@ struct StorageControlsView: View {
             } else {
                 policyField("Keep media (days)", hint: "1–365", field: .days,
                             value: Binding(get: { days }, set: { daysDraft = $0 }), valid: validDays != nil)
-                policyField("Storage limit (MiB)", hint: "128–102400", field: .budget,
+                policyField("Storage limit (MB)", hint: "128–102400", field: .budget,
                             value: Binding(get: { budget }, set: { budgetDraft = $0 }), valid: validBudget != nil)
                 Text("The limit applies to removable history and cache. Database size and received files are separate.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                 Button(Action.save.title) { confirm(.save) }
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: colors, fullWidth: true))
                     .disabled(!dirty || validDays == nil || validBudget == nil)
@@ -271,7 +272,7 @@ struct StorageControlsView: View {
                 }
                 Text(Action.retentionWarning)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                 actionButton(.clean).disabled(dirty)
             }
         }
