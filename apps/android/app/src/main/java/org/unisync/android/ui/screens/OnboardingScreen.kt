@@ -286,7 +286,7 @@ private fun WelcomeStep(onOpenMigration: (() -> Unit)?, onChoose: (SetupChoice) 
             color = c.text.secondary
         )
         if (onOpenMigration != null) {
-            TextButton(onClick = onOpenMigration, modifier = Modifier.heightIn(min = 48.dp)) {
+            TextButton(onClick = onOpenMigration, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text("Restore from a backup?")
             }
         }

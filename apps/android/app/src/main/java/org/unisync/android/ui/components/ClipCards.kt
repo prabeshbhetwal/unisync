@@ -947,7 +947,7 @@ private fun InlineExpandedDrawer(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 40.dp)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(role = Role.Button, onClick = onOpenReceipts)
                     .padding(horizontal = 4.dp, vertical = 6.dp),

@@ -748,7 +748,7 @@ internal object TeamDispatchWireCodec {
             for (i in 0 until teamsArr.length()) {
                 val t = teamsArr.optJSONObject(i) ?: continue
                 val teamId = t.optCleanString("id") ?: continue
-                val teamName = t.optCleanString("name") ?: "team"
+                val teamName = t.optCleanString("name") ?: "Team"
                 val membersArr = t.optJSONArray("members") ?: JSONArray()
                 val members = buildList(membersArr.length()) {
                     for (mIdx in 0 until membersArr.length()) {
@@ -915,7 +915,7 @@ internal object TeamDispatchWireCodec {
         return BatchDispatchReceipt(
             batchId = batchId,
             teamCircleId = o.optCleanString("team_circle_id").orEmpty(),
-            teamCircleName = o.optCleanString("team_circle_name") ?: "team",
+            teamCircleName = o.optCleanString("team_circle_name") ?: "Team",
             createdAtMs = o.optLong("created_at_ms", 0L),
             ttlSecs = o.optLong("ttl_secs", DispatchTtlPreset.SESSION_4H.secs),
             activeDevices = activeCount,
@@ -973,7 +973,7 @@ internal object TeamDispatchWireCodec {
                         dispatchId = dispatchId,
                         batchId = o.optCleanString("batch_id"),
                         teamCircleId = o.optCleanString("team_circle_id").orEmpty(),
-                        teamCircleName = o.optCleanString("team_circle_name") ?: "team",
+                        teamCircleName = o.optCleanString("team_circle_name") ?: "Team",
                         direction = o.optCleanString("direction") ?: "outgoing",
                         senderUserId = o.optCleanString("sender_user_id").orEmpty(),
                         senderUserName = o.optCleanString("sender_user_name") ?: "Sender",
@@ -2588,7 +2588,7 @@ fun TeamDispatchScreen(
                 }
             }
         }
-        // 1. team Selector Header Card (Single-Circle Lock)
+        // 1. Team selector header card (Single-Circle Lock)
         item(key = "team-header") {
             TeamCircleSelectorCard(
                 teams = state.teams,
@@ -4045,7 +4045,7 @@ private fun TeamSendTargetsCard(
 
             SwitchRow(
                 title = "Online devices only",
-                subtitle = "Skip offline teammate devices instead of queueing offers until LAN join.",
+                subtitle = "Skip offline teammate devices instead of queueing offers until they come online.",
                 checked = state.sendOnlineOnly,
                 onCheckedChange = onOnlineOnlyChange
             )
@@ -4812,7 +4812,7 @@ private fun HistoryEntryCard(
             if (!entry.blake3Receipt.isNullOrBlank()) {
                 Text(
                     text = "Delivery verified",
-                    style = UniSyncCode,
+                    style = UniSyncCaption,
                     color = c.status.success.fg
                 )
             }

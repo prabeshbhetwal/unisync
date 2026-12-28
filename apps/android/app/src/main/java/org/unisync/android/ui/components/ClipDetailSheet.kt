@@ -768,7 +768,7 @@ fun ClipDetailSheet(
                 ) {
                     Icon(UniSyncIcons.Delete, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
-                    Text("Remove", color = c.status.danger.fg)
+                    Text("Delete", color = c.status.danger.fg)
                 }
             }
             Spacer(Modifier.height(8.dp))

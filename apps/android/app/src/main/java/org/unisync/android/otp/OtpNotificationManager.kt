@@ -53,7 +53,7 @@ object OtpNotificationManager {
             "UniSync Verification Codes",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Ephemeral one-time verification codes synced across your Circle"
+            description = "Verification codes from your paired devices"
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)

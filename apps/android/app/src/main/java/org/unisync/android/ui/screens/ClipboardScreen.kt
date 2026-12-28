@@ -202,7 +202,7 @@ fun ClipboardScreen(
     Box(modifier = modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = UniSyncSpacing.screen, end = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (selectionActive) {
@@ -238,13 +238,30 @@ fun ClipboardScreen(
                             )
                             DropdownMenu(expanded = showSources, onDismissRequest = { showSources = false }) {
                                 if (peers.isNotEmpty()) {
-                                    DropdownMenuItem(text = { Text("All devices") }, onClick = {
-                                        onPeerChange(null); showSources = false
-                                    })
+                                    DropdownMenuItem(
+                                        text = { Text("All devices") },
+                                        onClick = { onPeerChange(null); showSources = false },
+                                        trailingIcon = if (selectedPeerId == null) {
+                                            { Icon(UniSyncIcons.Check, "Selected") }
+                                        } else null
+                                    )
                                     peers.forEach { peer ->
-                                        DropdownMenuItem(text = {
-                                            Text(if (peer.isSelf) "This phone" else peer.deviceName)
-                                        }, onClick = { onPeerChange(peer.deviceId); showSources = false })
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column {
+                                                    Text(if (peer.isSelf) "This phone" else peer.deviceName)
+                                                    if (!peer.isSelf) Text(
+                                                        if (peer.connected) "Online" else "Offline",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = c.text.secondary
+                                                    )
+                                                }
+                                            },
+                                            onClick = { onPeerChange(peer.deviceId); showSources = false },
+                                            trailingIcon = if (peer.deviceId == selectedPeerId) {
+                                                { Icon(UniSyncIcons.Check, "Selected") }
+                                            } else null
+                                        )
                                     }
                                 }
                                 if (activeSpace != null) DropdownMenuItem(text = { Text("Spaces · $activeSpace") }, onClick = {
@@ -386,7 +403,7 @@ fun ClipboardScreen(
                                                     text = if (isPinSwipe) {
                                                         if (item.isPinned) "Unpin" else "Pin"
                                                     } else {
-                                                        "Remove"
+                                                        "Delete"
                                                     },
                                                     style = MaterialTheme.typography.labelLarge,
                                                     color = fg
@@ -677,7 +694,7 @@ fun ClipboardScreen(
                         clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
-                ) { Text("Remove") }
+                ) { Text("Delete") }
             },
             dismissButton = {
                 TextButton(onClick = { confirmPinned = emptyList() }) { Text("Cancel") }

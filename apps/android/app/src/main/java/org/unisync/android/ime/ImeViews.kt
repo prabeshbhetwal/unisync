@@ -258,7 +258,7 @@ internal fun Context.imeStripChip(
         }
 
         addView(
-            imeLabel(primaryText, 11.5f, textColor, bold = accentFill, mono = mono).apply {
+            imeLabel(primaryText, 12f, textColor, bold = accentFill, mono = mono).apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 maxWidth = dp(124)

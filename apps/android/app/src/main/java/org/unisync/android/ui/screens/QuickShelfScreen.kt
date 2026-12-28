@@ -1831,7 +1831,7 @@ internal class QuickShelfController(
                 actionResp
             },
             onFailure = { err ->
-                onFeedback(err.message ?: "Couldn't bridge clip", true)
+                onFeedback(err.message ?: "Couldn't share this clip", true)
                 null
             }
         )
@@ -2354,9 +2354,9 @@ internal fun QuickShelfContent(
     var quickActionClip by remember { mutableStateOf<ShelfClip?>(null) }
     var confirmDeletePinned by remember { mutableStateOf<ShelfClip?>(null) }
     var showTabPrefsSheet by remember { mutableStateOf(false) }
+    BackHandler(enabled = ui.selectedClipIds.isNotEmpty(), onBack = controller::clearSelection)
     var showOverflowSheet by remember { mutableStateOf(false) }
     var showSpacesSheet by remember { mutableStateOf(false) }
-    BackHandler(enabled = ui.selectedClipIds.isNotEmpty(), onBack = controller::clearSelection)
     var quickDeviceMenuTarget by remember { mutableStateOf<ShelfDeviceTab?>(null) }
     var beamTargetClipIds by remember { mutableStateOf<List<String>?>(null) }
     LaunchedEffect(ui.activeTab, ui.spaces, ui.query, ui.typeFilter, ui.pinnedOnly) {
@@ -3238,7 +3238,7 @@ internal fun QuickShelfContent(
                         deleteClips(listOf(pinned.id))
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
-                ) { Text("Remove") }
+                ) { Text("Delete") }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDeletePinned = null }) { Text("Cancel") }
@@ -3701,7 +3701,7 @@ private fun ShelfFilterStrip(
     onOpenSpaces: () -> Unit
 ) {
     if (!spacesEnabled) {
-        TextButton(onClick = onOpenSpaces, modifier = Modifier.heightIn(min = 48.dp)) { Text("Spaces") }
+        TextButton(onClick = onOpenSpaces, modifier = Modifier.padding(start = 4.dp).heightIn(min = 48.dp)) { Text("Spaces") }
     }
     UniSyncFilterChips(
         options = listOf(
@@ -3819,7 +3819,7 @@ private fun CrossDeviceEscapeRailCard(
                 onClick = onSearchAll,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 44.dp),
+                    .heightIn(min = 48.dp),
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = c.accent.solid,
@@ -3974,7 +3974,7 @@ private fun MultiSelectActionBar(
                 ) {
                     Icon(UniSyncIcons.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Remove")
+                    Text("Delete")
                 }
             }
         }
@@ -4026,7 +4026,7 @@ private fun UndoDeleteBanner(count: Int, onUndo: () -> Unit) {
     ) {
         Icon(UniSyncIcons.Syncing, contentDescription = null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
         Text(
-            text = "Removed $count clip${if (count == 1) "" else "s"}",
+            text = "Deleted $count clip${if (count == 1) "" else "s"}",
             style = UniSyncCaption,
             color = c.accent.fg,
             modifier = Modifier.weight(1f)
@@ -4750,7 +4750,7 @@ private fun DeviceOverflowSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 44.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(c.surface.overlay)
                         .clickable(role = Role.Button) { archivedExpanded = !archivedExpanded }
@@ -5114,7 +5114,7 @@ private fun ClipQuickActionsSheet(
                             ShelfSpaceId.WORK
                         }
                         OutlinedButton(onClick = { onBridgeOnce(targetBridge) }, shape = CircleShape) {
-                            Text("Bridge to ${targetBridge.label} (15m)")
+                            Text("Share once to ${targetBridge.label} · 15 minutes")
                         }
                     }
                 }
@@ -5192,7 +5192,7 @@ private fun ClipQuickActionsSheet(
                 ) {
                     Icon(UniSyncIcons.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Remove")
+                    Text("Delete")
                 }
             }
 
