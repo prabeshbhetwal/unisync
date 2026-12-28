@@ -21,6 +21,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.unisync.android.nativebridge.ItemText
+import org.unisync.android.nativebridge.DeliveryReceiptState
+import org.unisync.android.nativebridge.OtpInfo
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.testClip
 import org.unisync.android.ui.state.loadWholeText
@@ -105,6 +107,27 @@ class ImeClipAccessTest {
         assertNull(loadWholeText(long) { null })
         assertNull(loadWholeText(long) { error("engine stopped") })
         assertEquals("Short", loadWholeText(testClip("Short")) { error("must not be loaded") })
+    }
+
+    @Test
+    fun hiddenCodeIsAbsentFromTheCardLabelAndVisibleText() {
+        val service = Robolectric.buildService(UniSyncImeService::class.java).create()
+        try {
+            val item = testClip("Your code is 482910").copy(otpInfo = OtpInfo("482910", "482910"))
+            val colors = UniSyncPrefs.resolveColors(context, false)
+            UniSyncPrefs.setOtpMaskByDefault(context, true)
+            val hidden = service.get().buildCard(colors, item, 0, DeliveryReceiptState.Local)
+            assertEquals("Verification code hidden", hidden.contentDescription)
+            assertTrue("••• •••" in hidden.visibleLabels())
+            assertTrue(hidden.visibleLabels().none { "482910" in it || "482 910" in it })
+
+            UniSyncPrefs.setOtpMaskByDefault(context, false)
+            val shown = service.get().buildCard(colors, item, 0, DeliveryReceiptState.Local)
+            assertEquals("Verification code 482 910", shown.contentDescription)
+            assertTrue("482 910" in shown.visibleLabels())
+        } finally {
+            service.destroy()
+        }
     }
 
     private fun visibleText(): List<String> {

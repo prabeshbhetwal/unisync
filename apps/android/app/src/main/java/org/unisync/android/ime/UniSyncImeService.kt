@@ -713,7 +713,8 @@ class UniSyncImeService : InputMethodService() {
             background = rippleBg(c.accent.subtle.argb(), 12f, c.accent.border.argb(), c.accent.ring.argb())
             isClickable = true
             isFocusable = true
-            contentDescription = "Insert $service code $displayCode, expires in $countdown"
+            val codeLabel = if (masked) "code hidden" else "code $displayCode"
+            contentDescription = "Insert $service, $codeLabel, expires in $countdown"
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -757,7 +758,7 @@ class UniSyncImeService : InputMethodService() {
         }
     }
 
-    private fun buildCard(
+    internal fun buildCard(
         c: UniSyncExtendedColors,
         item: PasteItem,
         now: Long,
@@ -765,6 +766,9 @@ class UniSyncImeService : InputMethodService() {
     ): View {
         val kind = item.kind()
         val text = item.displayText()
+        val otp = item.otpInfo
+        val masked = otp != null && UniSyncPrefs.otpMaskByDefault(this)
+        val codeText = otp?.let { if (masked) maskOtpCode(it.code) else formatOtpCode(it.code) }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             minimumHeight = dp(48)
@@ -772,7 +776,11 @@ class UniSyncImeService : InputMethodService() {
             background = rippleBg(c.surface.raised.argb(), 12f, c.border.subtle.argb(), c.accent.ring.argb())
             isClickable = true
             isFocusable = true
-            contentDescription = "${kind.label}: ${text.take(60)}"
+            contentDescription = when {
+                masked -> "Verification code hidden"
+                codeText != null -> "Verification code $codeText"
+                else -> "${kind.label}: ${text.take(60)}"
+            }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -844,9 +852,6 @@ class UniSyncImeService : InputMethodService() {
 
         val body: View = when (kind) {
             ClipKind.OTP -> {
-                val otp = item.otpInfo
-                val masked = UniSyncPrefs.otpMaskByDefault(this)
-                val codeText = otp?.let { if (masked) maskOtpCode(it.code) else formatOtpCode(it.code) } ?: text
                 val label = listOfNotNull(
                     otp?.serviceName,
                     otp?.channel?.displayLabel,
@@ -854,7 +859,7 @@ class UniSyncImeService : InputMethodService() {
                 ).joinToString(" · ")
                 LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    addView(imeLabel(codeText, 16f, c.text.primary.argb(), bold = true, mono = true))
+                    addView(imeLabel(codeText.orEmpty(), 16f, c.text.primary.argb(), bold = true, mono = true))
                     if (label.isNotEmpty()) {
                         addView(imeLabel(label, 11.5f, c.accent.fg.argb()))
                     }
