@@ -45,8 +45,10 @@ final class WideLayoutTests: XCTestCase {
         XCTAssertTrue(text.waitForExistence(timeout: 10))
         text.tap()
         text.typeText("EDITED")
+        // The field reports its value a moment after the last key.
+        expectation(for: NSPredicate(format: "value CONTAINS 'EDITED'"), evaluatedWith: text)
+        waitForExpectations(timeout: 5)
         let edited = text.value as? String
-        XCTAssertTrue(edited?.contains("EDITED") == true)
 
         row(second, in: app).tap()
         let discard = app.buttons["Discard changes"].firstMatch
@@ -78,8 +80,10 @@ final class WideLayoutTests: XCTestCase {
         XCTAssertTrue(text.waitForExistence(timeout: 10))
         text.tap()
         text.typeText("EDITED")
+        // The field reports its value a moment after the last key.
+        expectation(for: NSPredicate(format: "value CONTAINS 'EDITED'"), evaluatedWith: text)
+        waitForExpectations(timeout: 5)
         let edited = text.value as? String
-        XCTAssertTrue(edited?.contains("EDITED") == true)
 
         XCUIDevice.shared.orientation = .portrait
         XCTAssertTrue(app.buttons["Sheet Grabber"].waitForExistence(timeout: 10))

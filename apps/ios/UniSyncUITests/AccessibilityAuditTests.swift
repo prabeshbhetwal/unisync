@@ -27,7 +27,9 @@ final class AccessibilityAuditTests: XCTestCase {
         let app = UITestApp.launch(self, clipboardText: fixture, arguments: [
             "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
             "-clipboard.viewMode", viewMode,
-        ])
+            // The audit steps through smaller sizes, where an iPad would bring back the pane beside the list. That
+            // rebuilds every row in the middle of the audit, which then reports clipped text it can no longer name.
+        ], environment: ["UNISYNC_UI_TEST_PANE_WIDTH": "10000"])
         for title in Self.tabs {
             XCTAssertTrue(app.buttons["dock.\(title)"].isHittable, title)
         }
