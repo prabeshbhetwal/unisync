@@ -1591,6 +1591,7 @@ struct MasonryClipTile: View {
 
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var isSelected: Bool { selection != nil }
@@ -1699,13 +1700,15 @@ struct MasonryClipTile: View {
             HStack(spacing: 6) {
                 Button(action: onSmartAction) {
                     HStack(spacing: 4) {
-                        Image(systemName: "text.viewfinder")
-                            .font(.caption.weight(.semibold))
-                            .accessibilityHidden(true)
+                        // Two columns at the larger sizes leave no room for the icon beside the words.
+                        if typeSize < .xLarge || typeSize.isAccessibilitySize {
+                            Image(systemName: "text.viewfinder")
+                                .accessibilityHidden(true)
+                        }
                         Text(isExtractingOCR ? "Extracting…" : (item.ocrText?.isEmpty == false ? "Copy text" : "Extract text"))
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
+                            .multilineTextAlignment(.leading)
                     }
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
