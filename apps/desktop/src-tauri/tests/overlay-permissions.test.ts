@@ -98,3 +98,9 @@ test.each(overlays)("%s can invoke commands used by its UI", (label, entry, comp
   expect([...reachableCommands(entry, component)].filter(command => !allow.has(command)).sort()).toEqual([]);
   expect(allow.has("set_content_hidden")).toBe(false);
 }, 20_000);
+
+test("both quick overlay surfaces use the same restricted capability", () => {
+  const capability = JSON.parse(readFileSync(join(import.meta.dir, "../capabilities/quick-overlay.json"), "utf8"));
+  expect(capability.windows).toEqual(["quick-overlay", "quick-overlay-work"]);
+  expect(capability.permissions).toContain("allow-quick-overlay-commands");
+});

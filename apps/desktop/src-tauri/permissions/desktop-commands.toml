@@ -156,6 +156,7 @@ commands.allow = [
 identifier = "allow-quick-overlay-commands"
 description = "Desktop commands available to the quick-overlay window"
 commands.allow = [
+    "acknowledge_work_overlay",
     "arm_paste_stack",
     "bridge_clip_once",
     "clear_paste_stack",
@@ -197,6 +198,7 @@ commands.allow = [
     "paste_otp_item",
     "paste_sequential",
     "paste_stack_next",
+    "pending_work_overlay",
     "promote_team_item",
     "restore_item",
     "reveal_path",

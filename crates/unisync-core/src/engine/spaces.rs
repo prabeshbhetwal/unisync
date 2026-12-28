@@ -442,6 +442,13 @@ impl UniSyncEngine {
         st
     }
 
+    /// Runs a synchronous presentation step while Work Safe is off. The callback must not call
+    /// back into Spaces, and should only perform the final native presentation.
+    pub fn present_without_work_safe<T>(&self, present: impl FnOnce() -> T) -> Option<T> {
+        let state = self.spaces_runtime.state.read().expect("spaces lock");
+        (!state.work_safe).then(present)
+    }
+
     /// Returns whether UniSync Spaces isolation is currently enabled.
     pub fn spaces_enabled(&self) -> bool {
         self.spaces_runtime

@@ -18,8 +18,9 @@ pressButtonsOnce(window);
 
 const params = new URLSearchParams(window.location.search);
 const windowRoute = params.get("window");
-if (windowRoute && ["quick-overlay", "ambient-hud", "shelf-popover", "otp-pill"].includes(windowRoute)) {
-  document.documentElement.dataset.window = windowRoute;
+const surfaceRoute = windowRoute === "quick-overlay-work" ? "quick-overlay" : windowRoute;
+if (surfaceRoute && ["quick-overlay", "ambient-hud", "shelf-popover", "otp-pill"].includes(surfaceRoute)) {
+  document.documentElement.dataset.window = surfaceRoute;
   document.documentElement.dataset.surface = "transparent";
 }
 
@@ -27,6 +28,8 @@ function renderWindowRoot() {
   switch (windowRoute) {
     case "quick-overlay":
       return <QuickOverlayHost />;
+    case "quick-overlay-work":
+      return <QuickOverlayHost workOnly />;
     case "ambient-hud":
       return <AmbientHudWindow />;
     case "shelf-popover":

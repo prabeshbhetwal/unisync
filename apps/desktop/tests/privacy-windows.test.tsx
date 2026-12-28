@@ -12,7 +12,7 @@ import { OtpPillWindow } from "../src/OtpPill";
 import { QuickOverlayHost } from "../src/QuickOverlayHost";
 import { ShelfPopoverWindow } from "../src/ShelfPopover";
 import { PairDeviceModal } from "../src/SettingsModal";
-import { useHistory } from "../src/history";
+import { createPendingRemovalController, useHistory } from "../src/history";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
 import type { StatusDto } from "../src/types";
 
@@ -42,6 +42,7 @@ let root: Root;
 let initialHidden: boolean | Promise<boolean>;
 let rejectReveal: boolean;
 let interruptApproval: boolean;
+let onWorkAcknowledged: (() => void) | undefined;
 let rejected: Record<string, string> = {};
 const calls: string[] = [];
 const callsWithArgs: { command: string; args: unknown }[] = [];
@@ -61,6 +62,7 @@ beforeEach(async () => {
   initialHidden = false;
   rejectReveal = false;
   interruptApproval = false;
+  onWorkAcknowledged = undefined;
   calls.length = 0;
   callsWithArgs.length = 0;
   responses.length = 0;
@@ -75,6 +77,7 @@ beforeEach(async () => {
       throw new Error("Guest disconnected");
     }
     if (cmd in rejected) throw new Error(rejected[cmd]);
+    if (cmd === "acknowledge_work_overlay") onWorkAcknowledged?.();
     if (cmd === "get_content_hidden") return initialHidden;
     if (cmd === "set_content_hidden") {
       if (rejectReveal && !args?.hidden) throw new Error("Reveal failed");
@@ -110,6 +113,54 @@ async function pressClipKeys() {
     });
   }
 }
+
+test("Work overlay stays Work-only and acknowledges a replayed open after committing its mode", async () => {
+  const workClip = { ...clip, id: "work-fixture", preview_text: "Synthetic Work clip", space_id: "work" };
+  replies.list_items = [clip, workClip];
+  replies.pending_work_overlay = { id: 2, payload: { mode: "shelf" } };
+  const committedModes: boolean[] = [];
+  onWorkAcknowledged = () => {
+    committedModes.push(Boolean(document.querySelector(".quick-overlay-root.mode-shelf")));
+  };
+  try {
+    await mount(<QuickOverlayHost workOnly />);
+    expect(document.body.textContent).toContain("Synthetic Work clip");
+    expect(document.body.textContent).not.toContain("private clip");
+    await act(() => emit("unisync://work-overlay-open", { id: 1, payload: { mode: "stack" } }));
+    expect(callsWithArgs.filter(call => call.command === "acknowledge_work_overlay"))
+      .toEqual([{ command: "acknowledge_work_overlay", args: { id: 2 } }]);
+    expect(committedModes).toEqual([true]);
+    expect(document.querySelector(".quick-overlay-root.mode-shelf")).not.toBeNull();
+  } finally {
+    replies.list_items = [clip];
+    delete replies.pending_work_overlay;
+  }
+});
+
+test("a delete in the ordinary overlay stays pending when opening Work Safe and can be undone there", async () => {
+  const workClip = { ...clip, id: "work-fixture", preview_text: "Synthetic Work clip", space_id: "work" };
+  replies.list_items = [workClip];
+  replies.pending_work_overlay = null;
+  const ordinaryOverlay = createPendingRemovalController();
+  try {
+    await mount(<QuickOverlayHost workOnly />);
+    expect(document.body.textContent).toContain("Synthetic Work clip");
+    ordinaryOverlay.enqueue([workClip.id]);
+    // Deliver the open before the Work view has received a queued storage event.
+    await act(() => emit("unisync://work-overlay-open", { id: 1, payload: { mode: "shelf" } }));
+    expect(document.body.textContent).not.toContain("Synthetic Work clip");
+    expect(document.body.textContent).toContain("Deleted 1 clip");
+    expect(calls).not.toContain("delete_item");
+    await clickButton("Undo");
+    ordinaryOverlay.syncFromStorage();
+    expect(ordinaryOverlay.getHiddenIds().size).toBe(0);
+    expect(document.body.textContent).toContain("Synthetic Work clip");
+  } finally {
+    ordinaryOverlay.dispose();
+    replies.list_items = [clip];
+    delete replies.pending_work_overlay;
+  }
+});
 
 test("reopening the main window refreshes history even if it missed the background change", async () => {
   await mount(<App />);

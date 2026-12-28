@@ -68,16 +68,18 @@ pub(super) fn select(
     let main_target = || *lock_unpoisoned(&state.last_external_paste_target);
     match source {
         Some(overlay_windows::MAIN_WINDOW_LABEL) => main_target(),
-        Some(overlay_windows::QUICK_OVERLAY_LABEL) => state.overlays.paste_target(),
+        Some(label) if overlay_windows::QUICK_OVERLAY_LABELS.contains(&label) => {
+            state.overlays.paste_target()
+        }
         Some(overlay_windows::AMBIENT_HUD_LABEL) => capture_external().or_else(main_target),
         Some(overlay_windows::SHELF_POPOVER_LABEL) => {
             state.overlays.paste_target().or_else(main_target)
         }
         _ => capture_external().or_else(|| {
-            if app
-                .get_webview_window(overlay_windows::QUICK_OVERLAY_LABEL)
-                .is_some_and(|window| window.is_focused().unwrap_or(false))
-            {
+            if overlay_windows::QUICK_OVERLAY_LABELS.iter().any(|label| {
+                app.get_webview_window(label)
+                    .is_some_and(|window| window.is_focused().unwrap_or(false))
+            }) {
                 state.overlays.paste_target()
             } else {
                 main_target()
