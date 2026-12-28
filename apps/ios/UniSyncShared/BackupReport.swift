@@ -25,14 +25,13 @@ enum BackupReport {
         return "\(count) \(count == 1 ? "clip was" : "clips were") left out: \(parts.joined(separator: ", "))."
     }
 
-    /// Backups don’t record which space a clip came from, so a restore always goes to Personal.
-    static let restoreDestination = "Every clip goes into Personal, including clips that were in Work."
+    static let restoreDestination = "Clips go back to the space they came from. Older backups don’t record it, so those clips go into Personal."
 
     static func restored(_ imported: Int, leftOut: String?) -> String {
         let outcome = switch imported {
         case 0: leftOut == nil ? "No clips needed to be added or updated." : "No clips were added or updated."
-        case 1: "Restored 1 clip to Personal."
-        default: "Restored \(imported) clips to Personal."
+        case 1: "Restored 1 clip."
+        default: "Restored \(imported) clips."
         }
         return [outcome, leftOut].compactMap(\.self).joined(separator: " ")
     }

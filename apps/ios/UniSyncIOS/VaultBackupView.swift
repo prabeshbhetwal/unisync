@@ -54,8 +54,8 @@ struct VaultBackupView: View {
             Section {
                 Label {
                     Text(restoring
-                        ? "Choose a .unisync backup from desktop or mobile. New clips go into Personal, even if they came from Work."
-                        : "Save history from all Spaces and cached attachments in a .unisync file. Space assignments, pairings and device keys aren’t included.")
+                        ? "Choose a .unisync backup from desktop or mobile. \(BackupReport.restoreDestination)"
+                        : "Save history from all Spaces and cached attachments in a .unisync file. Pairings and device keys aren’t included.")
                         .font(.subheadline)
                         .foregroundStyle(.secondaryText)
                 } icon: {

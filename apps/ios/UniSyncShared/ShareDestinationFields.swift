@@ -91,8 +91,12 @@ struct ShareDestinationFields: View {
                     }
                     Divider()
                 }
-                Text("Devices · \(draft.recipientCount)    Teams · \(draft.selected.count)")
-                    .font(.subheadline.weight(.medium)).monospacedDigit()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Members · \(draft.recipientCount)    Teams · \(draft.selected.count)")
+                        .font(.subheadline.weight(.medium)).monospacedDigit()
+                    Text("Each member gets it on all their eligible devices.")
+                        .font(.footnote).foregroundStyle(.secondaryText)
+                }
                 TextField("Message (optional)", text: $draft.teamMessage, axis: .vertical)
                 if draft.undoSeconds == MultiTeamShareState.extensionUndoSeconds {
                     LabeledContent("Undo delay", value: "\(draft.undoSeconds)s")
