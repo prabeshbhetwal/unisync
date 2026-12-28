@@ -13,9 +13,20 @@ final class AccessibilityAuditTests: XCTestCase {
 
     @MainActor
     func testEveryTabFitsTheLargestText() throws {
+        try auditLargestText(viewMode: "stream", tabs: Self.tabs)
+    }
+
+    @MainActor
+    func testTheGridFitsTheLargestText() throws {
+        try auditLargestText(viewMode: "masonry", tabs: ["Clips"])
+    }
+
+    @MainActor
+    private func auditLargestText(viewMode: String, tabs: [String]) throws {
         let fixture = "Meeting notes for Tuesday"
         let app = UITestApp.launch(self, clipboardText: fixture, arguments: [
             "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+            "-clipboard.viewMode", viewMode,
         ])
         for title in Self.tabs {
             XCTAssertTrue(app.buttons["dock.\(title)"].isHittable, title)
@@ -32,7 +43,7 @@ final class AccessibilityAuditTests: XCTestCase {
         // The audit cannot see this: with less room, the name breaks in the middle of a word.
         XCTAssertGreaterThan(name.frame.width, app.windows.firstMatch.frame.width * 0.45)
 
-        try audit(app, for: [.sufficientElementDescription, .trait, .textClipped])
+        try audit(app, tabs: tabs, for: [.sufficientElementDescription, .trait, .textClipped])
     }
 
     /// Every tab stays loaded, so a hidden one could still be reached by VoiceOver, Switch Control or the keyboard.
@@ -51,37 +62,31 @@ final class AccessibilityAuditTests: XCTestCase {
     }
 
     @MainActor
-    private func audit(_ app: XCUIApplication, for types: XCUIAccessibilityAuditType) throws {
+    private func audit(_ app: XCUIApplication, tabs: [String] = tabs, for types: XCUIAccessibilityAuditType) throws {
         continueAfterFailure = true
-        for tab in Self.tabs {
+        for tab in tabs {
             app.buttons["dock.\(tab)"].tap()
-            let dock = app.buttons["dock.\(tab)"].frame
+            let dock = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'dock.'"))
+                .allElementsBoundByIndex.map(\.frame).reduce(CGRect.null) { $0.union($1) }
+                // The bar is drawn 5 points past its buttons, and its shadow (radius 12, 4 down) about 24 more.
+                .insetBy(dx: -29, dy: -29).offsetBy(dx: 0, dy: 4)
             try XCTContext.runActivity(named: tab) { _ in
                 try app.performAccessibilityAudit(for: types) { issue in
-                    guard let element = issue.element else {
-                        // On Clips this is the three-line limit of a clip row that has already been replaced.
-                        return tab == "Clips" && issue.auditType == .textClipped
+                    if issue.auditType == .contrast, let element = issue.element {
+                        // Controls that are off are allowed to be faint.
+                        if !element.isEnabled { return true }
+                        // Pages scroll behind the dock and its shadow. The audit also reports captions that only touch
+                        // the shadow, although their pixels measure 5.2:1 or more. The dock’s own names are still checked.
+                        if !(Self.tabs + ["More"]).contains(element.label), dock.intersects(element.frame) { return true }
                     }
-                    // The system draws these and shortens what does not fit in one line.
-                    if issue.auditType == .textClipped, [.searchField, .textField].contains(element.elementType) { return true }
-                    // A clip row is a preview of up to three lines by design, and opening it shows everything.
-                    if issue.auditType == .textClipped, Self.clipRows(in: app).contains(where: { $0.contains(element.frame) }) { return true }
-                    if issue.auditType == .contrast {
-                        // Controls that are off are allowed to be faint. Rows pass behind the dock and its shadow
-                        // while scrolling, so only the dock's own names are checked there.
-                        let behindDock = element.frame.maxY > dock.minY - 24 && !(Self.tabs + ["More"]).contains(element.label)
-                        if !element.isEnabled || behindDock { return true }
-                    }
-                    XCTFail("\(tab): \(issue.compactDescription): \(element.label) \(element.frame)")
+                    // The system draws the prompt in these two on one line, and it only just fits a phone at the largest size.
+                    if issue.auditType == .textClipped, let element = issue.element, element.elementType == .searchField,
+                       ["Search clips", "Search settings"].contains(element.label) { return true }
+                    let element = issue.element.map { "\($0.elementType.rawValue) \($0.identifier) \($0.label) \($0.frame)" } ?? "no element"
+                    XCTFail("\(tab): \(issue.compactDescription): \(element)")
                     return true
                 }
             }
         }
-    }
-
-    @MainActor
-    private static func clipRows(in app: XCUIApplication) -> [CGRect] {
-        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "clipboard.row."))
-            .allElementsBoundByIndex.map(\.frame)
     }
 }
