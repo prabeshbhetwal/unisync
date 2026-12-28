@@ -6,7 +6,7 @@ enum WorkspaceTool: String, AppEnum, Sendable {
 
     static var typeDisplayRepresentation: TypeDisplayRepresentation { "Workspace tool" }
     static var caseDisplayRepresentations: [WorkspaceTool: DisplayRepresentation] {
-        [.members: "Teams & members", .inbox: "Team Inbox", .shelf: "Quick Shelf", .stack: "Copied Stack"]
+        [.members: "Team", .inbox: "Team inbox", .shelf: "Quick Shelf", .stack: "Copied Stack"]
     }
 }
 

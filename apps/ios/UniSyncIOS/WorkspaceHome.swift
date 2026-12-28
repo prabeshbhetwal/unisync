@@ -42,16 +42,39 @@ struct WorkspaceHome: View {
         NavigationStack(path: $path) {
             List {
                 Section {
-                    NavigationLink {
-                        QuickShelfView(startPinned: true).navigationTitle("Pinned clips")
-                    } label: { Label("Pinned clips", systemImage: "pin") }
+                    NavigationLink(value: WorkspaceTool.shelf) {
+                        Label("Quick Shelf", systemImage: "tray.2")
+                    }
                     NavigationLink(value: WorkspaceTool.stack) {
                         Label("Copied Stack", systemImage: "square.stack")
                     }
+                    NavigationLink {
+                        QuickShelfView(startPinned: true).navigationTitle("Pinned clips")
+                    } label: { Label("Pinned clips", systemImage: "pin") }
+                }
+                .listRowBackground(UniSyncTokens.color("surface.raised", effective))
+
+                Section {
+                    Button { store.showCircle = true } label: {
+                        Label {
+                            Text("Devices").foregroundStyle(UniSyncTokens.color("text.primary", effective))
+                        } icon: {
+                            Image(systemName: "laptopcomputer.and.iphone")
+                        }
+                    }
+                    NavigationLink(value: WorkspaceTool.members) {
+                        Label("Team", systemImage: "person.3")
+                    }
+                    .badge(summary?.requests ?? 0)
                     NavigationLink(value: WorkspaceTool.inbox) {
-                        Label("Team Inbox", systemImage: "tray")
+                        Label("Team inbox", systemImage: "tray")
                     }
                     .badge((summary?.unread ?? 0) + (summary?.offers ?? 0))
+                    NavigationLink {
+                        TeamDispatchView().navigationTitle("Send to team")
+                    } label: {
+                        Label("Send to team", systemImage: "paperplane")
+                    }
                     NavigationLink {
                         SpacesView().navigationTitle("Spaces")
                     } label: {
@@ -59,29 +82,10 @@ struct WorkspaceHome: View {
                             Text(summary?.spaceTitle ?? "")
                         } label: { Label("Spaces", systemImage: "rectangle.split.2x1") }
                     }
-                    NavigationLink(value: WorkspaceTool.shelf) {
-                        Label("Browse all clips", systemImage: "tray.2")
-                    }
-                }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effective))
-
-                Section("Sharing") {
-                    Button("Personal Circle", systemImage: "laptopcomputer.and.iphone") {
-                        store.showCircle = true
-                    }
-                    NavigationLink(value: WorkspaceTool.members) {
-                        Label("Teams & members", systemImage: "person.3")
-                    }
-                    .badge(summary?.requests ?? 0)
-                    NavigationLink {
-                        TeamDispatchView().navigationTitle("Send to Team")
-                    } label: {
-                        Label("Send to Team", systemImage: "paperplane")
-                    }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effective))
             }
-            .navigationTitle("Quick Shelf")
+            .navigationTitle("More")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
@@ -90,10 +94,10 @@ struct WorkspaceHome: View {
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: WorkspaceTool.self) { tool in
                 switch tool {
-                case .members: TeamsView().navigationTitle("Teams & members")
+                case .members: TeamsView().navigationTitle("Team")
                 case .shelf: QuickShelfView().navigationTitle("Quick Shelf")
                 case .stack: CopiedStackView().navigationTitle("Copied Stack")
-                case .inbox: TeamInboxView().navigationTitle("Team Inbox")
+                case .inbox: TeamInboxView().navigationTitle("Team inbox")
                 }
             }
             .scrollContentBackground(.hidden)
@@ -113,7 +117,7 @@ struct WorkspaceSelection: Identifiable {
         if stack {
             CopiedStackView(initialIDs: ids).navigationTitle("Copied Stack")
         } else {
-            ShareSheetView(ids: items, destination: .teams)
+            TeamDispatchView(initialIDs: ids).navigationTitle("Send to team").navigationBarTitleDisplayMode(.inline)
         }
     }
 }
@@ -140,7 +144,7 @@ struct SyncClipMenu: View {
                                     ? "Synced to \(peer.name)" : "Waiting for \(peer.name) to confirm"
                                 store.refresh()
                             } catch {
-                                message = error.localizedDescription
+                                message = "Couldn’t reach \(peer.name). Check that it’s on, then try again."
                             }
                         }
                     }
@@ -149,7 +153,7 @@ struct SyncClipMenu: View {
                 Label("Sync to device", systemImage: "arrow.triangle.2.circlepath")
             }
             .disabled(syncing)
-            if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            if let message { Text(message).font(.footnote).foregroundStyle(.secondaryText) }
         }
     }
 }

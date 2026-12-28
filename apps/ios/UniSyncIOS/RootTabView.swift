@@ -12,19 +12,17 @@ struct RootTabView: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("onboarding.complete") private var onboardingComplete = false
     @AppStorage("workspace.contentHidden") private var contentHidden = false
     @State private var upgradeGuide: UpgradeGuide?
     @State private var checkedUpgradeGuide = false
     @AppStorage("updates.dismissedVersion") private var dismissedVersion = ""
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.displayScale) private var displayScale
     @State private var keyboardVisible = false
+    @State private var dockHeight: CGFloat = 0
     @State private var navigation = DockNavigation()
     @State private var pendingPanel: DockNavigation.Panel?
-    @State private var visited: Set<DockTab> = [.clips]
+    @State private var pendingTool: WorkspaceTool?
     @ObservedObject private var shortcuts = WorkspaceShortcuts.shared
     @State private var workspacePath: [WorkspaceTool] = []
     @State private var incomingPairing: NativeNearbyPairing?
@@ -38,25 +36,17 @@ struct RootTabView: View {
         let canShowGuide = pendingPanel == nil && navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true && store.pairingRequest == nil
             && store.message == nil && alertMessage == nil
 
-        ZStack {
-            ForEach(DockTab.allCases) { tab in
-                if visited.contains(tab) || navigation.tab == tab {
-                    destination(tab)
-                        .environment(\.dockTabIsActive, navigation.tab == tab)
-                        .opacity(navigation.tab == tab ? 1 : 0)
-                        .allowsHitTesting(navigation.tab == tab)
-                        // Decided here only: an outer `accessibilityHidden(false)` would expose every tab again.
-                        .accessibilityHidden(navigation.tab != tab || contentHidden)
-                }
-            }
+        VStack(spacing: 0) {
+            notices(effectiveScheme)
+            tabs
         }
-        .onChange(of: navigation.tab) { _, tab in
+        .onChange(of: navigation.tab) {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-            visited.insert(tab)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .overlay(alignment: .bottom) {
             if !keyboardVisible {
-                dock
+                FloatingDock(navigation: $navigation)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
                     // Keep the dock out of the accessibility tree until we know which surface is active.
                     .accessibilityHidden(!checkedUpgradeGuide || upgradeGuide != nil || contentHidden)
                     .transition(.identity)
@@ -81,11 +71,11 @@ struct RootTabView: View {
                     CirclePairingView().presentationDragIndicator(.visible)
                 case .shelf:
                     WorkspaceHome(path: $workspacePath)
-                        .presentationDetents([.medium, .large])
+                        .presentationDetents([.large])
                         .presentationDragIndicator(.visible)
                 }
             }
-            .modifier(ToastOverlay())
+            .modifier(ToastOverlay(clearance: 16))
             .tint(appearance.accent.fg(for: effectiveScheme))
             .modifier(pairingAlert(inPanel: true))
             .modifier(pairingConfirmation(inPanel: true))
@@ -105,34 +95,12 @@ struct RootTabView: View {
             }
         }
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+        .labeledContentStyle(ThemedLabeledContentStyle())
         .tint(appearance.accent.fg(for: effectiveScheme))
         .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active, initial: true) { _, ready in
             #if !UNISYNC_APP_STORE
             if ready { store.checkForUpdates(automatic: true) }
             #endif
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if navigation.tab != .settings, let update = store.updateInfo, update.update_available,
-               update.latest_version != dismissedVersion {
-                HStack {
-                    Text("UniSync v\(update.latest_version) available")
-                        .font(.subheadline)
-                    Spacer()
-                    Button("Review") { navigation.tab = .settings }
-                    Button("Not now") { dismissedVersion = update.latest_version }
-                }
-                .padding(.horizontal)
-                .frame(minHeight: 44)
-                .background(.thinMaterial)
-            }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if navigation.panel == nil, let prompt = store.nearbyPairing, prompt.incoming, prompt.isWaitingForOtherDevice {
-                NearbyApprovalNotice(prompt: prompt)
-                    .padding(.horizontal)
-                    .frame(minHeight: 44)
-                    .background(.thinMaterial)
-            }
         }
         .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active ? shortcuts.request : nil, initial: true) { _, tool in
             guard let tool else { return }
@@ -162,13 +130,17 @@ struct RootTabView: View {
         ), onDismiss: {
             if let pendingPanel {
                 navigation.open(pendingPanel)
+                if let pendingTool { workspacePath = [pendingTool] }
                 self.pendingPanel = nil
+                pendingTool = nil
             }
         }) {
             OnboardingView { destination in
                 switch destination {
                 case .personal: pendingPanel = .circle
-                case .teams: pendingPanel = .shelf
+                case .teams:
+                    pendingPanel = .shelf
+                    pendingTool = .members
                 case .local: navigation.tab = .clips
                 }
                 onboardingComplete = true
@@ -269,128 +241,68 @@ struct RootTabView: View {
     }
     #endif
 
+    /// Unselected tabs keep their state but leave the screen, so VoiceOver, Switch Control and the keyboard
+    /// cannot reach them. `accessibilityHidden` does not do that for a NavigationStack.
+    private var tabs: some View {
+        TabView(selection: shownTab) {
+            ForEach(DockTab.allCases) { tab in
+                destination(tab)
+                    .background(DockClearance(height: keyboardVisible ? 0 : dockHeight))
+                    .environment(\.dockTabIsActive, navigation.tab == tab)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(Optional(tab))
+            }
+            // Shown while content is hidden, so nothing private stays reachable behind the cover.
+            Color.clear
+                .toolbar(.hidden, for: .tabBar)
+                .tag(DockTab?.none)
+        }
+    }
+
+    /// Strips above every tab: a pairing that waits for the other device, and an available update.
+    @ViewBuilder private func notices(_ colors: ColorScheme) -> some View {
+        if navigation.panel == nil, let prompt = store.nearbyPairing, prompt.incoming, prompt.isWaitingForOtherDevice {
+            NearbyApprovalNotice(prompt: prompt)
+                .padding(.horizontal)
+                .frame(minHeight: 44)
+                .floatingSurface(Rectangle(), scheme: colors)
+        }
+        if navigation.tab != .settings, let update = store.updateInfo, update.update_available,
+           update.latest_version != dismissedVersion {
+            let title = Text("UniSync v\(update.latest_version) available").font(.subheadline)
+            let actions = HStack(spacing: 16) {
+                Button("Review") { navigation.tab = .settings }.frame(minHeight: 44)
+                Button("Not now") { dismissedVersion = update.latest_version }.frame(minHeight: 44)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    title
+                    Spacer()
+                    actions
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    title
+                    actions
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal)
+            .frame(minHeight: 44)
+            .floatingSurface(Rectangle(), scheme: colors)
+        }
+    }
+
+    /// The dock is the only thing that changes tabs.
+    private var shownTab: Binding<DockTab?> {
+        Binding(get: { contentHidden ? nil : navigation.tab }, set: { _ in })
+    }
+
     @ViewBuilder private func destination(_ tab: DockTab) -> some View {
         switch tab {
         case .clips: ClipboardFeedView()
         case .codes: VerificationCodesView()
         case .transfers: SendFilesView()
         case .settings: SettingsView()
-        }
-    }
-
-    private var dock: some View {
-        let colors = appearance.effectiveScheme(for: scheme)
-        let pill = appearance.accent.activeDockPill(for: colors)
-        let pending = store.workspaceSummary?.pending ?? 0
-        return HStack(spacing: 2) {
-            ForEach(DockTab.allCases) { tab in
-                let active = tab == navigation.tab
-                let badge = tab == .clips ? store.pendingClipboardBadgeCount :
-                    (tab == .transfers ? store.pendingTransferBadgeCount : 0)
-                Button {
-                    navigation.tab = tab
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: tab.symbol)
-                            .overlay(alignment: .topTrailing) {
-                                if badge > 0 {
-                                    Circle().fill(active ? pill.foreground : appearance.accent.fg(for: colors)).frame(width: 7, height: 7).offset(x: 4, y: -3)
-                                }
-                            }
-                        if active {
-                            Text(tab.rawValue).font(.subheadline.weight(.semibold))
-                                .lineLimit(1).minimumScaleFactor(0.75)
-                        }
-                    }
-                    .frame(minWidth: 44, minHeight: 46)
-                    .padding(.horizontal, active ? 8 : 0)
-                    .background(active ? pill.background : .clear, in: Capsule())
-                    .foregroundStyle(active ? AnyShapeStyle(pill.foreground) : AnyShapeStyle(.secondary))
-                    .contentShape(Capsule())
-                }
-                .keyboardShortcut(KeyEquivalent(Character("\((DockTab.allCases.firstIndex(of: tab) ?? 0) + 1)")), modifiers: .command)
-                .accessibilityIdentifier("dock.\(tab.rawValue)")
-                .accessibilityLabel(tab.rawValue)
-                .accessibilityValue(badge > 0 ? "\(badge) pending" : "")
-                .accessibilityAddTraits(active ? .isSelected : [])
-            }
-            Divider().frame(height: 20)
-            Button { navigation.open(.shelf) } label: {
-                Image(systemName: "chevron.up").fontWeight(.semibold)
-                    .frame(width: 44, height: 46).contentShape(Rectangle())
-                    .overlay(alignment: .topTrailing) {
-                        if pending > 0 {
-                            Circle().fill(.tint).frame(width: 7, height: 7).padding(7)
-                        }
-                    }
-            }
-            .accessibilityIdentifier("dock.shelf")
-            .accessibilityLabel("Quick Shelf")
-            .accessibilityValue(pending > 0 ? "\(pending) pending" : "")
-        }
-        .buttonStyle(.plain)
-        .padding(5)
-        .background {
-            if reduceTransparency {
-                Capsule().fill(UniSyncTokens.color("surface.floating", colors))
-                    .background(UniSyncTokens.color("surface.raised", colors), in: Capsule())
-            } else {
-                Capsule().fill(.ultraThinMaterial)
-            }
-        }
-        .overlay { Capsule().strokeBorder(UniSyncTokens.color("border.default", colors), lineWidth: 1 / displayScale) }
-        .padding(.horizontal, 12)
-        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.23), value: navigation.tab)
-        .simultaneousGesture(DragGesture(minimumDistance: 14).onEnded {
-            navigation.pullUp(distance: -$0.translation.height)
-        })
-        .padding(.vertical, 6)
-    }
-}
-
-private struct VerificationCodesView: View {
-    @EnvironmentObject private var appearance: UniSyncAppearance
-    @Environment(\.colorScheme) private var scheme
-    @EnvironmentObject private var store: UniSyncStore
-    @State private var detail: PasteItem?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(store.activeOtps) { item in
-                    OtpSmartCard(
-                        item: item, masked: store.isOtpMasked(item),
-                        receiptState: store.deliveryReceiptState(for: item),
-                        receiptEntries: store.peerReceiptBreakdown(for: item),
-                        onToggleMask: { store.toggleRevealOtp(item) },
-                        onCopy: { store.copyOtp(item) }, onBurn: { store.burnOtp(item) },
-                        onAutoFillAndBurn: { store.copyAndBurnOtp(item) },
-                        onDismissNotOtp: { store.dismissOtp(item, suppressSender: $0) },
-                        onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) },
-                        onOpenDetails: { detail = item })
-                        .listRowBackground(Color.clear).listRowSeparator(.hidden)
-                }
-            }
-            .accessibilityIdentifier("codes.list")
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(UniSyncTokens.color("surface.canvas", appearance.effectiveScheme(for: scheme)))
-            .overlay {
-                if store.activeOtps.isEmpty {
-                    ContentUnavailableView("No active codes", systemImage: "key",
-                        description: Text("Capture a code with Shortcuts or set up email in Settings."))
-                }
-            }
-            .navigationTitle("Codes")
-            .sheet(item: $detail) { PasteDetailSheet(item: $0) }
-            .onChange(of: store.activeOtps.map(\.id)) { _, ids in
-                guard let open = detail, !ids.contains(open.id) else { return }
-                Task {
-                    let gone = await store.isRemoved(open.id)
-                    if gone, detail?.id == open.id { detail = nil }
-                }
-            }
         }
     }
 }
@@ -405,7 +317,7 @@ private struct NearbyPairingAlert: ViewModifier {
         content.alert("Share your clipboard history with \(prompt?.device_name ?? "nearby device")?",
                       isPresented: .constant(prompt != nil), presenting: prompt) { prompt in
             Button("Sync my own devices") { respond(prompt, .approve) }
-            Button("Use Teams instead") { respond(prompt, .teams) }
+            Button("Send to them in a team instead") { respond(prompt, .teams) }
             Button("Deny", role: .cancel) { respond(prompt, .deny) }
         } message: { prompt in
             if prompt.verification_code.isEmpty {
