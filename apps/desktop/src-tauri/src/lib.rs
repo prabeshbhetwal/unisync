@@ -2286,9 +2286,10 @@ fn trigger_quick_overlay_from_hotkey(
     state: &Arc<AppState>,
     mode: overlay_windows::OverlayMode,
 ) {
-    let already_open = app
-        .get_webview_window(overlay_windows::QUICK_OVERLAY_LABEL)
-        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let already_open = overlay_windows::QUICK_OVERLAY_LABELS.iter().any(|label| {
+        app.get_webview_window(label)
+            .is_some_and(|w| w.is_visible().unwrap_or(false))
+    });
     if already_open && state.overlays.active_mode() == mode {
         overlay_windows::hide_quick_overlay(app, &state.overlays);
         return;
@@ -8432,7 +8433,14 @@ pub fn run() {
                     .is_some_and(|s| s.shutting_down.load(Ordering::Acquire));
                 if event_pump::should_prevent_window_close(window.label(), shutting_down) {
                     api.prevent_close();
-                    let _ = window.hide();
+                    let app = window.app_handle();
+                    if overlay_windows::QUICK_OVERLAY_LABELS.contains(&window.label()) {
+                        if let Some(state) = app.try_state::<Arc<AppState>>() {
+                            overlay_windows::hide_quick_overlay(app, &state.overlays);
+                        }
+                    } else {
+                        let _ = window.hide();
+                    }
                 }
             }
             WindowEvent::Focused(true)
@@ -8598,6 +8606,8 @@ pub fn run() {
             v5_commands::overlay::get_content_hidden,
             v5_commands::overlay::set_content_hidden,
             v5_commands::overlay::open_quick_overlay,
+            v5_commands::overlay::pending_work_overlay,
+            v5_commands::overlay::acknowledge_work_overlay,
             v5_commands::overlay::hide_quick_overlay,
             v5_commands::overlay::resize_ambient_hud,
             v5_commands::overlay::request_paste_permission,

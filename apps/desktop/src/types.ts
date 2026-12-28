@@ -426,6 +426,11 @@ export interface OverlayOpenPayload {
   privacy_veil?: boolean;
 }
 
+export interface WorkOverlayOpen {
+  id: number;
+  payload: OverlayOpenPayload;
+}
+
 export interface AmbientHudStateDto {
   active_otps: PasteItemDto[];
   paste_stack: PasteStackStateDto;

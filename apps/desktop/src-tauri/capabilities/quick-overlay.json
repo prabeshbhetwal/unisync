@@ -3,7 +3,8 @@
   "identifier": "quick-overlay",
   "description": "Permissions for the quick-overlay window",
   "windows": [
-    "quick-overlay"
+    "quick-overlay",
+    "quick-overlay-work"
   ],
   "permissions": [
     "core:default",

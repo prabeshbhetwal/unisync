@@ -98,6 +98,7 @@ export interface UsePendingRemovalsResult {
   enqueue: (ids: readonly string[], localOnly?: boolean) => PendingRemovalBatch | null;
   undo: () => Promise<boolean>;
   isCommitting: (batchId: string) => boolean;
+  syncFromStorage: () => void;
 }
 
 type Notice = (title: string, detail?: string) => void;
@@ -738,6 +739,7 @@ export function usePendingRemovals(
     enqueue,
     undo,
     isCommitting,
+    syncFromStorage: controller.syncFromStorage,
   };
 }
 

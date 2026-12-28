@@ -4,7 +4,7 @@
 use crate::hotkeys::{self, HotkeyPrefs, HotkeyRegistrationReport, TargetPlatform};
 use crate::overlay_windows::{
     self, DragStageItem, OverlayMode, OverlayOpenPartialPayload, OverlayOpenPayload,
-    ShelfPopoverAnchorRect, ShelfPopoverMode, StagedDragResult,
+    ShelfPopoverAnchorRect, ShelfPopoverMode, StagedDragResult, WorkOverlayOpen,
 };
 use crate::paste_stack::now_unix_ms;
 use crate::{
@@ -67,13 +67,12 @@ pub async fn open_quick_overlay(
     state: State<'_, Arc<AppState>>,
     payload: OverlayOpenPayload,
 ) -> Result<(), String> {
-    let _ = overlay_windows::open_quick_overlay(&app, &state.overlays, payload)?;
-    Ok(())
+    overlay_windows::open_quick_overlay(&app, &state.overlays, payload)
 }
 
 #[tauri::command]
 pub async fn resize_quick_overlay_stack(
-    app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     logical_height: f64,
     peek_open: bool,
@@ -81,7 +80,30 @@ pub async fn resize_quick_overlay_stack(
     if !logical_height.is_finite() || !(1.0..=1000.0).contains(&logical_height) {
         return Err("Invalid Copied Stack height.".into());
     }
-    overlay_windows::resize_quick_overlay_stack(&app, &state.overlays, logical_height, peek_open)
+    if !overlay_windows::QUICK_OVERLAY_LABELS.contains(&window.label()) {
+        return Err("Resize must come from Copied Stack.".into());
+    }
+    overlay_windows::resize_quick_overlay_stack(&window, &state.overlays, logical_height, peek_open)
+}
+
+#[tauri::command]
+pub fn pending_work_overlay(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Option<WorkOverlayOpen> {
+    if window.label() == overlay_windows::WORK_OVERLAY_LABEL {
+        overlay_windows::pending_work_overlay(&state.overlays)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+pub fn acknowledge_work_overlay(window: tauri::WebviewWindow, id: u64) -> Result<(), String> {
+    if window.label() != overlay_windows::WORK_OVERLAY_LABEL {
+        return Err("Acknowledgement must come from the Work Safe overlay.".into());
+    }
+    overlay_windows::acknowledge_work_overlay(window, id)
 }
 
 #[tauri::command]
@@ -124,8 +146,7 @@ pub async fn switch_quick_overlay_mode(
     mode: OverlayMode,
     payload: Option<OverlayOpenPartialPayload>,
 ) -> Result<(), String> {
-    let _ = overlay_windows::switch_quick_overlay_mode(&app, &state.overlays, mode, payload)?;
-    Ok(())
+    overlay_windows::switch_quick_overlay_mode(&app, &state.overlays, mode, payload)
 }
 
 #[tauri::command]
