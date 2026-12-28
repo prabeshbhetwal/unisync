@@ -102,7 +102,8 @@ struct RootTabView: View {
             if ready { store.checkForUpdates(automatic: true) }
             #endif
         }
-        .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active ? shortcuts.request : nil, initial: true) { _, tool in
+        // A sheet would open above the cover, so a shortcut waits until content is shown again.
+        .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active && !contentHidden ? shortcuts.request : nil, initial: true) { _, tool in
             guard let tool else { return }
             navigation.open(.shelf)
             workspacePath = [tool]
@@ -211,10 +212,14 @@ struct RootTabView: View {
     #if DEBUG && targetEnvironment(simulator)
     private func seedUITestClipboard() {
         let environment = ProcessInfo.processInfo.environment
-        guard !seededUITestClipboard,
-              environment["UNISYNC_LOOPBACK_ONLY"] == "1",
+        guard environment["UNISYNC_LOOPBACK_ONLY"] == "1",
               environment["UNISYNC_DISABLE_MDNS"] == "1",
               environment["UNISYNC_DISABLE_IROH"] == "1" else { return }
+        // Stands in for the Shortcuts app, which UI tests cannot drive.
+        if contentHidden, let tool = environment["UNISYNC_UI_TEST_SHORTCUT_WHILE_HIDDEN"] {
+            shortcuts.request = WorkspaceTool(rawValue: tool)
+        }
+        guard !seededUITestClipboard else { return }
 
         let item: [String: Any]
         if let text = environment["UNISYNC_UI_TEST_CLIPBOARD_TEXT"], !text.isEmpty {

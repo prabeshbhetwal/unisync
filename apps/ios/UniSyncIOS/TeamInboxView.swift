@@ -184,6 +184,11 @@ struct TeamInboxView: View {
                 do { try await Task.sleep(for: .seconds(max(1, min(interval, remaining)))) } catch { break }
             }
         }
+        .task(id: openExpiry) {
+            guard let openExpiry else { return }
+            do { try await Task.sleep(for: .seconds(max(0, openExpiry / 1000 - Date().timeIntervalSince1970))) } catch { return }
+            hideExpired()
+        }
         .sheet(item: $detail) { shown in
             if let current = detail, current.id == shown.id, phase == .active {
                 inspector(current)
@@ -199,6 +204,21 @@ struct TeamInboxView: View {
         } message: { _ in
             Text("These items will enter your personal history and may sync to paired devices.")
         }
+    }
+
+    /// When the first open preview runs out. The list only reloads every few seconds.
+    private var openExpiry: Double? {
+        [detail?.delivery.expires, inspected?.expires].compactMap(\.self).min()
+    }
+
+    private func hideExpired() {
+        let now = Date().timeIntervalSince1970 * 1000
+        if let expires = detail?.delivery.expires, expires <= now {
+            detail = nil
+            confirmSave = false
+            confirmDismiss = false
+        }
+        if let expires = inspected?.expires, expires <= now { inspected = nil }
     }
 
     private var controls: some View {
