@@ -121,13 +121,13 @@ struct TeamsView: View {
     var body: some View {
         List {
             if captured {
-                Label("Stop screen sharing or recording to use Teams.", systemImage: "eye.slash")
+                Label("Stop screen sharing or recording to use Team.", systemImage: "eye.slash")
             } else if phase != .active {
-                Label("Teams hidden", systemImage: "lock")
+                Label("Team is hidden", systemImage: "lock")
             } else if store.nativeState == .starting || store.nativeState == .suspending || store.nativeState == .suspended {
-                ProgressView("Connecting to Teams…")
+                ProgressView("Connecting to Team…")
             } else if !store.nativeReady {
-                Label("Teams will be available when UniSync is running.", systemImage: "network.slash")
+                Label("Team is available when UniSync is running.", systemImage: "network.slash")
             } else {
                 if busy || (snapshot == nil && !loadFailed) { ProgressView("Updating teams…") }
                 if loadFailed { Button("Couldn’t refresh teams. Retry") { revision += 1 } }
@@ -137,6 +137,7 @@ struct TeamsView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .readableWidth()
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await refresh() }
@@ -214,7 +215,7 @@ struct TeamsView: View {
             }
             .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
         } footer: {
-            Text("Only what you send is shared. Arrivals stay in Team Inbox until you move them to your personal clipboard.")
+            Text("Only what you send is shared. Arrivals stay in team inbox until you move them to your personal clipboard.").foregroundStyle(.secondaryText)
         }
         .listRowBackground(raised)
 
@@ -242,7 +243,7 @@ struct TeamsView: View {
                 .disabled(busy || loadFailed)
         } else if !waiting && data.requests.isEmpty {
             ContentUnavailableView("No teams yet", systemImage: "person.3",
-                description: Text("Tap Join team to choose a nearby device or use an invite. The other person can create a team when they approve."))
+                description: Text("Tap Join team to choose a nearby device or use an invite. The other person can create a team when they approve.").foregroundStyle(.secondaryText))
                 .listRowBackground(Color.clear)
         }
     }
@@ -324,10 +325,10 @@ struct TeamsView: View {
             .disabled(trimmed.isEmpty || trimmed.utf8.count > 64)
             .accessibilityIdentifier("teams.submitCreate")
         } header: {
-            Text("New team")
+            Text("New team").foregroundStyle(.secondaryText)
         } footer: {
             Text(access == "locked" ? "A locked team cannot accept new members or issue invites." :
-                "Anyone with the current code or QR can join without approval.")
+                "Anyone with the current code or QR can join without approval.").foregroundStyle(.secondaryText)
         }
         .listRowBackground(raised)
     }
@@ -341,17 +342,17 @@ struct TeamsView: View {
             : data.rooms.first { $0.id == roomID }
         Section {
             Text("Choose someone on the same network. They can choose a team or create one when they approve. Your personal clipboard history stays private.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(.secondaryText)
                 .accessibilityIdentifier("teams.join.nearby")
             if data.nearbyDevices.isEmpty {
                 Text("No devices found yet. Keep UniSync open on both devices and allow local network access.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
             }
             ForEach(data.nearbyDevices) { device in
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(device.name).font(.headline)
-                        Text(device.platform).font(.caption).foregroundStyle(.secondary)
+                        Text(device.platform).font(.caption).foregroundStyle(.secondaryText)
                     }
                     Spacer()
                     Button("Ask to join") {
@@ -364,13 +365,13 @@ struct TeamsView: View {
                 }
             }
         } header: {
-            Text("Nearby devices")
+            Text("Nearby devices").foregroundStyle(.secondaryText)
         }
         .listRowBackground(raised)
 
         Section {
             Text("You’ll share your name (\(data.profile)) and device with the team. Use invites only from hosts you trust.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(.secondaryText)
             SecureField("6-digit code or team QR link", text: Binding(
                 get: { credential },
                 set: { raw in
@@ -411,19 +412,19 @@ struct TeamsView: View {
             .buttonStyle(primary)
             .disabled(input.isEmpty || waiting || (!link && selectedRoom == nil))
         } header: {
-            Text("Join a team")
+            Text("Join a team").foregroundStyle(.secondaryText)
         }
         .listRowBackground(raised)
 
-        Section("Nearby rooms") {
+        TitledSection("Nearby rooms") {
             if data.rooms.isEmpty {
                 Text("No rooms found yet. Connect to the host’s network or scan their QR code.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
             }
             ForEach(data.rooms) { room in
                 VStack(alignment: .leading, spacing: 5) {
                     Text(room.title).font(.headline)
-                    if !room.host.isEmpty { Text(room.host).font(.caption).foregroundStyle(.secondary) }
+                    if !room.host.isEmpty { Text(room.host).font(.caption).foregroundStyle(.secondaryText) }
                     if room.nearby {
                         Button("Ask host to join") {
                             confirm("Request access", "Send your name and device to \(room.label)? Compare the six digits with the host in person. Your clipboard history stays private.") {
@@ -464,10 +465,10 @@ struct TeamsView: View {
                 LazyVGrid(columns: [GridItem(.fixed(24), spacing: 3), GridItem(.fixed(24))], spacing: 3) {
                     ForEach(request.tiles.indices, id: \.self) { index in
                         let tile = request.tiles[index]
-                        Text(tile.glyph).font(.system(size: 14, weight: .bold))
+                        Text(tile.glyph).font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(tile.lightInk ? Color.white : Color.black)
                             .frame(width: 24, height: 24)
-                            .background(Color(hex: tile.background), in: RoundedRectangle(cornerRadius: 5))
+                            .background(Color(hex: tile.background), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 }
                 .frame(width: 51)
@@ -478,7 +479,7 @@ struct TeamsView: View {
             .privacySensitive()
             Text(request.incoming ? "Compare the six digits on both screens. Decline if they differ."
                  : "Keep UniSync open. Compare these six digits with the host and cancel if they differ. Your personal history stays private.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(.secondaryText)
             if request.incoming {
                 if request.hostChooses {
                     Text("Choose a team below or create a new one. Your clipboard history stays private.")
@@ -494,7 +495,7 @@ struct TeamsView: View {
                             perform("respond", [
                                 "id": request.teamId, "requestId": request.id, "code": request.code,
                                 "chooseCircle": true, "approve": true, "newCircleName": newName
-                            ], "Circle created and device added")
+                            ], "Team created and device added")
                         }
                     }
                     .id(request.id)
@@ -514,9 +515,9 @@ struct TeamsView: View {
             }
         } header: {
             if request.hostChooses {
-                Text(request.incoming ? "Request to join a team" : "Waiting for \(request.device) to choose a team")
+                Text(request.incoming ? "Request to join a team" : "Waiting for \(request.device) to choose a team").foregroundStyle(.secondaryText)
             } else {
-                Text(request.incoming ? "Join request · \(title)" : "Waiting for \(title)")
+                Text(request.incoming ? "Join request · \(title)" : "Waiting for \(title)").foregroundStyle(.secondaryText)
             }
         }
         .listRowBackground(raised)
@@ -544,7 +545,7 @@ struct TeamsView: View {
                 Text("\(team.access) · \(team.mesh ? "Nearby and private networks" : "Nearby only")")
                 if team.stealth { Label("Names hidden on the network", systemImage: "eye.slash") }
             }
-            .font(.subheadline).foregroundStyle(.secondary)
+            .font(.subheadline).foregroundStyle(.secondaryText)
             if team.canInvite {
                 Button { perform("invite", team.target) } label: {
                     Label("Show invite", systemImage: "qrcode")
@@ -566,13 +567,13 @@ struct TeamsView: View {
             }
             .accessibilityIdentifier("teams.incomingPolicy")
         } header: {
-            Text("Team Inbox on this device")
+            Text("Team inbox on this device").foregroundStyle(.secondaryText)
         } footer: {
-            Text("Trusted senders bypass this rule. Flagged sensitive items always need approval.")
+            Text("Trusted senders bypass this rule. Flagged sensitive items always need approval.").foregroundStyle(.secondaryText)
         }
         .listRowBackground(raised)
 
-        Section("Members · \(team.members.count)") {
+        TitledSection("Members · \(team.members.count)") {
             ForEach(team.members) { person in
                 personRow(person, team: team)
             }
@@ -595,7 +596,7 @@ struct TeamsView: View {
         let label = dissolve ? "Dissolve team" : "Leave on this device"
         let impact = dissolve ? "End \(team.name) for everyone on all devices?"
             : "Leave \(team.name) on this device? Other devices stay in the team."
-        confirm(label, "\(impact) Unpromoted Team Inbox items here will be deleted. Personal copies stay.", destructive: true) {
+        confirm(label, "\(impact) team inbox items you haven’t saved here will be deleted. Personal copies stay.", destructive: true) {
             var args = team.target
             args["dissolve"] = dissolve
             perform("leave", args, dissolve ? "Team dissolved" : "Left team on this device")
@@ -624,7 +625,7 @@ struct TeamsView: View {
                     Text(device.name)
                     let status = device.isSelf ? "This device" : (device.online ? "Online" : "Offline")
                     Text("\(device.platform) · \(status)")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(.secondaryText)
                     if device.canRevoke {
                         Button("Revoke device", role: .destructive) {
                             revoke(person, device: device, from: team)
@@ -660,10 +661,10 @@ struct TeamsView: View {
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(person.isSelf ? "\(person.name) (you)" : person.name).font(.headline)
-                Text(person.role).font(.caption).foregroundStyle(.secondary)
+                Text(person.role).font(.caption).foregroundStyle(.secondaryText)
                 let online = person.devices.filter(\.online).count
                 Text("\(online)/\(person.devices.count) online\(person.trusted ? " · Trusted sender" : "")")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondaryText)
             }
         }
     }
@@ -827,7 +828,7 @@ private extension UniSyncStore {
                     teamNotice = (message, true, nil)
                 default:
                     guard let id = reply["id"] as? String, !id.isEmpty, id != TeamJoinState.hostChooses else {
-                        teamNotice = ("Couldn’t confirm the team. Check Teams & members.", false, nil)
+                        teamNotice = ("Couldn’t confirm the team. Check Team.", false, nil)
                         return
                     }
                     teamNotice = (message, true, id)
@@ -856,27 +857,29 @@ private struct TeamInviteSheet: View {
             ScrollView {
                 if phase == .active && !captured {
                     VStack(spacing: 18) {
-                        Text(invite.name).font(.title2.bold())
+                        Text(invite.name).font(.title2.weight(.semibold))
                         Text("\(String(invite.code.prefix(3))) \(String(invite.code.suffix(3)))")
-                            .font(.largeTitle.monospacedDigit().weight(.semibold))
+                            .font(.system(.largeTitle, design: .monospaced).weight(.semibold))
+                            .accessibilityLabel("Code " + invite.code.map(String.init).joined(separator: " "))
                         if let image {
                             Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
                                 .frame(maxWidth: 270)
                                 .padding(18)
-                                .background(.white, in: RoundedRectangle(cornerRadius: 16))
+                                .background(.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                                 .accessibilityLabel("Team invitation QR code")
                         } else {
                             Text("Use the six-digit code if the QR is unavailable.").font(.footnote)
                         }
                         Text(teamExpiry(invite.expiresAt)).font(.subheadline)
                         Text("Only show this to people you trust. Either invite lets someone join without approval.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(.secondaryText)
                     }
                     .multilineTextAlignment(.center)
                     .padding(24)
                     .privacySensitive()
                 }
             }
+            .themedForm()
             .navigationTitle("Team invite")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }

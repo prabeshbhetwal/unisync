@@ -36,7 +36,7 @@ private enum RoutingMatch: String, CaseIterable, Decodable {
 
     var hint: String {
         switch self {
-        case .app: "Clipboard and Share Extension captures both use the source name iOS. Use * as a wildcard."
+        case .app: "Clips saved in the app and from the share sheet both use the source name iOS. Use * as a wildcard."
         case .domain: "example.org also matches its subdomains. Applies to copied links and code domain hints."
         case .schedule: "Use mon-fri 09:00-17:30 or 22:00-06:00. Times are in this device’s time zone."
         case .profile, .wifi, .focus: "iOS captures don’t include this signal. This rule will stay inactive here."
@@ -109,7 +109,7 @@ private struct MobileSpacesState: Decodable {
     var routingHint: String {
         if !enabled { return "Enable Spaces to use your rules." }
         if devices.contains(where: { $0.isSelf && $0.role != "dual" }) {
-            return "Set this device to Dual to use your rules."
+            return "Set this device to Both to use your rules."
         }
         if !autoDetectAppSpace { return "App and domain matches are off. Schedules still run." }
         return "Lower priority numbers run first. A matching rule takes priority over automatic detection."
@@ -153,6 +153,7 @@ struct SpacesView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .readableWidth()
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .tint(appearance.accent.fg(for: effectiveScheme))
         .disabled(busy)
@@ -249,14 +250,14 @@ struct SpacesView: View {
                 }
             }
         } header: {
-            Text("Personal & Work")
+            Text("Personal & Work").foregroundStyle(.secondaryText)
         } footer: {
             if state.workSafe {
-                Text("Turn off Work Safe to switch spaces or see device roles and routing rules.")
+                Text("Turn off Work Safe to switch spaces or see device roles and routing rules.").foregroundStyle(.secondaryText)
             } else if state.enabled {
-                Text("\(state.captureHint) Open a clip's details to move or bridge it.")
+                Text("\(state.captureHint) Open a clip’s details to move it or share it once.").foregroundStyle(.secondaryText)
             } else {
-                Text("Separate your clipboard history into Personal and Work. Device roles still apply when Spaces is off.")
+                Text("Separate your clipboard history into Personal and Work. Device roles still apply when Spaces is off.").foregroundStyle(.secondaryText)
             }
         }
         .listRowBackground(surface)
@@ -267,7 +268,7 @@ struct SpacesView: View {
             ForEach(state.devices) { device in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(device.name).font(.body.weight(.medium))
-                    Text(device.summary).font(.caption).foregroundStyle(.secondary)
+                    Text(device.summary).font(.caption).foregroundStyle(.secondaryText)
                     Picker("Role for \(device.name)", selection: Binding(
                         get: { device.role },
                         set: { role in
@@ -283,9 +284,9 @@ struct SpacesView: View {
                 .padding(.vertical, 4)
             }
         } header: {
-            Text("Device roles")
+            Text("Device roles").foregroundStyle(.secondaryText)
         } footer: {
-            Text("A single space on this device takes priority over rules. Other devices can only receive spaces they also allow.")
+            Text("A single space on this device takes priority over rules. Other devices can only receive spaces they also allow.").foregroundStyle(.secondaryText)
         }
         .listRowBackground(surface)
     }
@@ -293,7 +294,7 @@ struct SpacesView: View {
     private func rules(_ state: MobileSpacesState) -> some View {
         Section {
             Toggle("Detect apps and domains", isOn: switchBinding(state.autoDetectAppSpace, operation: "auto_detect"))
-            Text(state.routingHint).font(.footnote).foregroundStyle(.secondary)
+            Text(state.routingHint).font(.footnote).foregroundStyle(.secondaryText)
             ForEach(state.routingRules) { rule in
                 HStack(spacing: 12) {
                     Button {
@@ -303,7 +304,7 @@ struct SpacesView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(rule.pattern).lineLimit(2)
                             Text("\(rule.matchKind.title) → \(rule.targetSpace.capitalized) · Priority \(rule.priority)")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(.secondaryText)
                         }
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
@@ -330,9 +331,9 @@ struct SpacesView: View {
                 Label("Add routing rule", systemImage: "plus.circle")
             }
         } header: {
-            Text("Automatic routing")
+            Text("Automatic routing").foregroundStyle(.secondaryText)
         } footer: {
-            if !state.routingRules.isEmpty { Text("Tap a rule to edit its priority, destination or pattern.") }
+            if !state.routingRules.isEmpty { Text("Tap a rule to edit its priority, destination or pattern.").foregroundStyle(.secondaryText) }
         }
         .listRowBackground(surface)
     }
@@ -379,7 +380,7 @@ private struct MobileRuleEditor: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } footer: {
-                    Text(rule.matchKind.hint)
+                    Text(rule.matchKind.hint).foregroundStyle(.secondaryText)
                 }
                 .listRowBackground(surface)
                 Section {
@@ -394,9 +395,9 @@ private struct MobileRuleEditor: View {
                             .keyboardType(.numbersAndPunctuation)
                     }
                 } header: {
-                    Text("Route to")
+                    Text("Route to").foregroundStyle(.secondaryText)
                 } footer: {
-                    Text(Int32(priority) == nil ? "Enter a whole number." : "Lower numbers run first.")
+                    Text(Int32(priority) == nil ? "Enter a whole number." : "Lower numbers run first.").foregroundStyle(.secondaryText)
                 }
                 .listRowBackground(surface)
                 if let problem {
@@ -415,6 +416,7 @@ private struct MobileRuleEditor: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .readableWidth()
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle(rule.id.isEmpty ? "New routing rule" : "Edit routing rule")
             .navigationBarTitleDisplayMode(.inline)
@@ -469,10 +471,10 @@ struct ClipSpaceControls: View {
                     if let info, info.enabled {
                         LabeledContent("Space", value: info.spaceId.capitalized)
                         if info.workSafe {
-                            Label("Work Safe is on. You cannot move or bridge this clip.", systemImage: "lock.shield")
-                                .font(.footnote).foregroundStyle(.secondary)
+                            Label("Work Safe is on. You can’t move this clip or share it once.", systemImage: "lock.shield")
+                                .font(.footnote).foregroundStyle(.secondaryText)
                         } else if info.isReceivedBridge {
-                            Text("Temporary copies cannot be forwarded.").font(.footnote).foregroundStyle(.secondary)
+                            Text("Temporary copies cannot be forwarded.").font(.footnote).foregroundStyle(.secondaryText)
                         } else if problem == nil {
                             actions(info)
                         }
@@ -505,12 +507,12 @@ struct ClipSpaceControls: View {
     private func actions(_ state: ClipSpaceInfo) -> some View {
         let target = state.destination.capitalized
         if let expires = state.expires, expires > now {
-            LabeledContent("Bridged to \(target) until") {
+            LabeledContent("Shared once with \(target) until") {
                 Text(expires, style: .time)
             }
             .font(.footnote)
         } else {
-            Button("Bridge once to \(target)", systemImage: "arrow.left.arrow.right") {
+            Button("Share once with \(target) for 15 min", systemImage: "arrow.left.arrow.right") {
                 bridging = true
                 confirming = true
             }
@@ -519,15 +521,15 @@ struct ClipSpaceControls: View {
             bridging = false
             confirming = true
         }
-        .alert(bridging ? "Bridge once to \(target)?" : "Move to \(target)?", isPresented: $confirming) {
+        .alert(bridging ? "Share once with \(target)?" : "Move to \(target)?", isPresented: $confirming) {
             Button("Cancel", role: .cancel) {}
-            Button(bridging ? "Bridge once" : "Move") {
+            Button(bridging ? "Share once" : "Move") {
                 let op = bridging ? "bridge" : "move"
                 Task { await request(op, target: state.destination) }
             }
         } message: {
             if bridging {
-                Text("Devices allowed in \(target) can receive this clip for up to 15 minutes. The original stays in \(state.spaceId.capitalized).")
+                Text("Devices allowed in \(target) can receive a copy for 15 minutes. The original stays in \(state.spaceId.capitalized).")
             } else {
                 Text("This changes the clip’s space and lets devices allowed in \(target) receive it. Existing copies may remain on other devices.")
             }

@@ -49,14 +49,14 @@ struct SendFilesView: View {
         NavigationStack {
             List {
                 if !requests.isEmpty {
-                    Section("Waiting for you") {
+                    TitledSection("Waiting for you") {
                         ForEach(requests) { TransferRow(transfer: $0) }
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
                 if !store.transferQueueEntries.isEmpty {
-                    Section("Queued files") {
+                    TitledSection("Queued files") {
                         ForEach(store.transferQueueEntries) { entry in
                             QueuedFileTransferRow(entry: entry)
                         }
@@ -69,6 +69,7 @@ struct SendFilesView: View {
                         HStack(spacing: 12) {
                             Image(systemName: "laptopcomputer.and.iphone")
                                 .font(.title3)
+                                .dynamicTypeSize(...DynamicTypeSize.xLarge)
                                 .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                                 .frame(width: 40, height: 40)
                                 .background(appearance.accent.color("subtle", for: effectiveScheme), in: Circle())
@@ -76,15 +77,18 @@ struct SendFilesView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("No paired devices yet")
                                     .font(.subheadline.weight(.semibold))
-                                Text("Pair a device in Circle to send files to it.")
+                                Text("Pair a device to send files to it. Files you’ve chosen stay here.")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.secondaryText)
                             }
                         }
                         .padding(.vertical, 4)
+                        Button("Pair a device") { store.showCircle = true }
+                            .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+                            .accessibilityIdentifier("send.pairDevice")
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 14) {
+                            HStack(alignment: .top, spacing: 14) {
                                 ForEach(peers) { peer in
                                     recipientAvatarButton(peer)
                                 }
@@ -97,10 +101,10 @@ struct SendFilesView: View {
                     }
                 } header: {
                     if peers.isEmpty {
-                        Text("Send to")
+                        Text("Send to").foregroundStyle(.secondaryText)
                     } else {
                         HStack {
-                            Text("Recipients · \(selectedPeers.count) selected")
+                            Text("Recipients · \(selectedPeers.count) selected").foregroundStyle(.secondaryText)
                                 .accessibilityIdentifier("send.recipientCount")
                             Spacer()
                             if peers.count > 1 {
@@ -128,7 +132,7 @@ struct SendFilesView: View {
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .disabled(sending)
 
-                Section("Files") {
+                TitledSection("Files") {
                     Button {
                         if !files.isEmpty && !reduceMotion {
                             withAnimation(USMotion.spring(reduceMotion: false)) {
@@ -144,7 +148,7 @@ struct SendFilesView: View {
                                     .accessibilityHidden(true)
                                 Text(dropTargeted ? "Drop to add files" : "Choose or drop files")
                                     .font(.headline)
-                                Text("Unlimited size · End-to-end encrypted")
+                                Text("Any size · End-to-end encrypted")
                                     .font(.caption)
                                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             } else {
@@ -185,7 +189,7 @@ struct SendFilesView: View {
                     HStack {
                         // The picker builds its label off the main actor, so the label cannot read view state.
                         PhotosPicker(selection: $pickedPhotos, matching: .any(of: [.images, .videos])) {
-                            Label("Choose Photos or Videos", systemImage: "photo.on.rectangle")
+                            Label("Choose photos or videos", systemImage: "photo.on.rectangle")
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
                         .disabled(loadingPhotos)
@@ -279,7 +283,7 @@ struct SendFilesView: View {
                         }
                     } header: {
                         HStack {
-                            Text("Sent files")
+                            Text("Sent files").foregroundStyle(.secondaryText)
                             Spacer()
                             Text("\(store.sendBatches.count)")
                                 .font(.caption.monospacedDigit())
@@ -287,7 +291,7 @@ struct SendFilesView: View {
                         }
                     } footer: {
                         if store.preparingBatch != nil || (store.hasActiveTransfers && store.sendBatches.contains(where: { $0.activeCount > 0 })) {
-                            Text("Keep UniSync open until this finishes.")
+                            Text("Keep UniSync open until this finishes.").foregroundStyle(.secondaryText)
                         }
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
@@ -299,9 +303,9 @@ struct SendFilesView: View {
                             InterruptedTransferRow(record: interrupted)
                         }
                     } header: {
-                        Text("Paused")
+                        Text("Paused").foregroundStyle(.secondaryText)
                     } footer: {
-                        Text("Transfers pause when you leave UniSync. They continue when the devices reconnect, or you can retry.")
+                        Text("Transfers pause when you leave UniSync. They continue when the devices reconnect, or you can retry.").foregroundStyle(.secondaryText)
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
@@ -309,25 +313,27 @@ struct SendFilesView: View {
                 if !standaloneTransfers.isEmpty || store.sendBatches.isEmpty {
                     Section {
                         if standaloneTransfers.isEmpty {
-                            Text("No transfers yet. Send files above, or incoming transfers from your Circle will appear here.")
+                            Text("No transfers yet. Files you send or receive appear here.")
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.secondaryText)
                         } else {
                             ForEach(standaloneTransfers) { TransferRow(transfer: $0) }
                         }
                     } header: {
-                        Text("Active and recent transfers")
+                        Text("Active and recent transfers").foregroundStyle(.secondaryText)
                     } footer: {
                         if standaloneTransfers.contains(where: { $0.isActive }) {
-                            Text("Keep UniSync open until this finishes.")
+                            Text("Keep UniSync open until this finishes.").foregroundStyle(.secondaryText)
                         }
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
             }
             .scrollContentBackground(.hidden)
+            .readableWidth()
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .navigationTitle("File Transfers")
+            .navigationTitle("Transfers")
+            .navigationBarTitleDisplayMode(.inline)
             .sensoryFeedback(.selection, trigger: selectionFeedbackCount)
             .toolbar {
                 e2eeToolbarItem(placement: .topBarLeading, status: store.circle, accessibilityID: nil)
@@ -335,7 +341,7 @@ struct SendFilesView: View {
                     Button {
                         showingOptions = true
                     } label: {
-                        Label("Transfer Settings", systemImage: "slider.horizontal.3")
+                        Label("Transfer settings", systemImage: "slider.horizontal.3")
                             .frame(minWidth: 44, minHeight: 44)
                     }
                     .accessibilityIdentifier("transfers.settings")
@@ -357,7 +363,7 @@ struct SendFilesView: View {
                 case .success(let urls): add(urls.map { TransferDraftFile(url: $0) })
                 case .failure(let error):
                     if (error as NSError).code != NSUserCancelledError {
-                        errorMessage = error.localizedDescription
+                        errorMessage = "Couldn’t open those files. Choose them again."
                     }
                 }
             }
@@ -369,8 +375,8 @@ struct SendFilesView: View {
             .sheet(isPresented: $showingOptions) {
                 NavigationStack {
                     Form {
-                        Section("Receiving") {
-                            Toggle("Auto-accept from trusted Circle", isOn: Binding(
+                        TitledSection("Receiving") {
+                            Toggle("Accept files from my devices automatically", isOn: Binding(
                                 get: { store.autoAcceptTransfers },
                                 set: { store.setAutoAcceptTransfers($0) }
                             ))
@@ -379,6 +385,7 @@ struct SendFilesView: View {
                         }
                     }
                     .scrollContentBackground(.hidden)
+                    .readableWidth()
                     .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
                     .navigationTitle("Transfer settings")
                     .navigationBarTitleDisplayMode(.inline)
@@ -390,10 +397,12 @@ struct SendFilesView: View {
                 }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationCornerRadius(28)
             }
         }
     }
+
+    /// Grows with the text size so a long device name wraps instead of being cut.
+    private var nameWidth: CGFloat { UIFontMetrics(forTextStyle: .caption1).scaledValue(for: 96) }
 
     private var sendLabel: String {
         if let recipient = singleRecipient {
@@ -524,7 +533,7 @@ struct SendFilesView: View {
                     ZStack {
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.caption.weight(.bold))
+                                .font(.caption.weight(.semibold))
                                 .symbolRenderingMode(.palette)
                                 .foregroundStyle(
                                     appearance.accent.onSolid(for: effectiveScheme),
@@ -552,11 +561,13 @@ struct SendFilesView: View {
                 Text(peer.name)
                     .font(.caption.weight(selected ? .semibold : .medium))
                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                    .lineLimit(1)
-                    .frame(maxWidth: 82)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: nameWidth)
 
                 Text(peer.online ? peer.badgeTier.title : (peer.seenOnLan ? "Nearby" : "Offline"))
-                    .font(.system(.caption2, design: .monospaced))
+                    .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(
                         peer.online
                             ? UniSyncTokens.color("status.success.fg", effectiveScheme)
@@ -564,7 +575,7 @@ struct SendFilesView: View {
                     )
                     .lineLimit(1)
             }
-            .frame(minWidth: 74, minHeight: 88)
+            .frame(minWidth: 74, minHeight: 88, alignment: .top)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -580,10 +591,10 @@ struct SendFilesView: View {
         let fanned = stackFanned && !reduceMotion
         return ZStack {
             if files.count >= 2 {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(UniSyncTokens.color("surface.raised", effectiveScheme))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
                     )
                     .frame(width: 72, height: 48)
@@ -591,10 +602,10 @@ struct SendFilesView: View {
                     .rotationEffect(.degrees(fanned ? -14 : -7))
             }
             if files.count >= 3 {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(UniSyncTokens.color("surface.raised", effectiveScheme))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
                     )
                     .frame(width: 72, height: 48)
@@ -603,17 +614,17 @@ struct SendFilesView: View {
             }
             VStack(spacing: 2) {
                 Text("\(files.count) \(files.count == 1 ? "file" : "files")")
-                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .monospacedDigit()
                 Text("Staged")
-                    .font(.caption2)
+                    .font(.caption)
                     .opacity(0.85)
             }
             .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
             .frame(width: 82, height: 50)
             .background(
                 appearance.accent.solid(for: effectiveScheme),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .offset(y: fanned ? -5 : 0)
             .scaleEffect(fanned ? 1.04 : 1.0)
@@ -686,6 +697,8 @@ struct SendFilesView: View {
 
 private struct QueuedFileTransferRow: View {
     @EnvironmentObject private var store: UniSyncStore
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
     @State private var confirmingDiscard = false
     let entry: SharedQueueEntry
 
@@ -721,24 +734,24 @@ private struct QueuedFileTransferRow: View {
                 .font(.caption)
             }
             if let note = entry.note, !note.isEmpty {
-                Text(note).font(.subheadline).foregroundStyle(.secondary)
+                Text(note).font(.subheadline).foregroundStyle(.secondaryText)
             }
             if !pending.isEmpty {
                 Text("To \(pending.map(\.name).joined(separator: ", "))")
                     .font(.subheadline)
                 if store.nativeReady && pending.contains(where: { !pairedIDs.contains($0.deviceId) }) {
-                    Text("Only devices still in your Circle can receive these files.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Only devices that are still paired can receive these files.")
+                        .font(.caption).foregroundStyle(.secondaryText)
                 }
             }
             if !held.isEmpty && entry.status != .importing {
                 Label("Check active transfers for \(held.map(\.name).joined(separator: ", ")). Delivery is unconfirmed. These devices won’t be retried.",
                       systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
             }
             if let message = entry.errorMessage {
-                Text(message).font(.caption).foregroundStyle(.secondary)
+                Text(message).font(.caption).foregroundStyle(.secondaryText)
             }
             if entry.status != .importing {
                 HStack(spacing: 12) {
@@ -748,7 +761,7 @@ private struct QueuedFileTransferRow: View {
                         } label: {
                             Label(waiting ? "Send files" : "Retry pending", systemImage: waiting ? "paperplane" : "arrow.clockwise")
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: appearance.effectiveScheme(for: scheme)))
                         .disabled(!store.nativeReady || !canOffer)
                         .accessibilityIdentifier("send.queue.confirm")
                     }
@@ -873,7 +886,7 @@ private struct SendBatchCardRow: View {
                 Label(
                     batch.retryablePeerIds.count == 1
                         ? "Retry"
-                        : "Retry Failed (\(batch.retryablePeerIds.count))",
+                        : "Retry failed (\(batch.retryablePeerIds.count))",
                     systemImage: "arrow.clockwise"
                 )
             }
@@ -884,14 +897,14 @@ private struct SendBatchCardRow: View {
 
         if !batch.cancellableTransferIds.isEmpty {
             Button(
-                batch.cancellableTransferIds.count > 1 ? "Cancel All" : "Cancel",
+                batch.cancellableTransferIds.count > 1 ? "Cancel all" : "Cancel",
                 role: .destructive
             ) {
                 if mostlySent { confirmingCancel = true } else { store.cancelBatch(batch.id) }
             }
             .confirmationDialog("Cancel this transfer?", isPresented: $confirmingCancel, titleVisibility: .visible) {
-                Button("Cancel Transfer", role: .destructive) { store.cancelBatch(batch.id) }
-                Button("Keep Sending", role: .cancel) {}
+                Button("Cancel transfer", role: .destructive) { store.cancelBatch(batch.id) }
+                Button("Keep sending", role: .cancel) {}
             } message: {
                 Text("More than half has been sent.")
             }
@@ -962,7 +975,7 @@ private struct SendBatchRecipientRow: View {
                 }
 
                 Text(statusDisplayLabel)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(statusForegroundColor)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -975,7 +988,7 @@ private struct SendBatchRecipientRow: View {
 
             if recipient.phase == .transferring, let currentFile = recipient.currentFile, !currentFile.isEmpty {
                 Label(currentFile, systemImage: "doc")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     .lineLimit(1)
             }
@@ -1037,10 +1050,10 @@ private struct SendBatchRecipientRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             UniSyncTokens.color("surface.overlay", effectiveScheme),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
         )
     }
@@ -1140,10 +1153,10 @@ private struct InterruptedTransferRow: View {
             }
             Text("\(record.completedFiles) of \(record.totalFiles) \(record.totalFiles == 1 ? "file" : "files") · \(ByteCountFormatter.string(fromByteCount: record.transferredBytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: record.totalBytes, countStyle: .file))")
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.secondaryText)
             Text(record.reason)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.secondaryText)
             HStack(spacing: 10) {
                 if let batch = retryableBatch {
                     let isRetrying = store.isRetryingRecipient(batchID: batch.id, peerID: record.peerDeviceId)
@@ -1190,11 +1203,11 @@ private struct TransferRow: View {
 
             Text(summaryLine)
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.secondaryText)
 
             if let currentFile = transfer.current_file, !currentFile.isEmpty, transfer.status == "transferring" {
                 Label(currentFile, systemImage: "doc")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     .lineLimit(1)
             }
@@ -1222,7 +1235,7 @@ private struct TransferRow: View {
                 if transfer.resolvedSavedPaths.isEmpty {
                     Text("No received files available.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondaryText)
                 }
                 ForEach(transfer.resolvedSavedPaths, id: \.self) { path in
                     ReceivedFileActions(path: path, receivedBy: transfer.updatedAt)

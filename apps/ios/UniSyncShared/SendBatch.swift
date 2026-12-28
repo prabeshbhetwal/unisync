@@ -479,7 +479,7 @@ public struct SendBatchState: Identifiable, Equatable, Sendable {
                 } else if let pairedPeerIds,
                           !pairedPeerIds.contains(recipients[index].peerId),
                           (!recipients[index].phase.isTerminal || recipients[index].needsSources) {
-                    let message = "Device is no longer in your Circle."
+                    let message = "That device is no longer paired."
                     recipients[index].isPaired = false
                     recipients[index].phase = .failed(message)
                     recipients[index].errorMessage = message

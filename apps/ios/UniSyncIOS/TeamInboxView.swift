@@ -38,7 +38,7 @@ private struct InboxDelivery: Decodable, Identifiable {
         switch status {
         case "accepted_verified": "Received"
         case "streaming": "Receiving"
-        case "awaiting_consent": "Awaiting consent"
+        case "awaiting_consent": "Waiting for them to accept"
         default: (status ?? "").replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
@@ -138,13 +138,13 @@ struct TeamInboxView: View {
                     controls
                     if failed {
                         Label("Couldn’t refresh your inbox. Try again.", systemImage: "exclamationmark.circle")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     }
                     if history { pastTransfers } else { inbox }
                 } else if store.nativeState == .failed || !store.nativeMode {
-                    Label("Team Inbox is unavailable while UniSync is offline.", systemImage: "network.slash")
+                    Label("Team inbox is unavailable while UniSync is offline.", systemImage: "network.slash")
                 } else {
-                    ProgressView("Connecting to Team Inbox…")
+                    ProgressView("Connecting to team inbox…")
                 }
             }
             .padding(16)
@@ -203,7 +203,7 @@ struct TeamInboxView: View {
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Picker("Team Inbox", selection: $history) {
+            Picker("Team inbox", selection: $history) {
                 Text("Inbox").tag(false)
                 Text("History").tag(true)
             }
@@ -214,7 +214,7 @@ struct TeamInboxView: View {
                               : "Accepting keeps items here. Only Copy or Save moves them out.",
                       systemImage: history ? "clock" : "lock.shield")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                 Spacer()
                 if loading || busy {
                     ProgressView()
@@ -222,7 +222,7 @@ struct TeamInboxView: View {
                     Button { loading = true; revision += 1 } label: {
                         Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
                     }
-                    .accessibilityLabel("Refresh Team Inbox")
+                    .accessibilityLabel("Refresh team inbox")
                     .accessibilityIdentifier("inbox.refresh")
                     #if DEBUG && targetEnvironment(simulator)
                     .accessibilityValue("\(store.engineStartsForUITests):\(completedLoadsForUITests)")
@@ -249,7 +249,7 @@ struct TeamInboxView: View {
         let bundles = visible(snapshot.bundles)
         if offers.isEmpty && bundles.isEmpty && !loading && !failed {
             ContentUnavailableView("You’re all caught up", systemImage: "tray",
-                description: Text("Items your teammates send to this device will appear here."))
+                description: Text("Items your teammates send to this device will appear here.").foregroundStyle(.secondaryText))
         }
         if !offers.isEmpty {
             Text("Awaiting your decision · \(offers.count)").font(.headline)
@@ -279,7 +279,7 @@ struct TeamInboxView: View {
                                         .foregroundStyle(.tint)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(entry.label).font(.subheadline.weight(.medium)).lineLimit(2)
-                                        Text(entry.metadata).font(.caption).foregroundStyle(.secondary)
+                                        Text(entry.metadata).font(.caption).foregroundStyle(.secondaryText)
                                     }
                                     Spacer()
                                     if entry.saved == true {
@@ -288,7 +288,7 @@ struct TeamInboxView: View {
                                         UniSyncPill(text: "Unread", variant: .accent)
                                     }
                                     if entry.sensitive { Text("Inspect").font(.caption).foregroundStyle(.tint) }
-                                    else { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
+                                    else { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondaryText) }
                                 }
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
@@ -333,9 +333,6 @@ struct TeamInboxView: View {
                     } else {
                         Text("\(delivery.count ?? 0) offered · \(size)")
                     }
-                    if let receipt = delivery.receipt {
-                        Text("Fingerprint · \(receipt.prefix(16))").font(.caption.monospaced()).foregroundStyle(.secondary)
-                    }
                 }
                 .font(.footnote)
             }
@@ -360,14 +357,14 @@ struct TeamInboxView: View {
                     Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 360)
                         .accessibilityLabel("Shared image")
                 } else if shown.content["image"] != nil {
-                    Text("This image can’t be previewed on this device.").foregroundStyle(.secondary)
+                    Text("This image can’t be previewed on this device.").foregroundStyle(.secondaryText)
                 }
-                if let notice = shown.content["notice"] as? String { Text(notice).foregroundStyle(.secondary) }
+                if let notice = shown.content["notice"] as? String { Text(notice).foregroundStyle(.secondaryText) }
                 if let text = shown.content["text"] as? String ?? shown.content["preview"] as? String ?? shown.content["ocr"] as? String {
                     Text(verbatim: text)
                         .font((shown.content["code"] as? Bool) == true ? .body.monospaced() : .body)
                 }
-                if let actionError { Text(actionError).font(.footnote).foregroundStyle(.red) }
+                if let actionError { Text(actionError).font(.footnote).foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme)) }
                 if busy { ProgressView() }
                 if shown.content["canCopy"] as? Bool == true {
                     Button { copy(shown) } label: {
@@ -377,8 +374,8 @@ struct TeamInboxView: View {
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
                 }
                 if entry.saved != true && snapshot.canPromote != true {
-                    Text("Personal is unavailable in this Space or on this device.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("Personal is unavailable in this space or on this device.")
+                        .font(.footnote).foregroundStyle(.secondaryText)
                 } else {
                     Button(entry.saved == true ? "Saved" : "Save to Personal") { confirmSave = true }
                         .accessibilityIdentifier("inbox.saveToPersonal")
@@ -398,7 +395,7 @@ struct TeamInboxView: View {
                             perform {
                                 _ = try await MobileWorkspace.request("inbox.dismiss", shown.delivery.arguments(for: entry))
                                 detail = nil
-                                store.showToast("Dismissed from Team Inbox")
+                                store.showToast("Dismissed from team inbox")
                             }
                         }
                         Button("Cancel", role: .cancel) {}
@@ -407,6 +404,8 @@ struct TeamInboxView: View {
             .padding(20)
             .disabled(busy)
         }
+        .themedForm()
+        .tint(appearance.accent.fg(for: effectiveScheme))
     }
 
     private func icon(for kind: String) -> String {
@@ -602,13 +601,13 @@ private struct InboxDeliveryHeader: View {
             HStack {
                 Text(delivery.sender).font(.headline).lineLimit(1)
                 Spacer()
-                ClipAge(date: delivery.date).font(.caption).foregroundStyle(.secondary)
+                ClipAge(date: delivery.date).font(.caption).foregroundStyle(.secondaryText)
             }
             Text("\(delivery.team) · \(delivery.device)").font(.subheadline).foregroundStyle(.tint)
             if let note = delivery.note, !note.isEmpty { Text(verbatim: note).font(.subheadline) }
             if let expires = delivery.expires {
                 Text("Expires \(Date(timeIntervalSince1970: expires / 1000).formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondaryText)
             }
         }
     }
@@ -640,7 +639,7 @@ private struct InboxOfferCard: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(entry.label).font(.subheadline.weight(.medium)).lineLimit(2)
                             Text(entry.metadata + (entry.sensitive ? " · Sensitive" : ""))
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(.secondaryText)
                         }
                     }
                     .frame(minHeight: 44)

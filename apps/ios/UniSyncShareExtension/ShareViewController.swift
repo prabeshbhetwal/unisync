@@ -401,7 +401,7 @@ final class ShareExtensionModel: ObservableObject {
             )
         }
 
-        phase = .sending("Connecting to your Circle…")
+        phase = .sending("Connecting to your devices…")
 
         let delivery = Task.detached(priority: .userInitiated) {
             guard let ownerLock = try? await DataDirOwnerLock.acquireForShareExtension(in: profileDir) else {
@@ -509,7 +509,7 @@ final class ShareExtensionModel: ObservableObject {
         if remotePeers.isEmpty {
             return .queued(
                 title: "Saved to history · Waiting for a device",
-                detail: "Saved to UniSync history on this device. Pair a device in UniSync to sync across your Circle."
+                detail: "Saved to UniSync on this device. Pair a device in UniSync to sync it."
             )
         }
 
@@ -561,12 +561,12 @@ final class ShareExtensionModel: ObservableObject {
             .joined(separator: ", ")
         if captureResult.hasBinaryAttachments {
             return .delivered(
-                title: "Shared to UniSync Circle",
+                title: "Shared to your devices",
                 detail: "Acknowledged by \(names). Large attachments download on demand while UniSync is open."
             )
         }
         return .delivered(
-            title: "Shared to UniSync Circle",
+            title: "Shared to your devices",
             detail: "Delivery confirmed by \(names)."
         )
     }
@@ -614,7 +614,7 @@ private struct ShareExtensionRootView: View {
                 }
         }
         .preferredColorScheme(appearance.colorScheme)
-        .tint(appearance.accent.solid(for: effectiveScheme))
+        .tint(appearance.accent.fg(for: effectiveScheme))
     }
 
     @ViewBuilder
@@ -627,7 +627,7 @@ private struct ShareExtensionRootView: View {
                     .font(.headline)
                 Text("Large photos and videos are staged safely without loading them into memory.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                     .multilineTextAlignment(.center)
             }
             .padding(24)
@@ -639,11 +639,11 @@ private struct ShareExtensionRootView: View {
                     .font(.largeTitle)
                     .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
                     .accessibilityHidden(true)
-                Text("Could Not Share to UniSync")
+                Text("Couldn’t share to UniSync")
                     .font(.headline)
                 Text(message)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                     .multilineTextAlignment(.center)
                 Button("Close", action: onCancel)
                     .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
@@ -696,7 +696,7 @@ private struct ShareExtensionRootView: View {
             }
                 .frame(maxHeight: 220)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.secondaryText)
                 .multilineTextAlignment(.center)
             Button("Done", action: onFinish)
                 .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
@@ -800,14 +800,14 @@ private struct ShareAttachmentRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.kind.title)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                 Text(item.displayTitle)
                     .font(.body)
                     .lineLimit(4)
                 if item.relativePath != nil && item.byteSize > 0 {
                     Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondaryText)
                 }
             }
         }
