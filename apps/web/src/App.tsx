@@ -1040,8 +1040,8 @@ export default function App() {
     }).catch(() => {});
     if (expandedId === item.id) setExpandedId("");
     setInspectorOpen(false);
-    setSrAnnouncement("Verification code burned.");
-    notify("Verification code burned");
+    setSrAnnouncement("Verification code deleted.");
+    notify("Verification code deleted");
   }
   function copyAndBurnOtp(item: Clip) {
     const code = item.otpInfo?.normalizedCode || item.otpInfo?.code || item.text;
@@ -1053,8 +1053,8 @@ export default function App() {
         }).catch(() => {});
         if (expandedId === item.id) setExpandedId("");
         setInspectorOpen(false);
-        setSrAnnouncement("Verification code copied and burned.");
-        notify("Code copied & burned");
+        setSrAnnouncement("Verification code copied and deleted.");
+        notify("Code copied and deleted");
       },
       () => notify("Clipboard permission required"),
     );

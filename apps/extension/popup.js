@@ -582,9 +582,9 @@ async function copy(item, plainOnly = false, forceBurn = undefined) {
     }
     toast(
       burnFailed
-        ? "Code copied (desktop burn failed)"
+        ? "Code copied, but UniSync Desktop couldn’t delete it"
         : shouldBurn
-          ? "Code copied & burned"
+          ? "Code copied and deleted"
           : "Verification code copied",
     );
     if (!burnFailed) setTimeout(() => window.close(), 220);
@@ -645,13 +645,13 @@ async function burnOtp(item) {
   if (!res?.ok || !res.consumed || !res.burned) {
     rebuildAllItems();
     render();
-    throw Error(res?.error || "Could not burn verification code on desktop.");
+    throw Error(res?.error || "UniSync Desktop couldn’t delete the code.");
   }
   recordOtpAction(item, "burn");
   rebuildAllItems();
   render();
-  announce("Verification code burned.");
-  toast("Code burned");
+  announce("Verification code deleted.");
+  toast("Code deleted");
 }
 
 async function dismissOtp(item) {
@@ -994,14 +994,14 @@ function buildExpandedBody(item, receipt, now) {
   } else if (isOtp) {
     const masked = isOtpMasked(item.id);
     acts.append(
-      chipAction("Copy & Burn", () => copy(item, false, true), "primary-chip"),
-      chipAction("Copy Only", () => copy(item, false, false)),
-      chipAction(masked ? "Reveal" : "Mask", () => {
+      chipAction("Copy and delete", () => copy(item, false, true), "primary-chip"),
+      chipAction("Copy only", () => copy(item, false, false)),
+      chipAction(masked ? "Show" : "Hide", () => {
         if (revealedOtpIds.has(item.id)) revealedOtpIds.delete(item.id);
         else revealedOtpIds.add(item.id);
         render();
       }),
-      chipAction("Not an OTP", () => dismissOtp(item)),
+      chipAction("Not a code", () => dismissOtp(item)),
     );
   } else if (item.kind === "url") {
     const parsed = httpUrl(item.text);
@@ -1595,7 +1595,7 @@ window.addEventListener("keydown", (e) => {
       if (e.repeat) return;
       if (armedBurn !== item.id) {
         armedBurn = item.id;
-        toast("Press Delete again to burn this code. This cannot be undone.");
+        toast("Press Delete again to delete this code. You can’t undo this.");
         setTimeout(() => {
           if (armedBurn === item.id) armedBurn = "";
         }, 3200);

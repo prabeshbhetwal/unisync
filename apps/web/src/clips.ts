@@ -1614,7 +1614,7 @@ export function deriveReceiptState(
     if (circleSize > 0 && ackedIds.length >= circleSize) {
       return {
         state: "all",
-        label: "Delivered to all Circle devices",
+        label: "Delivered to all your devices",
         shortLabel: `${ackedIds.length}/${circleSize} Circle`,
         detail: `100% of Circle confirmed receipt (${ackedIds.length}/${circleSize})`,
         devices: [
@@ -1772,7 +1772,7 @@ export function getPrimaryQuickAction(
   item: Pick<Clip, "kind" | "text" | "otpInfo" | "otpDismissed" | "lazy" | "blob">,
 ): QuickActionSpec {
   if (item.otpInfo && !item.otpDismissed) {
-    return { id: "copy-burn-otp", label: "Copy & Burn" };
+    return { id: "copy-burn-otp", label: "Copy and delete" };
   }
   if (item.kind === "color") {
     return { id: "copy-hex", label: "Copy HEX" };

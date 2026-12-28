@@ -1033,11 +1033,11 @@
         const revealBtn = doc.createElement("button");
         revealBtn.type = "button";
         revealBtn.className = "secondary-btn";
-        revealBtn.textContent = "Reveal";
+        revealBtn.textContent = "Show";
         revealBtn.addEventListener("click", () => {
           revealed = !revealed;
           showCode();
-          revealBtn.textContent = revealed ? "Hide" : "Reveal";
+          revealBtn.textContent = revealed ? "Hide" : "Show";
         });
         actionsRow.appendChild(revealBtn);
       }
@@ -1045,7 +1045,7 @@
       const dismissBtn = doc.createElement("button");
       dismissBtn.type = "button";
       dismissBtn.className = "secondary-btn";
-      dismissBtn.textContent = "Not an OTP";
+      dismissBtn.textContent = "Not a code";
       dismissBtn.addEventListener("click", async () => {
         const id = otp.id;
         hide();

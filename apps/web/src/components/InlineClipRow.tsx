@@ -391,7 +391,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       onClick={() => onCopyAndBurnOtp(item)}
                     >
                       <ShieldWarningIcon size={12} />
-                      Copy &amp; Burn
+                      Copy and delete
                     </button>
                     <button
                       type="button"
@@ -399,7 +399,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       onClick={() => onCopy(item)}
                     >
                       <CopyIcon size={12} />
-                      Copy Only
+                      Copy only
                     </button>
                     <button
                       type="button"
@@ -407,7 +407,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       onClick={() => onDismissOtp(item)}
                     >
                       <ForbiddenIcon size={12} />
-                      Not an OTP
+                      Not a code
                     </button>
                   </>
                 ) : item.kind === "url" ? (

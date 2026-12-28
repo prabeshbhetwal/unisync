@@ -391,7 +391,7 @@ export function Inspector({
                   onClick={() => burnOtp(item)}
                 >
                   <ShieldWarningIcon size={13} />
-                  Burn
+                  Delete code
                 </button>
               )}
               {isOtp && dismissOtp && (
@@ -401,7 +401,7 @@ export function Inspector({
                   onClick={() => dismissOtp(item)}
                 >
                   <ForbiddenIcon size={13} />
-                  Not an OTP
+                  Not a code
                 </button>
               )}
               {!isOtp && ["html", "text", "code"].includes(item.kind) && (

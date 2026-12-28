@@ -749,14 +749,14 @@ test("Shadow DOM floating inline chip renders isolated UI, leaves Enter to the p
   assert.deepEqual(consumed, [{ id: "otp-gh-1", burn: true }]);
   input.value = "";
 
-  // Mask mode + Not an OTP dismiss
+  // Mask mode + Not a code dismiss
   settings = { enabled: true, burnAfterPaste: false, maskByDefault: true, mutedDomains: [] };
   await session.handleTargetInteraction(input);
   assert.ok(session.chip.getShadowRoot().textContent.includes("••• •••"));
   const notOtpBtn = session.chip
     .getShadowRoot()
     .querySelectorAll("button")
-    .find((b) => b.textContent === "Not an OTP");
+    .find((b) => b.textContent === "Not a code");
   assert.ok(notOtpBtn);
   notOtpBtn.dispatchEvent({ type: "click" });
   await Promise.resolve();

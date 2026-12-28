@@ -105,11 +105,11 @@ test("manual errors, retry after failed vault write, and persisted clip actions"
     await code.getByRole("button", { name: "Expand inline preview" }).click();
     await code.getByRole("button", { name: "Mask code" }).click();
     await expect(code.locator(".otp-code-value")).not.toContainText("739");
-    await code.getByRole("button", { name: "Reveal code" }).click();
+    await code.getByRole("button", { name: "Show code" }).click();
     await expect(code.locator(".otp-code-value")).toContainText("739");
-    await code.getByRole("button", { name: "Copy Only" }).click();
+    await code.getByRole("button", { name: "Copy only" }).click();
     await expect.poll(() => page.evaluate(() => window.lastCopy)).toBe("739184");
-    await code.getByRole("button", { name: "Copy & Burn" }).click();
+    await code.getByRole("button", { name: "Copy and delete" }).click();
     await expect(code).toHaveCount(0);
     await page.reload();
     await expect(row).toHaveCount(1);
