@@ -11,7 +11,6 @@ import {
   CheckIcon,
   CloseIcon,
   EyeIcon,
-  LayersIcon,
   MoreHorizontalIcon,
   ShieldWarningIcon,
   TeamDiamondMark,
@@ -104,25 +103,14 @@ export function PasteStackHudPill({
       {justCompleted && stack.items.length === 0 ? (
         <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
           {justCompleted === "finished" && <CheckDoubleIcon active size={13} color="var(--sig-em)" />}
-          <span className="mono trunc" style={{ fontSize: 12, fontWeight: 620, color: justCompleted === "expired" ? "var(--sig-amber)" : "var(--sig-em)" }}>
+          <span className="trunc" style={{ fontSize: 12, fontWeight: 600, color: justCompleted === "expired" ? "var(--sig-amber)" : "var(--sig-em)" }}>
             {justCompleted === "expired" ? "Those codes have expired" : "Queue finished"}
           </span>
         </div>
       ) : (
         <>
-          <button
-            type="button"
-            className="btn xs accent mono"
-            style={{ height: 22, padding: "0 6px", fontSize: 12 }}
-            title={`Reverse the paste order. Now ${queueOrderLabel(stack)}`}
-            onClick={onToggleMode}
-          >
-            <LayersIcon active size={10} />
-            <span>Reverse</span>
-          </button>
-
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div className="mono trunc" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-1)" }}>
+            <div className="trunc" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-1)" }}>
               {problem
                 ? <span role="alert" title={problem} style={{ color: "var(--sig-rose)" }}>{problem}</span>
                 : nextItem
@@ -173,6 +161,17 @@ export function PasteStackHudPill({
                   data-placement={menuPlacement}
                   style={dropdownPositionStyle}
                 >
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    title={`Now ${queueOrderLabel(stack)}`}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onToggleMode();
+                    }}
+                  >
+                    <span>Reverse the order</span>
+                  </button>
                   <button
                     type="button"
                     className="dropdown-item"
@@ -316,10 +315,10 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond, busy = fal
           {offer.sender_initials}
         </span>
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div className="trunc" style={{ fontSize: 12, fontWeight: 620, color: "var(--ink-1)" }}>
+          <div className="trunc" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-1)" }}>
             {offer.sender_display_name} · {offer.sender_device_name}
           </div>
-          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-2)" }}>
+          <div className="trunc" style={{ fontSize: 12, color: "var(--ink-2)" }}>
             {offer.items.length} item{offer.items.length === 1 ? "" : "s"} · {formatBytes(offer.total_bytes)}
             {offer.note ? ` · "${offer.note}"` : ""}
           </div>
@@ -330,7 +329,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond, busy = fal
         <div
           style={{
             padding: "8px 9px",
-            borderRadius: 9,
+            borderRadius: 8,
             background: "var(--sig-amber-sub)",
             border: "1px solid var(--sig-amber-bdr)",
             display: "flex",
@@ -375,7 +374,6 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond, busy = fal
                   />
                 ) : (
                   <span
-                    className="mono"
                     style={{
                       fontSize: 12,
                       color:
@@ -388,15 +386,13 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond, busy = fal
                   >
                     {it.primary_type === "File"
                       ? (it.file_name?.split(".").pop()?.toUpperCase().slice(0, 4) || "FILE")
-                      : it.primary_type.slice(0, 4).toUpperCase()}
+                      : ({ Text: "Text", Url: "Link", Image: "Image", Color: "Color" } as Record<string, string>)[it.primary_type] ?? it.primary_type}
                   </span>
                 )}
               </div>
             );
           })}
-          <div className="blade-thumb mono" style={{ color: "var(--sig-cyan)" }}>
-            {offer.items.length > 3 ? `+${offer.items.length - 3}` : `${offer.items.length}×`}
-          </div>
+          {offer.items.length > 3 && <div className="blade-thumb">+{offer.items.length - 3}</div>}
         </div>
       )}
 
@@ -422,11 +418,11 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond, busy = fal
                   <span className={`row-chk${checked ? " on" : ""}`} style={{ width: 14, height: 14 }}>
                     {checked && <CheckIcon size={9} />}
                   </span>
-                  <span className="trunc" style={{ fontSize: 12, fontWeight: 560, color: "var(--ink-1)" }}>
+                  <span className="trunc" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-1)" }}>
                     {title}
                   </span>
                 </div>
-                <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)", flexShrink: 0 }}>
+                <span style={{ fontSize: 12, color: "var(--ink-3)", flexShrink: 0 }}>
                   {formatBytes(it.total_size_bytes)}
                 </span>
               </button>
@@ -440,7 +436,7 @@ export function TeamArrivalBladeCard({ offer, privacyVeil, onRespond, busy = fal
       <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
         <button
           type="button"
-          className="btn sm cyan-pri"
+          className="btn sm pri"
           style={{ flex: 1, justifyContent: "center" }}
           disabled={busy || (expanded && selectedCount === 0)}
           onClick={() =>
@@ -647,6 +643,21 @@ export function AmbientHudWindow() {
   );
   const currentOtp = activeOtps[safeOtpIndex] ?? null;
 
+  // The window is only as tall as its cards, and cards grow when their items are listed.
+  const stackRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const cards = [...(stackRef.current?.children ?? [])] as HTMLElement[];
+    if (!cards.length || typeof ResizeObserver === "undefined") return;
+    let sent = 0;
+    const report = () => {
+      const height = 16 + cards.reduce((sum, card) => sum + card.offsetHeight, 0) + 8 * (cards.length - 1);
+      if (height !== sent) void api.resizeAmbientHud(sent = height).catch(() => {});
+    };
+    const observer = new ResizeObserver(report);
+    cards.forEach((card) => observer.observe(card));
+    return () => observer.disconnect();
+  });
+
   if (hidden || privacyVeil) return null;
   const showOtp = Boolean(currentOtp);
   const showStack = pasteStack.armed || pasteStack.items.length > 0 || stackJustDone !== null;
@@ -757,6 +768,7 @@ export function AmbientHudWindow() {
 
   return (
     <main
+      ref={stackRef}
       className="ambient-hud-stack"
       aria-label="UniSync"
     >
@@ -823,7 +835,7 @@ export function AmbientHudWindow() {
         />
       ))}
       {remainingOffers > 0 && (
-        <small className="mono" style={{ color: "var(--ink-2)" }}>
+        <small style={{ color: "var(--ink-2)" }}>
           +{remainingOffers} more {remainingOffers === 1 ? "offer" : "offers"}
         </small>
       )}

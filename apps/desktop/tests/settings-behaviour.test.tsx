@@ -279,3 +279,30 @@ test("saving copies from unknown apps is offered only where Wayland hides the ap
   expect(toggle()!.checked).toBe(true);
   expect(document.body.textContent).toContain("Copies from these apps are saved too.");
 });
+
+test("a deleted routing rule can be brought back unchanged", async () => {
+  answers.delete_space_routing_rule = { enabled: true, device_roles: {}, routing_rules: [] };
+  const undo: (() => void)[] = [];
+  const notify = (title: string, _detail?: string, action?: { onAction?: () => void }) => {
+    notes.push(title);
+    if (action?.onAction) undo.push(action.onAction);
+  };
+  await mount({ initialTab: "spaces", notify: notify as unknown as SettingsModalProps["notify"] });
+  await click("Delete the rule for linear.app");
+  expect(calls.find(c => c.command === "delete_space_routing_rule")!.args).toEqual({ ruleId: RULE.rule_id });
+  expect(notes).toContain("Rule deleted");
+  await act(async () => undo[0]());
+  expect(calls.find(c => c.command === "upsert_space_routing_rule")!.args.rule).toEqual(RULE);
+});
+
+test("finding a setting looks past tab names and says when nothing matches", async () => {
+  await mount({});
+  const tabs = () => [...document.querySelectorAll(".settings-nav-item")].map(item => item.textContent);
+  await type("Find a setting", "backup");
+  expect(tabs()).toEqual(["Updates and backup"]);
+  await type("Find a setting", "accent");
+  expect(tabs()).toEqual(["General"]);
+  await type("Find a setting", "zzz");
+  expect(tabs()).toEqual([]);
+  expect(document.querySelector('.settings-sidebar [role="status"]')!.textContent).toContain("zzz");
+});

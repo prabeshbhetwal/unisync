@@ -705,7 +705,7 @@ export function QuickOverlayHost() {
             e.stopPropagation();
           }}
         >
-          <span className="trunc" style={{ fontWeight: 560 }}>
+          <span className="trunc" style={{ fontWeight: 500 }}>
             {activeUndoBatch.ids.length === 1
               ? "Deleted 1 clip"
               : `Deleted ${activeUndoBatch.ids.length} clips`}
@@ -759,7 +759,7 @@ export function QuickOverlayHost() {
           {visibleNotice.tone === "error" && (
             <AlertTriangleIcon size={12} color="var(--sig-rose)" />
           )}
-          <span className="trunc" style={{ fontWeight: 560 }}>
+          <span className="trunc" style={{ fontWeight: 500 }}>
             {visibleNotice.detail
               ? `${visibleNotice.message}: ${visibleNotice.detail}`
               : visibleNotice.message}
@@ -817,7 +817,7 @@ export function QuickOverlayHost() {
               </button>
               <button
                 type="button"
-                className="btn sm rose"
+                className="btn sm danger"
                 onClick={confirmDelete}
               >
                 <TrashIcon size={11} />

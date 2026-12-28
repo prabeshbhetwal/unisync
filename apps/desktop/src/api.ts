@@ -1393,7 +1393,7 @@ export const api = {
         const circleId = makeLocalId("team");
         const circle: TeamCircleDto = {
           team_circle_id: circleId,
-          name: clean.startsWith("unisync://") ? "Joined Team Circle" : `Room ${clean.slice(0, 7)}`,
+          name: clean.startsWith("unisync://") ? "Joined team" : `Room ${clean.slice(0, 7)}`,
           monogram: "TC",
           local_role: "member",
           ttl_mode: "ephemeral_4h",
@@ -1736,6 +1736,19 @@ export const api = {
       },
     ),
 
+  deleteSpaceRoutingRule: (ruleId: string) =>
+    invokeWithFallback<SpacesStateDto>(
+      "delete_space_routing_rule",
+      { ruleId },
+      () => {
+        const routing_rules = fallbackState.spaces.routing_rules.filter(rule => rule.rule_id !== ruleId);
+        fallbackState.spaces = { ...fallbackState.spaces, routing_rules };
+        saveJson(STORAGE_SPACES_KEY, fallbackState.spaces);
+        emitLocalEvent("unisync://spaces-changed", fallbackState.spaces);
+        return { ...fallbackState.spaces };
+      },
+    ),
+
   // --- Sequential Paste Stack (FIFO / LIFO · CD-04, CD-07) ---
   getPasteStackState: () =>
     invokeWithFallback<PasteStackStateDto>(
@@ -1935,6 +1948,13 @@ export const api = {
         emitLocalEvent("unisync://overlay-open", payload);
       },
     ),
+
+  /** Asks macOS to let UniSync paste for you. Resolves to whether it already may. */
+  requestPastePermission: () => invoke<boolean>("request_paste_permission"),
+
+  /** Tells the pop-up cards' window how tall its cards are, so none is cut off. */
+  resizeAmbientHud: (logicalHeight: number) =>
+    invokeWithFallback<void>("resize_ambient_hud", { logicalHeight }, () => undefined),
 
   hideQuickOverlay: () =>
     invokeWithFallback<void>("hide_quick_overlay", undefined, () => undefined),

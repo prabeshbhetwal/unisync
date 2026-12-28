@@ -163,17 +163,17 @@ function SelectedImage({ item, openRequested, onKeepOffline, onNotify, children 
         {children}
       </div>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <span style={{ fontSize: 12.5, fontWeight: 600 }} className="trunc">
+        <span style={{ fontSize: 13, fontWeight: 600 }} className="trunc">
           {item.file_name || "Clipboard Image"}
         </span>
         <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
-          <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>{imageDetails(item)}</span>
+          <span style={{ fontSize: 12, color: "var(--ink-3)" }}>{imageDetails(item)}</span>
           <button type="button" className="btn xs" disabled={viewer === "loading"} onClick={openViewer}>
-            <MaximizeIcon size={11} /> {viewer === "loading" ? "Loading…" : "Full Size"}
+            <MaximizeIcon size={11} /> {viewer === "loading" ? "Loading…" : "Full size"}
           </button>
           {!item.kept_offline && (
             <button type="button" className="btn xs" onClick={onKeepOffline}>
-              <HardDriveIcon size={11} /> Keep Offline
+              <HardDriveIcon size={11} /> Keep offline
             </button>
           )}
         </div>

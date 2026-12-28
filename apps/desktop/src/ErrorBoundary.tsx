@@ -41,7 +41,6 @@ export class ErrorBoundary extends Component<Props, State> {
 
   render() {
     if (!this.state.error) return this.props.children;
-    const message = this.state.error.message || "An unexpected interface error occurred.";
     return (
       <main className="error-recovery-stage" role="alert">
         <div className="error-recovery-card">
@@ -49,20 +48,19 @@ export class ErrorBoundary extends Component<Props, State> {
             <Brand size={28} />
             <span>UniSync</span>
           </div>
-          <h1 className="error-recovery-title">Interface paused to recover</h1>
+          <h1 className="error-recovery-title">Something went wrong</h1>
           <p className="error-recovery-copy">
-            The desktop view ran into an unexpected error and stopped rendering.
+            This window stopped working. Reload it to carry on.
           </p>
           <div className="error-trust-banner">
             <ShieldCheckIcon size={18} weight="BoldDuotone" color="var(--sig-em)" />
             <div>
-              <strong>Your vault is intact</strong>
+              <strong>Your clips are safe</strong>
               <p>
-                Encrypted SQLCipher clipboard history, Spaces keys, and Circle identities remain safe on disk.
+                Your history, devices and teams are still saved on this computer.
               </p>
             </div>
           </div>
-          <pre className="error-recovery-detail mono">{message}</pre>
           <div className="error-recovery-actions">
             <button
               type="button"

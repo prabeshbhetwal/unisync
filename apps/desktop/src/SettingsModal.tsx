@@ -4,7 +4,7 @@ import QRCode from "qrcode";
 import { api, getDeviceTintSlot } from "./api";
 import { AppearanceControls } from "./appearance";
 import { Brand } from "./brand";
-import { copyValue, formatSize, presenceDetail, timeAgo, Transport } from "./clips";
+import { copyValue, formatSize, platformName, presenceDetail, timeAgo, Transport } from "./clips";
 import { useDialog } from "./dialog";
 import { describeError } from "./errors";
 import {
@@ -26,6 +26,7 @@ import {
   QrCodeIcon,
   RadarIcon,
   RefreshIcon,
+  SearchIcon,
   SendIcon,
   ServerIcon,
   SettingsIcon,
@@ -78,7 +79,6 @@ const TRANSPORT_ORDER = ["Lan", "MeshVpn", "P2pIroh", "OfflineRelay", null] as c
 const OS = detectOs();
 const IS_MAC = OS === "mac";
 const IS_LINUX = OS === "linux";
-const THIS_COMPUTER = IS_MAC ? "This Mac" : OS === "windows" ? "This PC" : "This computer";
 const AUTO_POP_UNAVAILABLE = "Not available. UniSync can't tell for sure when another app has pasted, so it could skip a clip. Use the Paste next shortcut instead.";
 const MIN_BACKUP_PASSPHRASE = 12;
 const MATCH_KIND_LABELS: Record<SpaceRoutingMatchKind, string> = {
@@ -220,7 +220,7 @@ export function sortCirclePeers(peers: PeerDto[]): PeerDto[] {
 
 export function peerPresenceSummary(peer: PeerDto, now = Date.now()) {
   if (peer.is_self) {
-    return { statusLabel: "This device", detail: `${peer.platform} · This device`, online: true };
+    return { statusLabel: "This device", detail: `${platformName(peer.platform)} · This device`, online: true };
   }
   if (peer.connected) {
     const tier =
@@ -234,18 +234,18 @@ export function peerPresenceSummary(peer: PeerDto, now = Date.now()) {
               ? "Connected by relay"
               : "Online";
     const latency = peer.latency_ms != null ? ` · ${peer.latency_ms.toFixed(1)} ms` : "";
-    return { statusLabel: tier, detail: `${peer.platform} · ${tier}${latency}`, online: true };
+    return { statusLabel: tier, detail: `${platformName(peer.platform)} · ${tier}${latency}`, online: true };
   }
   if (peer.last_error?.includes("update the peer to reconcile")) {
-    return { statusLabel: "Update needed", detail: `${peer.platform} · Update and reopen UniSync on this device`, online: false };
+    return { statusLabel: "Update needed", detail: `${platformName(peer.platform)} · Update and reopen UniSync on this device`, online: false };
   }
   if (peer.seen_on_lan) {
-    return { statusLabel: "Nearby", detail: `${peer.platform} · Nearby, not connected`, online: false };
+    return { statusLabel: "Nearby", detail: `${platformName(peer.platform)} · Nearby, not connected`, online: false };
   }
   const lastTs = peer.last_seen_ms ?? peer.last_connected_ms;
   return {
     statusLabel: "Offline",
-    detail: lastTs ? `${peer.platform} · Last seen ${timeAgo(lastTs, now)}` : `${peer.platform} · Offline`,
+    detail: lastTs ? `${platformName(peer.platform)} · Last seen ${timeAgo(lastTs, now)}` : `${platformName(peer.platform)} · Offline`,
     online: false,
   };
 }
@@ -305,12 +305,14 @@ export function ConfirmModal({
   confirm,
   cancel,
   action = "Confirm",
+  destructive = true,
 }: {
   title: string;
   description: string;
   confirm: () => void;
   cancel: () => void;
   action?: string;
+  destructive?: boolean;
 }) {
   const dialog = useRef<HTMLDivElement>(null);
   const descriptionId = useId();
@@ -323,7 +325,7 @@ export function ConfirmModal({
         <p id={descriptionId} style={{ fontSize: 12, color: "var(--ink-2)", lineHeight: 1.5 }}>{description}</p>
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 4 }}>
           <button type="button" className="btn sm" data-autofocus onClick={cancel}>Cancel</button>
-          <button type="button" className="btn sm rose" onClick={confirm}>{action}</button>
+          <button type="button" className={`btn sm ${destructive ? "danger" : "pri"}`} onClick={confirm}>{action}</button>
         </div>
       </div>
     </div>
@@ -368,7 +370,7 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
   if (prompt.approved) {
     return (
       <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label="Waiting for the other device">
-        <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-em-bdr)" }}>
+        <div className="modal-glass" style={{ maxWidth: 440 }}>
           <strong style={{ fontSize: 14 }}>Now confirm on {prompt.device_name}</strong>
           <div role="status" style={{ fontSize: 12, color: "var(--ink-2)" }}>
             {expired
@@ -385,13 +387,13 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
 
   return (
     <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label={prompt.incoming ? "Incoming pairing request" : "Confirm pairing"}>
-      <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-em-bdr)" }}>
+      <div className="modal-glass" style={{ maxWidth: 440 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <VerificationMotif seed={prompt.verification_code || prompt.request_id} size={42} />
           <div>
             <strong style={{ fontSize: 14 }}>Is {prompt.device_name} your own device?</strong>
             <div style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
-              {prompt.platform} · {compares
+              {platformName(prompt.platform)} · {compares
                 ? "Approve only if the other device shows the same six digits."
                 : "This device used your PIN or QR code and wants to join."} Personal pairing shares clipboard history, including past items. For someone else, decline personal pairing and invite them to a team.
             </div>
@@ -406,7 +408,7 @@ export function PairingRequestDialog({ prompt, run, onTeam }: { prompt: NearbyPa
           </div>
         </div>}
         {remainingSecs !== null && (
-          <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textAlign: "center" }}>
+          <div style={{ fontSize: 12, color: "var(--ink-3)", textAlign: "center" }}>
             {expired ? "This request has expired. Start pairing again." : `Expires in ${formatCountdown(remainingSecs)}`}
           </div>
         )}
@@ -447,7 +449,7 @@ export function JoinReview({ details, address, joining, onBack, onJoin }: {
       </strong>
       <div style={{ fontSize: 12, color: "var(--ink-2)" }}>
         Personal pairing shares clipboard history, including past items. Only join a device you own.
-        {details.leaves_circle && ` This device will leave its current Circle and stop syncing with ${others} other device${others === 1 ? "" : "s"}.`}
+        {details.leaves_circle && ` This device will leave its current group and stop syncing with ${others} other device${others === 1 ? "" : "s"}.`}
       </div>
       {joining && <div role="status" style={{ fontSize: 12 }}>Approve this device on the other one to finish.</div>}
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
@@ -620,9 +622,9 @@ export function PairDeviceModal({
 
   return (
     <div ref={dialog} className="modal-scrim" role="dialog" aria-modal="true" aria-label="Sync my own devices" onClick={onClose}>
-      <div className="modal-glass" style={{ maxWidth: 500, borderColor: "var(--sig-em-bdr)" }} onClick={e => e.stopPropagation()}>
+      <div className="modal-glass" style={{ maxWidth: 500 }} onClick={e => e.stopPropagation()}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13.5, fontWeight: 650 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 14, fontWeight: 600 }}>
             <RadarIcon size={16} active color="var(--sig-em)" />
             <span>Sync my own devices</span>
           </div>
@@ -632,13 +634,13 @@ export function PairDeviceModal({
         </div>
 
         <div className="seg" style={{ alignSelf: "flex-start" }} role="tablist">
-          <button type="button" className={tab === "radar" ? "on-em" : ""} onClick={() => setTab("radar")}>
+          <button type="button" className={tab === "radar" ? "on" : ""} onClick={() => setTab("radar")}>
             Nearby ({unpairedNearby.length})
           </button>
-          <button type="button" className={tab === "offer" ? "on-em" : ""} onClick={() => setTab("offer")}>
+          <button type="button" className={tab === "offer" ? "on" : ""} onClick={() => setTab("offer")}>
             Show PIN / QR
           </button>
-          <button type="button" className={tab === "join" ? "on-em" : ""} onClick={() => setTab("join")}>
+          <button type="button" className={tab === "join" ? "on" : ""} onClick={() => setTab("join")}>
             Enter PIN / Link
           </button>
         </div>
@@ -681,11 +683,11 @@ export function PairDeviceModal({
                   <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                     <VerificationMotif seed={peer.device_id} compact />
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 620, display: "flex", alignItems: "center", gap: 6 }}>
+                      <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
                         <span className="trunc">{peer.device_name}</span>
-                        <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>{peer.platform}</span>
+                        <span style={{ fontSize: 12, color: "var(--ink-3)" }}>{platformName(peer.platform)}</span>
                       </div>
-                      <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-em)" }}>
+                      <div className="trunc" style={{ fontSize: 12, color: "var(--sig-em)" }}>
                         {peer.supports_nearby_pairing ? "Approval required" : "Use a PIN"}
                       </div>
                     </div>
@@ -754,7 +756,7 @@ export function PairDeviceModal({
                   </div>
                 </div>}
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                  <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                     {live ? `Changes in ${formatCountdown(expirySecs)}` : "Getting a new PIN…"}
                   </span>
                   {live && <button type="button" className="btn xs" onClick={() => copyOffer(offer.pin6!, "Pairing PIN copied")}>
@@ -766,15 +768,15 @@ export function PairDeviceModal({
             {offerMode === "QrSecret" && (
               <div style={{ display: "flex", alignItems: "center", gap: 14, padding: 10, borderRadius: 12, background: "var(--surface-well)" }}>
                 {qrUrl && live ? (
-                  <img src={qrUrl} alt="Pairing QR" style={{ width: 124, height: 124, borderRadius: 10, background: "#fff", padding: 4 }} />
+                  <img src={qrUrl} alt="Pairing QR" style={{ width: 124, height: 124, borderRadius: 8, background: "#fff", padding: 4 }} />
                 ) : (
-                  <div style={{ width: 124, height: 124, borderRadius: 10, background: "var(--surface-2)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <div style={{ width: 124, height: 124, borderRadius: 8, background: "var(--surface-2)", display: "flex", alignItems: "center", justifyContent: "center" }}>
                     <QrCodeIcon size={28} />
                   </div>
                 )}
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
                   <strong style={{ fontSize: 12 }}>Scan with UniSync mobile or desktop</strong>
-                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                  <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                     {!offer ? "Making a code…" : live ? `Expires in ${formatCountdown(expirySecs)}` : "This code has expired. Choose New code."}
                   </span>
                   {offer?.qr_uri && live && (
@@ -788,7 +790,7 @@ export function PairDeviceModal({
             <div className="dev-row">
               <div style={{ minWidth: 0 }}>
                 <div className="caps">This device's address</div>
-                <div className="mono trunc" style={{ fontSize: 12 }}>{selfEndpoint}</div>
+                <div className="trunc" style={{ fontSize: 12 }}>{selfEndpoint}</div>
               </div>
               <button type="button" className="btn xs" onClick={() => copyValue(selfEndpoint, notify, "Address copied")}>
                 <CopyIcon size={11} /> Copy
@@ -913,21 +915,21 @@ const HOTKEY_PRESETS: Record<
   { name: string; subtitle: string; copied_stack: string; quick_shelf: string; paste_next: string }
 > = {
   standard: {
-    name: "Standard (Recommended)",
-    subtitle: "Shortcuts for recent clips, the Quick Shelf and pasting the next queued clip",
+    name: "Standard",
+    subtitle: "Copied Stack, Quick Shelf and pasting the next queued clip",
     copied_stack: "Alt+Shift+V",
     quick_shelf: IS_MAC ? "Command+Shift+V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+V",
     paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
   },
   plain_text_purist: {
-    name: "Plain-Text Purist",
-    subtitle: `Leaves ${formatShortcut("CmdOrCtrl+Shift+V", OS)} for plain-text paste in your apps`,
+    name: "Keep plain-text paste",
+    subtitle: `Many apps paste plain text with ${formatShortcut("CmdOrCtrl+Shift+V", OS)}. This moves the Quick Shelf to other keys.`,
     copied_stack: "Alt+Shift+V",
     quick_shelf: "Alt+Shift+S",
     paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
   },
   stack_only: {
-    name: "Stack Only",
+    name: "Copied Stack only",
     subtitle: "No shortcut for the Quick Shelf",
     copied_stack: "Alt+Shift+V",
     quick_shelf: "",
@@ -970,6 +972,7 @@ export function SettingsModal({
   removeUnpinned,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
+  const [navSearch, setNavSearch] = useState("");
   const [deviceName, setDeviceName] = useState(status.device_name);
   const [ttlDays, setTtlDays] = useState(String(status.media_ttl_days));
   const [maxMb, setMaxMb] = useState(String(status.max_storage_mb));
@@ -1288,7 +1291,7 @@ export function SettingsModal({
       onSpacesStateChange(next);
       setRulePattern("");
       setEditingRule(null);
-      notify(editingRule ? "Routing rule changed" : "Routing rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
+      notify(editingRule ? "Rule changed" : "Rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
     } catch (err) {
       notify(editingRule ? "Couldn't change the rule" : "Couldn't add the rule", describeError(err).message);
     } finally {
@@ -1403,16 +1406,19 @@ export function SettingsModal({
   ).length;
   const strength = backupMode === "export" ? passphraseStrength(backupPassphrase) : null;
 
-  const navItems: readonly { id: SettingsTabId; label: string; Icon: typeof SettingsIcon }[] = [
-    { id: "general", label: "General & Theme", Icon: SettingsIcon },
-    { id: "spaces", label: "Spaces & Routing", Icon: LayersIcon },
-    { id: "hotkeys", label: "Hotkeys & Stack", Icon: KeyboardIcon },
-    { id: "clipboard", label: "Sync & Privacy", Icon: ClipboardIcon },
-    { id: "otp", label: "Verification codes", Icon: ShieldKeyholeIcon },
-    { id: "transfers", label: "Devices & Transfers", Icon: UsersGroupIcon },
-    { id: "developer", label: "MCP & Plugins", Icon: TerminalIcon },
-    { id: "updates", label: "Updates & Backup", Icon: SparklesIcon },
+  // The words after each name are what people look for there, so the search box finds them.
+  const navItems: readonly { id: SettingsTabId; label: string; words: string; Icon: typeof SettingsIcon }[] = [
+    { id: "general", label: "General", words: "device name open at login start appearance theme dark light accent color density text size history storage limit clear", Icon: SettingsIcon },
+    { id: "transfers", label: "Devices and transfers", words: "pair phone remove send files folder relay address phone controls", Icon: UsersGroupIcon },
+    { id: "clipboard", label: "Clipboard and privacy", words: "sync save history download limit attachments ignored apps passwords notify link titles delete", Icon: ClipboardIcon },
+    { id: "hotkeys", label: "Shortcuts", words: "keyboard keys hotkeys copied stack quick shelf paste queue", Icon: KeyboardIcon },
+    { id: "spaces", label: "Personal and Work", words: "spaces work safe rules routing website app", Icon: LayersIcon },
+    { id: "otp", label: "Verification codes", words: "otp 2fa sms messages browser extension email imap", Icon: ShieldKeyholeIcon },
+    { id: "updates", label: "Updates and backup", words: "version check install export import passphrase license", Icon: SparklesIcon },
+    { id: "developer", label: "AI tools and plugins", words: "mcp server token claude developer", Icon: TerminalIcon },
   ];
+  const wanted = navSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const shownNavItems = navItems.filter(item => wanted.every(word => `${item.label} ${item.words}`.toLowerCase().includes(word)));
 
   return (
     <>
@@ -1420,9 +1426,8 @@ export function SettingsModal({
       <div className="settings-modal" onClick={e => e.stopPropagation()}>
         <header className="settings-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <SettingsIcon size={16} active color="var(--us-accent-fg)" />
-            <strong style={{ fontSize: 13.5 }}>Settings</strong>
-            <span className="kbd">v{status.app_version}</span>
+            <SettingsIcon size={16} />
+            <strong style={{ fontSize: 15 }}>Settings</strong>
           </div>
           <button type="button" className="btn xs icon-only" aria-label="Close settings" onClick={onClose}>
             <CloseIcon size={13} />
@@ -1431,7 +1436,21 @@ export function SettingsModal({
 
         <div className="settings-body">
           <nav className="settings-sidebar" aria-label="Settings categories">
-            {navItems.map(({ id, label, Icon }) => {
+            <label className="search-box settings-search">
+              <SearchIcon size={13} color="var(--ink-3)" aria-hidden="true" />
+              <input
+                type="search"
+                value={navSearch}
+                onChange={e => setNavSearch(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === "Enter" && shownNavItems[0]) setTab(shownNavItems[0].id);
+                }}
+                placeholder="Find a setting"
+                aria-label="Find a setting"
+              />
+            </label>
+            {shownNavItems.length === 0 && <small className="ws-section-meta" role="status" style={{ padding: "4px 8px" }}>Nothing matches “{navSearch.trim()}”</small>}
+            {shownNavItems.map(({ id, label, Icon }) => {
               const active = tab === id;
               return (
                 <button
@@ -1455,7 +1474,7 @@ export function SettingsModal({
                 <div className="settings-card">
                   <div className="ws-section-head">
                     <strong>This device</strong>
-                    <span className="ws-section-meta mono">{status.platform}</span>
+                    <span className="ws-section-meta">{platformName(status.platform)}</span>
                   </div>
                   <form
                     style={{ display: "flex", gap: 6 }}
@@ -1478,10 +1497,10 @@ export function SettingsModal({
                   </form>
                   <label className="setting-row">
                     <span className="setting-label">
-                      <span>Launch at login</span>
+                      <span>Open at login</span>
                       <small>{status.autostart == null
                         ? "Login status unavailable. Check your system login items."
-                        : "Start UniSync quietly in the tray when you sign in."}</small>
+                        : OS === "mac" ? "Starts quietly in the menu bar when you sign in." : "Starts quietly in the tray when you sign in."}</small>
                     </span>
                     <input
                       className="switch"
@@ -1512,27 +1531,27 @@ export function SettingsModal({
                       const mb = Math.max(128, Math.min(102_400, Math.round(Number(maxMb) || 2048)));
                       setTtlDays(String(days));
                       setMaxMb(String(mb));
-                      void run(() => api.setRetentionPolicy(days, mb), "Storage policy saved");
+                      void run(() => api.setRetentionPolicy(days, mb), "Storage limits saved");
                     }}
                   >
                     <label className="setting-label">
-                      <span>Keep media (days)</span>
+                      <span>Keep images and files (days)</span>
                       <input type="number" min={1} max={365} value={ttlDays} onChange={e => setTtlDays(e.target.value)} />
                     </label>
                     <label className="setting-label">
                       <span>Storage limit (MB)</span>
                       <input type="number" min={128} max={102400} value={maxMb} onChange={e => setMaxMb(e.target.value)} />
                     </label>
-                    <button type="submit" className="btn">Save Policy</button>
+                    <button type="submit" className="btn">Save</button>
                   </form>
                   <div className="ws-settings-divider" />
                   <div className="setting-row">
                     <span className="setting-label">
-                      <span>Clear unpinned clipboard history</span>
+                      <span>Delete everything that isn’t pinned</span>
                       <small>You can undo this for 60 seconds.</small>
                     </span>
                     <button type="button" className="btn rose" onClick={removeUnpinned}>
-                      <TrashIcon size={12} /> Clear unpinned…
+                      <TrashIcon size={12} /> Delete unpinned…
                     </button>
                   </div>
                 </div>
@@ -1548,14 +1567,11 @@ export function SettingsModal({
                       <SpaceGlyph space="both" size={12} />
                       <strong>Personal and Work spaces</strong>
                     </div>
-                    <span className={`btn xs ${spacesState.enabled ? "work" : ""}`} style={{ cursor: "default" }}>
-                      {spacesState.enabled ? "On" : "Off"}
-                    </span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label">
                       <span>Use separate spaces</span>
-                      <small>Keeps work clips apart from personal ones. Press {formatShortcut("CmdOrCtrl+`", OS)} to switch.</small>
+                      <small>Keeps work clips apart from personal ones. {OS === "mac" ? "Press ⌘1, ⌘2 or ⌘3 to switch." : `Press ${formatShortcut("CmdOrCtrl+`", OS)} to switch.`}</small>
                     </span>
                     <input
                       className="switch"
@@ -1602,7 +1618,7 @@ export function SettingsModal({
                     <strong>What each device receives</strong>
                     <span className="ws-section-meta">Work-only devices never receive personal clips</span>
                   </div>
-                  <div className="dev-list" style={{ maxHeight: 180 }}>
+                  <div className="dev-list" style={{ maxHeight: 290 }}>
                     {sortCirclePeers(status.peers).map(peer => {
                       const role: DeviceSpaceRole = spacesState.device_roles[peer.device_id] ?? peer.space_role ?? "dual";
                       return (
@@ -1610,10 +1626,10 @@ export function SettingsModal({
                           <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                             <PlatformIcon platform={peer.platform} size={14} />
                             <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 12, fontWeight: 590 }} className="trunc">
+                              <div style={{ fontSize: 12, fontWeight: 600 }} className="trunc">
                                 {peer.device_name} {peer.is_self ? "(This device)" : ""}
                               </div>
-                              <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>{peer.platform}</div>
+                              <div style={{ fontSize: 12, color: "var(--ink-3)" }}>{platformName(peer.platform)}</div>
                             </div>
                           </div>
                           <div className="seg">
@@ -1622,7 +1638,7 @@ export function SettingsModal({
                                 key={r}
                                 type="button"
                                 aria-pressed={role === r}
-                                className={role === r ? (r === "work" ? "on-work" : r === "personal" ? "on-em" : "on") : ""}
+                                className={role === r ? "on" : ""}
                                 onClick={() => void run(async () => {
                                   const next = await api.setDeviceSpaceRole(peer.device_id, r);
                                   onSpacesStateChange(next);
@@ -1640,17 +1656,18 @@ export function SettingsModal({
 
                 <div className="settings-card">
                   <div className="ws-section-head">
-                    <strong>Routing rules ({spacesState.routing_rules.length})</strong>
+                    <strong>Sort clips automatically</strong>
+                    <span className="ws-section-meta">Copies that match a rule go to that space</span>
                   </div>
-                  <div className="dev-list" style={{ maxHeight: 168 }}>
+                  <div className="dev-list" style={{ maxHeight: 290 }}>
                     {spacesState.routing_rules.map(rule => (
                       <div className="dev-row" key={rule.rule_id}>
                         <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                           <span className={`space-pip ${rule.target_space}`}>
-                            {rule.target_space === "work" ? "■ Work" : "● Personal"}
+                            {rule.target_space === "work" ? "Work" : "Personal"}
                           </span>
-                          <span className="kbd">{MATCH_KIND_LABELS[rule.match_kind] ?? "Other"}</span>
-                          <span className="mono trunc" style={{ fontSize: 12 }}>{rule.pattern}</span>
+                          <span className="ws-section-meta">{MATCH_KIND_LABELS[rule.match_kind] ?? "Other"}</span>
+                          <span className="trunc" style={{ fontSize: 12 }}>{rule.pattern}</span>
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                         <button
@@ -1666,6 +1683,26 @@ export function SettingsModal({
                           }}
                         >
                           Edit
+                        </button>
+                        <button
+                          type="button"
+                          className="btn xs icon-only"
+                          title="Delete this rule"
+                          aria-label={`Delete the rule for ${rule.pattern}`}
+                          onClick={async () => {
+                            try {
+                              onSpacesStateChange(await api.deleteSpaceRoutingRule(rule.rule_id));
+                              if (editingRule?.rule_id === rule.rule_id) { setEditingRule(null); setRulePattern(""); }
+                              notify("Rule deleted", rule.pattern, {
+                                actionLabel: "Undo",
+                                onAction: () => void run(async () => onSpacesStateChange(await api.upsertSpaceRoutingRule(rule))),
+                              });
+                            } catch (err) {
+                              notify("Couldn't delete the rule", describeError(err).message);
+                            }
+                          }}
+                        >
+                          <TrashIcon size={12} />
                         </button>
                         <input
                           className="switch"
@@ -1731,8 +1768,8 @@ export function SettingsModal({
                           value={ruleTarget}
                           onChange={e => setRuleTarget(e.target.value as SpaceId)}
                         >
-                          <option value="work">→ Work Space</option>
-                          <option value="personal">→ Personal Space</option>
+                          <option value="work">Work</option>
+                          <option value="personal">Personal</option>
                         </select>
                         <ChevronDownIcon size={12} aria-hidden="true" />
                       </div>
@@ -1772,16 +1809,18 @@ export function SettingsModal({
                           style={{
                             flexDirection: "column",
                             alignItems: "flex-start",
+                            justifyContent: "flex-start",
+                            gap: 4,
                             textAlign: "left",
-                            padding: 9,
+                            padding: 12,
                           }}
                           onClick={() => void applyHotkeyPreset(pid)}
                         >
                           <strong style={{ fontSize: 12 }}>{p.name}</strong>
-                          <small style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
+                          <small style={{ fontSize: 12, color: "var(--ink-3)" }}>
                             {[p.copied_stack, p.quick_shelf, p.paste_next].filter(Boolean).map(binding => formatShortcut(binding, OS)).join(" · ")}
                           </small>
-                          <small style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>{p.subtitle}</small>
+                          <small style={{ fontSize: 12, color: "var(--ink-2)" }}>{p.subtitle}</small>
                         </button>
                       );
                     })}
@@ -1795,7 +1834,7 @@ export function SettingsModal({
                   </div>
                   {(
                     [
-                      ["copied_stack", "Recent clips (at the text cursor)", hotkeyPrefs.copied_stack],
+                      ["copied_stack", "Copied Stack (recent clips at the text cursor)", hotkeyPrefs.copied_stack],
                       ["quick_shelf", "Quick Shelf (bottom of the screen)", hotkeyPrefs.quick_shelf],
                       ["paste_next", "Paste the next queued clip", hotkeyPrefs.paste_next],
                       ["main_window", "Open the main window", hotkeyPrefs.main_window],
@@ -1887,7 +1926,7 @@ export function SettingsModal({
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+S", OS)}</span> Send to a team</div>
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+E", OS)} / {formatShortcut("CmdOrCtrl+Shift+E", OS)}</span> Add to the queue / queue the selection</div>
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+S", OS)}</span> Reverse the queue order</div>
-                    <div><span className="kbd">{formatShortcut("CmdOrCtrl+`", OS)}</span> Switch space</div>
+                    <div><span className="kbd">{OS === "mac" ? "⌘1 / ⌘2 / ⌘3" : formatShortcut("CmdOrCtrl+`", OS)}</span> Switch space</div>
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+I", OS)}</span> Open or close Team Inbox</div>
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+H", OS)}</span> Hide or show clip content</div>
                   </div>
@@ -1901,7 +1940,7 @@ export function SettingsModal({
                 <div className="settings-card">
                   <div className="ws-section-head">
                     <strong>History and sync</strong>
-                    <span className="kbd">{policyState.uses_shared ? "Same rule on all devices" : "This device only"}</span>
+                    <span className="ws-section-meta">{policyState.uses_shared ? "Same on all devices" : "This device only"}</span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label">
@@ -1919,7 +1958,7 @@ export function SettingsModal({
                   <label className="setting-row">
                     <span className="setting-label">
                       <span>Sync the clipboard with your devices</span>
-                      <small>Share new copies and apply incoming clips across paired devices.</small>
+                      <small>Sends new copies to your other devices and receives theirs.</small>
                     </span>
                     <input
                       className="switch"
@@ -1958,15 +1997,15 @@ export function SettingsModal({
 
                   <div className="ws-settings-divider" />
                   <div className="setting-row">
-                    <strong style={{ fontSize: 12 }}>Automatic paste &amp; downloads</strong>
-                    <span className="kbd">{describeClipboardPolicy(policyState.effective)}</span>
+                    <strong style={{ fontSize: 13 }}>Clips from your other devices</strong>
+                    <span className="ws-section-meta">{describeClipboardPolicy(policyState.effective)}</span>
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {(
                       [
-                        ["off", "Off (history only)", "Save incoming clips without modifying this device's clipboard."],
-                        ["text_only", "Text and links only", "Apply text and links automatically. Download attachments manually."],
-                        ["size_limit", "Text + attachments", "Download incoming images and files automatically."],
+                        ["off", "History only", "Adds them to history and leaves this device's clipboard alone."],
+                        ["text_only", "Text and links", "Puts them on the clipboard. You choose when to download images and files."],
+                        ["size_limit", "Everything", "Also downloads images and files by itself."],
                       ] as const
                     ).map(([mode, title, desc]) => (
                       <label key={mode} className={`dev-row${draftPolicyMode === mode ? " is-active" : ""}`} style={{ cursor: "pointer" }}>
@@ -1979,7 +2018,7 @@ export function SettingsModal({
                             onChange={() => void saveClipboardPolicy(false, mode)}
                           />
                           <div>
-                            <div style={{ fontSize: 12, fontWeight: 590 }}>{title}</div>
+                            <div style={{ fontSize: 12, fontWeight: 600 }}>{title}</div>
                             <div style={{ fontSize: 12, color: "var(--ink-3)" }}>{desc}</div>
                           </div>
                         </div>
@@ -1989,7 +2028,7 @@ export function SettingsModal({
                   {draftPolicyMode === "size_limit" && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       <label className="setting-row">
-                        <span className="setting-label"><span>Set a custom limit</span></span>
+                        <span className="setting-label"><span>Limit the size</span></span>
                         <input
                           type="checkbox"
                           role="switch"
@@ -2025,7 +2064,7 @@ export function SettingsModal({
                           <button type="submit" className="btn" disabled={!draftPolicy.policy || policySaving !== null}>Apply</button>
                         </form>
                       ) : (
-                        <small>Unlimited by size. Large attachments can use more data and storage.</small>
+                        <small>No limit. Large files can use a lot of data and storage.</small>
                       )}
                     </div>
                   )}
@@ -2040,7 +2079,7 @@ export function SettingsModal({
                 <div className="settings-card">
                   <div className="ws-section-head">
                     <strong>Privacy and ignored apps</strong>
-                    <span className="btn xs em" style={{ cursor: "default" }}><LockIcon size={11} /> {status.wayland_exclusion_limited && status.wayland_capture_unknown_source ? "Copies marked private are skipped" : "Password managers skipped"}</span>
+                    <span className="ws-section-meta" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}><LockIcon size={11} /> {status.wayland_exclusion_limited && status.wayland_capture_unknown_source ? "Copies marked private are skipped" : "Password managers skipped"}</span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label"><span>Notify when clips arrive</span></span>
@@ -2067,7 +2106,7 @@ export function SettingsModal({
                   </label>
                   <label className="setting-row">
                     <span className="setting-label">
-                      <span>Keep removals on this device</span>
+                      <span>Delete only on this device</span>
                       <small>Deleting a clip here won&apos;t remove it from paired devices.</small>
                     </span>
                     <input
@@ -2147,7 +2186,7 @@ export function SettingsModal({
                     <strong>Your devices ({status.peers.length})</strong>
                     <button
                       type="button"
-                      className="btn xs pri"
+                      className="btn sm"
                       onClick={() => {
                         onClose();
                         onOpenPairDevice();
@@ -2156,7 +2195,7 @@ export function SettingsModal({
                       <PlusIcon size={11} /> Pair a device
                     </button>
                   </div>
-                  <div className="dev-list" style={{ maxHeight: 185 }}>
+                  <div className="dev-list" style={{ maxHeight: 290 }}>
                     {sortCirclePeers(status.peers).map(peer => {
                       const summary = peerPresenceSummary(peer);
                       const slot = getDeviceTintSlot(peer.device_id, undefined, peer.color_slot);
@@ -2167,16 +2206,16 @@ export function SettingsModal({
                             <PlatformIcon platform={peer.platform} size={15} color={tint} active={peer.connected || peer.is_self} />
                             <span className={`dot ${summary.online ? "" : "off"}`} />
                             <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 12, fontWeight: 590 }} className="trunc">{peer.device_name}</div>
-                              <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>{summary.detail}</div>
+                              <div style={{ fontSize: 12, fontWeight: 600 }} className="trunc">{peer.device_name}</div>
+                              <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>{summary.detail}</div>
                             </div>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                            {peer.is_self ? <span className="kbd">{THIS_COMPUTER}</span> : <Transport peer={peer} showTier />}
+                            {!peer.is_self && <Transport peer={peer} showTier />}
                             {!peer.is_self && (
                               <button
                                 type="button"
-                                className="btn xs rose icon-only"
+                                className="btn xs icon-only"
                                 title={`Remove ${peer.device_name}`}
                                 aria-label={`Remove ${peer.device_name}`}
                                 onClick={() => setRevokePeer(peer)}
@@ -2212,7 +2251,7 @@ export function SettingsModal({
                     </label>
                   </div>
                   <div className="setting-row">
-                    <span className="mono trunc" style={{ fontSize: 12, color: "var(--ink-2)" }} title={status.download_dir}>
+                    <span className="trunc" style={{ fontSize: 12, color: "var(--ink-2)" }} title={status.download_dir}>
                       Save folder: {status.download_dir}
                     </span>
                     <div style={{ display: "flex", gap: 5 }}>
@@ -2275,7 +2314,7 @@ export function SettingsModal({
                   {sendPaths.length > 0 && (
                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                       {sendPaths.map(p => (
-                        <button key={p} type="button" className="btn xs mono" onClick={() => setSendPaths(prev => prev.filter(x => x !== p))}>
+                        <button key={p} type="button" className="btn xs" onClick={() => setSendPaths(prev => prev.filter(x => x !== p))}>
                           {p.split(/[\\/]/).pop()} <CloseIcon size={10} />
                         </button>
                       ))}
@@ -2292,18 +2331,18 @@ export function SettingsModal({
                           </button>
                         )}
                       </div>
-                      <div className="dev-list" style={{ maxHeight: 165 }}>
+                      <div className="dev-list" style={{ maxHeight: 290 }}>
                         {transfers.map(t => {
                           const pct = t.total_bytes > 0 ? Math.min(100, Math.round((t.transferred_bytes / t.total_bytes) * 100)) : t.status === "completed" ? 100 : 0;
                           const firstSaved = t.saved_paths[0] ?? t.save_dir;
                           return (
                             <div className="dev-row" key={t.transfer_id} style={{ flexDirection: "column", alignItems: "stretch", gap: 5 }}>
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                <div style={{ fontSize: 12, fontWeight: 590 }}>
+                                <div style={{ fontSize: 12, fontWeight: 600 }}>
                                   {t.direction === "outgoing" ? "To " : "From "}
                                   {t.peer_device_name} · {t.total_files} {t.total_files === 1 ? "file" : "files"} ({formatSize(t.total_bytes)})
                                 </div>
-                                <span className={`btn xs ${t.status === "completed" ? "em" : t.status === "failed" ? "rose" : "amb"}`} style={{ cursor: "default" }}>
+                                <span style={{ fontSize: 12, flexShrink: 0, color: t.status === "completed" ? "var(--sig-em)" : t.status === "failed" ? "var(--sig-rose)" : "var(--ink-2)" }}>
                                   {TRANSFER_LABELS[t.status] ?? t.status}
                                 </span>
                               </div>
@@ -2314,7 +2353,7 @@ export function SettingsModal({
                                   <div className="prog-track" style={{ flex: 1 }}>
                                     <div className="prog-fill" style={{ width: `${pct}%` }} />
                                   </div>
-                                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                                  <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                                     {pct}%{t.status === "transferring" ? ` · ${formatRate(t.bytes_per_sec)} ${formatEta(t.eta_secs)}` : ""}
                                   </span>
                                 </div>
@@ -2323,11 +2362,11 @@ export function SettingsModal({
                                 {t.direction === "incoming" && t.status === "offered" && (
                                   <>
                                     <button type="button" className="btn xs pri" onClick={() => void run(() => api.acceptTransfer(t.transfer_id))}>Accept</button>
-                                    <button type="button" className="btn xs rose" onClick={() => void run(() => api.declineTransfer(t.transfer_id, "Declined"))}>Decline</button>
+                                    <button type="button" className="btn xs" onClick={() => void run(() => api.declineTransfer(t.transfer_id, "Declined"))}>Decline</button>
                                   </>
                                 )}
                                 {(t.status === "transferring" || (t.direction === "outgoing" && t.status === "offered")) && (
-                                  <button type="button" className="btn xs rose" onClick={() => void run(() => api.cancelTransfer(t.transfer_id, "Cancelled"))}>Cancel</button>
+                                  <button type="button" className="btn xs" onClick={() => void run(() => api.cancelTransfer(t.transfer_id, "Cancelled"))}>Cancel</button>
                                 )}
                                 {t.status === "completed" && firstSaved && (
                                   <>
@@ -2348,7 +2387,7 @@ export function SettingsModal({
                   <div className="ws-section-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <ServerIcon size={14} />
-                      <strong>Relay and connection details</strong>
+                      <strong>Relay</strong>
                     </div>
                   </div>
                   <form
@@ -2372,7 +2411,7 @@ export function SettingsModal({
                         <input value={relay} onChange={e => setRelay(e.target.value)} placeholder="https://relay.example.com" />
                       </label>
                       <label className="setting-label">
-                        <span>Access Token {status.relay_token_configured ? "(Saved)" : ""}</span>
+                        <span>Access token {status.relay_token_configured ? "(saved)" : ""}</span>
                         <input
                           type="password"
                           value={relayToken}
@@ -2397,8 +2436,10 @@ export function SettingsModal({
                       </div>
                     </div>
                   </form>
-                  <div className="ws-settings-divider" />
-                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", wordBreak: "break-all" }}>
+                  <details>
+                    <summary>Connection details for support</summary>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 8 }}>
+                  <div style={{ fontSize: 12, color: "var(--ink-3)", wordBreak: "break-all" }}>
                     Address: {status.quic_addr} · Group: {status.circle_id.slice(0, 12) || "—"} (version {status.circle_epoch})
                   </div>
                   {status.iroh_node_id && (
@@ -2407,10 +2448,12 @@ export function SettingsModal({
                     </button>
                   )}
                   {remotePeers.map(peer => (
-                    <div className="mono" key={peer.device_id} style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                    <div key={peer.device_id} style={{ fontSize: 12, color: "var(--ink-3)" }}>
                       {peer.device_name}: {presenceDetail(peer)}
                     </div>
                   ))}
+                    </div>
+                  </details>
                 </div>
               </>
             )}
@@ -2422,9 +2465,9 @@ export function SettingsModal({
                   <div className="ws-section-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <TerminalIcon size={14} />
-                      <strong>MCP server for AI tools</strong>
+                      <strong>AI tools (MCP server)</strong>
                     </div>
-                    <span className={`btn xs ${status.mcp_running ? "em" : ""}`} style={{ cursor: "default" }}>
+                    <span className="ws-section-meta">
                       {status.mcp_running ? "Running" : "Stopped"}
                     </span>
                   </div>
@@ -2450,7 +2493,7 @@ export function SettingsModal({
                     <div className="dev-row">
                       <span className="mono" style={{ fontSize: 12 }}>{status.mcp_addr}</span>
                       <button type="button" className="btn xs" onClick={() => copyValue(status.mcp_addr!, notify, "MCP endpoint copied")}>
-                        <CopyIcon size={11} /> Copy URL
+                        <CopyIcon size={11} /> Copy link
                       </button>
                     </div>
                   )}
@@ -2458,7 +2501,7 @@ export function SettingsModal({
                     <div className="dev-row">
                       <span className="mono" style={{ fontSize: 12 }}>Bearer {status.mcp_token.slice(0, 12)}…</span>
                       <button type="button" className="btn xs" onClick={() => copyValue(status.mcp_token!, notify, "MCP token copied")}>
-                        <CopyIcon size={11} /> Copy Token
+                        <CopyIcon size={11} /> Copy token
                       </button>
                     </div>
                   )}
@@ -2491,7 +2534,7 @@ export function SettingsModal({
                     plugins.map(p => (
                       <div className="dev-row" key={p.id}>
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12, fontWeight: 600 }}>{p.name} <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>v{p.version}</span></div>
+                          <div style={{ fontSize: 12, fontWeight: 600 }}>{p.name} <span style={{ fontSize: 12, color: "var(--ink-3)" }}>v{p.version}</span></div>
                           <div style={{ fontSize: 12, color: "var(--ink-3)" }}>{p.description}</div>
                         </div>
                         {p.approved && !p.needs_reapproval ? (
@@ -2505,7 +2548,7 @@ export function SettingsModal({
                         ) : (
                           <button
                             type="button"
-                            className="btn xs em"
+                            className="btn xs"
                             onClick={() => void run(() => api.approvePlugin(p.id, p.version).then(onRefreshPlugins), `Approved ${p.name}`)}
                           >
                             Approve
@@ -2524,7 +2567,7 @@ export function SettingsModal({
                 <div className="settings-card">
                   <div className="ws-section-head">
                     <strong>Software updates</strong>
-                    <span className="kbd">v{status.app_version}</span>
+                    <span className="ws-section-meta">Version {status.app_version}</span>
                   </div>
                   <label className="setting-row">
                     <span className="setting-label">
@@ -2540,8 +2583,8 @@ export function SettingsModal({
                     />
                   </label>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <button type="button" className="btn sm pri" disabled={checkingUpdate || installingUpdate} onClick={() => void onCheckUpdates(true)}>
-                      <RefreshIcon size={12} /> {checkingUpdate ? "Checking…" : "Check for Updates"}
+                    <button type="button" className="btn sm" disabled={checkingUpdate || installingUpdate} onClick={() => void onCheckUpdates(true)}>
+                      <RefreshIcon size={12} /> {checkingUpdate ? "Checking…" : "Check for updates"}
                     </button>
                   </div>
                   {updateInfo && (
@@ -2549,16 +2592,16 @@ export function SettingsModal({
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                         <strong style={{ fontSize: 12 }}>
                           {updateInfo.update_available
-                            ? `Version ${updateInfo.latest_version} available`
-                            : `Up to date (v${updateInfo.current_version})`}
+                            ? `Version ${updateInfo.latest_version} is ready`
+                            : "You have the latest version"}
                         </strong>
-                        {!updateInfo.update_available && <span className="btn xs em" style={{ cursor: "default" }}><CheckIcon size={11} /> Latest</span>}
+                        {!updateInfo.update_available && <CheckIcon size={13} color="var(--sig-em)" aria-hidden="true" />}
                       </div>
                       {updateInfo.release_notes && renderReleaseNotes(updateInfo.release_notes)}
                       {updateInfo.update_available && (
                         <button type="button" className="btn sm pri" disabled={installingUpdate} onClick={() => void onInstallUpdate()}>
                           <DownloadIcon size={12} />
-                          {installingUpdate ? "Downloading & verifying…" : `Install v${updateInfo.latest_version}`}
+                          {installingUpdate ? "Downloading…" : `Install version ${updateInfo.latest_version}`}
                         </button>
                       )}
                     </div>
@@ -2568,7 +2611,7 @@ export function SettingsModal({
                       <div className="prog-track" style={{ width: "100%" }}>
                         <div className="prog-fill" style={{ width: `${dlPct}%` }} />
                       </div>
-                      <small className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                      <small style={{ fontSize: 12, color: "var(--ink-3)" }}>
                         {updateProgress.stage === "downloading" ? "Downloading" : updateProgress.stage === "verified" ? "Signature checked" : updateProgress.stage} · {dlPct}% ({formatSize(updateProgress.downloaded_bytes)} / {formatSize(updateProgress.total_bytes)})
                       </small>
                     </div>
@@ -2651,7 +2694,6 @@ export function SettingsModal({
                         </div>
                       </div>
                     </div>
-                    <span className="kbd">v{status.app_version}</span>
                   </div>
                 </div>
               </>
@@ -2682,6 +2724,7 @@ export function SettingsModal({
           title="Import encrypted backup?"
           description="The clips in this backup are added to your history. Nothing already in your history is removed."
           action="Import backup"
+          destructive={false}
           cancel={() => setPendingImport(null)}
           confirm={() => {
             const req = pendingImport;

@@ -30,6 +30,14 @@ export function kindOf(item: PasteItemDto): ClipKind {
   return item.primary_type;
 }
 
+const PLATFORMS: Record<string, string> = {
+  windows: "Windows", macos: "macOS", mac: "macOS", darwin: "macOS", linux: "Linux",
+  android: "Android", ios: "iOS", ipados: "iPadOS", web: "Web", browser: "Browser",
+};
+
+/** A platform as its maker writes it. Devices report theirs in lower case. */
+export const platformName = (platform: string) => PLATFORMS[platform.trim().toLowerCase()] ?? platform;
+
 export function timeAgo(ms: number, now = Date.now()) {
   const seconds = Math.max(0, (now - ms) / 1000);
   if (seconds < 60) return "Just now";

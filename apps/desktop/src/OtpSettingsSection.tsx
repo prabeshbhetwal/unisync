@@ -467,7 +467,7 @@ export function OtpSettingsSection({
         <label className="setting-row">
           <span className="setting-label">
             <strong>Auto-copy incoming codes</strong>
-            <small>Puts a new code on the clipboard and shows it on screen. It stays out of Windows clipboard history.</small>
+            <small>Puts a new code on the clipboard and shows it on screen. {captureStatus?.platform === "windows" ? "It stays out of Windows clipboard history." : ""}</small>
           </span>
           <input
             className="switch"
@@ -566,8 +566,8 @@ export function OtpSettingsSection({
             </strong>
           </div>
           <span
-            className={`btn xs ${notifStatus === "allowed" ? "em" : notifStatus === "denied" ? "rose" : captureStatus ? "amb" : ""}`}
-            style={{ cursor: "default" }}
+            className="ws-section-meta"
+            style={{ color: notifStatus === "allowed" ? "var(--sig-em)" : notifStatus === "denied" ? "var(--sig-rose)" : undefined }}
           >
             {notifLabel}
           </span>
@@ -605,8 +605,7 @@ export function OtpSettingsSection({
             <strong>Browser extension</strong>
           </div>
           <span
-            className={`btn xs ${captureStatus?.native_host_registered ? "em" : ""}`}
-            style={{ cursor: "default" }}
+            className="ws-section-meta"
           >
             {captureStatus?.native_host_registered
               ? `Connected (${captureStatus.native_host_browsers.length})`
@@ -643,10 +642,10 @@ export function OtpSettingsSection({
           <strong>Your own rules ({config.custom_rules.length})</strong>
         </div>
         <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
-          For codes UniSync misses. Each rule is a regular expression with one group around the code.
+          For codes UniSync misses. Each rule is a regular expression with one group around the code, for people who know them.
         </small>
         {config.custom_rules.length > 0 && (
-          <div className="settings-list">
+          <div className="dev-list">
             {config.custom_rules.map(rule => (
               <div className="dev-row" key={rule.id}>
                 <input
@@ -662,7 +661,7 @@ export function OtpSettingsSection({
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <strong style={{ fontSize: 12 }}>{rule.name}</strong>
                     {rule.service_hint && (
-                      <span className="kbd">{rule.service_hint}</span>
+                      <span className="ws-section-meta">{rule.service_hint}</span>
                     )}
                   </div>
                   <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }} title={rule.pattern}>
@@ -671,8 +670,9 @@ export function OtpSettingsSection({
                 </div>
                 <button
                   type="button"
-                  className="btn xs rose icon-only"
-                  aria-label={`Remove rule ${rule.name}`}
+                  className="btn xs icon-only"
+                  title="Delete this rule"
+                  aria-label={`Delete rule ${rule.name}`}
                   disabled={locked}
                   onClick={() => removeCustomRule(rule.id)}
                 >
@@ -780,8 +780,7 @@ export function OtpSettingsSection({
             <strong>Codes from email (IMAP)</strong>
           </div>
           <span
-            className={`btn xs ${captureStatus?.imap_running ? "em" : ""}`}
-            style={{ cursor: "default" }}
+            className="ws-section-meta"
           >
             {captureStatus?.imap_running ? "Watching" : unknownStatus ?? (imapEnabled ? "Set up, not watching" : "Off")}
           </span>
@@ -810,7 +809,7 @@ export function OtpSettingsSection({
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Port</span>
               <input
-                className="mono" style={{ flex: 1, minWidth: 0 }}
+                style={{ flex: 1, minWidth: 0 }}
                 type="number"
                 min={1}
                 max={65535}
@@ -833,7 +832,7 @@ export function OtpSettingsSection({
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 App password
                 {imapHasSavedPassword && (
-                  <span className="btn xs em" style={{ height: 17, cursor: "default" }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--sig-em)" }}>
                     <LockIcon size={10} aria-hidden="true" />
                     Saved
                   </span>
@@ -863,22 +862,22 @@ export function OtpSettingsSection({
                 placeholder="INBOX"
               />
             </label>
-            <div className="settings-actions-row" style={{ alignSelf: "end", paddingBottom: 4 }}>
-              <label className="settings-check-inline">
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignSelf: "end", minHeight: 30, alignItems: "center", fontSize: 12 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 <input
                   type="checkbox"
                   checked={imapUseTls}
                   onChange={e => { imapEditedRef.current = true; setImapUseTls(e.target.checked); }}
                 />
-                <span>TLS</span>
+                <span>Secure connection (TLS)</span>
               </label>
-              <label className="settings-check-inline">
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 <input
                   type="checkbox"
                   checked={imapUseIdle}
                   onChange={e => { imapEditedRef.current = true; setImapUseIdle(e.target.checked); }}
                 />
-                <span>Instant updates (IDLE)</span>
+                <span>Check instantly</span>
               </label>
             </div>
           </div>
@@ -890,7 +889,7 @@ export function OtpSettingsSection({
               disabled={imapTesting || !imapHost.trim() || !imapUser.trim()}
               onClick={() => void handleTestImap()}
             >
-              <RefreshIcon size={13} className={imapTesting ? "aether-spin" : undefined} aria-hidden="true" />
+              <RefreshIcon size={13} aria-hidden="true" />
               {imapTesting ? "Testing…" : "Test connection"}
             </button>
             <button

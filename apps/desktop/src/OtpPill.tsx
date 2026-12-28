@@ -5,7 +5,7 @@ import { describeError } from "./errors";
 import { useOtpMasking } from "./otp-mask";
 import { useContentPrivacy } from "./privacy";
 import {
-  BoltIcon,
+  TrashIcon,
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -14,7 +14,6 @@ import {
   CopyIcon,
   EyeIcon,
   EyeOffIcon,
-  ForbiddenIcon,
   ShieldKeyholeIcon,
 } from "./icons";
 import {
@@ -101,7 +100,7 @@ export function OtpPillCard({
           <strong className="trunc" title={service}>
             {service}
           </strong>
-          <span className="pill otp-channel-pill mono">{channel}</span>
+          <span className="pill otp-channel-pill">{channel}</span>
           {originDeviceName?.trim() && (
             <span className="otp-pill-origin trunc" title={`From ${originDeviceName}`}>
               {originDeviceName}
@@ -119,7 +118,7 @@ export function OtpPillCard({
               >
                 <ChevronLeftIcon size={12} />
               </button>
-              <small className="mono">
+              <small>
                 {index + 1}/{total}
               </small>
               <button
@@ -174,7 +173,7 @@ export function OtpPillCard({
         </div>
         <div className="otp-pill-code-meta">
           {(autoCopied || copiedFeedback) && (
-            <span className="pill otp-copied-pill mono">
+            <span className="pill otp-copied-pill">
               <CheckIcon size={11} aria-hidden="true" />
               <span>Copied</span>
             </span>
@@ -182,9 +181,9 @@ export function OtpPillCard({
           <button
             type="button"
             className="btn xs icon-only otp-pill-mini-btn"
-            aria-label={masked ? "Reveal code" : "Mask code"}
+            aria-label={masked ? "Show code" : "Hide code"}
             aria-pressed={!masked}
-            title={masked ? "Reveal verification code" : "Mask verification code"}
+            title={masked ? "Show code" : "Hide code"}
             onClick={onToggleMask}
           >
             {masked ? <EyeIcon size={13} /> : <EyeOffIcon size={13} />}
@@ -223,7 +222,7 @@ export function OtpPillCard({
             title="Delete this code on all your devices"
             onClick={onBurn}
           >
-            <BoltIcon size={12} aria-hidden="true" />
+            <TrashIcon size={12} aria-hidden="true" />
             <span>{busyAction === "burn" ? "Deleting…" : "Delete"}</span>
           </button>
         )}
@@ -234,7 +233,6 @@ export function OtpPillCard({
           title="Mark as not a verification code"
           onClick={onDismiss}
         >
-          <ForbiddenIcon size={12} aria-hidden="true" />
           <span>Not a code</span>
         </button>
       </footer>
@@ -367,7 +365,7 @@ export function OtpPillWindow() {
   if (!current) {
     return (
       <main className="otp-pill-host otp-pill-empty">
-        <small className="mono">No active verification code</small>
+        <small>No active verification code</small>
       </main>
     );
   }

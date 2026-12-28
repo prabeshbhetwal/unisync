@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { Brand } from "./brand";
+import { platformName } from "./clips";
 import { describeError } from "./errors";
 import { ArrowRightIcon, LockIcon, RadarIcon, RefreshIcon, TeamDiamondMark } from "./icons";
 import { VerificationMotif } from "./motif";
@@ -22,6 +23,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   spacesEnabled: boolean;
 }) {
   const [step, setStep] = useState<"welcome" | "pair" | "device">("welcome");
+  const [cameFromPairing, setCameFromPairing] = useState(false);
   const [pairError, setPairError] = useState("");
   const [pinError, setPinError] = useState("");
   const [pairedName, setPairedName] = useState("");
@@ -126,11 +128,14 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
               Your clipboard history stays in sync across the devices you own.
             </p>
             <div className="setup-choices">
-              <button type="button" className="btn pill pri setup-primary" onClick={() => { setStep("pair"); void scan(); }}>
+              <button type="button" className="btn pri setup-primary" onClick={() => { setCameFromPairing(true); setStep("pair"); void scan(); }}>
                 <span>Set up my devices</span>
                 <ArrowRightIcon size={13} aria-hidden="true" />
               </button>
-              <button type="button" className="setup-link" onClick={() => setStep("device")}>
+              <button type="button" className="setup-link" onClick={onOpenTeamJoin}>
+                Join someone else’s team
+              </button>
+              <button type="button" className="setup-link" onClick={() => { setCameFromPairing(false); setStep("device"); }}>
                 Just this device
               </button>
             </div>
@@ -139,7 +144,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
 
         {step === "pair" && (
           <main className="welcome-stage">
-            <h1 className="prism-title" style={{ fontSize: 24 }}>Connect a device you own</h1>
+            <h1 className="prism-title" style={{ fontSize: 22 }}>Connect a device you own</h1>
             <p className="prism-subtitle">Connected devices share clipboard history, including past clips.</p>
             <div className="radar-card">
               <div className="setup-between">
@@ -161,8 +166,8 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
                   <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                     <VerificationMotif seed={peer.device_id} compact />
                     <div style={{ minWidth: 0 }}>
-                      <div className="trunc" style={{ fontSize: 13, fontWeight: 620 }}>{peer.device_name}</div>
-                      <div style={{ fontSize: 12, color: "var(--ink-3)" }}>{peer.platform}</div>
+                      <div className="trunc" style={{ fontSize: 13, fontWeight: 600 }}>{peer.device_name}</div>
+                      <div style={{ fontSize: 12, color: "var(--ink-3)" }}>{platformName(peer.platform)}</div>
                     </div>
                   </div>
                   <button type="button" className="btn sm pri" disabled={Boolean(requestingId)} onClick={() => void pairNearby(peer)}>
@@ -182,7 +187,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
               )}
               {showAddress && !review && (
                 <form className="setup-pin" onSubmit={event => { event.preventDefault(); void reviewJoin(); }}>
-                  <p>On the other device, open Settings → Devices and choose to show a PIN. Enter both values here.</p>
+                  <p>On the other device, open Settings, choose Devices, then show a PIN. Enter both values here.</p>
                   <label>
                     <span>Address</span>
                     <input className="focusable-input" value={address} autoComplete="off" spellCheck={false}
@@ -203,12 +208,12 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
 
               <div className="ws-settings-divider" />
               <div className="setup-between">
-                <button type="button" className="btn xs cyan" onClick={onOpenTeamJoin}>
+                <button type="button" className="btn sm" onClick={onOpenTeamJoin}>
                   <TeamDiamondMark size={9} /> Sharing with someone else? Use Teams
                 </button>
                 <div style={{ display: "flex", gap: 6 }}>
                   <button type="button" className="btn sm" onClick={() => setStep("welcome")}>Back</button>
-                  <button type="button" className="btn sm pri" onClick={() => setStep("device")}>
+                  <button type="button" className={`btn sm${connectedName ? " pri" : ""}`} onClick={() => setStep("device")}>
                     {connectedName ? "Continue" : "Skip for now"} <ArrowRightIcon size={12} aria-hidden="true" />
                   </button>
                 </div>
@@ -219,7 +224,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
 
         {step === "device" && (
           <main className="welcome-stage">
-            <h1 className="prism-title" style={{ fontSize: 24 }}>
+            <h1 className="prism-title" style={{ fontSize: 22 }}>
               {connectedName ? `${connectedName} is connected` : "This device"}
             </h1>
             {connectedName && <p className="prism-subtitle" role="status">Copy something there to try it.</p>}
@@ -234,8 +239,8 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
               </label>
               <label className="setting-row">
                 <span className="setting-label">
-                  <span>Use Work and Personal Spaces</span>
-                  <small>Keeps work clips apart from personal ones.</small>
+                  <span>Keep Personal and Work apart</span>
+                  <small>Two histories, so work clips stay out of personal ones. You can turn this on later.</small>
                 </span>
                 <input className="switch" type="checkbox" role="switch" checked={enableSpaces} onChange={event => setSpacesChoice(event.target.checked)} />
               </label>
@@ -246,7 +251,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
                 </label>
               )}
               <div className="setup-between" style={{ paddingTop: 4 }}>
-                <button type="button" className="btn sm" onClick={() => setStep(connectedName ? "pair" : "welcome")}>Back</button>
+                <button type="button" className="btn sm" onClick={() => setStep(cameFromPairing ? "pair" : "welcome")}>Back</button>
                 <button type="submit" className="btn sm pri" disabled={busy}>
                   {!teamReady && <LockIcon size={12} aria-hidden="true" />}
                   {busy ? "Opening…" : teamReady ? "Open Teams" : "Start using UniSync"}

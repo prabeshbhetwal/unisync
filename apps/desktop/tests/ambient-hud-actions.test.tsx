@@ -61,13 +61,13 @@ test("OTP controls dispatch their own actions, show pager, mask and expiry state
   expect(document.querySelector(".otp-pill-progress-fill")?.getAttribute("style")).toContain("100%");
   expect(document.body.textContent).toContain("1/2");
   expect(document.querySelector('[aria-label="Verification code hidden"]')).not.toBeNull();
-  for (const label of ["Previous code", "Next code", "Reveal code", "Close code pill"]) await click(`[aria-label="${label}"]`);
+  for (const label of ["Previous code", "Next code", "Show code", "Close code pill"]) await click(`[aria-label="${label}"]`);
   for (const text of ["Paste", "Copy", "Delete", "Not a code"]) await clickText(text);
   for (const callback of Object.values(callbacks)) expect(callback).toHaveBeenCalledTimes(1);
   await render(<OtpPillCard {...props} masked={false} copiedFeedback />);
   expect(document.querySelectorAll(".mini-flap")).toHaveLength(6);
   expect(document.body.textContent).toContain("Copied");
-  expect(document.querySelector('[aria-label="Mask code"]')?.getAttribute("aria-pressed")).toBe("true");
+  expect(document.querySelector('[aria-label="Hide code"]')?.getAttribute("aria-pressed")).toBe("true");
   await render(<OtpPillCard {...props} nowMs={now + 180_001} />);
   expect(document.querySelector<HTMLButtonElement>(".otp-pill-actions button")?.disabled).toBe(true);
   const actions = document.querySelectorAll<HTMLButtonElement>(".otp-pill-actions button");
@@ -82,7 +82,7 @@ test("paste stack buttons invoke distinct callbacks and joined separators", asyn
   ] } as PasteStackStateDto;
   await render(<PasteStackHudPill stack={stack} {...callbacks} />);
   expect(document.body.textContent).toContain("first");
-  await clickText("Reverse"); await clickText("Paste next"); await click('[aria-label="Put the last clip back"]');
+  await click('[aria-label="More queue actions"]'); await clickText("Reverse the order"); await clickText("Paste next"); await click('[aria-label="Put the last clip back"]');
   for (const [label, separator] of [["one per line", "\n"], ["split by tabs", "\t"], ["split by commas", ", "]] as const) {
     await click('[aria-label="More queue actions"]'); await clickText(label);
     expect(callbacks.onCopyJoined).toHaveBeenLastCalledWith(separator);
@@ -157,7 +157,7 @@ test("standalone OTP window pages, reveals, copies, pastes and consumes the sele
     return null;
   }, { shouldMockEvents: true });
   await render(<OtpPillWindow />);
-  await click('[aria-label="Reveal code"]');
+  await click('[aria-label="Show code"]');
   expect(document.querySelector('[aria-label="Verification code 123456"]')).not.toBeNull();
   await clickText("Paste"); await clickText("Copy");
   expect(calls).toContainEqual({ command: "paste_otp_item", args: { itemId: "otp" } });
@@ -495,7 +495,7 @@ test("codes stay hidden until the masking setting is known, and when it is on", 
   const live = { ...item, origin_device_name: "Phone", created_ms: Date.now(), expires_at_ms: Date.now() + 180_000 };
   await openHud({ list_active_otps: [live], get_otp_config: { ...DEFAULT_OTP_CONFIG, mask_by_default: true } }, {});
   expect(document.querySelector(".otp-pill-code")?.textContent).not.toContain("123");
-  await click('[aria-label="Reveal code"]');
+  await click('[aria-label="Show code"]');
   expect(document.querySelector(".otp-pill-code")?.textContent).toContain("123456");
 });
 

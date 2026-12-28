@@ -312,13 +312,13 @@ export function getSmartActionSpec(
     if (!item.blob_cached_locally) {
       const chips: SmartActionChip[] = [
         { id: "file-download", label: `Download ${sizeText}`, primary: true },
-        { id: "file-keep", label: "Keep Offline" },
+        { id: "file-keep", label: "Keep offline" },
       ];
       if (raiseLimitLabel) {
-        chips.push({ id: "file-raise-limit", label: `Raise Limit → ${raiseLimitLabel}` });
+        chips.push({ id: "file-raise-limit", label: `Raise limit to ${raiseLimitLabel}` });
       }
       if (nativeClipboard) {
-        chips.push({ id: "file-copy", label: "Copy File" });
+        chips.push({ id: "file-copy", label: "Copy file" });
       }
       return {
         kind,
@@ -332,25 +332,25 @@ export function getSmartActionSpec(
         colorFormats: null,
         chips,
         options: [
-          { id: "file-download", title: "Download to This Device", subtitle: `${sizeText} · Save locally` },
-          { id: "file-keep", title: "Download & Keep Offline", subtitle: "Retain in encrypted vault" },
+          { id: "file-download", title: "Download to this device", subtitle: `${sizeText}` },
+          { id: "file-keep", title: "Download and keep offline", subtitle: "Stays on this device" },
           ...(raiseLimitLabel
-            ? [{ id: "file-raise-limit" as const, title: `Raise Auto-Sync Limit to ${raiseLimitLabel}`, subtitle: "Syncs similar files automatically" }]
+            ? [{ id: "file-raise-limit" as const, title: `Raise the download limit to ${raiseLimitLabel}`, subtitle: "Downloads files this size by itself" }]
             : []),
         ],
       };
     }
 
-    const openVerb = ext ? `Open ${ext}` : "Open File";
+    const openVerb = ext ? `Open ${ext}` : "Open file";
     const chips: SmartActionChip[] = [
       { id: "file-open", label: openVerb, primary: true },
-      { id: "file-download", label: "Save Copy" },
+      { id: "file-download", label: "Save a copy" },
     ];
     if (!item.kept_offline) {
-      chips.push({ id: "file-keep", label: "Keep Offline" });
+      chips.push({ id: "file-keep", label: "Keep offline" });
     }
     if (nativeClipboard) {
-      chips.push({ id: "file-copy", label: "Copy File" });
+      chips.push({ id: "file-copy", label: "Copy file" });
     }
     return {
       kind,
@@ -364,10 +364,10 @@ export function getSmartActionSpec(
       colorFormats: null,
       chips,
       options: [
-        { id: "file-open", title: `Open ${name}`, subtitle: "Cached locally" },
-        { id: "file-download", title: "Save Copy to Downloads", subtitle: sizeText },
+        { id: "file-open", title: `Open ${name}`, subtitle: "On this device" },
+        { id: "file-download", title: "Save a copy to Downloads", subtitle: sizeText },
         ...(!item.kept_offline
-          ? [{ id: "file-keep" as const, title: "Keep Offline", subtitle: "Pin in local cache" }]
+          ? [{ id: "file-keep" as const, title: "Keep offline", subtitle: "Stays on this device" }]
           : []),
       ],
     };
@@ -376,8 +376,8 @@ export function getSmartActionSpec(
   if (kind === "otp") {
     return {
       kind,
-      label: "Auto-Fill & Burn",
-      shortLabel: "Fill & Burn",
+      label: "Paste and delete",
+      shortLabel: "Paste and delete",
       primaryAction: "otp-burn",
       isOverLimit: false,
       raiseLimitBytes: null,
@@ -385,14 +385,14 @@ export function getSmartActionSpec(
       cleanUrl: null,
       colorFormats: null,
       chips: [
-        { id: "otp-burn", label: "Auto-Fill & Burn", primary: true },
-        { id: "otp-copy", label: "Copy Only" },
-        { id: "otp-dismiss", label: "Dismiss Everywhere" },
+        { id: "otp-burn", label: "Paste and delete", primary: true },
+        { id: "otp-copy", label: "Copy only" },
+        { id: "otp-dismiss", label: "Dismiss everywhere" },
       ],
       options: [
-        { id: "otp-burn", title: "Auto-Fill & Burn Everywhere", subtitle: "Pastes & clears across Circle" },
-        { id: "otp-copy", title: "Copy Without Burning", subtitle: "Keeps code live until expiry" },
-        { id: "otp-dismiss", title: "Not an OTP", subtitle: "Dismiss across Circle" },
+        { id: "otp-burn", title: "Paste and delete everywhere", subtitle: "Pastes it, then deletes it on all your devices" },
+        { id: "otp-copy", title: "Copy and keep", subtitle: "Stays until it expires" },
+        { id: "otp-dismiss", title: "Not a code", subtitle: "Dismisses it on all your devices" },
       ],
     };
   }
@@ -415,13 +415,13 @@ export function getSmartActionSpec(
         { id: "color-hex", label: "HEX", active: colorFmtIndex === 0 },
         { id: "color-oklch", label: "OKLCH", active: colorFmtIndex === 1 },
         { id: "color-rgb", label: "RGB", active: colorFmtIndex === 2 },
-        { id: "color-css", label: "CSS Var", active: colorFmtIndex === 3 },
+        { id: "color-css", label: "CSS variable", active: colorFmtIndex === 3 },
       ],
       options: [
         { id: "color-hex", title: "Copy HEX", subtitle: colorFormats.hex },
         { id: "color-oklch", title: "Copy OKLCH", subtitle: colorFormats.oklch },
         { id: "color-rgb", title: "Copy RGB", subtitle: colorFormats.rgb },
-        { id: "color-css", title: "Copy CSS Variable", subtitle: colorFormats.cssVar },
+        { id: "color-css", title: "Copy CSS variable", subtitle: colorFormats.cssVar },
       ],
     };
   }
@@ -434,17 +434,17 @@ export function getSmartActionSpec(
         ? `${item.image_width} × ${item.image_height}`
         : formatCompactSize(item.total_size_bytes);
     const chips: SmartActionChip[] = [
-      { id: "img-ocr", label: hasOcr ? "Copy OCR Text" : "Extract Text (OCR)", primary: true },
+      { id: "img-ocr", label: hasOcr ? "Copy the text" : "Extract text", primary: true },
       { id: "img-copy", label: `Copy ${fmt}` },
-      { id: "img-view", label: "View Full Size" },
+      { id: "img-view", label: "View full size" },
     ];
     if (!item.kept_offline) {
-      chips.push({ id: "img-keep", label: "Keep Offline" });
+      chips.push({ id: "img-keep", label: "Keep offline" });
     }
     return {
       kind,
-      label: hasOcr ? "Copy OCR Text" : "Extract Text (OCR)",
-      shortLabel: hasOcr ? "Copy OCR" : "Extract OCR",
+      label: hasOcr ? "Copy the text" : "Extract text",
+      shortLabel: hasOcr ? "Copy text" : "Extract text",
       primaryAction: "img-ocr",
       isOverLimit: exceedsLimit,
       raiseLimitBytes: higherLimit,
@@ -453,11 +453,11 @@ export function getSmartActionSpec(
       colorFormats: null,
       chips,
       options: [
-        { id: "img-ocr", title: hasOcr ? "Copy Extracted OCR Text" : "Extract Text (Native OCR)", subtitle: "Zero network · Local vision" },
-        { id: "img-copy", title: `Copy Lossless ${fmt}`, subtitle: dims },
-        { id: "img-view", title: "Open Full-Size Viewer", subtitle: "Zoom & fit inspector" },
+        { id: "img-ocr", title: hasOcr ? "Copy the text in this image" : "Extract text", subtitle: "Done on this device" },
+        { id: "img-copy", title: `Copy ${fmt}`, subtitle: dims },
+        { id: "img-view", title: "View full size", subtitle: "Zoom, select and copy" },
         ...(!item.kept_offline
-          ? [{ id: "img-keep" as const, title: "Keep Offline", subtitle: "Retain in local cache" }]
+          ? [{ id: "img-keep" as const, title: "Keep offline", subtitle: "Stays on this device" }]
           : []),
       ],
     };
@@ -478,14 +478,14 @@ export function getSmartActionSpec(
       colorFormats: null,
       chips: [
         { id: "code-paste", label: `Paste ${lang}`, primary: true },
-        { id: "code-plain", label: "Plain Text" },
-        { id: "code-md", label: "Markdown Fence" },
+        { id: "code-plain", label: "Plain text" },
+        { id: "code-md", label: "Markdown code block" },
         { id: "edit-item", label: "Edit" },
       ],
       options: [
-        { id: "code-paste", title: `Paste ${lang} Snippet`, subtitle: "Preserves formatting" },
-        { id: "code-plain", title: "Copy as Plain Text", subtitle: "Raw text copy" },
-        { id: "code-md", title: "Copy Markdown Fence", subtitle: `\`\`\`${fence || "code"} … \`\`\`` },
+        { id: "code-paste", title: `Paste ${lang}`, subtitle: "Keeps formatting" },
+        { id: "code-plain", title: "Copy as plain text", subtitle: "Without formatting" },
+        { id: "code-md", title: "Copy as Markdown code block", subtitle: `\`\`\`${fence || "code"} … \`\`\`` },
       ],
     };
   }
@@ -496,20 +496,20 @@ export function getSmartActionSpec(
       {
         id: "url-clean",
         label: cleanUrl.changed
-          ? `Copy Clean URL (strip ?${cleanUrl.removedParams[0]}=)`
-          : "Copy Clean URL",
+          ? "Copy clean link"
+          : "Copy clean link",
         primary: true,
       },
       { id: "url-open", label: "Open" },
-      { id: "url-md", label: "Markdown Link" },
+      { id: "url-md", label: "Markdown link" },
     ];
     if (cleanUrl.changed) {
-      chips.push({ id: "url-raw", label: "Copy Raw URL" });
+      chips.push({ id: "url-raw", label: "Copy original link" });
     }
     return {
       kind,
-      label: cleanUrl.changed ? "Copy Clean URL" : "Copy URL",
-      shortLabel: cleanUrl.changed ? "Clean URL" : "Copy URL",
+      label: cleanUrl.changed ? "Copy clean link" : "Copy link",
+      shortLabel: cleanUrl.changed ? "Clean link" : "Copy link",
       primaryAction: "url-clean",
       isOverLimit: false,
       raiseLimitBytes: null,
@@ -520,11 +520,11 @@ export function getSmartActionSpec(
       options: [
         {
           id: "url-clean",
-          title: cleanUrl.changed ? "Copy Clean URL (strip tracking)" : "Copy URL",
+          title: cleanUrl.changed ? "Copy without tracking" : "Copy link",
           subtitle: cleanUrl.hostname || cleanUrl.cleanUrl.slice(0, 32),
         },
-        { id: "url-open", title: "Open in Browser", subtitle: "Default browser" },
-        { id: "url-md", title: "Copy Markdown Link", subtitle: "[title](url)" },
+        { id: "url-open", title: "Open in browser", subtitle: "In your default browser" },
+        { id: "url-md", title: "Copy as Markdown link", subtitle: "[title](url)" },
       ],
     };
   }
@@ -533,8 +533,8 @@ export function getSmartActionSpec(
     const decoded = Boolean(options.jwtDecoded);
     return {
       kind,
-      label: decoded ? "Copy Claims JSON" : "Decode JWT Locally",
-      shortLabel: decoded ? "Copy Claims" : "Decode JWT",
+      label: decoded ? "Copy contents" : "Read token",
+      shortLabel: decoded ? "Copy contents" : "Read token",
       primaryAction: "jwt-decode",
       isOverLimit: false,
       raiseLimitBytes: null,
@@ -542,12 +542,12 @@ export function getSmartActionSpec(
       cleanUrl: null,
       colorFormats: null,
       chips: [
-        { id: "jwt-decode", label: decoded ? "Copy Claims JSON" : "Decode JWT Locally", primary: true },
-        { id: "jwt-copy", label: "Copy Raw Token" },
+        { id: "jwt-decode", label: decoded ? "Copy contents" : "Read token", primary: true },
+        { id: "jwt-copy", label: "Copy token" },
       ],
       options: [
-        { id: "jwt-decode", title: "Decode JWT Locally", subtitle: "Zero network · Inspect header & claims" },
-        { id: "jwt-copy", title: "Copy Raw JWT", subtitle: "Original token string" },
+        { id: "jwt-decode", title: "Read token", subtitle: "Done on this device" },
+        { id: "jwt-copy", title: "Copy token", subtitle: "The original text" },
       ],
     };
   }
@@ -556,8 +556,8 @@ export function getSmartActionSpec(
     const pretty = options.jsonPretty ?? true;
     return {
       kind,
-      label: "Prettify JSON",
-      shortLabel: "Prettify",
+      label: "Format JSON",
+      shortLabel: "Format",
       primaryAction: "json-pretty",
       isOverLimit: false,
       raiseLimitBytes: null,
@@ -565,13 +565,13 @@ export function getSmartActionSpec(
       cleanUrl: null,
       colorFormats: null,
       chips: [
-        { id: "json-pretty", label: "Prettify JSON", primary: true, active: pretty },
-        { id: "json-minify", label: "Minify JSON", active: !pretty },
+        { id: "json-pretty", label: "Format JSON", primary: true, active: pretty },
+        { id: "json-minify", label: "Compact JSON", active: !pretty },
         { id: "edit-item", label: "Edit" },
       ],
       options: [
-        { id: "json-pretty", title: "Copy Prettified JSON", subtitle: "2-space indentation" },
-        { id: "json-minify", title: "Copy Minified JSON", subtitle: "Single-line compact JSON" },
+        { id: "json-pretty", title: "Copy formatted JSON", subtitle: "Easy to read" },
+        { id: "json-minify", title: "Copy compact JSON", subtitle: "On one line" },
       ],
     };
   }
@@ -579,8 +579,8 @@ export function getSmartActionSpec(
   if (kind === "rich") {
     return {
       kind,
-      label: "Copy Formatted",
-      shortLabel: "Copy Rich",
+      label: "Copy with formatting",
+      shortLabel: "Copy",
       primaryAction: "rich-copy",
       isOverLimit: false,
       raiseLimitBytes: null,
@@ -588,13 +588,13 @@ export function getSmartActionSpec(
       cleanUrl: null,
       colorFormats: null,
       chips: [
-        { id: "rich-copy", label: "Copy Formatted", primary: true },
-        { id: "rich-plain", label: "Plain Text" },
+        { id: "rich-copy", label: "Copy with formatting", primary: true },
+        { id: "rich-plain", label: "Plain text" },
         { id: "edit-item", label: "Edit" },
       ],
       options: [
-        { id: "rich-copy", title: "Copy Formatted", subtitle: "Preserves rich HTML/RTF" },
-        { id: "rich-plain", title: "Copy Plain Text", subtitle: "Strips formatting" },
+        { id: "rich-copy", title: "Copy with formatting", subtitle: "Keeps formatting" },
+        { id: "rich-plain", title: "Copy plain text", subtitle: "Without formatting" },
       ],
     };
   }
@@ -605,12 +605,12 @@ export function getSmartActionSpec(
     );
     const verb =
       first?.kind === "email"
-        ? "Open mailto:"
+        ? "Write an email"
         : first?.kind === "phone"
           ? "Call"
           : "Track";
     const shortVerb =
-      first?.kind === "email" ? "mailto:" : first?.kind === "phone" ? "Call" : "Track";
+      first?.kind === "email" ? "Email" : first?.kind === "phone" ? "Call" : "Track";
     return {
       kind,
       label: verb,
@@ -627,14 +627,14 @@ export function getSmartActionSpec(
       ],
       options: [
         { id: "contact-action", title: verb, subtitle: first?.label || first?.value || "" },
-        { id: "text-copy", title: "Copy Text", subtitle: "Copy to clipboard" },
+        { id: "text-copy", title: "Copy text", subtitle: "Plain text" },
       ],
     };
   }
 
   return {
     kind: "text",
-    label: nativeClipboard ? "Copy Text" : "Copy",
+    label: nativeClipboard ? "Copy text" : "Copy",
     shortLabel: "Copy",
     primaryAction: "text-copy",
     isOverLimit: false,
@@ -644,13 +644,13 @@ export function getSmartActionSpec(
     colorFormats: null,
     chips: [
       { id: "text-copy", label: "Copy", primary: true },
-      ...(nativeClipboard ? [{ id: "text-paste" as const, label: "Auto-Paste" }] : []),
+      ...(nativeClipboard ? [{ id: "text-paste" as const, label: "Paste" }] : []),
       { id: "edit-item", label: "Edit" },
     ],
     options: [
-      { id: "text-copy", title: "Copy to Clipboard", subtitle: "Plain text" },
+      { id: "text-copy", title: "Copy", subtitle: "Plain text" },
       ...(nativeClipboard
-        ? [{ id: "text-paste" as const, title: "Auto-Paste", subtitle: "Paste into previous app" }]
+        ? [{ id: "text-paste" as const, title: "Paste", subtitle: "Into the app you were using" }]
         : []),
     ],
   };

@@ -413,7 +413,7 @@ describe("History Paging Geometry, Scope & Pure Helpers (PRO-65)", () => {
       "Select loaded",
     );
     expect(formatSelectToggleLabel({ visibleCount: 45, allVisibleSelected: false, hasMore: false, variant: "dock" })).toBe(
-      "Select All",
+      "Select all",
     );
     expect(formatSelectToggleLabel({ visibleCount: 60, allVisibleSelected: true, hasMore: true, variant: "dock" })).toBe(
       "None",

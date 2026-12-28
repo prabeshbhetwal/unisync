@@ -221,7 +221,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     // Confirm initial native security settings loaded into App state
     expect(document.body.textContent).toContain("Work Safe on");
 
-    // Open Settings -> Hotkeys & Stack tab to verify the confirmed custom preset is active
+    // Open Settings -> Shortcuts tab to verify the confirmed custom preset is active
     await act(async () => {
       await emit("unisync://picker-shown", "settings");
     });
@@ -230,7 +230,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
 
     const hotkeysTabBtn = [...document.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Hotkeys & Stack"),
+      b.textContent?.includes("Shortcuts"),
     );
     expect(hotkeysTabBtn).toBeDefined();
     await act(async () => {
@@ -238,7 +238,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
 
     const activePresetBefore = document.querySelector<HTMLButtonElement>(".dev-row.is-active");
-    expect(activePresetBefore?.textContent).toContain("Plain-Text Purist");
+    expect(activePresetBefore?.textContent).toContain("Keep plain-text paste");
     expect(document.body.textContent).toContain("Alt+Shift+S");
 
     // Now fail native IPC reads and trigger remote-settings-changed
@@ -261,8 +261,8 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     // Confirmed Work Safe ON and custom hotkey preset MUST remain intact (never reset to preview defaults)
     expect(document.body.textContent).toContain("Work Safe on");
     const activePresetAfter = document.querySelector<HTMLButtonElement>(".dev-row.is-active");
-    expect(activePresetAfter?.textContent).toContain("Plain-Text Purist");
-    expect(activePresetAfter?.textContent).not.toContain("Standard (Recommended)");
+    expect(activePresetAfter?.textContent).toContain("Keep plain-text paste");
+    expect(activePresetAfter?.textContent).not.toContain("Standard");
     expect(document.body.textContent).toContain("Alt+Shift+S");
   });
 
@@ -284,7 +284,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     await mount(<App />);
 
-    // Open Settings -> Hotkeys & Stack tab
+    // Open Settings -> Shortcuts tab
     await act(async () => {
       await emit("unisync://picker-shown", "settings");
     });
@@ -294,7 +294,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const openHotkeysTab = async () => {
       const btn = [...document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Hotkeys & Stack"),
+        b.textContent?.includes("Shortcuts"),
       );
       expect(btn).toBeDefined();
       await act(async () => {
@@ -303,7 +303,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
     await openHotkeysTab();
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     // Intercept subsequent get_hotkey_prefs calls triggered by rapid remote-settings-changed events
@@ -333,7 +333,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     const getQuickShelfKeycapText = () => {
       const row = [...document.querySelectorAll(".setting-row")].find((el) =>
@@ -354,8 +354,8 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const activePresetAfterLateReply =
       document.querySelector<HTMLButtonElement>(".dev-row.is-active");
-    expect(activePresetAfterLateReply?.textContent).toContain("Stack Only");
-    expect(activePresetAfterLateReply?.textContent).not.toContain("Standard (Recommended)");
+    expect(activePresetAfterLateReply?.textContent).toContain("Copied Stack only");
+    expect(activePresetAfterLateReply?.textContent).not.toContain("Standard");
     expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // Close and reopen SettingsModal to confirm App's source-of-truth state also retains Stack Only
@@ -373,7 +373,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     await openHotkeysTab();
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
   });
@@ -390,7 +390,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const openHotkeysTab = async () => {
       const btn = [...document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Hotkeys & Stack"),
+        b.textContent?.includes("Shortcuts"),
       );
       expect(btn).toBeDefined();
       await act(async () => {
@@ -400,7 +400,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     await openHotkeysTab();
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     const findPresetButton = (name: string) =>
@@ -410,7 +410,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // 1. Local save to Standard (which has a non-empty quick_shelf) calls set_hotkey_prefs ONLY,
     // NEVER legacy set_hotkey.
-    const standardBtn = findPresetButton("Standard (Recommended)");
+    const standardBtn = findPresetButton("Standard");
     expect(standardBtn).toBeDefined();
     await act(async () => {
       standardBtn!.click();
@@ -424,7 +424,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(setHotkeyPrefsCalls[0]!.quick_shelf.length).toBeGreaterThan(0);
     expect(legacySetHotkeyCalls).toEqual([]);
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Standard (Recommended)",
+      "Standard",
     );
     expect(document.querySelector('[data-testid="hotkey-error"]')).toBeNull();
 
@@ -463,7 +463,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       throw new Error("Partial hotkey registration failed for Quick Shelf (Alt+Shift+S); rolled back");
     };
 
-    const puristBtn = findPresetButton("Plain-Text Purist");
+    const puristBtn = findPresetButton("Keep plain-text paste");
     expect(puristBtn).toBeDefined();
     await act(async () => {
       puristBtn!.click();
@@ -486,10 +486,10 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // Active preset MUST remain Standard (never falsely switched to Plain-Text Purist)
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Standard (Recommended)",
+      "Standard",
     );
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).not.toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     // Reopen Settings to confirm the Standard preset and recorded chord both survived rollback.
@@ -506,7 +506,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     await openHotkeysTab();
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Standard (Recommended)",
+      "Standard",
     );
     expect(quickShelfButton()?.textContent?.trim()).toBe(expectedShortcut);
   });
@@ -531,7 +531,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const openHotkeysTab = async () => {
       const btn = [...document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Hotkeys & Stack"),
+        b.textContent?.includes("Shortcuts"),
       );
       expect(btn).toBeDefined();
       await act(async () => {
@@ -557,7 +557,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     await openHotkeysTab();
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     // Defer local Standard save ack and subsequent remote get_hotkey_prefs read
@@ -572,7 +572,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
 
     // 1. Local Standard save starts (saveSeq captured before awaiting set_hotkey_prefs)
-    const standardBtn = findPresetButton("Standard (Recommended)");
+    const standardBtn = findPresetButton("Standard");
     expect(standardBtn).toBeDefined();
     await act(async () => {
       standardBtn!.click();
@@ -594,7 +594,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       await Promise.resolve();
     });
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
 
@@ -608,8 +608,8 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
 
     const activeAfterLateAck = document.querySelector<HTMLButtonElement>(".dev-row.is-active");
-    expect(activeAfterLateAck?.textContent).toContain("Stack Only");
-    expect(activeAfterLateAck?.textContent).not.toContain("Standard (Recommended)");
+    expect(activeAfterLateAck?.textContent).toContain("Copied Stack only");
+    expect(activeAfterLateAck?.textContent).not.toContain("Standard");
     expect(getQuickShelfKeycapText()).toBe("Not set");
     // Already applied latest seq -> no redundant refresh issued
     expect(deferredRemoteReads).toHaveLength(1);
@@ -629,7 +629,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     await openHotkeysTab();
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
   });
@@ -654,7 +654,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const openHotkeysTab = async () => {
       const btn = [...document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Hotkeys & Stack"),
+        b.textContent?.includes("Shortcuts"),
       );
       expect(btn).toBeDefined();
       await act(async () => {
@@ -680,7 +680,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     await openHotkeysTab();
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     const deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
@@ -694,7 +694,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
 
     // 1. Local Standard save starts
-    const standardBtn = findPresetButton("Standard (Recommended)");
+    const standardBtn = findPresetButton("Standard");
     expect(standardBtn).toBeDefined();
     await act(async () => {
       standardBtn!.click();
@@ -719,7 +719,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     // Must NOT apply stale Standard ack and must NOT invalidate the pending remote read
     const activeBeforeRemoteResolves =
       document.querySelector<HTMLButtonElement>(".dev-row.is-active");
-    expect(activeBeforeRemoteResolves?.textContent).not.toContain("Standard (Recommended)");
+    expect(activeBeforeRemoteResolves?.textContent).not.toContain("Standard");
     expect(deferredRemoteReads).toHaveLength(1);
 
     // 4. Pending remote Stack Only read now settles — MUST apply cleanly
@@ -733,8 +733,8 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const activeAfterRemoteSettles =
       document.querySelector<HTMLButtonElement>(".dev-row.is-active");
-    expect(activeAfterRemoteSettles?.textContent).toContain("Stack Only");
-    expect(activeAfterRemoteSettles?.textContent).not.toContain("Standard (Recommended)");
+    expect(activeAfterRemoteSettles?.textContent).toContain("Copied Stack only");
+    expect(activeAfterRemoteSettles?.textContent).not.toContain("Standard");
     expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // 5. Close and reopen SettingsModal to confirm App retains Stack Only + Unbound
@@ -752,7 +752,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     await openHotkeysTab();
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
   });
@@ -777,7 +777,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const openHotkeysTab = async () => {
       const btn = [...document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Hotkeys & Stack"),
+        b.textContent?.includes("Shortcuts"),
       );
       expect(btn).toBeDefined();
       await act(async () => {
@@ -815,7 +815,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // 1. Local Standard save starts
     await act(async () => {
-      findPresetButton("Standard (Recommended)")!.click();
+      findPresetButton("Standard")!.click();
       await Promise.resolve();
     });
 
@@ -838,7 +838,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     expect(deferredReads).toHaveLength(2);
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).not.toContain(
-      "Standard (Recommended)",
+      "Standard",
     );
 
     // 4. Authoritative refresh returns Stack Only -> UI converges to Stack Only + Unbound
@@ -851,7 +851,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
   });
@@ -876,7 +876,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const openHotkeysTab = async () => {
       const btn = [...document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Hotkeys & Stack"),
+        b.textContent?.includes("Shortcuts"),
       );
       expect(btn).toBeDefined();
       await act(async () => {
@@ -902,7 +902,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     await openHotkeysTab();
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     const deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
@@ -918,7 +918,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // 1. Local Standard save starts
     await act(async () => {
-      findPresetButton("Standard (Recommended)")!.click();
+      findPresetButton("Standard")!.click();
       await Promise.resolve();
     });
     expect(setHotkeyPrefsCalls).toHaveLength(1);
@@ -938,11 +938,11 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     expect(deferredReads).toHaveLength(1);
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
-    ).not.toContain("Standard (Recommended)");
+    ).not.toContain("Standard");
 
     // 4. Newer pending read rejects AFTER the stale save ack returned -> triggers 1 bounded retry
     await act(async () => {
@@ -962,11 +962,11 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
-    ).not.toContain("Standard (Recommended)");
+    ).not.toContain("Standard");
     expect(getQuickShelfKeycapText()).toBe("Not set");
     expect(hotkeysReadCalls - hotkeysCallsBefore).toBe(2);
 
@@ -985,7 +985,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     await openHotkeysTab();
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
   });
@@ -1003,7 +1003,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const openHotkeysTab = async () => {
       const btn = [...document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Hotkeys & Stack"),
+        b.textContent?.includes("Shortcuts"),
       );
       expect(btn).toBeDefined();
       await act(async () => {
@@ -1023,7 +1023,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     await openHotkeysTab();
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     const deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
@@ -1039,7 +1039,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // 1. Local Standard save starts
     await act(async () => {
-      findPresetButton("Standard (Recommended)")!.click();
+      findPresetButton("Standard")!.click();
       await Promise.resolve();
     });
 
@@ -1077,8 +1077,8 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(deferredReads).toHaveLength(2);
     expect(hotkeysReadCalls - hotkeysCallsBefore).toBe(2);
     const activePreset = document.querySelector<HTMLButtonElement>(".dev-row.is-active");
-    expect(activePreset?.textContent).toContain("Plain-Text Purist");
-    expect(activePreset?.textContent).not.toContain("Standard (Recommended)");
+    expect(activePreset?.textContent).toContain("Keep plain-text paste");
+    expect(activePreset?.textContent).not.toContain("Standard");
     expect(document.body.textContent).toContain("Alt+Shift+S");
   });
 
@@ -1152,7 +1152,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     // Phase 1: Post-ack read failure recovers on single bounded retry to Stack Only
@@ -1167,7 +1167,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
 
     await act(async () => {
-      findPresetButton("Standard (Recommended)")!.click();
+      findPresetButton("Standard")!.click();
       await Promise.resolve();
     });
     await act(async () => {
@@ -1183,7 +1183,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(deferredReads).toHaveLength(1);
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
-    ).not.toContain("Standard (Recommended)");
+    ).not.toContain("Standard");
 
     await act(async () => {
       deferredReads[0]!.reject(new Error("Standalone transient read failure"));
@@ -1201,14 +1201,14 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // Phase 2: Bounded retry also rejects -> stops cleanly without looping or reverting to Standard
     deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
     await act(async () => {
-      findPresetButton("Standard (Recommended)")!.click();
+      findPresetButton("Standard")!.click();
       await Promise.resolve();
     });
     await act(async () => {
@@ -1241,11 +1241,11 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(deferredReads).toHaveLength(4);
     expect(hotkeysReadCalls).toBe(4);
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
-    ).not.toContain("Standard (Recommended)");
+    ).not.toContain("Standard");
     expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 
@@ -1269,7 +1269,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     const openHotkeysTab = async () => {
       const btn = [...document.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Hotkeys & Stack"),
+        b.textContent?.includes("Shortcuts"),
       );
       expect(btn).toBeDefined();
       await act(async () => {
@@ -1295,7 +1295,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     await openHotkeysTab();
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     const deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
@@ -1311,7 +1311,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // 1. Local Standard save starts
     await act(async () => {
-      findPresetButton("Standard (Recommended)")!.click();
+      findPresetButton("Standard")!.click();
       await Promise.resolve();
     });
     expect(setHotkeyPrefsCalls).toHaveLength(1);
@@ -1338,11 +1338,11 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     expect(deferredReads).toHaveLength(2);
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
-    ).not.toContain("Standard (Recommended)");
+    ).not.toContain("Standard");
 
     // 5. Newest read R2 rejects while older read R1 is STILL pending -> bounded retry R3 fires
     await act(async () => {
@@ -1361,7 +1361,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       await Bun.sleep(10);
     });
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
 
@@ -1376,11 +1376,11 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(deferredReads).toHaveLength(3);
     expect(hotkeysReadCalls - hotkeysCallsBefore).toBe(3);
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
-    ).not.toContain("Standard (Recommended)");
+    ).not.toContain("Standard");
     expect(getQuickShelfKeycapText()).toBe("Not set");
 
     // Close and reopen SettingsModal to confirm App retains Stack Only + Unbound
@@ -1397,7 +1397,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     await openHotkeysTab();
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
   });
@@ -1472,7 +1472,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     };
 
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
 
     const deferredLocalSave = Promise.withResolvers<HotkeyPrefsDto>();
@@ -1487,7 +1487,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
 
     // 1. Local Standard save starts
     await act(async () => {
-      findPresetButton("Standard (Recommended)")!.click();
+      findPresetButton("Standard")!.click();
       await Promise.resolve();
     });
     expect(setHotkeyPrefsCalls).toHaveLength(1);
@@ -1514,11 +1514,11 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     });
     expect(deferredReads).toHaveLength(2);
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Plain-Text Purist",
+      "Keep plain-text paste",
     );
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
-    ).not.toContain("Standard (Recommended)");
+    ).not.toContain("Standard");
 
     // 5. Newest read R2 rejects while older read R1 is STILL pending -> bounded retry R3 fires
     await act(async () => {
@@ -1537,7 +1537,7 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
       await Bun.sleep(10);
     });
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(getQuickShelfKeycapText()).toBe("Not set");
 
@@ -1552,11 +1552,11 @@ describe("M3: Native Tauri IPC error propagation vs non-Tauri browser preview", 
     expect(deferredReads).toHaveLength(3);
     expect(hotkeysReadCalls).toBe(3);
     expect(document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent).toContain(
-      "Stack Only",
+      "Copied Stack only",
     );
     expect(
       document.querySelector<HTMLButtonElement>(".dev-row.is-active")?.textContent,
-    ).not.toContain("Standard (Recommended)");
+    ).not.toContain("Standard");
     expect(getQuickShelfKeycapText()).toBe("Not set");
   });
 });

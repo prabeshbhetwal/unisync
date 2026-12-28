@@ -99,7 +99,7 @@ export function ToastHost({ toasts, onDismiss }: { toasts: readonly Toast[]; onD
             {toast.detail ? ` · ${toast.detail}` : ""}
           </span>
           {toast.actionLabel && toast.onAction && (
-            <button type="button" className="btn xs em" onClick={() => { toast.onAction?.(); onDismiss(toast.id); }}>
+            <button type="button" className="btn xs" onClick={() => { toast.onAction?.(); onDismiss(toast.id); }}>
               {toast.actionLabel}
             </button>
           )}

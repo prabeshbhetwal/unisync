@@ -52,11 +52,6 @@ import {
   ClockIcon,
   CloseCircleIcon,
   CloseIcon,
-  CodeIcon,
-  DocumentTextIcon,
-  FileIcon,
-  ImageIcon,
-  LinkIcon,
   LockIcon,
   MinimizeIcon,
   PlatformIcon,
@@ -65,12 +60,12 @@ import {
   ScannerIcon,
   SearchIcon,
   ShieldCheckIcon,
-  ShieldKeyholeIcon,
   ShieldWarningIcon,
   TeamDiamondMark,
-  UsersGroupIcon,
 } from "./icons";
 import { resolveDeviceTintColor } from "./ShelfPopover";
+import { useDialog } from "./dialog";
+import { KindBadge } from "./KindBadge";
 import type {
   BlobAvailability,
   PasteItemDto,
@@ -113,8 +108,8 @@ function slotColorPair(slot: number): { fg: string; bg: string; bdr: string } {
   const fg = resolveDeviceTintColor(safeSlot);
   return {
     fg,
-    bg: `${fg}22`,
-    bdr: `${fg}5C`,
+    bg: `color-mix(in srgb, ${fg} 13%, transparent)`,
+    bdr: `color-mix(in srgb, ${fg} 36%, transparent)`,
   };
 }
 
@@ -133,66 +128,6 @@ function matchesPoolSearch(item: PasteItemDto, raw: string): boolean {
     .join(" ")
     .toLowerCase();
   return hay.includes(q);
-}
-
-function renderItemBadge(item: PasteItemDto) {
-  if (item.otp_info) {
-    return (
-      <span className="kind-badge k-otp">
-        <ShieldKeyholeIcon active size={13} color="var(--sig-amber)" />
-      </span>
-    );
-  }
-  if (item.primary_type === "Image") {
-    return item.thumbnail_data_url ? (
-      <span className="kind-badge k-image" style={{ padding: 0 }}>
-        <img
-          src={item.thumbnail_data_url}
-          alt=""
-          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-        />
-      </span>
-    ) : (
-      <span className="kind-badge k-image">
-        <ImageIcon size={13} color="var(--sig-iris)" />
-      </span>
-    );
-  }
-  if (item.primary_type === "Color" && item.color_info) {
-    return (
-      <span
-        className="kind-badge"
-        style={{ background: item.color_info.hex, borderColor: "var(--rim-hi)" }}
-      />
-    );
-  }
-  if (item.primary_type === "File") {
-    const ext = item.file_name?.split(".").pop()?.toUpperCase().slice(0, 4);
-    return (
-      <span className="kind-badge k-pdf mono" style={{ fontSize: 12 }}>
-        {ext || <FileIcon size={13} color="var(--sig-rose)" />}
-      </span>
-    );
-  }
-  if (item.is_code_snippet) {
-    return (
-      <span className="kind-badge k-code mono" style={{ fontSize: 12 }}>
-        {item.code_language ? item.code_language.slice(0, 3).toUpperCase() : <CodeIcon size={13} color="var(--sig-violet)" />}
-      </span>
-    );
-  }
-  if (item.primary_type === "Url") {
-    return (
-      <span className="kind-badge k-link">
-        <LinkIcon size={13} color="var(--sig-em)" />
-      </span>
-    );
-  }
-  return (
-    <span className="kind-badge">
-      <DocumentTextIcon size={13} />
-    </span>
-  );
 }
 
 function itemTitle(item: PasteItemDto): string {
@@ -535,10 +470,6 @@ function Sender({
     [analyzed.routable, routes],
   );
   const routedCount = analyzed.routable.length - unassignedItems.length;
-  const overlapCount = useMemo(
-    () => analyzed.routable.filter((it) => (routes[it.id] || []).length > 1).length,
-    [analyzed.routable, routes],
-  );
 
   // Filtered pool list
   const visiblePool = useMemo(() => {
@@ -876,21 +807,23 @@ function Sender({
     onClose();
   }
 
+  /** Escape steps back through whatever is open before it closes the dialog. */
+  function stepBack() {
+    if (pending) {
+      if (pending.step !== "sending") undo();
+    } else if (circleMenuOpen || openOverlapItemId) {
+      setCircleMenuOpen(false);
+      setOpenOverlapItemId(null);
+    } else if (peekUserId) setPeekUserId(null);
+    else if (checkedIds.length) setCheckedIds([]);
+    else close();
+  }
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialog(dialogRef, { open, onClose: stepBack });
+
   const onKeyDown = useEffectEvent((e: KeyboardEvent) => {
     if (!open || e.defaultPrevented || e.isComposing || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      if (pending) {
-        if (pending.step !== "sending") undo();
-      } else if (circleMenuOpen || openOverlapItemId) {
-        setCircleMenuOpen(false);
-        setOpenOverlapItemId(null);
-      } else if (peekUserId) setPeekUserId(null);
-      else if (checkedIds.length) setCheckedIds([]);
-      else close();
-      return;
-    }
     if (mod && e.key === "Enter") {
       e.preventDefault();
       if (phase === "staging" && canSend) beginSend();
@@ -1049,21 +982,21 @@ function Sender({
     switch (dv.state) {
       case "QueuedOffline":
         return (
-          <span className="receipt-state-badge mono" style={{ color: "var(--sig-amber)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <span className="receipt-state-badge" style={{ color: "var(--sig-amber)", display: "inline-flex", alignItems: "center", gap: 5 }}>
             <ClockIcon size={12} color="var(--sig-amber)" />
-            <span>Queued · Device offline</span>
+            <span>Sends when the device is online</span>
           </span>
         );
       case "Offering":
         return (
-          <span className="receipt-state-badge mono" style={{ color: "var(--sig-cyan)" }}>
-            Offering {dv.item_count} item{dv.item_count === 1 ? "" : "s"}…
+          <span className="receipt-state-badge" style={{ color: "var(--ink-2)" }}>
+            Contacting the device…
           </span>
         );
       case "AwaitingConsent":
         return (
-          <span className="receipt-state-badge mono" style={{ color: "var(--sig-amber)" }}>
-            Waiting for a response · {dv.item_count} item{dv.item_count === 1 ? "" : "s"}
+          <span className="receipt-state-badge" style={{ color: "var(--sig-amber)" }}>
+            Waiting for them to accept
           </span>
         );
       case "Streaming":
@@ -1072,35 +1005,34 @@ function Sender({
             <div className="prog-track">
               <div className="prog-fill" style={{ width: `${pct}%` }} />
             </div>
-            <span className="mono" style={{ fontSize: 12, color: "var(--sig-cyan)" }}>
+            <span style={{ fontSize: 12, color: "var(--sig-cyan)" }}>
               {pct}% · {formatBytes(dv.transferred_bytes)} / {formatBytes(dv.total_bytes)}
             </span>
           </div>
         );
       case "AcceptedVerified":
-        if (!hasVerification(dv)) return <span style={{ color: "var(--sig-amber)" }}>Verification unavailable</span>;
+        if (!hasVerification(dv)) return <span style={{ color: "var(--sig-amber)" }}>Delivered, not confirmed</span>;
         return (
           <span
-            className="receipt-state-badge mono"
-            style={{ color: "var(--sig-em)", fontWeight: 620, display: "inline-flex", alignItems: "center", gap: 4 }}
+            className="receipt-state-badge"
+            style={{ color: "var(--sig-em)", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}
           >
             <CheckDoubleIcon active size={13} color="var(--sig-em)" />
             <span>
-              Accepted {dv.accepted_item_count}/{dv.item_count}
-              {" · Verified"}
+              {dv.accepted_item_count === dv.item_count ? "Delivered" : `Accepted ${dv.accepted_item_count} of ${dv.item_count}`}
             </span>
           </span>
         );
       case "Declined":
         return (
-          <span className="receipt-state-badge mono" style={{ color: "var(--ink-3)" }}>
-            Declined by recipient
+          <span className="receipt-state-badge" style={{ color: "var(--ink-3)" }}>
+            Declined
           </span>
         );
       case "Failed":
         return (
           <span
-            className="receipt-state-badge mono"
+            className="receipt-state-badge"
             style={{ color: "var(--sig-rose)", display: "inline-flex", alignItems: "center", gap: 5 }}
           >
             <AlertTriangleIcon size={12} color="var(--sig-rose)" />
@@ -1110,7 +1042,7 @@ function Sender({
       case "Cancelled":
         return (
           <span
-            className="receipt-state-badge mono"
+            className="receipt-state-badge"
             style={{ color: "var(--ink-3)", display: "inline-flex", alignItems: "center", gap: 5 }}
           >
             <CloseCircleIcon size={12} />
@@ -1125,12 +1057,12 @@ function Sender({
     : null;
 
   const poolTabs: readonly { id: PoolFilter; label: string }[] = [
-    { id: "unassigned", label: `Unassigned (${unassignedItems.length})` },
     { id: "all", label: `All (${analyzed.routable.length})` },
+    { id: "unassigned", label: `No recipient (${unassignedItems.length})` },
+    { id: "link", label: "Links" },
     { id: "image", label: "Images" },
     { id: "file", label: "Files" },
     { id: "code", label: "Code" },
-    { id: "link", label: "Links" },
   ];
 
   const dialog = (content: ReactNode) => (
@@ -1139,6 +1071,7 @@ function Sender({
       role="dialog"
       aria-modal="true"
       aria-label="Send to team"
+      ref={dialogRef}
       onClick={(e) => {
         if (e.target === e.currentTarget) close();
       }}
@@ -1151,8 +1084,8 @@ function Sender({
     return dialog(
       <>
         <header className="dispatch-head">
-          <strong>{pending.retryId ? "Retry delivery" : "Send to " + activeCircle?.name}</strong>
-          <button type="button" className="btn sm icon-only" aria-label="Close sender"
+          <strong style={{ fontSize: 15 }}>{pending.retryId ? "Send again" : "Send to " + activeCircle?.name}</strong>
+          <button type="button" className="btn sm icon-only" aria-label="Close"
             disabled={pending.step === "sending"} onClick={close}>
             <CloseIcon size={13} />
           </button>
@@ -1182,10 +1115,10 @@ function Sender({
           })}
         </div>
         <footer className="dispatch-foot">
-          <span>{pending.step === "sending" ? "Waiting for a delivery receipt." : "Nothing has been sent yet."}</span>
+          <span>{pending.step === "sending" ? "Waiting for the other device to confirm." : "Nothing has been sent yet."}</span>
           {pending.step !== "sending" && (
             <div style={{ display: "flex", gap: 8 }}>
-              <button type="button" className="btn sm cyan-pri" onClick={undo} autoFocus>
+              <button type="button" className={`btn sm ${pending.step === "confirm" ? "" : "pri"}`} onClick={undo} autoFocus>
                 {pending.step === "confirm" ? "Go back" : "Undo"}
               </button>
               {pending.step === "confirm" && (
@@ -1204,24 +1137,21 @@ function Sender({
         {/* HEADER — Single-Circle Lock Switcher + 6-Layer Shield Badge */}
         <header className="dispatch-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", position: "relative" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--sig-cyan)", fontSize: 12.5, fontWeight: 660 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
               <TeamDiamondMark size={11} />
-              <UsersGroupIcon active size={14} color="var(--sig-cyan)" />
-              <span>Send to team</span>
+              <strong style={{ fontSize: 15 }}>Send to team</strong>
             </div>
 
             {activeCircle || circles.length ? (
               <div style={{ position: "relative" }}>
                 <button
                   type="button"
-                  className="btn sm cyan"
+                  className="btn sm"
+                  aria-expanded={circleMenuOpen}
                   onClick={() => setCircleMenuOpen((v) => !v)}
                   title="Change team and clear this draft"
                   disabled={phase === "matrix" || adding}
                 >
-                  <span className="mono" style={{ fontWeight: 700 }}>
-                    {activeCircle?.monogram}
-                  </span>
                   <span>
                     {activeCircle ? activeCircle.name + " · " + activeCircle.online_member_count + " online" : "Choose another team"}
                   </span>
@@ -1238,13 +1168,10 @@ function Sender({
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                           <TeamDiamondMark size={9} />
-                          <span className="mono" style={{ fontWeight: 700, color: "var(--sig-cyan)" }}>
-                            {tc.monogram}
-                          </span>
                           <span>{tc.name}</span>
                         </span>
-                        <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                          {tc.online_member_count} on
+                        <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                          {tc.online_member_count} online
                         </span>
                       </button>
                     ))}
@@ -1252,7 +1179,7 @@ function Sender({
                 )}
               </div>
             ) : (
-              <span className="mono" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
+              <span style={{ fontSize: 12, color: "var(--sig-amber)" }}>
                 Team unavailable
               </span>
             )}
@@ -1267,13 +1194,13 @@ function Sender({
               >
                 <ScannerIcon size={11} color="var(--sig-amber)" />
                 <span>
-                  Checking {analyzed.pendingOcrItems.length} image(s)
+                  Checking {analyzed.pendingOcrItems.length} {analyzed.pendingOcrItems.length === 1 ? "image" : "images"}
                 </span>
               </span>
             )}
 
             {phase === "staging" && stagedItems.length > 0 && !backendFindings ? (
-              <span role="status">{backendFindings === null ? "Check failed" : "Checking items…"}</span>
+              backendFindings === null ? null : <span role="status">Checking items…</span>
             ) : phase === "staging" && analyzed.quarantinedShield.length > 0 ? (
               <button
                 type="button"
@@ -1285,15 +1212,15 @@ function Sender({
               >
                 <ShieldWarningIcon active size={13} color="var(--sig-amber)" />
                 <span>
-                  {shieldSummaryBreakdown || `${analyzed.quarantinedShield.length} sensitive`} excluded · Review
+                  {shieldSummaryBreakdown || `${analyzed.quarantinedShield.length} sensitive`} left out · Review
                 </span>
                 <ChevronDownIcon size={11} />
               </button>
             ) : phase === "staging" && !!stagedItems.length && (
-              <span className="btn sm em" style={{ cursor: "default" }}>
-                <ShieldCheckIcon active size={13} color="var(--sig-em)" />
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--ink-2)" }}>
+                <ShieldCheckIcon size={13} color="var(--sig-em)" />
                 <span>
-                  {stagedItems.length} checked{overriddenIds.length > 0 && " · Sensitive items included"}
+                  {overriddenIds.length > 0 ? "Includes sensitive items" : "No private keys or codes found"}
                 </span>
               </span>
             )}
@@ -1301,7 +1228,7 @@ function Sender({
             <button
               type="button"
               className="btn sm icon-only"
-              aria-label="Close sender"
+              aria-label="Close"
               onClick={close}
             >
               <CloseIcon size={13} />
@@ -1319,9 +1246,9 @@ function Sender({
               </div>
             )}
             {missingIds.length > 0 && (
-              <div>{missingIds.length} selected item(s) are unavailable.{" "}
+              <div>{missingIds.length === 1 ? "1 item is" : `${missingIds.length} items are`} no longer available.{" "}
                 {phase === "staging" && <button type="button" className="btn xs amb"
-                  onClick={() => setLocalStagedIds(prev => prev.filter(id => !missingIds.includes(id)))}>Remove unavailable</button>}
+                  onClick={() => setLocalStagedIds(prev => prev.filter(id => !missingIds.includes(id)))}>Leave out</button>}
               </div>
             )}
           </div>
@@ -1329,13 +1256,13 @@ function Sender({
 
         {/* 6-Layer Sensitive Item Shield Amber Drawer (CD-15 & CD-19) */}
         {phase === "staging" && shieldExpanded && analyzed.quarantinedShield.length > 0 && (
-          <div className="shield-drawer" role="region" aria-label="6-Layer Sensitive Item Shield quarantined items">
+          <div className="shield-drawer" role="region" aria-label="Sensitive items left out">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span className="caps" style={{ color: "var(--sig-amber)" }}>
-                Shield excluded these items. Click twice within 4 seconds to include one.
+              <span style={{ fontSize: 13 }}>
+                These look private, so they won’t be sent. To send one anyway, choose Include anyway and confirm.
               </span>
               <button type="button" className="btn xs amb" onClick={() => setShieldExpanded(false)}>
-                Collapse
+                Hide
               </button>
             </div>
 
@@ -1353,22 +1280,19 @@ function Sender({
                     ) : (
                       <ShieldWarningIcon active size={13} color="var(--sig-amber)" />
                     )}
-                    <span className="mono trunc" style={{ fontSize: 12, fontWeight: 650 }}>
+                    <span className="mono trunc" style={{ fontSize: 12, fontWeight: 600 }}>
                       {primary?.masked_preview || "Sensitive item"}
                     </span>
-                    <span
-                      className={`btn xs ${isPersonalGuard ? "em" : "amb"}`}
-                      style={{ cursor: "default" }}
-                    >
-                      {primary?.label || "Shielded"}
+                    <span style={{ fontSize: 12, color: "var(--ink-2)" }}>
+                      {primary?.label || "Sensitive"}
                     </span>
-                    <span className="mono hide-sm" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                    <span className="hide-sm" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                       from {q.origin_device_name}
                     </span>
                   </div>
                   <button
                     type="button"
-                    className={`btn xs ${confirming ? "rose" : "amb"}`}
+                    className={`btn xs ${confirming ? "danger" : ""}`}
                     disabled={!screenReady || findings.some(f => !f.overridable)}
                     onClick={() => handleOverrideClick(q.id)}
                   >
@@ -1384,7 +1308,7 @@ function Sender({
           </div>
         )}
 
-        {/* PHASE B: LIVE BLAKE3 RECEIPT MATRIX */}
+        {/* PHASE B: Delivery status */}
         {phase === "matrix" && receipt ? (
           <>
             <div className="matrix-scroll">
@@ -1398,11 +1322,8 @@ function Sender({
                 }}
               >
                 <div>
-                  <div style={{ fontSize: 14, fontWeight: 640, display: "flex", alignItems: "center", gap: 6 }}>
-                    <TeamDiamondMark size={11} />
-                    <span>Delivery status</span>
-                  </div>
-                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
+                  <strong style={{ fontSize: 15 }}>Delivery status</strong>
+                  <div style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
                     {deliverySummary(receipt)}
                   </div>
                 </div>
@@ -1410,7 +1331,7 @@ function Sender({
                   {onMinimizeToBar && (
                     <button
                       type="button"
-                      className="btn sm cyan"
+                      className="btn sm"
                       onClick={() => {
                         const summary = computeReceiptProgress(receipt);
                         onMinimizeToBar({
@@ -1456,14 +1377,14 @@ function Sender({
                           {group.initials}
                         </span>
                         <div>
-                          <div style={{ fontSize: 12.5, fontWeight: 620 }}>
+                          <div style={{ fontSize: 13, fontWeight: 600 }}>
                             {group.name}{" "}
-                            <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                              · {group.devices.length} target device{group.devices.length === 1 ? "" : "s"}
+                            <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                              · {group.devices.length} device{group.devices.length === 1 ? "" : "s"}
                             </span>
                           </div>
                           {group.note && (
-                            <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                            <div style={{ fontSize: 12, color: "var(--ink-3)" }}>
                               Private note included
                             </div>
                           )}
@@ -1486,7 +1407,7 @@ function Sender({
                               <span style={{ fontSize: 12, fontWeight: 600 }}>
                                 {dv.recipient_device_name}
                               </span>
-                              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                              <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                                 {dv.item_count} item{dv.item_count === 1 ? "" : "s"}
                               </span>
                             </div>
@@ -1496,7 +1417,7 @@ function Sender({
                               {canCancel && (
                                 <button
                                   type="button"
-                                  className="btn xs rose"
+                                  className="btn xs"
                                   disabled={cancelling.includes(dv.dispatch_id)}
                                   onClick={() => void cancelDispatch(dv.dispatch_id)}
                                 >
@@ -1506,7 +1427,7 @@ function Sender({
                               {canRetry && (
                                 <button
                                   type="button"
-                                  className="btn xs cyan"
+                                  className="btn xs"
                                   disabled={!screenReady || delivery?.review.membership !== membership || !listening}
                                   onClick={() => beginSend(dv.dispatch_id)}
                                 >
@@ -1525,9 +1446,7 @@ function Sender({
             </div>
 
             <footer className="dispatch-foot">
-              <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
-                {deliverySummary(receipt)}
-              </span>
+              <span />
               <div style={{ display: "flex", gap: 6 }}>
                 <button type="button" className="btn sm pri" onClick={onClose}>
                   Done
@@ -1557,7 +1476,7 @@ function Sender({
                           key={tab.id}
                           type="button"
                           className={`fchip${poolFilter === tab.id ? " on" : ""}`}
-                          style={{ height: 23, padding: "0 7px", fontSize: 12 }}
+                          aria-pressed={poolFilter === tab.id}
                           onClick={() => { setPoolFilter(tab.id); setCheckedIds([]); }}
                         >
                           {tab.label}
@@ -1577,14 +1496,14 @@ function Sender({
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <label className="search-box" style={{ height: 27 }}>
+                    <label className="search-box" style={{ height: 28 }}>
                       <SearchIcon size={12} color="var(--ink-3)" />
                       <input
                         type="text"
                         value={poolSearch}
                         onChange={(e) => { setPoolSearch(e.target.value); setCheckedIds([]); }}
-                        placeholder="Filter staged items…"
-                        aria-label="Filter staged items"
+                        placeholder="Search these items"
+                        aria-label="Search these items"
                       />
                     </label>
                     <button
@@ -1597,7 +1516,7 @@ function Sender({
                         setCheckedIds(allChecked ? [] : visIds);
                       }}
                     >
-                      Select All ({visiblePool.length})
+                      Select all ({visiblePool.length})
                     </button>
                   </div>
 
@@ -1606,28 +1525,26 @@ function Sender({
                     <div
                       style={{
                         padding: "5px 8px",
-                        borderRadius: 7,
-                        background: "var(--sig-cyan-sub)",
-                        border: "1px solid var(--sig-cyan-bdr)",
+                        borderRadius: 8,
+                        background: "var(--surface-well)",
+                        border: "1px solid var(--rim-lo)",
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "space-between",
                         fontSize: 12,
-                        color: "var(--sig-cyan)",
                       }}
                     >
                       <span>
-                        Showing highlighting {peekMember.display_name}&rsquo;s{" "}
+                        Showing {peekMember.display_name}&rsquo;s{" "}
                         {analyzed.routable.filter((it) => (routes[it.id] || []).includes(peekMember.user_id)).length}{" "}
                         items
                       </span>
                       <button
                         type="button"
-                        className="mono"
-                        style={{ color: "var(--ink-1)" }}
+                        className="btn xs"
                         onClick={() => setPeekUserId(null)}
                       >
-                        Show All ×
+                        Show all
                       </button>
                     </div>
                   )}
@@ -1641,8 +1558,7 @@ function Sender({
                           <span style={{ color: "var(--sig-em)", fontWeight: 600 }}>
                             Every item has a recipient.
                           </span>{" "}
-                          Switch to <strong>All ({analyzed.routable.length})</strong> to inspect or click{" "}
-                          <strong>Send</strong>.
+                          Switch to <strong>All</strong> to check them, or choose <strong>Send</strong>.
                         </>
                       ) : (
                         !stagedItems.length ? "Choose Add files to share a file." :
@@ -1676,13 +1592,13 @@ function Sender({
                             {isChecked && <CheckIcon size={10} />}
                           </span>
 
-                          {isOverridden ? <ShieldWarningIcon size={13} /> : renderItemBadge(it)}
+                          {isOverridden ? <ShieldWarningIcon size={13} /> : <KindBadge item={it} />}
 
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <div
                               style={{
                                 fontSize: 12,
-                                fontWeight: 580,
+                                fontWeight: 600,
                                 display: "flex",
                                 alignItems: "center",
                                 gap: 5,
@@ -1692,9 +1608,9 @@ function Sender({
                               {isOverridden && (
                                 <span
                                   className="btn xs amb"
-                                  style={{ height: 16, fontSize: 12, padding: "0 4px", cursor: "default" }}
+                                  style={{ cursor: "default" }}
                                 >
-                                  SECRET · 15m
+                                  Sensitive · Expires in 15 min
                                 </span>
                               )}
                               {spacesEnabled && itemSpace(it) === "personal" && (
@@ -1702,7 +1618,7 @@ function Sender({
                               )}
                             </div>
                             <div
-                              className="mono trunc"
+                              className="trunc"
                               style={{
                                 fontSize: 12,
                                 color: "var(--ink-3)",
@@ -1725,7 +1641,7 @@ function Sender({
                                     background: "var(--sig-amber-sub)",
                                   }}
                                 >
-                                  Fetch from {it.origin_device_name} · {formatBytes(it.total_size_bytes)}
+                                  Downloads from {it.origin_device_name} first
                                 </span>
                               )}
                             </div>
@@ -1762,10 +1678,10 @@ function Sender({
                                     type="button"
                                     aria-label={`Remove ${m.display_name}`}
                                     title={`Remove ${m.display_name}`}
-                                    style={{ color: "inherit", opacity: 0.8, lineHeight: 1 }}
+                                    className="recip-tag-remove"
                                     onClick={() => unrouteOne(it.id, uid)}
                                   >
-                                    ×
+                                    <CloseIcon size={9} />
                                   </button>
                                 </span>
                               );
@@ -1775,7 +1691,7 @@ function Sender({
                               type="button"
                               className={`overlap-trigger${openOverlapItemId === it.id ? " open" : ""}`}
                               title="Choose recipients for this item"
-                              aria-label="Toggle recipients for this item"
+                              aria-label="Choose recipients for this item"
                               onClick={() =>
                                 setOpenOverlapItemId((cur) => (cur === it.id ? null : it.id))
                               }
@@ -1796,10 +1712,12 @@ function Sender({
                                   <button
                                     key={m.user_id}
                                     type="button"
-                                    className={`btn xs${active ? " cyan-pri" : ""}`}
+                                    className={`btn xs${active ? " accent" : ""}`}
+                                    aria-pressed={active}
+                                    title={m.display_name}
                                     onClick={() => toggleItemRouteForUser(it.id, m.user_id)}
                                   >
-                                    {active ? "✓ " : ""}
+                                    {active && <CheckIcon size={10} />}
                                     {m.initials}
                                   </button>
                                 );
@@ -1807,8 +1725,7 @@ function Sender({
                               <button
                                 type="button"
                                 className="btn xs icon-only"
-                                style={{ width: 18 }}
-                                aria-label="Close overlap strip"
+                                aria-label="Close recipients"
                                 onClick={() => setOpenOverlapItemId(null)}
                               >
                                 <CloseIcon size={9} />
@@ -1825,7 +1742,7 @@ function Sender({
                     <div
                       style={{
                         marginTop: 8,
-                        borderRadius: 10,
+                        borderRadius: 8,
                         border: "1px dashed var(--rim-hi)",
                         background: "var(--surface-well)",
                         padding: "7px 9px",
@@ -1844,8 +1761,8 @@ function Sender({
                         }}
                         onClick={() => setOfflineDrawerExpanded((v) => !v)}
                       >
-                        <span className="mono" style={{ fontSize: 12, color: "var(--sig-amber)", fontWeight: 600 }}>
-                          ○ {analyzed.quarantinedOffline.length} item
+                        <span style={{ fontSize: 12, color: "var(--sig-amber)", fontWeight: 600 }}>
+                          {analyzed.quarantinedOffline.length} item
                           {analyzed.quarantinedOffline.length === 1 ? "" : "s"} unavailable while offline
                         </span>
                         <ChevronDownIcon size={11} />
@@ -1873,7 +1790,7 @@ function Sender({
                                 setLocalStagedIds((prev) => prev.filter((id) => id !== offItem.id))
                               }
                             >
-                              Remove
+                              Leave out
                             </button>
                           </div>
                         ))}
@@ -1885,11 +1802,9 @@ function Sender({
               {/* RIGHT PANE: Verified Person -> Devices Cards (CD-11 Zero-Mode-Confusion!) */}
               <div className="dispatch-right">
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                  <span className="caps">
-                    Choose recipients ({recipients.length})
-                  </span>
-                  <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                    Choose a person or device
+                  <strong style={{ fontSize: 13 }}>Who gets these?</strong>
+                  <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                    {checkedIds.length ? "Only the checked items are sent" : "Check items on the left to send only some"}
                   </span>
                 </div>
 
@@ -1897,7 +1812,7 @@ function Sender({
                   <div
                     style={{
                       padding: "24px 14px",
-                      borderRadius: 14,
+                      borderRadius: 12,
                       border: "1px dashed var(--rim-hi)",
                       textAlign: "center",
                       color: "var(--ink-3)",
@@ -1959,16 +1874,15 @@ function Sender({
                               {member.initials}
                             </span>
                             <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 12.5, fontWeight: 620, display: "flex", alignItems: "center", gap: 5 }}>
+                              <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}>
                                 <span className="trunc">{member.display_name}</span>
-                                <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textTransform: "uppercase" }}>
-                                  {member.role === "co_host" ? "CoHost" : member.role}
+                                <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                                  {member.role === "host" ? "Owner" : member.role === "co_host" ? "Co-owner" : ""}
                                 </span>
                               </div>
-                              <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                              <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                                 {assigned.length} item{assigned.length === 1 ? "" : "s"}
-                                {totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""} ·{" "}
-                                {member.fingerprint_short}
+                                {totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""}
                               </div>
                             </div>
                           </div>
@@ -1979,13 +1893,13 @@ function Sender({
                           >
                             <button
                               type="button"
-                              className={`btn sm${assigned.length ? " cyan-pri" : ""}`}
+                              className={`btn sm${assigned.length ? " accent" : ""}`}
                               aria-pressed={assigned.length > 0}
                               disabled={noSelection}
                               onClick={() => togglePerson(member.user_id, assigned)}
                             >
-                              {checkedIds.length ? "Add selected (" + checkedIds.length + ")" :
-                                assigned.length ? "Selected ✓" : "Select " + (member.display_name.split(" ")[0] || "person")}
+                              {checkedIds.length ? "Add checked (" + checkedIds.length + ")" :
+                                assigned.length ? <><CheckIcon size={11} /> Selected</> : "Select " + (member.display_name.split(" ")[0] || "person")}
                             </button>
                             {assigned.length > 0 && !checkedIds.length && unassignedItems.length > 0 && (
                               <button type="button" className="btn xs" onClick={() => assignRestToUser(member.user_id)}>
@@ -2031,26 +1945,10 @@ function Sender({
                                   handleDropOnTarget(e, member.user_id, dev.device_id)
                                 }
                               >
-                                <span
-                                  style={{
-                                    width: 12,
-                                    display: "inline-flex",
-                                    justifyContent: "center",
-                                    color: devChecked ? "var(--sig-cyan)" : "var(--ink-3)",
-                                  }}
-                                >
-                                  {devChecked ? <CheckIcon size={10} /> : null}
-                                </span>
-                                <span className={`dot${dev.online ? "" : " off"}`} style={{ width: 5, height: 5 }} />
+                                {devChecked ? <CheckIcon size={11} color="var(--us-accent-fg)" /> : <span className={`dot${dev.online ? "" : " off"}`} aria-hidden="true" />}
                                 <PlatformIcon platform={dev.platform} size={11} />
                                 <span>{dev.device_name}</span>
-                                <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                                  {dev.online
-                                    ? dev.latency_ms != null
-                                      ? `${dev.latency_ms.toFixed(1)}ms`
-                                      : "LAN"
-                                    : "Offline"}
-                                </span>
+                                {!dev.online && <span style={{ color: "var(--ink-3)" }}>Offline</span>}
                               </button>
                             );
                           })}
@@ -2076,7 +1974,7 @@ function Sender({
                           style={{
                             fontSize: 12,
                             padding: "4px 8px",
-                            borderRadius: 7,
+                            borderRadius: 8,
                             background: "var(--surface-well)",
                             border: "1px solid var(--rim-lo)",
                             color: "var(--ink-2)",
@@ -2092,16 +1990,12 @@ function Sender({
             {/* Recipients, expiry and Undo */}
             <footer className="dispatch-foot">
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
+                <span style={{ fontSize: 12, color: "var(--ink-2)" }}>
                   {checkedIds.length ? "Choose who gets the checked items." :
                     !planRoutes ? "Choose a device for each recipient." : toastMsg ||
-                    `${routedCount}/${analyzed.routable.length} items selected${
-                      overlapCount > 0 ? ` (${overlapCount} overlapping)` : ""
-                    } · ${activeMembers} teammate${
-                      activeMembers === 1 ? "" : "s"
-                    } · ${totalDevices} device${
-                      totalDevices === 1 ? "" : "s"
-                    }`}
+                    (routedCount
+                      ? `${routedCount} of ${analyzed.routable.length} ${analyzed.routable.length === 1 ? "item" : "items"} to ${activeMembers} ${activeMembers === 1 ? "person" : "people"}`
+                      : "Choose who to send to.")}
                 </span>
 
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--ink-3)" }}>
@@ -2110,15 +2004,7 @@ function Sender({
                     value={overriddenIds.length > 0 ? 900 : ttlSecs}
                     disabled={overriddenIds.length > 0}
                     onChange={(e) => setTtlSecs(Number(e.target.value))}
-                    style={{
-                      background: "var(--surface-well)",
-                      color: overriddenIds.length > 0 ? "var(--sig-amber)" : "var(--ink-1)",
-                      border: "1px solid var(--rim)",
-                      borderRadius: 7,
-                      padding: "2px 7px",
-                      fontSize: 12,
-                      fontFamily: "var(--font-mono)",
-                    }}
+                    className="btn sm"
                   >
                     {TTL_OPTIONS.map((opt) => (
                       <option key={opt.secs} value={opt.secs}>
@@ -2127,13 +2013,13 @@ function Sender({
                     ))}
                   </select>
                 </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
-                  Undo
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--ink-3)" }}>
+                  Time to undo
                   <select value={undoSeconds} onChange={e => {
                     const seconds = undoChoices.find(value => value === Number(e.target.value)) ?? 10;
                     setUndoSeconds(seconds);
                     if (!saveUndoSeconds(seconds)) showToast("Undo time changed for this send only.");
-                  }} style={{ background: "var(--surface-well)", color: "var(--ink-1)", borderRadius: 7 }}>
+                  }} className="btn sm">
                     {undoChoices.map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
                   </select>
                 </label>
@@ -2156,12 +2042,11 @@ function Sender({
                 </button>
                 <button
                   type="button"
-                  className="btn sm cyan-pri"
+                  className="btn pri"
                   disabled={!canSend}
                   onClick={() => beginSend()}
                   title="Send to selected recipients (Ctrl or Command + Enter)"
                 >
-                  <TeamDiamondMark size={10} />
                   <span>{totalDevices ? "Send to " + totalDevices + (totalDevices === 1 ? " device" : " devices") : "Send"}</span>
                 </button>
               </div>

@@ -327,7 +327,7 @@ for (const role of ["host", "co_host", "member"]) {
       await mount(<App />);
       await act(async () => document.querySelector<HTMLButtonElement>('[aria-label^="Teams"]')!.click());
       await clickButton("People (3)");
-      const counts = [...document.querySelectorAll(".inbox-bundle")].map(s =>
+      const counts = [...document.querySelectorAll(".team-member")].map(s =>
         [...s.querySelectorAll("button")].filter(b => b.textContent === "Remove device").length);
       expect(counts).toEqual(role === "host" ? [1, 2, 2] : role === "co_host" ? [0, 0, 2] : [0, 0, 0]);
     } finally {
@@ -430,7 +430,7 @@ test("unticking Spaces before trying setup again turns them off", async () => {
   try {
     await mount(<App />);
     await clickButton("Just this device");
-    const spaces = () => [...document.querySelectorAll("label")].find(label => label.textContent?.includes("Work and Personal Spaces"))!.querySelector("input")!;
+    const spaces = () => [...document.querySelectorAll("label")].find(label => label.textContent?.includes("Keep Personal and Work apart"))!.querySelector("input")!;
     const finish = () => act(async () => { document.querySelector<HTMLButtonElement>('form button[type="submit"]')!.click(); await Bun.sleep(5); });
     await act(async () => spaces().click());
     await finish();
@@ -467,7 +467,7 @@ test("setup leaves the saved Spaces setting alone unless its switch was used", a
     expect(setups()).toBe(2);
     expect(calls).not.toContain("set_spaces_enabled");
     // A choice made by the person is saved, even while the old one is unknown.
-    const spaces = [...document.querySelectorAll("label")].find(label => label.textContent?.includes("Work and Personal Spaces"))!.querySelector("input")!;
+    const spaces = [...document.querySelectorAll("label")].find(label => label.textContent?.includes("Keep Personal and Work apart"))!.querySelector("input")!;
     await act(async () => spaces.click());
     await finish();
     expect(callsWithArgs.filter(call => call.command === "set_spaces_enabled").map(call => call.args)).toEqual([{ enabled: true }]);
@@ -829,17 +829,17 @@ test("incoming Team approval requires choosing an eligible circle before adding 
   }] };
   try {
     await mount(<App />);
-    const select = document.querySelector<HTMLSelectElement>('[aria-label="Choose a circle"]')!;
+    const select = document.querySelector<HTMLSelectElement>('[aria-label="Choose a team"]')!;
     expect(select.textContent).toContain("Alpha");
     expect(select.textContent).not.toContain("Beta");
-    expect(select.textContent).toContain("Create a new circle");
-    await clickButton("Add to circle");
+    expect(select.textContent).toContain("Create a new team");
+    await clickButton("Add to team");
     expect(responses).toEqual([]);
     await act(async () => {
       select.value = teamA.team_circle_id;
       select.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
     });
-    await clickButton("Add to circle");
+    await clickButton("Add to team");
     expect(responses).toEqual([{ requestId: "ask", approve: true, verificationCode: "123456", teamCircleId: teamA.team_circle_id }]);
     expect(calls).not.toContain("respond_to_nearby_pairing");
   } finally {
@@ -861,7 +861,7 @@ test("Teams includes empty circles, their people and devices, and only their own
     await clickButton("People (1)");
     expect(document.body.textContent).toContain("Ana’s phone");
     expect(document.body.textContent).not.toContain("Bill’s phone");
-    const select = document.querySelector<HTMLSelectElement>('[aria-label="Active circle"]')!;
+    const select = document.querySelector<HTMLSelectElement>('[aria-label="Active team"]')!;
     await act(async () => {
       select.value = teamB.team_circle_id;
       select.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
@@ -869,7 +869,7 @@ test("Teams includes empty circles, their people and devices, and only their own
     expect(document.body.textContent).not.toContain("Ana’s phone");
     expect(document.body.textContent).toContain("Bill’s phone");
     expect(calls).not.toContain("respond_team_offer");
-    await clickButton("Accept into inbox");
+    await clickButton("Accept");
     expect(responses).toEqual([{ dispatchId: "offer-B", action: "accept_all", acceptedItemIds: null, autoAcceptSender: false }]);
     expect(calls).not.toContain("promote_team_item");
   } finally {
@@ -887,7 +887,7 @@ test("choosing Teams on a personal pairing prompt declines history access first"
     expect(document.body.textContent).toContain("including past items");
     await clickButton("Invite to Teams instead");
     expect(responses).toEqual([{ requestId: "personal", approve: false }]);
-    expect(document.querySelector('[aria-label="Team circle setup"]')).toBeTruthy();
+    expect(document.querySelector('[aria-label="Team setup"]')).toBeTruthy();
     expect(calls).not.toContain("create_team_circle");
     expect(calls).not.toContain("respond_team_nearby_join");
   } finally {
@@ -1065,7 +1065,7 @@ test("an interrupted approval stays visible after the native request closes", as
   interruptApproval = true;
   try {
     await mount(<App />);
-    await clickButton("Add to circle");
+    await clickButton("Add to team");
     expect(document.querySelector('[aria-label="Team request"]')).toBeNull();
     expect(document.body.textContent).toContain("Couldn’t complete this request");
     expect(document.body.textContent).not.toContain("Guest disconnected");
@@ -1122,14 +1122,14 @@ test("the host can create a new circle while approving a Team-only request", asy
   }] };
   try {
     await mount(<App />);
-    const select = document.querySelector<HTMLSelectElement>('[aria-label="Choose a circle"]')!;
+    const select = document.querySelector<HTMLSelectElement>('[aria-label="Choose a team"]')!;
     await act(async () => {
       select.value = "new";
       select.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
     });
     await clickButton("Create and add");
     expect(calls).not.toContain("create_team_circle");
-    const input = document.querySelector<HTMLInputElement>('[aria-label="New circle name"]')!;
+    const input = document.querySelector<HTMLInputElement>('[aria-label="New team name"]')!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "Alpha");
       input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
@@ -1163,14 +1163,14 @@ test("private incoming items require confirmation, and remain hidden until revea
   try {
     await mount(<App />);
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label^="Teams"]')!.click());
-    await clickButton("Accept into inbox");
+    await clickButton("Accept");
     expect(responses).toEqual([]);
-    await clickButton("Confirm receipt");
+    await clickButton("Accept anyway");
     expect(responses).toHaveLength(1);
     expect(document.body.textContent).not.toContain("hidden note");
     expect(document.body.textContent).not.toContain("hidden text");
     expect(document.body.textContent).not.toContain("Copy Preview");
-    await clickButton("Save All");
+    await clickButton("Save all");
     expect(calls).not.toContain("promote_team_item");
     await clickButton("Reveal item");
     expect(document.body.textContent).toContain("hidden text");

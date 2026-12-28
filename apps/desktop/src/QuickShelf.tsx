@@ -1,6 +1,8 @@
 import { needsAttachment } from "./clipboard-policy";
 import { HiddenOverlay } from "./PrivacyToggle";
+import { PastePermissionButton } from "./PastePermission";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -342,6 +344,7 @@ function VisibleQuickShelf({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
+  const moreDevicesRef = useRef<HTMLButtonElement>(null);
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const teamCardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const privacyVeilRef = useRef(privacyVeil);
@@ -1976,8 +1979,8 @@ function VisibleQuickShelf({
     setTypeMenuOpen(false);
     setCtxMenu({
       device: dev,
-      x: Math.min(e.clientX, Math.max(24, viewportW - 220)),
-      y: Math.max(12, e.clientY - 140),
+      x: e.clientX,
+      y: e.clientY,
       renaming: false,
       renameDraft: dev.display_name,
     });
@@ -2001,7 +2004,7 @@ function VisibleQuickShelf({
       const mid = Math.ceil(digits.length / 2);
       return (
         <>
-          <div className="trunc" style={{ fontSize: 12, color: "var(--ink-2)", fontWeight: 570 }}>
+          <div className="trunc" style={{ fontSize: 12, color: "var(--ink-2)", fontWeight: 500 }}>
             {item.otp_info.service_name || "Verification code"}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
@@ -2020,7 +2023,7 @@ function VisibleQuickShelf({
               ))}
             </div>
           </div>
-          <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
+          <div className="trunc" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
             {cd.label}
           </div>
         </>
@@ -2050,29 +2053,15 @@ function VisibleQuickShelf({
                 style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
               />
             ) : (
-              <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+              <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                 Image
               </span>
             )}
             {item.ocr_text && (
-              <span
-                className="mono"
-                style={{
-                  position: "absolute",
-                  right: 5,
-                  bottom: 4,
-                  fontSize: 12,
-                  padding: "1px 5px",
-                  borderRadius: 4,
-                  background: "rgba(7,9,12,0.82)",
-                  color: "var(--sig-iris)",
-                }}
-              >
-                Has text
-              </span>
+              <span className="media-tag sm">Has text</span>
             )}
           </div>
-          <div className="trunc" style={{ fontSize: 12, fontWeight: 590 }}>
+          <div className="trunc" style={{ fontSize: 12, fontWeight: 600 }}>
             {item.file_name || "Image"}
           </div>
         </>
@@ -2097,14 +2086,13 @@ function VisibleQuickShelf({
               color: luma > 150 ? "#0A0C10" : "#F3F5FA",
             }}
           >
-            <span className="mono" style={{ fontSize: 13, fontWeight: 720 }}>
+            <span className="mono" style={{ fontSize: 13, fontWeight: 600 }}>
               {hex}
             </span>
             <span
-              className="mono"
               style={{
                 fontSize: 12,
-                fontWeight: 700,
+                fontWeight: 600,
                 padding: "1.5px 5px",
                 borderRadius: 99,
                 background: "rgba(255,255,255,0.28)",
@@ -2131,20 +2119,19 @@ function VisibleQuickShelf({
               alignItems: "center",
               gap: 8,
               padding: "7px 8px",
-              borderRadius: 9,
+              borderRadius: 8,
               background: "var(--surface-well)",
               border: "1px solid var(--rim-lo)",
             }}
           >
             <span
-              className="mono"
               style={{
                 padding: "5px 6px",
-                borderRadius: 6,
+                borderRadius: 8,
                 background: "var(--sig-rose-sub)",
                 color: "var(--sig-rose)",
                 fontSize: 12,
-                fontWeight: 700,
+                fontWeight: 600,
                 flexShrink: 0,
               }}
             >
@@ -2154,13 +2141,13 @@ function VisibleQuickShelf({
               <div className="trunc" style={{ fontSize: 12, fontWeight: 600 }}>
                 {item.file_name || item.preview_text || "File"}
               </div>
-              <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 1 }}>
+              <div style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 1 }}>
                 {formatBytes(item.total_size_bytes)}
               </div>
             </div>
           </div>
           <div
-            className="mono trunc"
+            className="trunc"
             style={{
               fontSize: 12,
               color: uncached ? "var(--sig-amber)" : "var(--sig-em)",
@@ -2180,25 +2167,28 @@ function VisibleQuickShelf({
       return (
         <>
           <div
-            className="mono"
             style={{
               padding: "6px 8px",
               borderRadius: 8,
               background: "var(--surface-well)",
               border: "1px solid var(--rim-lo)",
-              fontSize: 12,
-              lineHeight: 1.4,
-              color: "var(--sig-violet)",
-              overflow: "hidden",
-              display: "-webkit-box",
-              WebkitLineClamp: 3,
-              WebkitBoxOrient: "vertical",
             }}
           >
-            {item.preview_text.slice(0, CARD_TEXT_CHARS)}
-          </div>
-          <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-            {item.code_language || "Code"}
+            {/* The lines are cut in a box without padding, so no half line shows under the last one. */}
+            <div
+              className="mono"
+              style={{
+                fontSize: 12,
+                lineHeight: 1.4,
+                color: "var(--sig-violet)",
+                overflow: "hidden",
+                display: "-webkit-box",
+                WebkitLineClamp: 3,
+                WebkitBoxOrient: "vertical",
+              }}
+            >
+              {item.preview_text.slice(0, CARD_TEXT_CHARS)}
+            </div>
           </div>
         </>
       );
@@ -2212,7 +2202,7 @@ function VisibleQuickShelf({
           <div
             style={{
               fontSize: 12,
-              fontWeight: 610,
+              fontWeight: 600,
               lineHeight: 1.3,
               display: "-webkit-box",
               WebkitLineClamp: 2,
@@ -2222,7 +2212,7 @@ function VisibleQuickShelf({
           >
             {item.url_title || host}
           </div>
-          <div className="mono trunc" style={{ fontSize: 12, color: "var(--sig-em)" }}>
+          <div className="trunc" style={{ fontSize: 12, color: "var(--sig-em)" }}>
             {host}
           </div>
           {trackers && <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>{trackers}</div>}
@@ -2272,6 +2262,7 @@ function VisibleQuickShelf({
               })
               .then(() => onRefresh?.(), failed("Couldn't change this device tab"));
           }}
+          left={moreDevicesRef.current?.offsetLeft}
           onClose={() => setOverflowOpen(false)}
         />
       )}
@@ -2302,10 +2293,13 @@ function VisibleQuickShelf({
           className="dropdown-menu"
           style={{
             position: "fixed",
-            left: ctxMenu.x,
-            top: ctxMenu.y,
+            // The window ends at the shelf, so the menu always opens inside it.
+            left: `clamp(8px, ${ctxMenu.x}px, calc(100vw - 236px))`,
+            top: 8,
+            maxHeight: "calc(100vh - 16px)",
+            overflowY: "auto",
             zIndex: 80,
-            minWidth: 210,
+            width: 228,
           }}
           role="menu"
           onClick={(e) => e.stopPropagation()}
@@ -2342,7 +2336,7 @@ function VisibleQuickShelf({
                   flex: 1,
                   fontSize: 12,
                   padding: "3px 6px",
-                  borderRadius: 6,
+                  borderRadius: 8,
                   background: "var(--surface-well)",
                   border: "1px solid var(--rim-hi)",
                 }}
@@ -2384,23 +2378,16 @@ function VisibleQuickShelf({
               </button>
               <div style={{ padding: "5px 8px", display: "flex", flexDirection: "column", gap: 5 }}>
                 <span className="caps">Color</span>
-                <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   {DEVICE_TINTS.map((t) => (
                     <button
                       key={t.slot}
                       type="button"
                       title={t.name}
                       aria-label={`Use ${t.name}`}
-                      style={{
-                        width: 15,
-                        height: 15,
-                        borderRadius: 99,
-                        background: resolveDeviceTintColor(t.slot),
-                        border:
-                          ctxMenu.device.color_slot === t.slot
-                            ? "2px solid var(--sig-pearl)"
-                            : "1px solid var(--rim)",
-                      }}
+                      className={`tint-choice${ctxMenu.device.color_slot === t.slot ? " on" : ""}`}
+                      aria-pressed={ctxMenu.device.color_slot === t.slot}
+                      style={{ color: resolveDeviceTintColor(t.slot) }}
                       onClick={() => {
                         void api
                           .setDeviceTabPref({
@@ -2513,10 +2500,10 @@ function VisibleQuickShelf({
               const tint = resolveDeviceTintColor(dev.color_slot);
               const shortcutHint = isMac ? `⌃${idx + 1}` : `Alt+${idx + 1}`;
               return (
+                <Fragment key={dev.device_id}>
                 <button
-                  key={dev.device_id}
                   type="button"
-                  className={`qs-tab${isSelected ? " on" : ""}${isEphemeral ? " ephemeral" : ""}${
+                  className={`qs-tab qs-dev${isSelected ? " on" : ""}${isEphemeral ? " ephemeral" : ""}${
                     dragTargetDevId === dev.device_id ? " drag-target" : ""
                   }`}
                   title={`${dev.display_name} · ${dev.online ? "Online" : "Offline"} (${shortcutHint}) · Right-click for options`}
@@ -2554,35 +2541,32 @@ function VisibleQuickShelf({
                   </span>
                   <span className={`dot${dev.online ? "" : " off"}`} aria-hidden="true" />
                   <span className="dev-lbl">{dev.display_name}</span>
-                  {isEphemeral ? (
-                    <span
-                      role="button"
-                      tabIndex={-1}
-                      title="Keep this tab"
-                      style={{ color: "var(--us-accent-fg)", display: "inline-flex" }}
-                      onClick={(e) => {
-                        if (isMacCtrlContextClick(e, isMac)) {
-                          e.stopPropagation();
-                          return;
-                        }
-                        e.stopPropagation();
-                        void api
-                          .setDeviceTabPref({ device_id: dev.device_id, is_pinned_tab: true })
-                          .then(() => {
-                            setEphemeralDevId(null);
-                            showToast(`${dev.display_name} tab pinned`);
-                            onRefresh?.();
-                          }, failed("Couldn't pin this tab"));
-                      }}
-                    >
-                      <PinIcon active size={11} />
-                    </span>
-                  ) : dev.is_pinned_tab ? (
+                  {!isEphemeral && dev.is_pinned_tab ? (
                     <span style={{ color: "var(--ink-3)", display: "inline-flex" }}>
                       <PinIcon size={10} />
                     </span>
                   ) : null}
                 </button>
+                {isEphemeral && (
+                  <button
+                    type="button"
+                    className="btn xs icon-only"
+                    title="Keep this tab"
+                    aria-label={`Keep the ${dev.display_name} tab`}
+                    onClick={() => {
+                      void api
+                        .setDeviceTabPref({ device_id: dev.device_id, is_pinned_tab: true })
+                        .then(() => {
+                          setEphemeralDevId(null);
+                          showToast(`${dev.display_name} tab pinned`);
+                          onRefresh?.();
+                        }, failed("Couldn't pin this tab"));
+                    }}
+                  >
+                    <PinIcon size={11} />
+                  </button>
+                )}
+                </Fragment>
               );
             })}
 
@@ -2591,6 +2575,7 @@ function VisibleQuickShelf({
               (tabState?.archived_devices.length ?? 0) > 0) && (
               <button
                 type="button"
+                ref={moreDevicesRef}
                 className={`qs-tab${overflowOpen ? " on" : ""}`}
                 aria-expanded={overflowOpen}
                 title={`More devices (${formatShortcut("Mod+D", os)})`}
@@ -2599,7 +2584,7 @@ function VisibleQuickShelf({
                   setTypeMenuOpen(false);
                 }}
               >
-                <span className="mono" style={{ fontWeight: 650 }}>
+                <span style={{ fontWeight: 600 }}>
                   +{Math.max(1, tabPlan.overflow.length + (tabState?.zero_clip_devices.length ?? 0))}
                 </span>
                 <ChevronDownIcon size={10} />
@@ -2645,13 +2630,13 @@ function VisibleQuickShelf({
                   <button
                     type="button"
                     aria-label="Clear device filter"
-                    style={{ color: "var(--ink-3)", lineHeight: 1 }}
+                    className="chip-clear"
                     onClick={(e) => {
                       e.preventDefault();
                       selectTab("all");
                     }}
                   >
-                    ×
+                    <CloseIcon size={10} />
                   </button>
                 </span>
               )}
@@ -2670,7 +2655,6 @@ function VisibleQuickShelf({
                   <button
                     type="button"
                     className="btn xs"
-                    style={{ height: 18, padding: "0 5px", fontSize: 12 }}
                     title="Also found matches on other devices"
                     onClick={(e) => {
                       e.preventDefault();
@@ -2684,7 +2668,7 @@ function VisibleQuickShelf({
 
             <button
               type="button"
-              className={`btn sm icon-only${typeFilter !== "all" || typeMenuOpen ? " pri" : ""}`}
+              className={`btn sm icon-only${typeFilter !== "all" || typeMenuOpen ? " accent" : ""}`}
               title="Filter by content type"
               aria-label={typeFilter === "all" ? "Filter by content type" : `Showing ${TYPE_FILTER_OPTIONS.find(opt => opt.id === typeFilter)?.label}. Change filter`}
               aria-haspopup="menu"
@@ -2733,8 +2717,8 @@ function VisibleQuickShelf({
             visibleTeamItems.length === 0 ? (
               <div className="qs-escape-rail">
                 <div>
-                  <div style={{ fontSize: 12.5, fontWeight: 620 }}>Nothing waiting in Team Inbox</div>
-                  <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>Nothing waiting in Team Inbox</div>
+                  <div style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
                     Items your team sends you appear here, separate from your own clips.
                   </div>
                 </div>
@@ -2778,7 +2762,7 @@ function VisibleQuickShelf({
                           {bundle.team_circle_name}
                         </span>
                       </div>
-                      <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                      <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                         {formatBytes(item.total_size_bytes)}
                       </span>
                     </header>
@@ -2802,14 +2786,14 @@ function VisibleQuickShelf({
                               alignItems: "center",
                               gap: 5,
                               fontSize: 12,
-                              fontWeight: 620,
+                              fontWeight: 600,
                               color: "var(--sig-amber)",
                             }}
                           >
                             <ShieldWarningIcon size={12} color="var(--sig-amber)" />
                             <span>Marked sensitive</span>
                           </div>
-                          <span className="mono" style={{ fontSize: 12, color: "var(--ink-2)" }}>
+                          <span style={{ fontSize: 12, color: "var(--ink-2)" }}>
                             Right-click to reveal
                           </span>
                         </div>
@@ -2862,7 +2846,7 @@ function VisibleQuickShelf({
           ) : visiblePersonalCards.length === 0 ? (
             <div className="qs-escape-rail">
               <div>
-                <div style={{ fontSize: 12.5, fontWeight: 620 }}>
+                <div style={{ fontSize: 13, fontWeight: 600 }}>
                   {activeDeviceObj
                     ? `No matching clips from ${activeDeviceObj.display_name}`
                     : query.trim()
@@ -2871,7 +2855,7 @@ function VisibleQuickShelf({
                         ? "No pinned clips yet"
                         : typeFilter === "all" ? "Nothing here yet" : `No ${TYPE_FILTER_OPTIONS.find(opt => opt.id === typeFilter)?.label.toLowerCase()} yet`}
                 </div>
-                <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
+                <div style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 2 }}>
                   {isDeviceTab && totalRemoteHitCount > 0
                     ? `Found ${totalRemoteHitCount} clip${totalRemoteHitCount === 1 ? "" : "s"} on ${remoteHits
                         .slice(0, 2)
@@ -2979,7 +2963,7 @@ function VisibleQuickShelf({
                         className="btn xs icon-only"
                         style={{ width: 18, height: 18, border: "none", color: "var(--ink-3)" }}
                         title="Quick Look (Space)"
-                        aria-label="Quick Look"
+                        aria-label="Preview"
                         onClick={(e) => {
                           if (isMacCtrlContextClick(e, isMac)) {
                             e.stopPropagation();
@@ -3020,16 +3004,16 @@ function VisibleQuickShelf({
                     {isDeviceTab ? (
                       <>
                         <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
-                          <span className="trunc" style={{ color: "var(--ink-1)", fontWeight: 580 }}>
+                          <span className="trunc" style={{ color: "var(--ink-1)", fontWeight: 600 }}>
                             {item.source_app_name || "Clipboard"}
                           </span>
                           <span style={{ opacity: 0.4 }}>·</span>
-                          <span className="mono" style={{ color: "var(--ink-3)" }}>
+                          <span style={{ color: "var(--ink-3)" }}>
                             {formatTimeAgoShort(item.updated_ms, nowMs)}
                           </span>
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                          <span className="mono" style={{ color: "var(--ink-3)" }}>
+                          <span style={{ color: "var(--ink-3)" }}>
                             {clipSizeLabel(item)}
                           </span>
                           {mark && <span className={`row-mark ${mark.kind}`} title={mark.label} role="img" aria-label={mark.label}>{mark.glyph}</span>}
@@ -3056,7 +3040,7 @@ function VisibleQuickShelf({
                           <span className="trunc">{originDev?.display_name || item.origin_device_name}</span>
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                          <span className="mono" style={{ color: "var(--ink-3)" }}>
+                          <span style={{ color: "var(--ink-3)" }}>
                             {formatTimeAgoShort(item.updated_ms, nowMs)}
                           </span>
                           {mark && <span className={`row-mark ${mark.kind}`} title={mark.label} role="img" aria-label={mark.label}>{mark.glyph}</span>}
@@ -3076,7 +3060,7 @@ function VisibleQuickShelf({
             <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
               {footerMessage}
               <span className="dot accent" aria-hidden="true" />
-              <span className="mono trunc" style={{ fontWeight: 660, color: "var(--ink-1)" }}>
+              <span className="trunc" style={{ fontWeight: 600, color: "var(--ink-1)" }}>
                 {selectedIds.length} selected · {selectionMeta.deviceCount} device
                 {selectionMeta.deviceCount === 1 ? "" : "s"}
               </span>
@@ -3107,13 +3091,13 @@ function VisibleQuickShelf({
               {selectedIds.length >= 2 && (
                 <button
                   type="button"
-                  className="btn sm accent"
+                  className="btn sm"
                   title={`Paste these one after another (${formatShortcut("Mod+Shift+E", os)})`}
                   onClick={handleLoadSelectionToStack}
                 >
                   <LayersIcon active size={11} />
                   <span>Add to paste queue</span>
-                  <span className="mono hide-sm" style={{ opacity: 0.75 }}>
+                  <span className="mono hide-md" style={{ opacity: 0.85 }}>
                     {formatShortcut("Mod+Shift+E", os)}
                   </span>
                 </button>
@@ -3141,13 +3125,13 @@ function VisibleQuickShelf({
 
               <button
                 type="button"
-                className="btn sm cyan-pri"
+                className="btn sm pri"
                 title={`Send to people in your team (${formatShortcut("Mod+Shift+S", os)})`}
                 onClick={handleShareToTeam}
               >
                 <TeamDiamondMark size={10} />
                 <span>Send to team…</span>
-                <span className="mono hide-sm" style={{ opacity: 0.75 }}>
+                <span className="mono hide-md" style={{ opacity: 0.85 }}>
                   {formatShortcut("Mod+Shift+S", os)}
                 </span>
               </button>
@@ -3159,7 +3143,7 @@ function VisibleQuickShelf({
               {footerMessage ?? (activeDeviceObj && !activeDeviceObj.online ? (
                 <>
                   <span className="dot off" aria-hidden="true" />
-                  <span className="mono trunc">
+                  <span className="trunc">
                     {activeDeviceObj.display_name} · Offline · {activeDeviceObj.total_clips} clips
                   </span>
                 </>
@@ -3171,7 +3155,9 @@ function VisibleQuickShelf({
               ))}
             </div>
 
-            <div className="mono hide-md" style={{ color: "var(--ink-3)", fontSize: 12 }}>
+            {isMac && !canAutoPaste && !targetIsElevated && <PastePermissionButton onProblem={failed("Couldn't open the permission")} />}
+
+            <div className="hide-md" style={{ color: "var(--ink-3)", fontSize: 12 }}>
               {pasteFooterHint} · {formatShortcut("Shift+Enter", os)} plain text · {formatShortcut("Mod+1", os)}–9 paste by number
             </div>
 

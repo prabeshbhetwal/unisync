@@ -7,6 +7,7 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { KindBadge, languageName } from "./KindBadge";
 import { api } from "./api";
 import {
   anchorFromElementRect,
@@ -28,24 +29,19 @@ import { resolveClipSpace } from "./history";
 import { useOtpMasking } from "./otp-mask";
 import { useOverlayMessage } from "./OverlayMessage";
 import { useListChoice } from "./list-choice";
+import { PastePermissionButton } from "./PastePermission";
 import { copyQueueAsOneText, joinedMessage, queueOrderLabel, queuePasteNotice } from "./paste-queue";
 import { detectOs, formatShortcut, isComposing, isFocusedControl, isHeldAction, isPrimaryModifier } from "./shortcuts";
 import { useModifierHeld } from "./useModifierHeld";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
 import {
   CloseIcon,
-  CodeIcon,
   CopyIcon,
-  DocumentTextIcon,
-  FileIcon,
-  ImageIcon,
   LayersIcon,
-  LinkIcon,
   LockIcon,
   MaximizeIcon,
   MoreHorizontalIcon,
   SearchIcon,
-  ShieldKeyholeIcon,
   SpaceGlyph,
   UndoIcon,
 } from "./icons";
@@ -138,19 +134,6 @@ function countTrackers(urlStr: string): { host: string; trackers: number } {
   } catch {
     return { host: urlStr.trim().slice(0, 32), trackers: 0 };
   }
-}
-
-function shortCodeLang(lang: string | null): string {
-  if (!lang) return "CODE";
-  const l = lang.toLowerCase();
-  if (l.includes("typescript") || l === "ts") return "TS";
-  if (l.includes("javascript") || l === "js") return "JS";
-  if (l.includes("rust") || l === "rs") return "RS";
-  if (l.includes("python") || l === "py") return "PY";
-  if (l.includes("json")) return "JSON";
-  if (l.includes("sql")) return "SQL";
-  if (l.includes("bash") || l.includes("shell") || l === "sh") return "SH";
-  return lang.slice(0, 4).toUpperCase();
 }
 
 function matchesStackSearch(item: PasteItemDto, rawQuery: string): boolean {
@@ -1221,89 +1204,13 @@ function VisibleCopiedStack({
     onDismiss,
   ]);
 
-  function renderOpticalAnchor(item: PasteItemDto) {
-    const baseStyle = { width: 28, height: 28, borderRadius: 6 };
-    if (item.otp_info) {
-      return (
-        <span className="kind-badge k-otp" style={baseStyle}>
-          <ShieldKeyholeIcon active size={14} color="var(--sig-amber)" />
-        </span>
-      );
-    }
-    if (item.primary_type === "Image") {
-      if (item.thumbnail_data_url) {
-        return (
-          <span className="kind-badge k-image" style={{ ...baseStyle, padding: 0 }}>
-            <img
-              src={item.thumbnail_data_url}
-              alt=""
-              style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-            />
-          </span>
-        );
-      }
-      return (
-        <span className="kind-badge k-image" style={baseStyle}>
-          <ImageIcon size={14} color="var(--sig-iris)" />
-        </span>
-      );
-    }
-    if (item.primary_type === "Color" && item.color_info) {
-      return (
-        <span
-          className="kind-badge color-alpha-checker"
-          style={{
-            ...baseStyle,
-            backgroundImage: `linear-gradient(${item.color_info.hex}, ${item.color_info.hex}), conic-gradient(#8884 25%, transparent 0 50%, #8884 0 75%, transparent 0)`,
-            backgroundSize: "100% 100%, 8px 8px",
-            borderColor: "var(--rim-hi)",
-          }}
-        />
-      );
-    }
-    if (item.is_code_snippet) {
-      return (
-        <span className="kind-badge k-code mono" style={{ ...baseStyle, fontSize: 12 }}>
-          {item.code_language ? shortCodeLang(item.code_language) : <CodeIcon size={13} color="var(--sig-violet)" />}
-        </span>
-      );
-    }
-    if (item.primary_type === "Url") {
-      return (
-        <span className="kind-badge k-link" style={baseStyle}>
-          <LinkIcon size={13} color="var(--sig-em)" />
-        </span>
-      );
-    }
-    if (item.primary_type === "File") {
-      const ext = item.file_name?.split(".").pop()?.toUpperCase();
-      return (
-        <span className="kind-badge k-pdf mono" style={{ ...baseStyle, fontSize: 12 }}>
-          {ext && ext.length <= 4 ? ext : <FileIcon size={13} color="var(--sig-rose)" />}
-        </span>
-      );
-    }
-    if (item.primary_type === "Html" || item.primary_type === "Rtf") {
-      return (
-        <span className="kind-badge" style={{ ...baseStyle, fontSize: 12, fontWeight: 700 }}>
-          Aa
-        </span>
-      );
-    }
-    return (
-      <span className="kind-badge" style={baseStyle}>
-        <DocumentTextIcon size={13} />
-      </span>
-    );
-  }
-
   function renderRowTitleAndSub(item: PasteItemDto) {
     if (item.otp_info) {
       const cd = computeOtpCountdown(item.expires_at_ms, nowMs, item.created_ms);
       return {
         title: (
           <span>
-            <span className="mono" style={{ letterSpacing: "0.06em" }}>
+            <span className="mono">
               {formatOtpDisplay(item.otp_info.code, otpMasking.isMasked(item.id))}
             </span>{" "}
             <span style={{ color: "var(--ink-2)", fontWeight: 500 }}>
@@ -1356,7 +1263,7 @@ function VisibleCopiedStack({
       const lineCount = whole ? item.preview_text.split("\n").length : 0;
       return {
         title: <span className="mono">{firstLine(item.preview_text)}</span>,
-        sub: [item.code_language || "Code", whole && `${lineCount} ${lineCount === 1 ? "line" : "lines"}`, item.origin_device_name].filter(Boolean).join(" · "),
+        sub: [languageName(item.code_language), whole && `${lineCount} ${lineCount === 1 ? "line" : "lines"}`, item.origin_device_name].filter(Boolean).join(" · "),
         subColor: "var(--ink-3)",
         otpProgress: null,
       };
@@ -1398,7 +1305,7 @@ function VisibleCopiedStack({
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
         {focusedItem.otp_info ? (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, padding: "8px 0" }}>
-            <span className="mono" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
+            <span style={{ fontSize: 12, color: "var(--sig-amber)" }}>
               {focusedItem.otp_info.service_name || "Verification code"}
             </span>
             <div style={{ display: "flex", gap: 6 }}>
@@ -1411,7 +1318,7 @@ function VisibleCopiedStack({
             <button type="button" className="btn xs" onClick={() => otpMasking.toggle(focusedItem.id)}>
               {otpMasking.isMasked(focusedItem.id) ? "Show code" : "Hide code"}
             </button>
-            <span className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+            <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
               {computeOtpCountdown(focusedItem.expires_at_ms, nowMs, focusedItem.created_ms).label}
             </span>
           </div>
@@ -1433,19 +1340,18 @@ function VisibleCopiedStack({
                   style={{ width: "100%", maxHeight: 180, objectFit: "contain", display: "block" }}
                 />
               ) : (
-                <div className="mono" style={{ padding: 20, textAlign: "center", fontSize: 12, color: "var(--ink-3)" }}>
+                <div style={{ padding: 20, textAlign: "center", fontSize: 12, color: "var(--ink-3)" }}>
                   Image preview
                 </div>
               )}
             </div>
             {focusedItem.ocr_text && (
               <div
-                className="mono"
                 style={{
                   fontSize: 12,
                   color: "var(--ink-2)",
                   padding: "6px 7px",
-                  borderRadius: 7,
+                  borderRadius: 8,
                   background: "var(--surface-well)",
                   maxHeight: 54,
                   overflowY: "auto",
@@ -1465,7 +1371,7 @@ function VisibleCopiedStack({
                 border: "1px solid var(--rim)",
               }}
             />
-            <div className="mono" style={{ fontSize: 12, fontWeight: 650 }}>
+            <div className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
               {focusedItem.color_info.hex.toUpperCase()}
             </div>
             <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)" }}>
@@ -1544,6 +1450,8 @@ function VisibleCopiedStack({
         style={{
           position: "relative",
           width: 332,
+          // Room for the menu, which cannot open past the window.
+          minHeight: joinMenuOpen ? 220 : undefined,
         }}
         role="dialog"
         aria-label="Copied Stack"
@@ -1598,9 +1506,6 @@ function VisibleCopiedStack({
             onClick={() => cycleDevice(1)}
           >
             <span className="trunc">{activeCycleOpt.label}</span>
-            <span className="mono" style={{ opacity: 0.65 }}>
-              ⇥
-            </span>
           </button>
 
           <button
@@ -1637,7 +1542,7 @@ function VisibleCopiedStack({
             className="bridge-chip"
             style={{ borderColor: "var(--sig-em-bdr)", background: "var(--sig-em-sub)" }}
           >
-            <span className="mono trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
+            <span className="trunc" style={{ color: "var(--sig-em)", fontWeight: 600 }}>
               Showing {effectiveSpace === "personal" ? "Personal" : "Work"} until the next paste
             </span>
             <button type="button" className="btn xs" onClick={() => setPeekOtherSpace(false)}>
@@ -1652,14 +1557,14 @@ function VisibleCopiedStack({
             <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
               <button
                 type="button"
-                className="btn xs accent mono"
+                className="btn xs accent"
                 title={`Reverse the paste order (${keys("CmdOrCtrl+S")})`}
                 onClick={flipQueueMode}
               >
                 Reverse
               </button>
-              <span className="mono trunc" style={{ color: "var(--ink-1)", fontWeight: 600 }}>
-                {pasteStack.items.length} queued{pasteStack.items.length > 1 ? ` · ${queueOrderLabel(pasteStack)}` : ""}
+              <span className="trunc" style={{ color: "var(--ink-1)", fontWeight: 600 }}>
+                {pasteStack.items.length > 1 ? `${pasteStack.items.length}, ${queueOrderLabel(pasteStack)}` : `${pasteStack.items.length} queued`}
               </span>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, position: "relative" }}>
@@ -1675,7 +1580,6 @@ function VisibleCopiedStack({
                 <button
                   type="button"
                   className="btn xs icon-only"
-                  style={{ width: 20 }}
                   title="Put the last clip back"
                   aria-label="Put the last clip back"
                   onClick={() => void api.undoPasteStackPop().then(onPasteStackChange, failed("Couldn't put it back"))}
@@ -1687,7 +1591,6 @@ function VisibleCopiedStack({
                 <button
                   type="button"
                   className="btn xs icon-only"
-                  style={{ width: 20 }}
                   title="Copy all as one text"
                   aria-label="Copy all as one text"
                   aria-expanded={joinMenuOpen}
@@ -1713,7 +1616,6 @@ function VisibleCopiedStack({
               <button
                 type="button"
                 className="btn xs icon-only"
-                style={{ width: 20 }}
                 title="Clear the paste queue"
                 aria-label="Clear the paste queue"
                 onClick={toggleArmStack}
@@ -1771,13 +1673,13 @@ function VisibleCopiedStack({
                       triggerPaste(item, { plainTextOnly: e.shiftKey, autoPaste: !e.altKey });
                     }}
                   >
-                    {renderOpticalAnchor(item)}
+                    <KindBadge item={item} />
 
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div className="trunc" style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)" }}>
+                      <div className="trunc" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-1)" }}>
                         {title}
                       </div>
-                      <div className="mono trunc" style={{ fontSize: 12, color: subColor }}>
+                      <div className="trunc" style={{ fontSize: 12, color: subColor }}>
                         {sub}
                       </div>
                     </div>
@@ -1786,8 +1688,7 @@ function VisibleCopiedStack({
                       {(showQueueBar || isFocused) && (
                         <button
                           type="button"
-                          className={`btn xs${inQueue ? " accent" : ""}`}
-                          style={{ height: 19, padding: "0 5px", fontSize: 12 }}
+                          className={`btn xs${inQueue ? " accent" : " stack-queue-add"}`}
                           title={`${inQueue ? "Take out of the paste queue" : "Add to the paste queue"} (${keys("CmdOrCtrl+E")})`}
                           aria-label={inQueue ? `Number ${qPos} in the paste queue. Take out` : "Add to the paste queue"}
                           onClick={(e) => {
@@ -1820,13 +1721,14 @@ function VisibleCopiedStack({
         )}
 
         {/* 26px Truthful Micro-Footer */}
-        <footer className="stack-foot mono">
-          {messageNode ?? <span className="trunc">{footerPasteHint} · ⇧↵ Plain</span>}
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <footer className="stack-foot">
+          {messageNode ?? (isMac && !canAutoPaste && !targetIsElevated
+            ? <PastePermissionButton onProblem={failed("Couldn't open the permission")} />
+            : <span className="trunc" title={`${footerPasteHint} · ⇧↵ plain text`}>{footerPasteHint}</span>)}
+          <div style={{ display: "flex", alignItems: "center", flexShrink: 0 }}>
             <button
               type="button"
-              className="mono"
-              style={{ fontSize: 12, color: "var(--ink-2)" }}
+              className="foot-link"
               onClick={() => setPeekOpen((v) => !v)}
               title={`Show or hide the preview (Space or ${keys("CmdOrCtrl+Y")})`}
               aria-pressed={peekOpen}
@@ -1835,21 +1737,11 @@ function VisibleCopiedStack({
             </button>
             <button
               type="button"
-              className="mono"
-              style={{ fontSize: 12, color: "var(--ink-2)" }}
-              onClick={() => cycleDevice(1)}
-              title="Show clips from the next device (Tab in search)"
-            >
-              Device
-            </button>
-            <button
-              type="button"
-              className="mono"
-              style={{ fontSize: 12, color: "var(--us-accent-fg)" }}
+              className="foot-link"
               onClick={onSwitchToShelf}
               title="Open Quick Shelf"
             >
-              Shelf
+              Quick Shelf
             </button>
           </div>
         </footer>

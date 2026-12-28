@@ -275,7 +275,7 @@ export function AppearanceControls({
         </div>
       </div>
 
-      <div className="setting-row">
+      <div className="setting-row wraps">
         <div className="setting-label">
           <span>Accent color</span>
           {!compact && <small>Used for buttons and selections</small>}
@@ -305,7 +305,7 @@ export function AppearanceControls({
       {!compact && (
         <div className="setting-row">
           <div className="setting-label">
-            <span>List Density</span>
+            <span>List density</span>
             <small>How much space each clip takes</small>
           </div>
           <div className="seg" role="group" aria-label="Density">
