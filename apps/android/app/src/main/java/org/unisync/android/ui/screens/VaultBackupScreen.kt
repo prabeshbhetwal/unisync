@@ -256,7 +256,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 val restored = withContext(Dispatchers.IO) { mergeVaultBackup(source, secret) }
                 source.file.discardStagedBackup()
                 selected = null
-                VaultWork.success = "${restored.message} Any new clips went into Personal, including those from Work."
+                VaultWork.success = restored.message
             } finally {
                 if (!VaultWork.visible) source.file.discardStagedBackup()
             }
@@ -269,7 +269,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             onDismissRequest = { confirming = false },
             title = { Text("Merge backup into this vault?") },
             text = {
-                Text("Newer versions of matching clips may update your history. New clips go into Personal, including any from Work. Other clips and paired devices stay in place. Only restore a backup you trust.")
+                Text("Newer versions of matching clips may update your history. Clips go back to the space they came from. Older backups don’t record it, so those clips go into Personal. Other clips and paired devices stay in place. Only restore a backup you trust.")
             },
             confirmButton = { TextButton(onClick = { restore() }) { Text("Merge clips") } },
             dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } },
@@ -312,8 +312,8 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         SettingsGroup(if (restoring) "Restore history" else "Encrypted archive", UniSyncIcons.LocalOnly) {
             Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    if (restoring) "Choose a .unisync backup from desktop or mobile. New clips go into Personal, even if they came from Work."
-                    else "Save history from all Spaces and cached attachments in a .unisync file. Space assignments, pairings and device keys aren’t included.",
+                    if (restoring) "Choose a .unisync backup from desktop or mobile. Clips go back to the space they came from. Older backups don’t record it, so those clips go into Personal."
+                    else "Save history from all Spaces and cached attachments in a .unisync file. Pairings and device keys aren’t included.",
                     color = c.text.secondary, style = MaterialTheme.typography.bodyMedium
                 )
                 if (restoring) {
