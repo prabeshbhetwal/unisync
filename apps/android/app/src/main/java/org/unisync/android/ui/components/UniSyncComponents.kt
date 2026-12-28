@@ -797,7 +797,7 @@ fun DeliveryReceiptSheet(
                     style = UniSyncCaption,
                     color = c.text.tertiary
                 )
-                UniSyncPill("E2EE", style = PillStyle.SUCCESS)
+                UniSyncPill("On", style = PillStyle.SUCCESS)
             }
             Spacer(Modifier.height(8.dp))
         }

@@ -487,7 +487,7 @@ fun SettingsScreen(
                     title = stringResource(R.string.settings_battery_title),
                     subtitle = when {
                         batteryUnrestricted ->
-                            "Unrestricted · Android allows background network access during Doze."
+                            "Unrestricted. Android won’t delay codes to save battery."
                         isSamsungDevice ->
                             "Optimized · For fewer delays, set App battery usage to Unrestricted and add UniSync to Never auto sleeping apps."
                         else ->
@@ -514,9 +514,9 @@ fun SettingsScreen(
             }
         }
 
-        group("Verification codes", "Cross-device OTP Sync", "Auto-copy incoming codes", "Burn after paste",
-            "Mask codes by default", "Code expiration", "Auto-clear clipboard on expiry", "Capture reliability",
-            "Read codes from notifications", "Custom OTP rules", "SMS fallback", "Test code", "Muted senders") {
+        group("Verification codes", "Find verification codes", "Auto-copy incoming codes", "Delete codes after pasting",
+            "Hide codes until you show them", "Keep codes for", "Clear the clipboard when a code expires", "Capture reliability",
+            "Read codes from notifications", "Your own rules", "Read codes from SMS", "Test code", "Muted senders") {
             OtpSettingsSection(
                 prefs = prefs,
                 otpConfig = otpConfig,

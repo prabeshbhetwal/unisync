@@ -229,7 +229,7 @@ object OtpNotificationManager {
             .setTimeoutAfter(remainingMs)
             .setContentIntent(openPi)
             .addAction(unlockedAction("Copy Code", copyPi))
-            .apply { if (item.codeCanBeBurned) addAction(unlockedAction("Burn", burnPi)) }
+            .apply { if (item.codeCanBeBurned) addAction(unlockedAction("Delete", burnPi)) }
             .build()
 
         runCatching {

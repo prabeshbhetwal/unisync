@@ -112,9 +112,9 @@ fun OtpClipCard(
         append(", expires in ").append(countdownText)
     }
     val accessibilityActions = listOfNotNull(
-        CustomAccessibilityAction("Copy and burn") { onCopyAndBurnOtp(); true }.takeIf { item.codeCanBeBurned },
+        CustomAccessibilityAction("Copy and delete") { onCopyAndBurnOtp(); true }.takeIf { item.codeCanBeBurned },
         CustomAccessibilityAction("Copy code") { onCopyOtp(); true },
-        CustomAccessibilityAction(if (revealed) "Hide code" else "Reveal code") {
+        CustomAccessibilityAction(if (revealed) "Hide code" else "Show code") {
             revealed = !revealed
             true
         },
@@ -207,7 +207,7 @@ fun OtpClipCard(
                 )
                 UniSyncIconButton(
                     icon = if (revealed) UniSyncIcons.VisibilityOff else UniSyncIcons.Visibility,
-                    contentDescription = if (revealed) "Hide verification code" else "Reveal verification code",
+                    contentDescription = if (revealed) "Hide verification code" else "Show verification code",
                     onClick = { revealed = !revealed },
                     tint = c.text.secondary
                 )
@@ -282,7 +282,7 @@ fun OtpClipCard(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.size(6.dp))
-                        Text(if (item.codeCanBeBurned) "Copy & Burn" else "Copy code", style = MaterialTheme.typography.labelLarge)
+                        Text(if (item.codeCanBeBurned) "Copy and delete" else "Copy code", style = MaterialTheme.typography.labelLarge)
                     }
                     if (expanded && item.codeCanBeBurned) {
                         OutlinedButton(

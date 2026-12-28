@@ -230,10 +230,10 @@ class ClipActions internal constructor(
                 runCatching { UniSyncBridge.consumeOtp(item.id, burn = true) }.getOrNull()
             }
             if (codeWasBurned(response)) {
-                message("Verification code burned")
+                message("Verification code deleted")
             } else {
                 hapticReject()
-                message("Couldn't burn verification code")
+                message("Couldn't delete the code")
             }
         }
     }

@@ -894,14 +894,14 @@ object UniSyncBridge {
             ensureLoaded()
             val resp = JSONObject(nativeCaptureOtp(request.toJson().toString()))
             if (!resp.optBoolean("ok", false)) {
-                return Result.failure(RuntimeException(resp.optString("error", "OTP capture failed")))
+                return Result.failure(RuntimeException(resp.optString("error", "Couldn’t read the code")))
             }
             val data = resp.optJSONObject("data")
             val item = data?.let { parsePasteItem(it) }
             if (item != null) bumpStateVersion()
             Result.success(item)
         } catch (e: UnsatisfiedLinkError) {
-            Result.failure(RuntimeException("OTP bridge unavailable in this build", e))
+            Result.failure(RuntimeException("Codes aren’t available in this version", e))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -946,13 +946,13 @@ object UniSyncBridge {
             ensureLoaded()
             val resp = JSONObject(nativeSetOtpConfig(config.toJson().toString()))
             if (!resp.optBoolean("ok", false)) {
-                return Result.failure(RuntimeException(resp.optString("error", "Couldn't save OTP settings")))
+                return Result.failure(RuntimeException(resp.optString("error", "Couldn't save the code settings")))
             }
             val data = resp.optJSONObject("data")
             bumpStateVersion()
             Result.success(if (data != null) parseOtpConfig(data) else config)
         } catch (e: UnsatisfiedLinkError) {
-            Result.failure(RuntimeException("OTP settings unavailable in this build", e))
+            Result.failure(RuntimeException("Code settings aren’t available in this version", e))
         } catch (e: Exception) {
             Result.failure(e)
         }

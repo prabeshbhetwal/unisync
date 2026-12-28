@@ -49,9 +49,9 @@ class SmartViewsAndBridgeTest {
         assertFalse(codeWasBurned(JSONObject().put("ok", true)))
         assertFalse(codeWasBurned(null))
 
-        assertEquals("Code copied but could not be burned", codeUseMessage("copied", burnRequested = true, burned = false))
+        assertEquals("Code copied but couldn’t be deleted", codeUseMessage("copied", burnRequested = true, burned = false))
         // The engine's own setting can burn a code this app only marked as used.
-        assertEquals("Code copied & burned", codeUseMessage("copied", burnRequested = false, burned = true))
+        assertEquals("Code copied and deleted", codeUseMessage("copied", burnRequested = false, burned = true))
         assertEquals("Code inserted", codeUseMessage("inserted", burnRequested = false, burned = false))
     }
 

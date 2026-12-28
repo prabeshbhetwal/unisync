@@ -521,7 +521,7 @@ class EveryButtonAuditTest {
         assertFalse(copyOnlyReq.getBoolean("burn_otp"))
         assertTrue(calls.none { it.first == "shelf.clip.action" && it.second.optString("action") == "burn_otp" })
 
-        // OTP "Copy & Burn" (burnOtp = true): copies sensitively AND burns across the Circle!
+        // OTP "Copy and delete" (burnOtp = true): copies sensitively AND burns across the Circle!
         calls.clear()
         writes.clear()
         val copyAndBurn = controller.copyClip(otpClip, mode = ShelfCopyMode.DEFAULT, burnOtp = true)
@@ -531,7 +531,7 @@ class EveryButtonAuditTest {
 
         // OTP Burn & Dismiss (with and without sender suppression)
         controller.burnOtp(otpClip.id)
-        assertEquals("Verification code burned" to false, feedback.last())
+        assertEquals("Verification code deleted" to false, feedback.last())
 
         controller.dismissOtp(otpClip.id, suppressSender = true)
         val dismissMute = calls.last { it.first == "shelf.clip.action" && it.second.getString("action") == "dismiss_otp" }

@@ -211,8 +211,8 @@ internal fun codeWasBurned(response: JSONObject?): Boolean =
 
 /** What to say after a code was copied or inserted ([verb]). */
 internal fun codeUseMessage(verb: String, burnRequested: Boolean, burned: Boolean): String = when {
-    burned -> "Code $verb & burned"
-    burnRequested -> "Code $verb but could not be burned"
+    burned -> "Code $verb and deleted"
+    burnRequested -> "Code $verb but couldn’t be deleted"
     else -> "Code $verb"
 }
 

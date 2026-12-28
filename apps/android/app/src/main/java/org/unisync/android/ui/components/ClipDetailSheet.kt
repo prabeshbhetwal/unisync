@@ -366,7 +366,7 @@ private fun DetailBody(
                     )
                     UniSyncIconButton(
                         icon = if (revealed) UniSyncIcons.VisibilityOff else UniSyncIcons.Visibility,
-                        contentDescription = if (revealed) "Hide code" else "Reveal code",
+                        contentDescription = if (revealed) "Hide code" else "Show code",
                         onClick = { revealed = !revealed }
                     )
                 }
@@ -741,7 +741,7 @@ fun ClipDetailSheet(
                         ) {
                             Icon(UniSyncIcons.Burn, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(8.dp))
-                            Text("Burn code", color = c.status.danger.fg)
+                            Text("Delete code", color = c.status.danger.fg)
                         }
                         OutlinedButton(
                             onClick = onDismissOtp,

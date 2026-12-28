@@ -766,7 +766,7 @@ private fun EmptyFeed(
         Spacer(Modifier.height(4.dp))
         Text(
             text = when {
-                isCodes -> "SMS, email, and notification OTPs appear here automatically and expire after a few minutes."
+                isCodes -> "Codes from SMS, email and notifications appear here and expire after a few minutes."
                 searching -> "Clear the filters to show all clips."
                 // Android 10 and later only let UniSync read a copy when the user asks for it.
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->

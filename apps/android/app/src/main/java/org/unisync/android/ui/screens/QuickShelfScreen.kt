@@ -1895,13 +1895,13 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
-                if (actionResp.ok && actionResp.affectedCount > 0) onFeedback("Verification code burned", false)
-                else onFeedback("Code could not be burned", true)
+                if (actionResp.ok && actionResp.affectedCount > 0) onFeedback("Verification code deleted", false)
+                else onFeedback("Code couldn’t be deleted", true)
                 refresh(includeState = true)
                 actionResp
             },
             onFailure = { err ->
-                onFeedback(err.message ?: "Couldn't burn verification code", true)
+                onFeedback(err.message ?: "Couldn't delete the code", true)
                 null
             }
         )
