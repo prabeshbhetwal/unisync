@@ -817,7 +817,7 @@ class UniSyncForegroundService : Service() {
             "UniSync pairing requests",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "Alerts when a nearby device requests to join your Circle"
+            description = "Alerts when a nearby device asks to pair with this phone"
         }
         val transferChannel = NotificationChannel(
             TRANSFERS_CHANNEL_ID,
@@ -840,7 +840,7 @@ class UniSyncForegroundService : Service() {
         if (online > 0) return "Connected to $online ${if (online == 1) "device" else "devices"} · encrypted"
         val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
         return when (chip.label) {
-            "Local only" -> "Local only · pair a device in Circle to sync"
+            "Local only" -> "Local only · pair a device to sync"
             else -> "${chip.label} · clipboard sync"
         }
     }
@@ -1073,9 +1073,6 @@ class UniSyncForegroundService : Service() {
         @Synchronized
         internal fun resumeIfAllowed(context: Context, postRecoveryOnBlock: Boolean = false): Boolean =
             !isStoppedByUser(context) && requestStart(context, postRecoveryOnBlock)
-
-        internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
-            if (explicit) start(context) else resumeIfAllowed(context)
 
         @Synchronized
         internal fun stop(context: Context) {

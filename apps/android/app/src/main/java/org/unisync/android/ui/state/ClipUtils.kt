@@ -55,11 +55,25 @@ enum class ClipFilter(val label: String, val smartLens: SmartLens? = null) {
     WEB_CONTACTS("Web & Contacts", SmartLens.WEB_CONTACTS),
     DEV_DESIGN("Dev & Design", SmartLens.DEV_DESIGN),
     MEDIA("Media", SmartLens.MEDIA),
-    FILES("Files", SmartLens.FILES);
+    FILES("Files", SmartLens.FILES),
+    TEXT("Text"),
+    LINKS("Links"),
+    IMAGES("Images"),
+    CODE("Code"),
+    COLORS("Colors");
+
+    companion object {
+        val contentFilters = listOf(ALL, CODES, TEXT, LINKS, IMAGES, FILES, CODE, COLORS)
+    }
 
     fun matches(item: PasteItem): Boolean = when (this) {
         ALL -> true
         PINNED -> item.isPinned
+        TEXT -> item.kind() in setOf(ClipKind.TEXT, ClipKind.RICH)
+        LINKS -> item.kind() == ClipKind.URL
+        IMAGES -> item.kind() == ClipKind.IMAGE
+        CODE -> item.kind() == ClipKind.CODE
+        COLORS -> item.kind() == ClipKind.COLOR
         else -> item.effectiveSmartLens() == smartLens
     }
 }

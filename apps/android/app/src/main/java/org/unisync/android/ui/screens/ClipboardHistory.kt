@@ -14,6 +14,7 @@ internal class ClipboardHistory(
     query: String,
     private val filter: ClipFilter,
     private val peerId: String?,
+    private val pinnedOnly: Boolean = false,
     private val transport: ShelfWorkspaceTransport = BridgeShelfWorkspaceTransport
 ) {
     private var query = query
@@ -63,9 +64,11 @@ internal class ClipboardHistory(
                 var scope = previous?.scope()
                 var batch: ShelfQueryResponse
                 do {
+                    val type = filter.shelfType()
                     val args = QuickShelfCodec.encodeQueryArgs(
-                        query = text, tab = peerId ?: TAB_ALL, smartLens = filter.smartLens,
-                        pinnedOnly = filter == ClipFilter.PINNED, sortOrder = "pinned_first",
+                        query = text, tab = peerId ?: TAB_ALL, typeFilter = type,
+                        smartLens = filter.smartLens.takeIf { type == ShelfTypeFilter.ALL },
+                        pinnedOnly = pinnedOnly || filter == ClipFilter.PINNED, sortOrder = "pinned_first",
                         cursor = cursor, limit = remaining.coerceAtMost(500), includeHits = false
                     )
                     batch = QuickShelfCodec.parseQueryResponse(transport.request("shelf.query", args))
@@ -96,4 +99,15 @@ internal class ClipboardHistory(
             if (generation == request) loading = false
         }
     }
+}
+
+private fun ClipFilter.shelfType(): ShelfTypeFilter = when (this) {
+    ClipFilter.CODES -> ShelfTypeFilter.OTP
+    ClipFilter.TEXT -> ShelfTypeFilter.TEXT
+    ClipFilter.LINKS -> ShelfTypeFilter.LINK
+    ClipFilter.IMAGES -> ShelfTypeFilter.IMAGE
+    ClipFilter.FILES -> ShelfTypeFilter.FILE
+    ClipFilter.CODE -> ShelfTypeFilter.CODE
+    ClipFilter.COLORS -> ShelfTypeFilter.COLOR
+    else -> ShelfTypeFilter.ALL
 }

@@ -477,7 +477,7 @@ internal fun JoinCircleCard(
                 pin = ""
                 addr = ""
                 actions.confirmFeedback()
-                actions.message("Paired — device joined your Circle")
+                actions.message("Device paired")
             } else {
                 actions.rejectFeedback()
                 actions.message(res?.errorText("Pairing failed. Check the PIN and address.") ?: "Pairing failed. Check the PIN and address.")
@@ -497,7 +497,7 @@ internal fun JoinCircleCard(
             if (res?.optBoolean("ok", false) == true) {
                 uri = ""
                 actions.confirmFeedback()
-                actions.message("Joined your Circle")
+                actions.message("Device paired")
             } else {
                 actions.rejectFeedback()
                 actions.message(res?.errorText("Couldn't join with that link.") ?: "Couldn't join with that link.")
@@ -510,7 +510,7 @@ internal fun JoinCircleCard(
     UniSyncCard(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(UniSyncIcons.Circle, null, tint = c.accent.fg, modifier = Modifier.size(20.dp))
-            Text("Join a Circle", style = MaterialTheme.typography.titleSmall, color = c.text.primary)
+            Text("Pair this phone", style = MaterialTheme.typography.titleSmall, color = c.text.primary)
         }
         Text(
             "Scan a QR code from your Mac, Windows or Linux device, or enter its 6-digit PIN and address.",
@@ -552,6 +552,7 @@ internal fun JoinCircleCard(
             value = addr,
             onValueChange = { addr = it },
             label = { Text("Device address") },
+            placeholder = { Text("192.168.1.24:14129") },
             singleLine = true,
             shape = RoundedCornerShape(8.dp),
             colors = uniSyncFieldColors(),

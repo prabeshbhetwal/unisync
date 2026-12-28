@@ -230,10 +230,10 @@ class ClipActions internal constructor(
                 runCatching { UniSyncBridge.consumeOtp(item.id, burn = true) }.getOrNull()
             }
             if (codeWasBurned(response)) {
-                message("Verification code burned")
+                message("Verification code deleted")
             } else {
                 hapticReject()
-                message("Couldn't burn verification code")
+                message("Couldn't delete the code")
             }
         }
     }
@@ -358,7 +358,7 @@ class ClipActions internal constructor(
 
     private fun withAttachments(item: PasteItem, action: (List<LocalAttachment>) -> Unit) {
         scope.launch {
-            if (!item.blobCached) message("Downloading from your Circle…")
+            if (!item.blobCached) message("Downloading from your devices…")
             try {
                 val files = ClipboardFiles.get(context, item)
                 if (isVisible(item)) action(files)
@@ -416,8 +416,11 @@ class ClipActions internal constructor(
             if (clip == null) {
                 hapticReject()
                 message(result.message)
+            } else if (UniSyncForegroundService.isStoppedByUser(context)) {
+                hapticReject()
+                message(CaptureResult.SYNC_OFF.message)
             } else {
-                UniSyncForegroundService.start(context)
+                UniSyncForegroundService.resumeIfAllowed(context)
                 val captureResult = ClipboardCapture.capture(context, clip, "Android clipboard")
                 if (captureResult == CaptureResult.CAPTURED || captureResult == CaptureResult.ALREADY_CAPTURED) {
                     hapticConfirm()

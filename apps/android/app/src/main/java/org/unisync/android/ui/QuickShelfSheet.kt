@@ -50,6 +50,7 @@ internal fun QuickShelfSheet(
     actions: ClipActions,
     onOpenPage: (WorkspacePage) -> Unit,
     onOpenCircle: () -> Unit,
+    onOpenTeam: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val c = UniSyncTheme.colors
@@ -67,7 +68,7 @@ internal fun QuickShelfSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                "Quick Shelf",
+                "More",
                 Modifier.asHeading(),
                 style = MaterialTheme.typography.titleLarge,
                 color = c.text.primary
@@ -106,21 +107,29 @@ internal fun QuickShelfSheet(
             }
             UniSyncCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
                 SettingRow(
+                    title = "Quick Shelf",
+                    subtitle = "Find clips by device",
+                    onClick = { onOpenPage(WorkspacePage.SHELF) }
+                )
+                SettingsDivider()
+                SettingRow(
                     title = "Copied Stack",
                     subtitle = "Queue clips to paste in sequence",
                     onClick = { onOpenPage(WorkspacePage.STACK) }
                 )
                 SettingsDivider()
                 SettingRow(
-                    title = "Team Inbox",
-                    subtitle = if (summary.inbox > 0) {
-                        "Offers and unread deliveries · ${summary.inbox}"
-                    } else {
-                        "Review offers separately from your clipboard"
-                    },
-                    onClick = { onOpenPage(WorkspacePage.INBOX) },
-                    trailing = if (summary.inbox > 0) {
-                        { UniSyncPill(summary.inbox.toString(), uppercase = false) }
+                    title = "Devices",
+                    subtitle = "Pair and manage your own devices",
+                    onClick = onOpenCircle
+                )
+                SettingsDivider()
+                SettingRow(
+                    title = "Team",
+                    subtitle = "Manage members, check offers, and send clips",
+                    onClick = onOpenTeam,
+                    trailing = if (summary.inbox + summary.requests > 0) {
+                        { UniSyncPill((summary.inbox + summary.requests).toString(), uppercase = false) }
                     } else null
                 )
                 SettingsDivider()
@@ -128,29 +137,6 @@ internal fun QuickShelfSheet(
                     title = "Spaces",
                     subtitle = summary.space ?: "Separate personal and work clips",
                     onClick = { onOpenPage(WorkspacePage.SPACES) }
-                )
-            }
-            UniSyncCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
-                SettingRow(
-                    title = "Teams & members",
-                    subtitle = if (summary.requests > 0) {
-                        "Join requests · ${summary.requests}"
-                    } else {
-                        "Create or join a team and manage access"
-                    },
-                    onClick = { onOpenPage(WorkspacePage.MEMBERS) }
-                )
-                SettingsDivider()
-                SettingRow(
-                    title = "Send to Team",
-                    subtitle = "Send together or use Split & Route",
-                    onClick = { onOpenPage(WorkspacePage.DISPATCH) }
-                )
-                SettingsDivider()
-                SettingRow(
-                    title = "Devices & Circle",
-                    subtitle = "Pair and manage your own devices",
-                    onClick = onOpenCircle
                 )
             }
         }

@@ -409,7 +409,7 @@ class OtpBridgeAndHealthTest {
         assertTrue(text.contains("••••••"))
         assertEquals(2, notif.actions.size)
         assertEquals("Copy Code", notif.actions[0].title.toString())
-        assertEquals("Burn", notif.actions[1].title.toString())
+        assertEquals("Delete", notif.actions[1].title.toString())
 
         val intent = shadowOf(notif.actions[0].actionIntent).savedIntent
         assertEquals(item.id, intent.getStringExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID))

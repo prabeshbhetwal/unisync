@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.horizontalScroll
@@ -18,6 +20,9 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -98,9 +103,20 @@ internal class ShareSheetRepository(
         invoke("share.setMetadata", ShareSheetLogic.buildSetMetadataRequest(itemId, ticket, description))
             .optBoolean("updated", false)
 
-    suspend fun tag(itemId: String, ticket: String, tags: List<String>): Boolean =
-        invoke("share.tag", ShareSheetLogic.buildTagRequest(itemId, ticket, tags))
-            .optBoolean("updated", false)
+    suspend fun saveTags(batch: ShareBatch, state: ShareDraftState) {
+        val tags = state.tags()
+        if (!batch.editable || tags.isEmpty()) return
+        for ((clip, captureTicket) in batch.records) {
+            val ticket = checkNotNull(captureTicket)
+            if (ticket in state.taggedTickets) continue
+            val combined = (clip.tags + tags).distinct()
+            if (combined != clip.tags) {
+                invoke("share.tag", ShareSheetLogic.buildTagRequest(clip.id, ticket, combined))
+                // A successful engine call consumes the ticket even when its tags already match.
+                state.tagsSaved(ticket)
+            }
+        }
+    }
 
     suspend fun sendToDevice(itemId: String, deviceId: String): Boolean =
         invoke(
@@ -227,7 +243,8 @@ internal fun ShareBottomSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     pending: PendingShare? = null,
-    retained: ShareDraft? = null
+    retained: ShareDraft? = null,
+    onPairDevice: () -> Unit
 ) {
     // Saving a pending share turns it into a batch. It is still the same draft.
     val payloadKey = if (pending != null) Unit else batch?.records?.map { it.item.id to it.ticket }
@@ -235,7 +252,7 @@ internal fun ShareBottomSheet(
         val scope = rememberCoroutineScope()
         val done by rememberUpdatedState(onDone)
         val own = remember(repository) { ShareDraft(scope, repository, pending?.caption.orEmpty()) { done(it) } }
-        SharePayload(title, preview, batch, pending, peers, repository, onDismiss, modifier, retained ?: own)
+        SharePayload(title, preview, batch, pending, peers, repository, onDismiss, modifier, retained ?: own, onPairDevice)
     }
 }
 
@@ -250,7 +267,8 @@ private fun SharePayload(
     repository: ShareSheetRepository,
     onDismiss: () -> Unit,
     modifier: Modifier,
-    draft: ShareDraft
+    draft: ShareDraft,
+    onPairDevice: () -> Unit
 ) {
     val colors = LocalUniSyncColors.current
     val context = LocalContext.current.applicationContext
@@ -260,14 +278,22 @@ private fun SharePayload(
 
     val item = batch?.records?.singleOrNull()?.item
     val editable = batch?.editable ?: true
+    val deviceTargets = peers.filterNot { it.isSelf }
+    val selectedDevices = deviceTargets.filter { it.deviceId in state.circleDeviceIds }
+    val deviceSendSavesClip = pending != null && pending.attachments.isEmpty() &&
+        (batch != null || pending.storedForCircle(selectedDevices, deviceTargets))
     LaunchedEffect(item?.id) {
         if (item != null && !editable) {
             existingDescription = runCatching { repository.existingDescription(item.id) }.getOrNull()
         }
     }
 
-    suspend fun saved(): ShareBatch = batch ?: checkNotNull(pending?.save?.invoke()) {
-        "Added to UniSync. Send verification codes one at a time from the app."
+    suspend fun saved(): ShareBatch {
+        val target = batch ?: checkNotNull(pending?.save?.invoke()) {
+            "Added to UniSync. Send verification codes one at a time from the app."
+        }
+        repository.saveTags(target, state)
+        return target
     }
 
     fun send(action: suspend () -> String) {
@@ -286,8 +312,14 @@ private fun SharePayload(
         }
     }
 
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { it != SheetValue.Hidden || !state.busy }
+    )
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!state.busy) onDismiss() },
+        sheetState = sheetState,
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !state.busy),
         modifier = modifier,
         containerColor = colors.surface.base,
         contentColor = colors.text.primary
@@ -295,6 +327,7 @@ private fun SharePayload(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 28.dp),
@@ -321,21 +354,29 @@ private fun SharePayload(
                 }
             }
 
-            // Three destinations, visible together on the first screen.
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ShareDestination.entries.forEach { destination ->
+                val destinations = if (pending != null) ShareDestination.entries
+                    else listOf(ShareDestination.CIRCLE, ShareDestination.TEAMS)
+                destinations.forEach { destination ->
+                    val selected = state.destination == destination
                     FilterChip(
-                        selected = state.destination == destination,
+                        selected = selected,
                         enabled = !state.busy,
                         onClick = {
                             state.destination = destination
                             state.error = null
                             state.notice = null
                         },
+                        modifier = Modifier.heightIn(min = 48.dp),
                         label = { Text(destination.label) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = colors.accent.subtle,
                             selectedLabelColor = colors.accent.fg
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = !state.busy,
+                            selected = selected,
+                            selectedBorderColor = colors.accent.border
                         )
                     )
                 }
@@ -347,6 +388,24 @@ private fun SharePayload(
                 Text(it, Modifier.announced(), style = MaterialTheme.typography.bodySmall, color = colors.text.secondary)
             }
 
+            val canEnterTags = editable && when (state.destination) {
+                ShareDestination.CLIPBOARD -> true
+                ShareDestination.CIRCLE -> deviceSendSavesClip
+                ShareDestination.TEAMS -> batch == null
+            }
+            if (canEnterTags) {
+                OutlinedTextField(
+                    value = state.tagsText,
+                    onValueChange = { state.tagsText = it },
+                    label = { Text("Local tags (comma separated)") },
+                    singleLine = true,
+                    enabled = !state.busy && state.taggedTickets.isEmpty(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else if (state.destination == ShareDestination.CIRCLE && pending != null && state.tags().isNotEmpty()) {
+                Text("Tags apply only to clips saved in UniSync.", color = colors.text.secondary)
+            }
+
             when (state.destination) {
                 ShareDestination.CLIPBOARD -> ClipboardDestination(
                     state = state,
@@ -355,15 +414,13 @@ private fun SharePayload(
                     busy = state.busy,
                     onSave = {
                         send {
-                            val tags = state.tags()
-                            val target = batch ?: pending?.save?.invoke() ?: return@send "Added to UniSync"
+                            val target = saved()
                             if (!target.editable) return@send "Already in UniSync. Its description and tags are unchanged."
                             for ((clip, ticket) in target.records) {
                                 checkNotNull(ticket)
                                 check(repository.setMetadata(clip.id, ticket, state.clipboardDescription)) {
                                     "Could not save the clipboard description"
                                 }
-                                if (tags.isNotEmpty()) check(repository.tag(clip.id, ticket, tags)) { "Could not save tags" }
                             }
                             "Saved to clipboard"
                         }
@@ -372,11 +429,12 @@ private fun SharePayload(
 
                 ShareDestination.CIRCLE -> CircleDestination(
                     state = state,
-                    peers = peers.filterNot { it.isSelf },
+                    peers = deviceTargets,
                     busy = state.busy,
                     attachment = pending?.attachments?.isNotEmpty() ?: (item?.isAttachment == true),
                     canSaveLocalNote = editable,
                     unsavedText = batch == null && pending?.attachments?.isEmpty() == true,
+                    onPairDevice = onPairDevice,
                     onSend = { targets ->
                         send {
                             if (pending != null && (pending.attachments.isNotEmpty() ||
@@ -423,14 +481,6 @@ private fun ClipboardDestination(
 ) {
     val colors = LocalUniSyncColors.current
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        OutlinedTextField(
-            value = state.tagsText,
-            onValueChange = { state.tagsText = it },
-            label = { Text("Tags (comma separated)") },
-            singleLine = true,
-            enabled = editable && !busy,
-            modifier = Modifier.fillMaxWidth()
-        )
         ShareTextField(
             text = if (editable) state.clipboardDescription else existingDescription ?: "",
             onChange = { if (editable) state.clipboardDescription = it },
@@ -453,7 +503,7 @@ private fun ClipboardDestination(
                 if (busy) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                 } else {
-                    Text("Save to Clipboard")
+                    Text("Save to clipboard")
                 }
             }
         }
@@ -468,6 +518,7 @@ private fun CircleDestination(
     attachment: Boolean,
     canSaveLocalNote: Boolean,
     unsavedText: Boolean,
+    onPairDevice: () -> Unit,
     onSend: (List<PeerInfo>) -> Unit
 ) {
     val colors = LocalUniSyncColors.current
@@ -477,13 +528,14 @@ private fun CircleDestination(
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (peers.isEmpty()) {
             Text(
-                "No paired devices. Pair a device from Settings to share here.",
+                "Pair another device to share clips with it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.text.secondary
             )
+            TextButton(onClick = onPairDevice, enabled = !busy) { Text("Pair a device") }
         } else {
             ShareCheckRow(
-                label = "Select All",
+                label = "Select all",
                 checked = state.circleDeviceIds.containsAll(peers.map { it.deviceId }),
                 enabled = !busy,
                 onToggle = { state.selectAllCircleDevices(peers.map { it.deviceId }) },

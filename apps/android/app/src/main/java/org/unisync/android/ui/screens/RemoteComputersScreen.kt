@@ -75,7 +75,8 @@ internal class RemoteRepository(
 internal fun RemoteComputersScreen(
     actions: ClipActions,
     modifier: Modifier = Modifier,
-    repository: RemoteRepository = remember { RemoteRepository() }
+    repository: RemoteRepository = remember { RemoteRepository() },
+    onPairDevice: () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     var hosts by remember { mutableStateOf<List<RemoteHost>?>(null) }
@@ -134,11 +135,14 @@ internal fun RemoteComputersScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = c.text.secondary
             )
-            hosts.orEmpty().isEmpty() -> Text(
-                "No paired computers. Pair a Mac, PC or Linux machine from your Circle to see it here.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = c.text.secondary
-            )
+            hosts.orEmpty().isEmpty() -> {
+                Text(
+                    "Pair a Mac, PC or Linux computer to see it here.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.text.secondary
+                )
+                TextButton(onClick = onPairDevice) { Text("Pair a device") }
+            }
             else -> SettingsGroup("Paired computers", UniSyncIcons.Computer) {
                 hosts.orEmpty().forEachIndexed { index, host ->
                     if (index > 0) SettingsDivider()

@@ -10,7 +10,9 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -58,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -119,7 +122,7 @@ internal fun UpdateCheckInfo.shouldPrompt(dismissedVersion: String?): Boolean =
 enum class AppTab(val label: String) {
     CLIPBOARD("Clips"),
     SEND("Transfers"),
-    CIRCLE("Circle"),
+    CIRCLE("Devices"),
     TEAMS("Teams"),
     SETTINGS("Settings"),
     CAPTURE("Capture");
@@ -223,7 +226,6 @@ fun UniSyncApp(
                 onPairDevice = {
                     onEnsureProfile()
                     tabOrdinal = AppTab.CIRCLE.ordinal
-                    scannerRequested = true
                     prefs.updateOnboardingDone(true)
                 },
                 onOpenMigration = onOpenMigration
@@ -416,6 +418,8 @@ private fun MainScaffold(
     val bridgeRelayActive by UniSyncBridge.relayConfigured.collectAsState()
     val pending by PendingDeletes.pending.collectAsState()
     var query by rememberSaveable { mutableStateOf("") }
+    var pinnedOnly by rememberSaveable { mutableStateOf(false) }
+    var pairingReturn by rememberSaveable { mutableStateOf<AppTab?>(null) }
     var filterOrdinal by rememberSaveable { mutableIntStateOf(ClipFilter.ALL.ordinal) }
     val filter = ClipFilter.entries[filterOrdinal.coerceIn(0, ClipFilter.entries.size - 1)]
     var otpConfig by remember { mutableStateOf(OtpConfig()) }
@@ -427,29 +431,33 @@ private fun MainScaffold(
             page = null
             sourceId = null
             filterOrdinal = ClipFilter.CODES.ordinal
+            pinnedOnly = false
             onConsumeOpenCodes()
         }
     }
 
     // Floating dock navigation: reselecting the active destination scrolls it to the top.
     fun onDockSelected(target: DockTab) {
+        pairingReturn = null
         page = null
         sourceId = null
         when (target) {
             DockTab.CLIPS -> {
-                if (tab == AppTab.CLIPBOARD && filter == ClipFilter.ALL) {
+                if (tab == AppTab.CLIPBOARD && filter == ClipFilter.ALL && !pinnedOnly) {
                     scope.launch { clipboardListState.animateScrollToItem(0) }
                 } else {
                     filterOrdinal = ClipFilter.ALL.ordinal
+                    pinnedOnly = false
                     query = ""
                     onTabChange(AppTab.CLIPBOARD)
                 }
             }
             DockTab.CODES -> {
-                if (tab == AppTab.CLIPBOARD && filter == ClipFilter.CODES) {
+                if (tab == AppTab.CLIPBOARD && filter == ClipFilter.CODES && !pinnedOnly) {
                     scope.launch { clipboardListState.animateScrollToItem(0) }
                 } else {
                     filterOrdinal = ClipFilter.CODES.ordinal
+                    pinnedOnly = false
                     onTabChange(AppTab.CLIPBOARD)
                 }
             }
@@ -494,10 +502,26 @@ private fun MainScaffold(
         }
     }
 
-    // Predictive Back: clear active search/filter first, then return to Clipboard from other tabs.
-    BackHandler(enabled = tab != AppTab.CLIPBOARD || query.isNotEmpty() || filter != ClipFilter.ALL) {
-        if (tab == AppTab.CLIPBOARD) {
+    // A notification can leave Devices without Back, and that visit must not decide where a later one returns.
+    LaunchedEffect(tab) { if (tab != AppTab.CIRCLE) pairingReturn = null }
+
+    fun openDevices(from: AppTab? = null) {
+        pairingReturn = from
+        page = null
+        sourceId = null
+        onTabChange(AppTab.CIRCLE)
+    }
+
+    val selecting = tab == AppTab.CLIPBOARD && (dropState.selectionArmed || dropState.selectionActive)
+    BackHandler(enabled = selecting || tab != AppTab.CLIPBOARD || query.isNotEmpty() || pinnedOnly || filter != ClipFilter.ALL) {
+        if (selecting) {
+            dropState.clear()
+        } else if (tab == AppTab.CIRCLE && pairingReturn != null) {
+            onTabChange(checkNotNull(pairingReturn))
+            pairingReturn = null
+        } else if (tab == AppTab.CLIPBOARD) {
             if (query.isNotEmpty()) query = ""
+            else if (pinnedOnly) pinnedOnly = false
             else if (filter != ClipFilter.ALL) filterOrdinal = ClipFilter.ALL.ordinal
         } else {
             onTabChange(if (tab == AppTab.CAPTURE) AppTab.SETTINGS else AppTab.CLIPBOARD)
@@ -576,8 +600,8 @@ private fun MainScaffold(
     var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     val peerId = selectedPeerId?.takeIf { id -> status?.peers?.any { it.deviceId == id } == true }
     val tabStates = rememberSaveableStateHolder()
-    val history = remember(filter, peerId, summary.space, status?.deviceId) {
-        ClipboardHistory(query, filter, peerId)
+    val history = remember(filter, pinnedOnly, peerId, summary.space, status?.deviceId) {
+        ClipboardHistory(query, filter, peerId, pinnedOnly)
     }
     LaunchedEffect(history, query, stateVersion) {
         if (query.isNotBlank()) delay(120)
@@ -683,7 +707,7 @@ private fun MainScaffold(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("UniSync encrypts clips and file transfers before they leave your device. Only devices in your Circle can read them.")
+                    Text("UniSync encrypts clips and file transfers before they leave your device. Only your paired devices can read them.")
                     Text("If UniSync uses a relay, it carries encrypted data and can’t read your clips or files.")
                     Text(chip.description, style = MaterialTheme.typography.bodySmall)
                 }
@@ -752,17 +776,18 @@ private fun MainScaffold(
         containerColor = c.surface.canvas,
         topBar = {
             Column {
-                UniSyncTopBar(
+                if (page != null) Spacer(Modifier.statusBarsPadding())
+                if (page == null) UniSyncTopBar(
                     chip = chip,
                     scrolled = isScrolled,
                     onChipClick = { showEncryption = true },
                     hideContent = hideContent,
-                    onCaptureNow = actions::captureNow
+                    onCaptureNow = (actions::captureNow).takeUnless { tab == AppTab.CLIPBOARD || tab == AppTab.CAPTURE }
                 )
                 // Capture has its own Start and Stop control.
-                if (tab != AppTab.CAPTURE) SyncOffBar { actions.message("Couldn't start background sync") }
+                if (page != null || tab != AppTab.CAPTURE) SyncOffBar { actions.message("Couldn't start background sync") }
                 updateInfo?.takeIf {
-                    tab != AppTab.SETTINGS && it.shouldPrompt(dismissedVersion)
+                    page == null && tab != AppTab.SETTINGS && it.shouldPrompt(dismissedVersion)
                 }?.let { info ->
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
@@ -793,7 +818,8 @@ private fun MainScaffold(
                 } else {
                     FloatingDock(
                         selected = dockTab,
-                        onSelect = ::onDockSelected,
+                        // Not a function reference: those compare equal after `tab` changes, so the dock would keep the old one.
+                        onSelect = { onDockSelected(it) },
                         onOpenShelf = { showShelf = true },
                         shelfBadge = summary.inbox + summary.requests
                     )
@@ -816,6 +842,7 @@ private fun MainScaffold(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
         ) {
             Box(
                 modifier = Modifier
@@ -826,7 +853,7 @@ private fun MainScaffold(
                 val workspace = page
                 if (workspace != null) {
                     // Several selected clips arrive as one comma-separated value.
-                    WorkspaceDetail(workspace, sourceId?.split(',').orEmpty(), actions) {
+                    WorkspaceDetail(workspace, sourceId?.split(',').orEmpty(), actions, hideContent, { openDevices(tab) }) {
                         page = null
                         sourceId = null
                     }
@@ -845,6 +872,8 @@ private fun MainScaffold(
                             onQueryChange = { query = it },
                             filter = filter,
                             onFilterChange = { filterOrdinal = it.ordinal },
+                            pinnedOnly = pinnedOnly,
+                            onTogglePinned = { pinnedOnly = !pinnedOnly },
                             selectedPeerId = peerId,
                             onPeerChange = { selectedPeerId = it },
                             loading = history.loading,
@@ -863,13 +892,14 @@ private fun MainScaffold(
                             listState = clipboardListState,
                             dropState = dropState,
                             onDrop = ::onDropTarget,
-                            onPairDevice = { onTabChange(AppTab.CIRCLE) },
+                            onPairDevice = { openDevices(AppTab.CLIPBOARD) },
                             edgeTimelineSide = prefs.edgeTimelineSide
                         )
                         AppTab.SEND -> SendFilesScreen(
                             prefs = prefs,
                             status = status,
                             actions = actions,
+                            onPairDevice = { openDevices(AppTab.SEND) },
                             listState = sendListState
                         )
                         AppTab.CIRCLE -> CircleScreen(
@@ -878,6 +908,9 @@ private fun MainScaffold(
                             active = tab == AppTab.CIRCLE,
                             openScanner = scannerRequested,
                             onScannerOpened = onConsumeScanner,
+                            onBack = pairingReturn?.let { destination ->
+                                { pairingReturn = null; onTabChange(destination) }
+                            },
                             listState = circleListState
                         )
                         AppTab.TEAMS -> WorkspaceHome(summary, teamsListState) { page = it }
@@ -894,8 +927,10 @@ private fun MainScaffold(
                             onOtpConfigUpdated = { otpConfig = it },
                             onWorkspace = { page = it },
                             onCaptureSettings = { onTabChange(AppTab.CAPTURE) },
+                            onOpenDevices = { openDevices(AppTab.SETTINGS) },
                             onOpenCodes = {
                                 filterOrdinal = ClipFilter.CODES.ordinal
+                                pinnedOnly = false
                                 onTabChange(AppTab.CLIPBOARD)
                             },
                             initialUpdate = updateInfo,
@@ -928,9 +963,13 @@ private fun MainScaffold(
                     },
                     onOpenCircle = {
                         showShelf = false
+                        openDevices(tab.takeUnless { it == AppTab.CIRCLE })
+                    },
+                    onOpenTeam = {
+                        showShelf = false
                         page = null
                         sourceId = null
-                        onTabChange(AppTab.CIRCLE)
+                        onTabChange(AppTab.TEAMS)
                     },
                     onDismiss = { showShelf = false }
                 )
@@ -949,9 +988,10 @@ private fun UniSyncTopBar(
     scrolled: Boolean,
     onChipClick: () -> Unit,
     hideContent: () -> Unit,
-    onCaptureNow: () -> Unit
+    onCaptureNow: (() -> Unit)?
 ) {
     val c = UniSyncTheme.colors
+    val largeText = LocalDensity.current.fontScale > 1.3f
     val targetBg = if (scrolled) c.surface.base else c.surface.canvas
     val bgColor by animateColorAsState(
         targetValue = targetBg,
@@ -969,7 +1009,7 @@ private fun UniSyncTopBar(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             UniSyncMark(size = 32.dp)
-            Text(
+            if (!largeText) Text(
                 "UniSync",
                 style = MaterialTheme.typography.titleLarge,
                 color = c.text.primary,
@@ -977,14 +1017,15 @@ private fun UniSyncTopBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            E2eeStatusChip(model = chip, onClick = onChipClick)
+            E2eeStatusChip(model = chip, onClick = onChipClick,
+                modifier = if (largeText) Modifier.weight(1f) else Modifier)
             UniSyncIconButton(
                 icon = UniSyncIcons.VisibilityOff,
                 contentDescription = "Hide content",
                 onClick = hideContent,
                 tint = c.text.secondary
             )
-            UniSyncIconButton(
+            if (onCaptureNow != null) UniSyncIconButton(
                 icon = UniSyncIcons.Capture,
                 contentDescription = "Sync clipboard",
                 onClick = onCaptureNow,

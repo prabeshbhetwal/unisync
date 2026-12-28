@@ -133,7 +133,7 @@ fun OtpSettingsSection(
                 OtpCaptureCoordinator.syncConfigPrefs(context, otpConfig)
                 onOtpConfigUpdated(otpConfig)
                 actions.rejectFeedback()
-                actions.message(err.message ?: "Couldn't save OTP setting")
+                actions.message(err.message ?: "Couldn't save this setting")
             }
         }
     }
@@ -145,11 +145,11 @@ fun OtpSettingsSection(
             prefs.updateOtpSmsFallbackEnabled(true)
             OtpCaptureCoordinator.clearRedactionDetected(context)
             actions.confirmFeedback()
-            actions.message("SMS fallback enabled for OTP capture")
+            actions.message("UniSync can now read codes from SMS")
         } else {
             prefs.updateOtpSmsFallbackEnabled(false)
             actions.rejectFeedback()
-            actions.message("SMS permission denied · Notification Access stays active")
+            actions.message("SMS stays off. Codes still come from notifications.")
         }
         healthTick++
     }
@@ -173,7 +173,7 @@ fun OtpSettingsSection(
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text(if (existing) "Edit custom OTP rule" else "Add custom OTP rule") },
+            title = { Text(if (existing) "Edit rule" else "Add rule") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -229,7 +229,7 @@ fun OtpSettingsSection(
                             otpConfig.customRules.map { if (it.id == saved.id) saved else it }
                         } else otpConfig.customRules + saved
                         editingRule = null
-                        persistConfig(otpConfig.copy(customRules = rules), "Custom OTP rule saved")
+                        persistConfig(otpConfig.copy(customRules = rules), "Rule saved")
                     }
                 ) { Text("Save", color = c.accent.fg) }
             },
@@ -239,10 +239,10 @@ fun OtpSettingsSection(
         )
     }
 
-    SettingsGroup("OTP Sync & Health Check", UniSyncIcons.OtpKey) {
+    SettingsGroup("Verification codes", UniSyncIcons.OtpKey) {
         SettingRow(
-            title = "Cross-device OTP Sync",
-            subtitle = "Extracts verification codes locally in memory and syncs only the code, service label, and expiry over E2EE.",
+            title = "Find verification codes",
+            subtitle = "Finds sign-in codes on this phone and sends only the code to your other devices.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(
@@ -260,7 +260,7 @@ fun OtpSettingsSection(
         SettingsDivider()
         SettingRow(
             title = "Auto-copy incoming codes",
-            subtitle = "Copies remote OTPs to this device's clipboard when allowed by Android.",
+            subtitle = "Puts a new code on this phone’s clipboard when Android allows it.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(
@@ -279,8 +279,8 @@ fun OtpSettingsSection(
         )
         SettingsDivider()
         SettingRow(
-            title = "Burn after paste",
-            subtitle = "Deletes a received code across your Circle right after you copy or insert it. Text you copied yourself is kept.",
+            title = "Delete codes after pasting",
+            subtitle = "Deletes a received code on your paired devices right after you copy or insert it. Text you copied yourself is kept.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(
@@ -299,8 +299,8 @@ fun OtpSettingsSection(
         )
         SettingsDivider()
         SettingRow(
-            title = "Mask codes by default",
-            subtitle = "Shows ••• ••• on OTP cards and notifications until you tap Reveal.",
+            title = "Hide codes until you show them",
+            subtitle = "Shows ••• ••• until you choose to show the code.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(
@@ -319,8 +319,8 @@ fun OtpSettingsSection(
         )
         SettingsDivider()
         SettingRow(
-            title = "Code expiration",
-            subtitle = "Default lifetime when a message gives no expiration time.",
+            title = "Keep codes for",
+            subtitle = "Used when a message doesn’t say when its code expires.",
             onClick = { showExpiration = true },
             trailing = {
                 Box {
@@ -341,7 +341,7 @@ fun OtpSettingsSection(
         )
         SettingsDivider()
         SettingRow(
-            title = "Auto-clear clipboard on expiry",
+            title = "Clear the clipboard when a code expires",
             subtitle = "Clears a copied code when it expires.",
             modifier = Modifier
                 .fillMaxWidth()
@@ -366,9 +366,9 @@ fun OtpSettingsSection(
         SettingRow(
             title = "Capture reliability",
             subtitle = when (health.overallStatus) {
-                OtpHealthOverallStatus.READY -> "Notification bridge and background sync are ready."
-                OtpHealthOverallStatus.ATTENTION -> "Review battery or Android 15 SMS fallback below for best reliability."
-                OtpHealthOverallStatus.SETUP_REQUIRED -> "Enable Notification Access or optional SMS fallback to capture codes."
+                OtpHealthOverallStatus.READY -> "UniSync is ready to read codes."
+                OtpHealthOverallStatus.ATTENTION -> "Check the battery and SMS options below."
+                OtpHealthOverallStatus.SETUP_REQUIRED -> "Let UniSync read notifications or SMS to find codes."
             },
             trailing = {
                 val style = when (health.overallStatus) {
@@ -382,7 +382,7 @@ fun OtpSettingsSection(
 
         SettingRow(
             title = "Read codes from notifications",
-            subtitle = "Reads SMS, Gmail, Outlook, and authenticator alerts locally without logging message bodies.",
+            subtitle = "Looks for codes in notifications on this phone. Message text isn’t logged.",
             onClick = { runCatching { context.startActivity(OtpHealthChecker.notificationAccessIntent()) } },
             trailing = {
                 UniSyncPill(
@@ -412,13 +412,13 @@ fun OtpSettingsSection(
                                 prefs.updateOtpSmsFallbackEnabled(true)
                                 OtpCaptureCoordinator.clearRedactionDetected(context)
                                 actions.confirmFeedback()
-                                actions.message("SMS fallback enabled")
+                                actions.message("Reading codes from SMS is on")
                             } else {
                                 smsPermissionLauncher.launch(Manifest.permission.RECEIVE_SMS)
                             }
                         } else {
                             prefs.updateOtpSmsFallbackEnabled(false)
-                            actions.message("SMS fallback disabled")
+                            actions.message("Reading codes from SMS is off")
                         }
                         healthTick++
                     }
@@ -456,11 +456,11 @@ fun OtpSettingsSection(
         SettingRow(
             title = if (health.isSamsungDevice) "Samsung Battery Unrestricted" else "Battery optimization",
             subtitle = if (health.batteryUnrestricted) {
-                "Unrestricted · Android allows background network access during Doze."
+                "Unrestricted. Android won’t delay codes to save battery."
             } else if (health.isSamsungDevice) {
                 health.samsungBatteryGuidance
             } else {
-                "Open App battery usage and choose Unrestricted to reduce delays during Doze."
+                "Open App battery usage and choose Unrestricted so codes arrive sooner."
             },
             onClick = {
                 if (!BatteryOptimizationHelper.launchExemptionFlow(context)) {
@@ -478,11 +478,11 @@ fun OtpSettingsSection(
         )
 
         SettingRow(
-            title = "Foreground sync service",
+            title = "Background sync",
             subtitle = if (health.foregroundServiceActive) {
-                "Active · ready to relay OTPs across your Circle."
+                "On. Codes sync with your paired devices."
             } else {
-                "Not running · tap to start encrypted background sync."
+                "Off. Tap to start."
             },
             onClick = {
                 if (!health.foregroundServiceActive) {
@@ -503,9 +503,9 @@ fun OtpSettingsSection(
 
         // Custom OTP Rules
         SettingRow(
-            title = "Custom OTP rules",
+            title = "Your own rules",
             subtitle = if (otpConfig.customRules.isEmpty()) {
-                "Add optional regex rules for regional banks or enterprise SSO."
+                "Add a rule when UniSync misses a code from your bank or work."
             } else {
                 "${otpConfig.customRules.count { it.enabled }} of ${otpConfig.customRules.size} enabled"
             },
@@ -549,10 +549,10 @@ fun OtpSettingsSection(
                 )
                 UniSyncIconButton(
                     icon = UniSyncIcons.Delete,
-                    contentDescription = "Remove rule ${rule.name}",
+                    contentDescription = "Delete rule ${rule.name}",
                     onClick = {
                         val next = otpConfig.copy(customRules = otpConfig.customRules.filterNot { it.id == rule.id })
-                        persistConfig(next, "Rule removed")
+                        persistConfig(next, "Rule deleted")
                     },
                     tint = c.status.danger.fg
                 )
@@ -574,7 +574,7 @@ fun OtpSettingsSection(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                "Run a simulated verification SMS through the native Rust OTP extractor and Circle sync pipeline to confirm end-to-end delivery.",
+                "Send a test code to check that your paired devices can receive it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = c.text.secondary
             )
@@ -597,14 +597,14 @@ fun OtpSettingsSection(
                                     actions.confirmFeedback()
                                     actions.message(summary)
                                 } else {
-                                    lastTestSummary = "No OTP extracted (check if OTP Sync is enabled)"
+                                    lastTestSummary = "No code found. Check that Find verification codes is on."
                                     actions.rejectFeedback()
-                                    actions.message(lastTestSummary ?: "No OTP extracted")
+                                    actions.message(lastTestSummary ?: "No code found")
                                 }
                             }.onFailure { err ->
-                                lastTestSummary = err.message ?: "Diagnostic capture failed"
+                                lastTestSummary = err.message ?: "The test didn’t work"
                                 actions.rejectFeedback()
-                                actions.message(lastTestSummary ?: "Diagnostic capture failed")
+                                actions.message(lastTestSummary ?: "The test didn’t work")
                             }
                         }
                     },
@@ -616,7 +616,7 @@ fun OtpSettingsSection(
                 ) {
                     Icon(UniSyncIcons.OtpKey, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
-                    Text(if (runningTest) "Testing…" else "Test OTP Capture")
+                    Text(if (runningTest) "Testing…" else "Send a test code")
                 }
 
                 if (lastTestSummary != null) {

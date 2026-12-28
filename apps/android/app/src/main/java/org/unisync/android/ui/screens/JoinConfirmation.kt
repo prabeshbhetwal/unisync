@@ -26,7 +26,7 @@ internal data class JoinReview(
         get() = buildString {
             append("Your clipboard history will sync with this device. Only join a device you own.")
             if (leavesCircle) {
-                append(" This phone will leave its current Circle and stop syncing with ")
+                append(" This phone will stop syncing with ")
                 append(if (otherMembers == 1) "1 other device." else "$otherMembers other devices.")
             }
         }

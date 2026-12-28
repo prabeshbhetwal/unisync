@@ -37,7 +37,11 @@ class ClipboardGrabActivity : ComponentActivity() {
         }
         // Warm up the background engine while the shade collapses. If Android defers foreground
         // service start until window focus, onWindowFocusChanged retries without opening MainActivity.
-        UniSyncForegroundService.start(this)
+        if (UniSyncForegroundService.isStoppedByUser(this)) {
+            showSyncOff()
+            return
+        }
+        UniSyncForegroundService.resumeIfAllowed(this)
 
         // Failsafe timer: if Android never delivers window focus (e.g. lockscreen or shade edge case),
         // dismiss the invisible transient activity so it never stays stuck blocking touches.
@@ -53,6 +57,10 @@ class ClipboardGrabActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus || handled) return
+        if (UniSyncForegroundService.isStoppedByUser(this)) {
+            showSyncOff()
+            return
+        }
         handled = true
         timeoutJob?.cancel()
         lifecycleScope.launch {
@@ -67,7 +75,11 @@ class ClipboardGrabActivity : ComponentActivity() {
                     )
                     when {
                         clip == null -> readResult
-                        !UniSyncForegroundService.start(this@ClipboardGrabActivity) -> CaptureResult.UNAVAILABLE
+                        UniSyncForegroundService.isStoppedByUser(this@ClipboardGrabActivity) -> {
+                            showSyncOff()
+                            return@launch
+                        }
+                        !UniSyncForegroundService.resumeIfAllowed(this@ClipboardGrabActivity) -> CaptureResult.UNAVAILABLE
                         else -> ClipboardCapture.capture(this@ClipboardGrabActivity, clip, "Quick Tile")
                     }
                 } catch (e: CancellationException) {
@@ -80,6 +92,12 @@ class ClipboardGrabActivity : ComponentActivity() {
                 finishTransient()
             }
         }
+    }
+
+    private fun showSyncOff() {
+        handled = true
+        Toast.makeText(this, CaptureResult.SYNC_OFF.message, Toast.LENGTH_SHORT).show()
+        finishTransient()
     }
 
     private fun finishTransient() {

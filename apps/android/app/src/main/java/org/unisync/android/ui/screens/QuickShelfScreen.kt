@@ -90,7 +90,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
@@ -132,6 +134,7 @@ import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
+import org.unisync.android.ui.components.UniSyncFilterChips
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
 import org.unisync.android.ui.components.announced
@@ -255,7 +258,7 @@ internal enum class ShelfQueryTabKind(val wireValue: String) {
 
 internal enum class ShelfTypeFilter(val wireValue: String, val label: String) {
     ALL("all", "All"),
-    OTP("otp", "2FA Codes"),
+    OTP("otp", "Codes"),
     IMAGE("image", "Images"),
     LINK("link", "Links"),
     CODE("code", "Code"),
@@ -1828,7 +1831,7 @@ internal class QuickShelfController(
                 actionResp
             },
             onFailure = { err ->
-                onFeedback(err.message ?: "Couldn't bridge clip", true)
+                onFeedback(err.message ?: "Couldn't share this clip", true)
                 null
             }
         )
@@ -1892,13 +1895,13 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
-                if (actionResp.ok && actionResp.affectedCount > 0) onFeedback("Verification code burned", false)
-                else onFeedback("Code could not be burned", true)
+                if (actionResp.ok && actionResp.affectedCount > 0) onFeedback("Verification code deleted", false)
+                else onFeedback("Code couldn’t be deleted", true)
                 refresh(includeState = true)
                 actionResp
             },
             onFailure = { err ->
-                onFeedback(err.message ?: "Couldn't burn verification code", true)
+                onFeedback(err.message ?: "Couldn't delete the code", true)
                 null
             }
         )
@@ -2351,6 +2354,7 @@ internal fun QuickShelfContent(
     var quickActionClip by remember { mutableStateOf<ShelfClip?>(null) }
     var confirmDeletePinned by remember { mutableStateOf<ShelfClip?>(null) }
     var showTabPrefsSheet by remember { mutableStateOf(false) }
+    BackHandler(enabled = ui.selectedClipIds.isNotEmpty(), onBack = controller::clearSelection)
     var showOverflowSheet by remember { mutableStateOf(false) }
     var showSpacesSheet by remember { mutableStateOf(false) }
     var quickDeviceMenuTarget by remember { mutableStateOf<ShelfDeviceTab?>(null) }
@@ -2494,7 +2498,6 @@ internal fun QuickShelfContent(
                 pinnedOnly = ui.pinnedOnly,
                 showPinnedToggle = ui.activeTab != TAB_PINNED,
                 spacesEnabled = ui.spaces.enabled,
-                workSafe = ui.spaces.workSafe,
                 onSelectType = { filter -> scope.launch { controller.setTypeFilter(filter) } },
                 onTogglePinnedOnly = { scope.launch { controller.togglePinnedOnly() } },
                 onOpenSpaces = { showSpacesSheet = true }
@@ -2727,7 +2730,7 @@ internal fun QuickShelfContent(
                                                             text = if (isPinSwipe) {
                                                                 if (clip.isPinned) "Unpin" else "Pin"
                                                             } else {
-                                                                "Remove"
+                                                                "Delete"
                                                             },
                                                             style = MaterialTheme.typography.labelLarge,
                                                             color = fg
@@ -3173,7 +3176,7 @@ internal fun QuickShelfContent(
             title = { Text("Send ${ids.size} clip(s) to device") },
             text = {
                 if (onlinePeers.isEmpty()) {
-                    Text("No other Circle devices are online right now.")
+                    Text("None of your other devices are online.")
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         onlinePeers.forEach { peer ->
@@ -3223,9 +3226,9 @@ internal fun QuickShelfContent(
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("Remove pinned clip?") },
+            title = { Text("Delete pinned clip?") },
             text = {
-                val where = if (actions.localOnlyDeletes) "this device" else "every device in your Circle"
+                val where = if (actions.localOnlyDeletes) "this device" else "all your paired devices"
                 Text("It will disappear from $where. You can restore it right away with Undo.")
             },
             confirmButton = {
@@ -3235,7 +3238,7 @@ internal fun QuickShelfContent(
                         deleteClips(listOf(pinned.id))
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
-                ) { Text("Remove") }
+                ) { Text("Delete") }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDeletePinned = null }) { Text("Cancel") }
@@ -3567,7 +3570,7 @@ private fun DeviceTabsStrip(
             item(key = "tab-overflow") {
                 Row(
                     modifier = Modifier
-                        .heightIn(min = 40.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(c.surface.overlay)
                         .border(1.dp, c.border.default, RoundedCornerShape(10.dp))
@@ -3614,7 +3617,7 @@ private fun ShelfTabPill(
     }
     Row(
         modifier = Modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(bg)
             .border(if (selected) 1.5.dp else 1.dp, borderColor, shape)
@@ -3624,12 +3627,15 @@ private fun ShelfTabPill(
                 onLongClick = onLongClick
             )
             .padding(horizontal = 10.dp, vertical = 6.dp)
-            .semantics {
+            // The parts below repeat this label, so only the whole tab is read, once.
+            .clearAndSetSemantics {
+                this.selected = selected
                 contentDescription = buildString {
                     append(label)
                     if (showOnlineDot) append(if (online) ", online" else ", offline")
-                    if (count != null) append(", $count items")
-                    if (selected) append(", selected")
+                    if (count != null) append(if (count == 1) ", 1 item" else ", $count items")
+                    if (pinned) append(", pinned tab")
+                    if (hasOtp) append(", has a verification code")
                 }
             },
         verticalAlignment = Alignment.CenterVertically,
@@ -3690,100 +3696,25 @@ private fun ShelfFilterStrip(
     pinnedOnly: Boolean,
     showPinnedToggle: Boolean,
     spacesEnabled: Boolean,
-    workSafe: Boolean,
     onSelectType: (ShelfTypeFilter) -> Unit,
     onTogglePinnedOnly: () -> Unit,
     onOpenSpaces: () -> Unit
 ) {
-    val c = UniSyncTheme.colors
-    LazyRow(
-        modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = UniSyncSpacing.screen),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        if (!spacesEnabled) {
-            item(key = "filter-spaces-off") {
-                FilterChip(
-                    selected = false,
-                    onClick = onOpenSpaces,
-                    label = { Text("Spaces", style = MaterialTheme.typography.labelMedium) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = if (workSafe) UniSyncIcons.LocalOnly else Icons.Rounded.Work,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = c.surface.overlay,
-                        labelColor = c.text.secondary,
-                        iconColor = c.text.secondary
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = false,
-                        borderColor = c.border.default
-                    )
-                )
-            }
-        }
-        if (showPinnedToggle) {
-            item(key = "filter-pinned-only") {
-                FilterChip(
-                    selected = pinnedOnly,
-                    onClick = onTogglePinnedOnly,
-                    label = { Text("Pinned only", style = MaterialTheme.typography.labelMedium) },
-                    leadingIcon = {
-                        Icon(UniSyncIcons.Pin, contentDescription = null, modifier = Modifier.size(15.dp))
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = c.surface.overlay,
-                        labelColor = c.text.secondary,
-                        iconColor = c.text.secondary,
-                        selectedContainerColor = c.accent.subtle,
-                        selectedLabelColor = c.accent.fg,
-                        selectedLeadingIconColor = c.accent.fg
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = pinnedOnly,
-                        borderColor = c.border.default,
-                        selectedBorderColor = c.accent.border
-                    )
-                )
-            }
-        }
-        items(ShelfTypeFilter.entries, key = { "type-${it.wireValue}" }) { opt ->
-            val selected = opt == selectedType
-            FilterChip(
-                selected = selected,
-                onClick = { onSelectType(opt) },
-                label = { Text(opt.label, style = MaterialTheme.typography.labelMedium) },
-                leadingIcon = if (selected) {
-                    { Icon(UniSyncIcons.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
-                } else {
-                    null
-                },
-                shape = RoundedCornerShape(8.dp),
-                colors = FilterChipDefaults.filterChipColors(
-                    containerColor = c.surface.overlay,
-                    labelColor = c.text.secondary,
-                    iconColor = c.text.secondary,
-                    selectedContainerColor = c.accent.subtle,
-                    selectedLabelColor = c.accent.fg,
-                    selectedLeadingIconColor = c.accent.fg
-                ),
-                border = FilterChipDefaults.filterChipBorder(
-                    enabled = true,
-                    selected = selected,
-                    borderColor = c.border.default,
-                    selectedBorderColor = c.accent.border
-                )
-            )
-        }
+    if (!spacesEnabled) {
+        TextButton(onClick = onOpenSpaces, modifier = Modifier.padding(start = 4.dp).heightIn(min = 48.dp)) { Text("Spaces") }
     }
+    UniSyncFilterChips(
+        options = listOf(
+            ShelfTypeFilter.ALL, ShelfTypeFilter.OTP, ShelfTypeFilter.TEXT, ShelfTypeFilter.LINK,
+            ShelfTypeFilter.IMAGE, ShelfTypeFilter.FILE, ShelfTypeFilter.CODE, ShelfTypeFilter.COLOR
+        ),
+        selected = selectedType,
+        label = { it.label },
+        onSelect = onSelectType,
+        overflow = true,
+        pinned = if (showPinnedToggle) pinnedOnly else null,
+        onTogglePinned = onTogglePinnedOnly
+    )
 }
 
 @Composable
@@ -3888,7 +3819,7 @@ private fun CrossDeviceEscapeRailCard(
                 onClick = onSearchAll,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 44.dp),
+                    .heightIn(min = 48.dp),
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = c.accent.solid,
@@ -4043,7 +3974,7 @@ private fun MultiSelectActionBar(
                 ) {
                     Icon(UniSyncIcons.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Remove")
+                    Text("Delete")
                 }
             }
         }
@@ -4095,7 +4026,7 @@ private fun UndoDeleteBanner(count: Int, onUndo: () -> Unit) {
     ) {
         Icon(UniSyncIcons.Syncing, contentDescription = null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
         Text(
-            text = "Removed $count clip${if (count == 1) "" else "s"}",
+            text = "Deleted $count clip${if (count == 1) "" else "s"}",
             style = UniSyncCaption,
             color = c.accent.fg,
             modifier = Modifier.weight(1f)
@@ -4292,7 +4223,7 @@ private fun TabPreferencesSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -4328,6 +4259,7 @@ private fun TabPreferencesSheet(
                 defaultChoices.forEach { (tabId, tabLabel) ->
                     val selected = ui.prefs.defaultTab == tabId
                     FilterChip(
+                        modifier = Modifier.heightIn(min = 48.dp),
                         selected = selected,
                         onClick = { onSetDefaultTab(tabId) },
                         label = { Text(tabLabel, style = MaterialTheme.typography.labelMedium) },
@@ -4449,7 +4381,7 @@ private fun TabPreferencesSheet(
                                         )
                                     },
                                     shape = CircleShape,
-                                    modifier = Modifier.heightIn(min = 36.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Icon(UniSyncIcons.Pin, contentDescription = null, modifier = Modifier.size(14.dp))
@@ -4466,7 +4398,7 @@ private fun TabPreferencesSheet(
                                         )
                                     },
                                     shape = CircleShape,
-                                    modifier = Modifier.heightIn(min = 36.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Icon(
@@ -4487,7 +4419,7 @@ private fun TabPreferencesSheet(
                                         }
                                     },
                                     shape = CircleShape,
-                                    modifier = Modifier.heightIn(min = 36.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Box(
@@ -4638,7 +4570,7 @@ private fun DeviceTintSwatchesRow(
             val isSelected = selectedSlot == spec.slot
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .border(
                         BorderStroke(2.dp, if (isSelected) c.text.primary else Color.Transparent),
@@ -4647,8 +4579,8 @@ private fun DeviceTintSwatchesRow(
                     .padding(3.dp)
                     .clip(CircleShape)
                     .background(swatchColor)
-                    .clickable(role = Role.RadioButton) { onSelectSlot(spec.slot) }
-                    .semantics { contentDescription = "${spec.name} tint" + if (isSelected) ", selected" else "" },
+                    .selectable(selected = isSelected, role = Role.RadioButton) { onSelectSlot(spec.slot) }
+                    .semantics { contentDescription = "${spec.name} tint" },
                 contentAlignment = Alignment.Center
             ) {
                 if (isSelected) {
@@ -4698,7 +4630,7 @@ private fun DeviceOverflowSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -4818,7 +4750,7 @@ private fun DeviceOverflowSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 44.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(c.surface.overlay)
                         .clickable(role = Role.Button) { archivedExpanded = !archivedExpanded }
@@ -4963,7 +4895,7 @@ private fun SpacesConfigSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -5116,7 +5048,7 @@ private fun ClipQuickActionsSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -5182,7 +5114,7 @@ private fun ClipQuickActionsSheet(
                             ShelfSpaceId.WORK
                         }
                         OutlinedButton(onClick = { onBridgeOnce(targetBridge) }, shape = CircleShape) {
-                            Text("Bridge to ${targetBridge.label} (15m)")
+                            Text("Share once to ${targetBridge.label} · 15 minutes")
                         }
                     }
                 }
@@ -5260,7 +5192,7 @@ private fun ClipQuickActionsSheet(
                 ) {
                     Icon(UniSyncIcons.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Remove")
+                    Text("Delete")
                 }
             }
 
@@ -5294,7 +5226,7 @@ private fun DeviceTabQuickMenuSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier

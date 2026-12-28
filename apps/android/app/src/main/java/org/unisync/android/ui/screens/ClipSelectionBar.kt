@@ -62,7 +62,7 @@ internal fun ClipSelectionBar(
         )
         UniSyncIconButton(
             UniSyncIcons.Delete,
-            "Remove selected clips",
+            "Delete selected clips",
             onDelete,
             tint = if (any) c.status.danger.fg else c.text.disabled,
             enabled = any

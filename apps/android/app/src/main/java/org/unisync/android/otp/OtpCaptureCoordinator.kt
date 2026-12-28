@@ -123,7 +123,7 @@ object OtpCaptureCoordinator {
             title = "UniSync Test",
             sender = "UniSync Diagnostics",
             appId = appContext.packageName,
-            appName = "OTP Health Check",
+            appName = "UniSync test",
             channel = OtpChannel.SMS,
             receivedAtMs = System.currentTimeMillis()
         )

@@ -45,6 +45,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -57,6 +58,7 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingsGroup
+import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
@@ -254,7 +256,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 val restored = withContext(Dispatchers.IO) { mergeVaultBackup(source, secret) }
                 source.file.discardStagedBackup()
                 selected = null
-                VaultWork.success = restored.message
+                VaultWork.success = "${restored.message} Any new clips went into Personal, including those from Work."
             } finally {
                 if (!VaultWork.visible) source.file.discardStagedBackup()
             }
@@ -267,7 +269,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             onDismissRequest = { confirming = false },
             title = { Text("Merge backup into this vault?") },
             text = {
-                Text("Newer versions of matching clips may update your history. Other clips and paired devices stay in place. Only restore a backup you trust.")
+                Text("Newer versions of matching clips may update your history. New clips go into Personal, including any from Work. Other clips and paired devices stay in place. Only restore a backup you trust.")
             },
             confirmButton = { TextButton(onClick = { restore() }) { Text("Merge clips") } },
             dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } },
@@ -386,11 +388,20 @@ private const val MIN_NEW_PASSPHRASE = 12
 
 @Composable
 private fun BackupPassphraseField(label: String, text: String, enabled: Boolean, onChange: (String) -> Unit) {
+    var shown by remember { mutableStateOf(false) }
     OutlinedTextField(
         value = text,
         onValueChange = onChange,
         label = { Text(label) },
-        visualTransformation = PasswordVisualTransformation(),
+        visualTransformation = if (shown) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+            UniSyncIconButton(
+                icon = if (shown) UniSyncIcons.VisibilityOff else UniSyncIcons.Visibility,
+                contentDescription = if (shown) "Hide passphrase" else "Show passphrase",
+                onClick = { shown = !shown },
+                enabled = enabled
+            )
+        },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
         singleLine = true,
         enabled = enabled,
