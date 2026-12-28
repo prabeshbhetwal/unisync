@@ -385,7 +385,8 @@ class UniSyncImeService : InputMethodService() {
             ) return@launch
             val result = when {
                 clip == null -> readResult
-                !UniSyncForegroundService.startFromDefaultKeyboard(this@UniSyncImeService, explicit = announce) ->
+                UniSyncForegroundService.isStoppedByUser(this@UniSyncImeService) -> CaptureResult.SYNC_OFF
+                !UniSyncForegroundService.resumeIfAllowed(this@UniSyncImeService) ->
                     CaptureResult.UNAVAILABLE
                 else -> ClipboardCapture.capture(this@UniSyncImeService, clip, "UniSync keyboard") {
                     announce || (canAutoCaptureInService(this@UniSyncImeService) &&
@@ -519,7 +520,6 @@ class UniSyncImeService : InputMethodService() {
     }
 
     /** Takes every clip and code off the keyboard at once and stops any that are still loading. */
-
     private fun hideClips() {
         refreshJob?.cancel()
         shownFor = null

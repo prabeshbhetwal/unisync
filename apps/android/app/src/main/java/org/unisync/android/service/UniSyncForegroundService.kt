@@ -1074,9 +1074,6 @@ class UniSyncForegroundService : Service() {
         internal fun resumeIfAllowed(context: Context, postRecoveryOnBlock: Boolean = false): Boolean =
             !isStoppedByUser(context) && requestStart(context, postRecoveryOnBlock)
 
-        internal fun startFromDefaultKeyboard(context: Context, explicit: Boolean): Boolean =
-            if (explicit) start(context) else resumeIfAllowed(context)
-
         @Synchronized
         internal fun stop(context: Context) {
             setStoppedByUser(context, true)

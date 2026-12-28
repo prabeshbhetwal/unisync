@@ -96,7 +96,7 @@ class ClipboardGrabActivity : ComponentActivity() {
 
     private fun showSyncOff() {
         handled = true
-        Toast.makeText(this, "Sync is off. Turn it on in UniSync to capture clips.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, CaptureResult.SYNC_OFF.message, Toast.LENGTH_SHORT).show()
         finishTransient()
     }
 

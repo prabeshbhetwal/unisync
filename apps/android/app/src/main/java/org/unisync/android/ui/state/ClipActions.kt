@@ -416,8 +416,11 @@ class ClipActions internal constructor(
             if (clip == null) {
                 hapticReject()
                 message(result.message)
+            } else if (UniSyncForegroundService.isStoppedByUser(context)) {
+                hapticReject()
+                message(CaptureResult.SYNC_OFF.message)
             } else {
-                UniSyncForegroundService.start(context)
+                UniSyncForegroundService.resumeIfAllowed(context)
                 val captureResult = ClipboardCapture.capture(context, clip, "Android clipboard")
                 if (captureResult == CaptureResult.CAPTURED || captureResult == CaptureResult.ALREADY_CAPTURED) {
                     hapticConfirm()

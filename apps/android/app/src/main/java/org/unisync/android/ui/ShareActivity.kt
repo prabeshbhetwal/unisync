@@ -203,6 +203,7 @@ internal class ShareCaptureModel(
             val problem = when {
                 payload.sensitive -> CaptureResult.SKIPPED
                 payload.attachments.isEmpty() && payload.text.isEmpty() -> CaptureResult.EMPTY
+                UniSyncForegroundService.isStoppedByUser(context) -> CaptureResult.SYNC_OFF
                 !start(context) -> CaptureResult.UNAVAILABLE
                 else -> null
             }

@@ -118,6 +118,7 @@ fun CaptureScreen(
     val engineState by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()
     val serviceRunning = engineState == UniSyncForegroundService.EngineState.READY
     val serviceStarting = engineState == UniSyncForegroundService.EngineState.STARTING
+    val stopped = engineState == UniSyncForegroundService.EngineState.STOPPED && UniSyncForegroundService.isStoppedByUser(context)
     val bridge by UniSyncForegroundService.shizukuStatus.collectAsStateWithLifecycle()
     val shizuku = when {
         !prefs.shizukuCapture -> ShizukuStatus.OFF
@@ -143,7 +144,7 @@ fun CaptureScreen(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
     ) {
         item {
-            val (style, icon) = if (!prefs.automaticClipboardSync) {
+            val (style, icon) = if (stopped || !prefs.automaticClipboardSync) {
                 PillStyle.NEUTRAL to null
             } else if (enhanced) {
                 PillStyle.SUCCESS to UniSyncIcons.E2eeOnline
@@ -155,11 +156,13 @@ fun CaptureScreen(
                 CaptureCoverage.BASIC -> PillStyle.INFO to UniSyncIcons.CheckCircle
             }
             val coverageLabel = when {
+                stopped -> "Sync is off"
                 enhanced -> "Shizuku active"
                 prefs.automaticClipboardSync -> coverage.label
                 else -> "Automatic sync off"
             }
             val coverageExplanation = when {
+                stopped -> "Nothing is captured while sync is off. Start Background sync below to capture clips again."
                 !prefs.automaticClipboardSync ->
                     "Automatic capture and automatic Paste are off. Use Share → UniSync, the Quick Settings tile, or Sync clipboard."
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> coverage.explanation

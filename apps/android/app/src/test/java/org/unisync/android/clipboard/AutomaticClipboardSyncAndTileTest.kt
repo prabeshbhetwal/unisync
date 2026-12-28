@@ -382,7 +382,7 @@ class AutomaticClipboardSyncAndTileTest {
         assertTrue(controller.get().isFinishing)
         assertTrue(UniSyncForegroundService.isStoppedByUser(context))
         assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity)
-        assertEquals("Sync is off. Turn it on in UniSync to capture clips.", ShadowToast.getTextOfLatestToast())
+        assertEquals(CaptureResult.SYNC_OFF.message, ShadowToast.getTextOfLatestToast())
     }
 
     @Test
