@@ -81,7 +81,7 @@ private fun PinBox(
     val shape = RoundedCornerShape(8.dp)
     // Large text needs a taller box, not a box that keeps its shape and clips the digit.
     val fontScale = LocalDensity.current.fontScale
-    val size = if (fontScale > 1.3f) Modifier.heightIn(min = 60.dp)
+    val size = if (fontScale > 1.3f) Modifier.heightIn(min = 48.dp).padding(vertical = 6.dp)
     else Modifier.heightIn(min = 48.dp, max = 60.dp).aspectRatio(0.8f)
     Box(
         modifier = modifier

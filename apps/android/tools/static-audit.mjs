@@ -293,6 +293,7 @@ const KNOWN = {
 };
 // Property-style units (`16.dp`, `by` delegates) — only flag when the *usage form* matches.
 const USAGE_RE = {
+  remember: /(?:^|[^\w.])remember\s*[({]/,
   dp: /\b\d[\d_.]*\.dp\b|\)\.dp\b/, sp: /\b\d[\d_.]*\.sp\b|\)\.sp\b/, em: /\b\d[\d_.]*\.em\b|\)\.em\b/,
   getValue: /\bby\s+(?:remember|mutableStateOf|mutableIntStateOf|mutableLongStateOf|[\w.]+\.collectAsState|rememberSaveable|derivedStateOf|animate|t\.animate)/,
   setValue: /\bvar\s+\w+\s+by\s+(?:remember|mutableStateOf|mutableIntStateOf|mutableLongStateOf|rememberSaveable)/,
@@ -555,7 +556,15 @@ for (const f of xmlFiles) {
     if (!stops.length || colors.join() !== stops.join()) err(f, "launcher gradient must match assets/icon.svg");
     continue;
   }
+  const canvasRole = f === join(resDir, "values/colors.xml") ? "PaperCanvas"
+    : f === join(resDir, "values-night/colors.xml") ? "GraphiteCanvas" : null;
+  const canvas = canvasRole
+    ? /<color name="unisync_canvas">#([0-9A-Fa-f]{8})<\/color>/.exec(s) : null;
+  if (canvasRole && canvas?.[1].toUpperCase() !== neutralRoles[canvasRole]) {
+    err(f, `startup canvas must match ${canvasRole}`);
+  }
   for (const m of s.matchAll(/#([0-9A-Fa-f]{6,8})\b/g)) {
+    if (canvas && m.index === canvas.index + canvas[0].indexOf("#")) continue;
     const hex = m[1].toUpperCase();
     const rgb = hex.length === 8 ? hex.slice(2) : hex;
     if (/^(FFFFFF|000000)$/.test(rgb)) continue;

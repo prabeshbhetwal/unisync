@@ -21,8 +21,8 @@ export const accentLabels: Record<(typeof accents)[number], string> = {
 export const themes = ["system", "dark", "light"] as const;
 export const themeLabels: Record<(typeof themes)[number], string> = {
   system: "System",
-  dark: "Obsidian Dark",
-  light: "Liquid Pearl",
+  dark: "Dark",
+  light: "Light",
 };
 
 export type Accent = (typeof accents)[number];

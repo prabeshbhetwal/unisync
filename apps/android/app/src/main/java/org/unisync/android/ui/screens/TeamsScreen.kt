@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -65,6 +66,7 @@ import kotlinx.coroutines.isActive
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.asHeading
+import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.QrCodeCard
 import org.unisync.android.ui.components.SectionLabel
@@ -443,8 +445,11 @@ private fun TeamCreation(enabled: Boolean, submit: (TeamCommand) -> Unit) {
             val tooLong = name.trim().encodeToByteArray().size > 64
             Text("Create a team", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), enabled, singleLine = true,
-                label = { Text("Team name") }, isError = tooLong)
-            if (tooLong) Text("Use up to 64 bytes for the name.", color = MaterialTheme.colorScheme.error)
+                label = { Text("Team name") },
+                isError = tooLong,
+                supportingText = if (tooLong) {
+                    { Text("That name is too long. Shorten it to continue.", Modifier.announced()) }
+                } else null)
             OutlinedTextField(monogram, { monogram = it.filter { c -> c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' }.take(2).uppercase() },
                 Modifier.fillMaxWidth(), enabled, singleLine = true, label = { Text("Initials (optional)") })
             TeamChoice("Duration", teamDurations, lifetime, enabled) { lifetime = it }
@@ -587,7 +592,9 @@ private fun TeamVerification(
                     Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                         pair.forEach { tile ->
                             val background = Color(android.graphics.Color.parseColor(tile.getString("background")))
-                            Box(Modifier.size(24.dp).background(background, RoundedCornerShape(5.dp)), contentAlignment = Alignment.Center) {
+                            Box(Modifier.sizeIn(minWidth = 24.dp, minHeight = 24.dp)
+                                .background(background, RoundedCornerShape(8.dp)).padding(3.dp),
+                                contentAlignment = Alignment.Center) {
                                 Text(tile.getString("glyph"), color = if (tile.getBoolean("lightInk")) Color.White else Color.Black,
                                     fontSize = 14.sp, lineHeight = 16.sp, maxLines = 1)
                             }
@@ -598,7 +605,7 @@ private fun TeamVerification(
             Text(code, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Monospace)
         }
         TeamNote(if (incoming) "Compare the six digits on both screens. Decline if they differ."
-            else "Ask the other person to open Teams & members and compare codes. Cancel if their code differs.")
+            else "Ask the other person to open Team and compare codes. Cancel if their code differs.")
         TeamNote("Personal clipboard history stays private.")
         if (!incoming) {
             TextButton(onClick = {
@@ -669,7 +676,7 @@ private fun TeamPerson(team: JSONObject, member: JSONObject, enabled: Boolean, s
                     TextButton(onClick = {
                         val args = target().put("scope", "device").put("deviceId", device.teamKey)
                         submit(TeamCommand("revoke", args, "Device revoked", "Revoke device",
-                            "Remove ${device.titleText} belonging to $name from ${team.titleText}? They will lose access to this circle.", true))
+                            "Remove ${device.titleText} belonging to $name from ${team.titleText}? They will lose access to this team.", true))
                     }, enabled = enabled) { Text("Revoke device", color = MaterialTheme.colorScheme.error) }
                 }
             }
@@ -687,7 +694,7 @@ private fun TeamPerson(team: JSONObject, member: JSONObject, enabled: Boolean, s
             if (member.getBoolean("canRevoke")) {
                 TextButton(onClick = {
                     submit(TeamCommand("revoke", target().put("scope", "person"), "Member revoked", "Revoke member",
-                        "Remove $name (${member.getString("fingerprint")}) and all their devices from ${team.titleText}? They will lose access to this circle.", true))
+                        "Remove $name (${member.getString("fingerprint")}) and all their devices from ${team.titleText}? They will lose access to this team.", true))
                 }, enabled = enabled) { Text("Revoke member", color = MaterialTheme.colorScheme.error) }
             }
         }

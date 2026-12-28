@@ -16,8 +16,8 @@ import org.json.JSONObject
  */
 enum class ShareDestination(val label: String) {
     CLIPBOARD("Clipboard"),
-    CIRCLE("Circle"),
-    TEAMS("Teams")
+    CIRCLE("Devices"),
+    TEAMS("Team")
 }
 
 /** Selection within one team: whole-team, or any combination of individual members. */
@@ -268,6 +268,12 @@ internal class ShareDraftState(caption: String = "") {
     var circleNote by mutableStateOf(caption)
     var teamMessage by mutableStateOf(caption)
     var tagsText by mutableStateOf("")
+    var taggedTickets by mutableStateOf(emptySet<String>())
+        private set
+
+    fun tagsSaved(ticket: String) {
+        taggedTickets = taggedTickets + ticket
+    }
     var circleDeviceIds by mutableStateOf(setOf<String>())
     var teamSelections by mutableStateOf(mapOf<String, TeamShareSelection>())
     var expandedTeamIds by mutableStateOf(setOf<String>())

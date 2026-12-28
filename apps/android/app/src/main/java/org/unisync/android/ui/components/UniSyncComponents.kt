@@ -73,11 +73,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.unisync.android.nativebridge.DeliveryReceiptState
@@ -131,7 +133,7 @@ fun Modifier.announced(): Modifier = semantics { liveRegion = LiveRegionMode.Pol
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
-        text = text.uppercase(Locale.ROOT),
+        text = text,
         style = UniSyncMicroName,
         color = UniSyncTheme.colors.text.tertiary,
         modifier = modifier.asHeading().padding(horizontal = 4.dp, vertical = 4.dp)
@@ -160,7 +162,7 @@ fun UniSyncPill(
     modifier: Modifier = Modifier,
     style: PillStyle = PillStyle.NEUTRAL,
     icon: ImageVector? = null,
-    uppercase: Boolean = true
+    uppercase: Boolean = false
 ) {
     val tone = pillTone(style)
     Row(
@@ -216,7 +218,12 @@ fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
                 .clip(CircleShape)
                 .background(color)
         )
-        Text(text = tier.statusLabel.uppercase(Locale.ROOT), style = UniSyncMicroName, color = color, maxLines = 1)
+        Text(
+            text = tier.statusLabel.replaceFirstChar { it.uppercase() },
+            modifier = Modifier.clearAndSetSemantics {},
+            style = UniSyncMicroName,
+            color = color
+        )
     }
 }
 
@@ -285,9 +292,9 @@ fun E2eeStatusChip(model: E2eeChipModel, onClick: () -> Unit, modifier: Modifier
             )
             Text(
                 text = model.label,
+                modifier = Modifier.clearAndSetSemantics {},
                 style = MaterialTheme.typography.labelSmall,
-                color = tone.fg,
-                maxLines = 1
+                color = tone.fg
             )
         }
     }
@@ -377,7 +384,7 @@ fun <T> SegmentedControl(
                 horizontalArrangement = Arrangement.Center
             ) {
                 val fg = if (isSelected) c.accent.fg else c.text.secondary
-                if (icon != null) {
+                if (icon != null && LocalDensity.current.fontScale <= 1.3f) {
                     Icon(icon(option), contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                 }
@@ -385,8 +392,7 @@ fun <T> SegmentedControl(
                     text = label(option),
                     style = MaterialTheme.typography.labelLarge,
                     color = fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    textAlign = TextAlign.Center
                 )
             }
         }
@@ -612,112 +618,6 @@ fun PeerAvatarCircle(
 }
 
 /**
- * Quiet horizontal circular peer target filter strip (`All` + paired devices with 5 dp live dots)
- * rendered at the top of the Clipboard feed.
- */
-@Composable
-fun PeerFilterStrip(
-    peers: List<PeerInfo>,
-    selectedPeerId: String?,
-    onSelectPeer: (String?) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    if (peers.isEmpty()) return
-    val c = UniSyncTheme.colors
-    val ordered = remember(peers) {
-        peers.distinctBy { it.deviceId }.sortedWith(
-            compareByDescending<PeerInfo> { it.isSelf }
-                .thenByDescending { it.connected }
-                .thenByDescending { it.seenOnLan }
-                .thenBy { it.deviceName.lowercase(Locale.ROOT) }
-        )
-    }
-
-    LazyRow(
-        modifier = modifier
-            .fillMaxWidth()
-            .selectableGroup(),
-        contentPadding = PaddingValues(horizontal = UniSyncSpacing.screen),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        item(key = "peer-all") {
-            val selected = selectedPeerId == null
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 48.dp, max = 64.dp)
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .selectable(selected = selected, role = Role.RadioButton) { onSelectPeer(null) }
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                    .semantics {
-                        contentDescription = "All devices" + if (selected) ", selected" else ""
-                    },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                PeerAvatarCircle(
-                    icon = UniSyncIcons.Circle,
-                    selected = selected,
-                    online = true,
-                    showDot = false,
-                    avatarSize = 34.dp
-                )
-                Text(
-                    text = "All",
-                    style = UniSyncMicroName,
-                    color = if (selected) c.accent.fg else c.text.tertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
-        items(ordered, key = { it.deviceId }) { peer ->
-            val selected = selectedPeerId == peer.deviceId
-            val displayName = if (peer.isSelf) "This phone" else peer.deviceName.ifBlank { "Device" }
-            val stateWord = when {
-                peer.isSelf || peer.connected -> "online"
-                peer.seenOnLan -> "nearby"
-                else -> "offline"
-            }
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 48.dp, max = 68.dp)
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .selectable(selected = selected, role = Role.RadioButton) {
-                        onSelectPeer(if (selected) null else peer.deviceId)
-                    }
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                    .semantics {
-                        contentDescription = "$displayName, $stateWord" + if (selected) ", selected" else ""
-                    },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                PeerAvatarCircle(
-                    icon = peerPlatformIcon(peer.platform),
-                    selected = selected,
-                    online = peer.isSelf || peer.connected,
-                    nearby = peer.seenOnLan,
-                    showDot = true,
-                    avatarSize = 34.dp,
-                    dotSize = 5.dp
-                )
-                Text(
-                    text = displayName,
-                    style = UniSyncMicroName,
-                    color = if (selected) c.accent.fg else c.text.tertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
-    }
-}
-
-/**
  * Material 3 `ModalBottomSheet` displaying the per-device delivery receipt breakdown
  * (`Origin`, `Cached`, `Sleeping · Queued`, `On demand`) when tapping a [DeliveryReceiptBadge].
  */
@@ -746,7 +646,7 @@ fun DeliveryReceiptSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -893,11 +793,11 @@ fun DeliveryReceiptSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "End-to-end encrypted · QUIC delivery acks",
+                    text = "End-to-end encrypted",
                     style = UniSyncCaption,
                     color = c.text.tertiary
                 )
-                UniSyncPill("E2EE", style = PillStyle.SUCCESS)
+                UniSyncPill("On", style = PillStyle.SUCCESS)
             }
             Spacer(Modifier.height(8.dp))
         }

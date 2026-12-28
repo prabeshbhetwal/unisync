@@ -244,7 +244,7 @@ private suspend fun verifyMail(context: Context, form: MailForm, password: Strin
         if (!result.getBoolean("verified")) throw MailProblem(result.getString("issue"))
         val mode = if (form.idle && result.getBoolean("supports_idle")) "Checks for new mail automatically" else "Checks for new mail every so often"
         if (!save) return@withLock "Connected · ${result.getInt("unseen_count")} unread · $mode"
-        if (!latest.getBoolean("otp_enabled")) throw MailProblem("Turn on OTP Sync before saving.")
+        if (!latest.getBoolean("otp_enabled")) throw MailProblem("Turn on Find verification codes before saving.")
         currentCoroutineContext().ensureActive()
         try {
             MailVault.save(context, account)
@@ -514,7 +514,7 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 )
             }
             if (!state.otpEnabled) {
-                Text("Turn on Cross-device OTP Sync in Settings to enable mail checks.", color = colors.status.warning.fg)
+                Text("Turn on Find verification codes in Settings to check mail.", color = colors.status.warning.fg)
             }
         }
         if (pending != null || engine == UniSyncForegroundService.EngineState.STARTING) LinearProgressIndicator(Modifier.fillMaxWidth())

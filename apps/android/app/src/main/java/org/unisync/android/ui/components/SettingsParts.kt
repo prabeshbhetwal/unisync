@@ -146,7 +146,7 @@ fun UniSyncSwitch(
             checkedBorderColor = c.accent.solid,
             uncheckedThumbColor = c.text.tertiary,
             uncheckedTrackColor = c.surface.overlay,
-            uncheckedBorderColor = c.border.default,
+            uncheckedBorderColor = c.border.control,
             disabledCheckedThumbColor = c.accent.onSolid.copy(alpha = 0.7f),
             disabledCheckedTrackColor = c.accent.solid.copy(alpha = 0.45f),
             disabledCheckedBorderColor = c.accent.solid.copy(alpha = 0.45f),
@@ -181,8 +181,7 @@ fun AccentPicker(selected: AccentName, onSelect: (AccentName) -> Unit, modifier:
                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .selectable(selected = isSelected, role = Role.RadioButton) { onSelect(name) }
-                    .padding(horizontal = 4.dp, vertical = 4.dp)
-                    .semantics { contentDescription = "${name.label} accent" + if (isSelected) ", selected" else "" },
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {

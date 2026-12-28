@@ -53,7 +53,7 @@ object OtpNotificationManager {
             "UniSync Verification Codes",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Ephemeral one-time verification codes synced across your Circle"
+            description = "Verification codes from your paired devices"
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
@@ -229,7 +229,7 @@ object OtpNotificationManager {
             .setTimeoutAfter(remainingMs)
             .setContentIntent(openPi)
             .addAction(unlockedAction("Copy Code", copyPi))
-            .apply { if (item.codeCanBeBurned) addAction(unlockedAction("Burn", burnPi)) }
+            .apply { if (item.codeCanBeBurned) addAction(unlockedAction("Delete", burnPi)) }
             .build()
 
         runCatching {

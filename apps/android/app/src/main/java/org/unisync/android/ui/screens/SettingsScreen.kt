@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
@@ -71,6 +72,7 @@ import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.SettingsGroup
+import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSwitch
@@ -123,6 +125,7 @@ fun SettingsScreen(
     onOpenCodes: () -> Unit = {},
     onWorkspace: (org.unisync.android.ui.WorkspacePage) -> Unit = {},
     onCaptureSettings: () -> Unit = {},
+    onOpenDevices: () -> Unit = {},
     initialUpdate: UpdateCheckInfo? = null,
     onUpdateChecked: (UpdateCheckInfo) -> Unit = {},
     listState: LazyListState = rememberLazyListState()
@@ -251,7 +254,7 @@ fun SettingsScreen(
             title = { Text("Device name") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Shown to other devices in your Circle.")
+                    Text("Shown on your other paired devices.")
                     OutlinedTextField(
                         value = deviceNameDraft,
                         onValueChange = { deviceNameDraft = it },
@@ -300,10 +303,7 @@ fun SettingsScreen(
         )
     }
 
-    // PRO-86 Wave 2: searchable settings — every group filters on name and keywords.
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    fun searchMatches(vararg keys: String): Boolean =
-        searchQuery.isBlank() || keys.any { it.contains(searchQuery.trim(), ignoreCase = true) }
 
     LazyColumn(
         state = listState,
@@ -324,6 +324,9 @@ fun SettingsScreen(
                 onValueChange = { searchQuery = it },
                 label = { Text("Search settings") },
                 leadingIcon = { Icon(UniSyncIcons.Search, contentDescription = null) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    { UniSyncIconButton(UniSyncIcons.Close, "Clear search", { searchQuery = "" }) }
+                } else null,
                 singleLine = true,
                 shape = RoundedCornerShape(8.dp),
                 colors = uniSyncFieldColors(),
@@ -331,7 +334,15 @@ fun SettingsScreen(
             )
         }
 
-        if (searchMatches("Appearance", "Theme", "Paper", "Graphite", "Accent", "Color")) item {
+        var matches = 0
+        fun group(title: String, vararg labels: String, content: @Composable LazyItemScope.() -> Unit) {
+            if (settingsSearchMatches(searchQuery, title, *labels)) {
+                matches++
+                item(key = title, content = content)
+            }
+        }
+
+        group("Appearance", "Theme", "Light", "Dark", "System", "Accent", "Color", "Blue", "Teal", "Sky", "Violet", "Green", "Amber") {
             SettingsGroup("Appearance", UniSyncIcons.Dark) {
                 Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Theme", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
@@ -339,11 +350,10 @@ fun SettingsScreen(
                         options = ThemeMode.entries.toList(),
                         selected = prefs.themeMode,
                         label = {
-                            // PRO-86 Wave 2: Paper & Graphite palette names.
                             when (it) {
                                 ThemeMode.SYSTEM -> "System"
-                                ThemeMode.LIGHT -> "Paper"
-                                ThemeMode.DARK -> "Graphite"
+                                ThemeMode.LIGHT -> "Light"
+                                ThemeMode.DARK -> "Dark"
                             }
                         },
                         onSelect = prefs::updateThemeMode,
@@ -362,7 +372,7 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("This device", "Device name", "Rename")) item {
+        group("This device", "Device name", "Rename") {
             SettingsGroup("This device", UniSyncIcons.Phone) {
                 SettingRow(
                     title = "Device name",
@@ -376,7 +386,8 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("Clipboard", "Sync rules", "Automatic", "Local-only deletes", "Edge timeline")) item {
+        group("Clipboard & sync rules", "Automatic clipboard sync", "Put new copies on this phone's clipboard",
+            "Capture clipboard when UniSync opens", "Local-only deletes", "Scroll indicator", "Incoming copies") {
             SettingsGroup("Clipboard & sync rules", UniSyncIcons.Clipboard) {
                 SettingRow(
                     title = "Automatic clipboard sync",
@@ -441,9 +452,9 @@ fun SettingsScreen(
                 )
                 SettingsDivider()
                 Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Edge timeline", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
+                    Text("Scroll indicator", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
                     Text(
-                        "Scroll-only date rail on clipboard history. Fades when scrolling stops.",
+                        "Choose which edge shows your position while scrolling through Clips.",
                         style = MaterialTheme.typography.bodySmall,
                         color = c.text.secondary
                     )
@@ -458,13 +469,13 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("Clipboard downloads", "Download rules", "Attachments")) item {
+        group("Clipboard downloads", "Automatic downloads", "Attachment size limit", "Download rules", "Files", "Attachments") {
             SettingsGroup("Clipboard downloads", UniSyncIcons.Lazy) {
                 ClipboardDownloadControls(automaticClipboardSync = prefs.automaticClipboardSync)
             }
         }
 
-        if (searchMatches("Capture", "Background", "Keyboard", "Quick Settings", "Shizuku", "Foreground", "Battery", "Doze", "Unrestricted", "Optimized")) item {
+        group("Capture & background", "Capture methods", "Keyboard", "Quick Settings", "Shizuku", "Foreground", "Background battery", "App battery usage", "Doze", "Unrestricted", "Optimized") {
             SettingsGroup("Capture & background", UniSyncIcons.Capture) {
                 SettingRow(
                     "Capture methods",
@@ -476,7 +487,7 @@ fun SettingsScreen(
                     title = stringResource(R.string.settings_battery_title),
                     subtitle = when {
                         batteryUnrestricted ->
-                            "Unrestricted · Android allows background network access during Doze."
+                            "Unrestricted. Android won’t delay codes to save battery."
                         isSamsungDevice ->
                             "Optimized · For fewer delays, set App battery usage to Unrestricted and add UniSync to Never auto sleeping apps."
                         else ->
@@ -503,7 +514,9 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("Verification codes", "OTP", "SMS", "Notification", "Auto-copy", "Expiry")) item {
+        group("Verification codes", "Find verification codes", "Auto-copy incoming codes", "Delete codes after pasting",
+            "Hide codes until you show them", "Keep codes for", "Clear the clipboard when a code expires", "Capture reliability",
+            "Read codes from notifications", "Your own rules", "Read codes from SMS", "Test code", "Muted senders") {
             OtpSettingsSection(
                 prefs = prefs,
                 otpConfig = otpConfig,
@@ -513,14 +526,14 @@ fun SettingsScreen(
             )
         }
 
-        if (searchMatches("Email codes", "IMAP", "Verification")) item {
+        group("Email codes", "IMAP", "Verification") {
             SettingsGroup("Email codes", UniSyncIcons.Email) {
                 SettingRow("Email codes", subtitle = "Manage optional IMAP verification codes",
                     onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.MAIL) })
             }
         }
 
-        if (searchMatches("Spaces", "Privacy", "Work Safe", "Arrival banners", "Link previews")) item {
+        group("Spaces & privacy", "Work Safe", "Arrival banners", "Fetch link titles", "Link previews", "Sensitive items skipped", "Passwords") {
             SettingsGroup("Spaces & privacy", UniSyncIcons.Privacy) {
                 SettingRow("Spaces", subtitle = "Personal, Work, Work Safe and routing rules",
                     onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.SPACES) })
@@ -550,13 +563,13 @@ fun SettingsScreen(
                 SettingsDivider()
                 SettingRow(
                     title = "Sensitive items skipped",
-                    subtitle = "Passwords and items marked sensitive are never stored or synced.",
+                    subtitle = "UniSync skips clips the source app marks as sensitive. Apps don’t always mark passwords.",
                     trailing = { UniSyncPill("Protected", style = PillStyle.SUCCESS, uppercase = false) }
                 )
             }
         }
 
-        if (searchMatches("Storage", "Encrypted backup", "Retention", "Cleanup", "Transfers")) item {
+        group("Storage & backup", "Encrypted backup", "Encrypted history", "Retention", "Clear temporary files", "Cache", "Transfers") {
             SettingsGroup("Storage & backup", UniSyncIcons.Storage) {
                 SettingRow("Storage & transfers", subtitle = "Retention, cleanup and completed transfers",
                     onClick = { onWorkspace(org.unisync.android.ui.WorkspacePage.STORAGE) })
@@ -587,7 +600,7 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("Paired computers", "Remote", "Mac", "PC", "Linux", "Startup", "Hotkeys")) item {
+        group("Paired computers", "Remote", "Mac", "PC", "Linux", "Startup", "Hotkeys") {
             SettingsGroup("Paired computers", UniSyncIcons.Computer) {
                 SettingRow(
                     "Paired computers",
@@ -596,16 +609,15 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("Software Updates", "Update", "Version", "Install")) item {
-            SettingsGroup("Software Updates", UniSyncIcons.Lazy) {
+        group("Software updates", "Update", "Version", "Install") {
+            SettingsGroup("Software updates", UniSyncIcons.Lazy) {
                 Column(
                     modifier = Modifier.padding(vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     SettingRow(
                         title = "UniSync",
-                        subtitle = "Installed version v${appVersion(context)}",
-                        trailing = { UniSyncPill("v${appVersion(context)}", uppercase = false) }
+                        subtitle = "Installed version v${appVersion(context)}"
                     )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
@@ -666,12 +678,16 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("About", "Version", "Open Source", "License", "Source code")) item {
+        group("Devices", "Pair a device", "Scan QR code", "Enter a PIN", "Link my devices") {
+            SettingsGroup("Devices", UniSyncIcons.Phone) {
+                SettingRow("Devices", subtitle = "Pair and manage your own devices", onClick = onOpenDevices)
+            }
+        }
+
+        group("About", "Free & open source", "License", "Source code") {
             SettingsGroup("About UniSync", UniSyncIcons.Info) {
-                SettingRow(title = "Version", trailing = { UniSyncPill(appVersion(context), uppercase = false) })
-                SettingsDivider()
                 SettingRow(
-                    title = "Free & Open Source",
+                    title = "Free & open source",
                     subtitle = "No accounts, no ads, no tracking.",
                     trailing = { UniSyncPill("GPL-3.0", uppercase = false) }
                 )
@@ -685,10 +701,10 @@ fun SettingsScreen(
             }
         }
 
-        if (searchMatches("Advanced", "Relay", "Self-hosted")) item {
+        group("Advanced", "Custom relay server", "Relay URL", "Access token", "Save relay", "Self-hosted") {
             SettingsGroup("Advanced", UniSyncIcons.Settings) {
                 SettingRow(
-                    title = "Custom Relay Server",
+                    title = "Custom relay server",
                     subtitle = if (prefs.relayActive) "Your self-hosted relay is set up." else "Optional self-hosted relay for offline syncing.",
                     onClick = { advancedExpanded = !advancedExpanded },
                     trailing = {
@@ -705,7 +721,7 @@ fun SettingsScreen(
                         }
                     }
                 )
-                if (advancedExpanded) {
+                if (advancedExpanded || searchQuery.isNotBlank()) {
                     SettingsDivider()
                     Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
@@ -776,5 +792,14 @@ fun SettingsScreen(
                 }
             }
         }
+        if (matches == 0) item {
+            Text("No settings match your search.", style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = { searchQuery = "" }) { Text("Clear search") }
+        }
     }
 }
+
+internal fun settingsSearchMatches(query: String, vararg labels: String): Boolean =
+    query.trim().split(Regex("\\s+")).all { word ->
+        labels.any { it.contains(word, ignoreCase = true) }
+    }

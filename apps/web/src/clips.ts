@@ -20,13 +20,16 @@ export const smartLenses = [
 export type SmartLens = (typeof smartLenses)[number];
 
 export const smartLensLabels: Record<SmartLens, string> = {
-  codes: "Codes (OTP)",
-  notes: "Notes & Docs",
-  web_contacts: "Web & Contacts",
-  dev_design: "Dev & Design",
-  media: "Media",
-  files: "Files",
+  codes: "Verification code",
+  notes: "Text",
+  web_contacts: "Link",
+  dev_design: "Code",
+  media: "Image",
+  files: "File",
 };
+
+export const clipTypeLabel = (item: Clip) =>
+  item.kind === "color" ? "Color" : smartLensLabels[classifySmartLens(item)];
 
 export const smartLensShortLabels: Record<SmartLens, string> = {
   codes: "Codes",
@@ -1611,7 +1614,7 @@ export function deriveReceiptState(
     if (circleSize > 0 && ackedIds.length >= circleSize) {
       return {
         state: "all",
-        label: "Delivered to all Circle devices",
+        label: "Delivered to all your devices",
         shortLabel: `${ackedIds.length}/${circleSize} Circle`,
         detail: `100% of Circle confirmed receipt (${ackedIds.length}/${circleSize})`,
         devices: [
@@ -1692,7 +1695,7 @@ export function deriveReceiptState(
   return {
     state: "local",
     label: "Saved in this browser",
-    shortLabel: "Local only",
+    shortLabel: "This browser",
     detail: context.relayConnected
       ? "Kept in this browser. Not uploaded to the relay."
       : "Kept in this browser only",
@@ -1769,7 +1772,7 @@ export function getPrimaryQuickAction(
   item: Pick<Clip, "kind" | "text" | "otpInfo" | "otpDismissed" | "lazy" | "blob">,
 ): QuickActionSpec {
   if (item.otpInfo && !item.otpDismissed) {
-    return { id: "copy-burn-otp", label: "Copy & Burn" };
+    return { id: "copy-burn-otp", label: "Copy and delete" };
   }
   if (item.kind === "color") {
     return { id: "copy-hex", label: "Copy HEX" };

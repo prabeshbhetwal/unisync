@@ -366,7 +366,7 @@ private fun DetailBody(
                     )
                     UniSyncIconButton(
                         icon = if (revealed) UniSyncIcons.VisibilityOff else UniSyncIcons.Visibility,
-                        contentDescription = if (revealed) "Hide code" else "Reveal code",
+                        contentDescription = if (revealed) "Hide code" else "Show code",
                         onClick = { revealed = !revealed }
                     )
                 }
@@ -502,7 +502,7 @@ fun ClipDetailSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -695,7 +695,7 @@ fun ClipDetailSheet(
                 if (item.isAttachment) {
                     when {
                         attachmentRequest != null -> Text(
-                            "Waiting for the original from your Circle…",
+                            "Waiting for the original from your devices…",
                             style = MaterialTheme.typography.bodySmall,
                             color = c.text.secondary
                         )
@@ -741,7 +741,7 @@ fun ClipDetailSheet(
                         ) {
                             Icon(UniSyncIcons.Burn, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(8.dp))
-                            Text("Burn code", color = c.status.danger.fg)
+                            Text("Delete code", color = c.status.danger.fg)
                         }
                         OutlinedButton(
                             onClick = onDismissOtp,
@@ -768,7 +768,7 @@ fun ClipDetailSheet(
                 ) {
                     Icon(UniSyncIcons.Delete, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
-                    Text("Remove", color = c.status.danger.fg)
+                    Text("Delete", color = c.status.danger.fg)
                 }
             }
             Spacer(Modifier.height(8.dp))

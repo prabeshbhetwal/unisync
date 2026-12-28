@@ -70,7 +70,9 @@ private enum class MatchKind(val key: String, val title: String, val hint: Strin
     PROFILE("browser_profile", "Browser profile", "Android captures don’t include a browser profile. This rule will stay inactive here."),
     WIFI("wifi_ssid", "Wi-Fi name", "Android captures don’t include the network name. This rule will stay inactive here."),
     FOCUS("os_focus", "Focus mode", "Android captures do not include a focus mode. This rule will stay inactive here."),
-    UNKNOWN("", "Unsupported rule", "Update UniSync to edit this rule.")
+    UNKNOWN("", "Unsupported rule", "Update UniSync to edit this rule.");
+
+    val supportedOnAndroid: Boolean get() = this == APP || this == DOMAIN || this == SCHEDULE
 }
 
 private fun String.spaceLabel() = replaceFirstChar { it.uppercase() }
@@ -265,7 +267,7 @@ fun SpacesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                                 label = { it.spaceLabel() }, modifier = Modifier.fillMaxWidth().alpha(if (busy) 0.5f else 1f),
                                 onSelect = { if (!busy && it != state.scope) request("scope", JSONObject().put("scope", it)) }
                             )
-                            SpaceNote("Open a clip’s details to move it or bridge it to the other space for up to 15 minutes.")
+                            SpaceNote("Open a clip’s details to move it or share it once to the other space for up to 15 minutes.")
                         }
                     }
                 }
@@ -305,7 +307,10 @@ fun SpacesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         SettingsDivider()
                         SettingRow(
                             title = rule.pattern,
-                            subtitle = "${rule.kind.title} → ${rule.target.spaceLabel()} · Priority ${rule.priority}",
+                            subtitle = buildString {
+                                append("${rule.kind.title} → ${rule.target.spaceLabel()} · Priority ${rule.priority}")
+                                if (!rule.kind.supportedOnAndroid) append("\nUnavailable on this phone")
+                            },
                             onClick = if (busy || rule.kind == MatchKind.UNKNOWN) null else ({ problem = null; editor = rule })
                         ) {
                             UniSyncSwitch(
@@ -494,9 +499,9 @@ fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
     val locked = state.optBoolean("work_safe")
     SettingsGroup("Space", UniSyncIcons.Transfers) {
         SettingRow(source.spaceLabel(), subtitle = when {
-            locked -> "Work Safe is on. You can’t move or bridge this clip."
+            locked -> "Work Safe is on. You can’t move or share this clip between Spaces."
             received -> "Temporary copies can’t be forwarded."
-            live -> "Bridged to " + target.spaceLabel() + " until " + absoluteTime(until)
+            live -> "Shared once to " + target.spaceLabel() + " until " + absoluteTime(until)
             else -> null
         })
         if (!locked && !received && error == null) {
@@ -504,7 +509,7 @@ fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
             TextButton(onClick = { pending = "move" }, enabled = !busy) { Text("Move to ${target.spaceLabel()}") }
             if (!live) {
                 TextButton(onClick = { pending = "bridge" }, enabled = !busy) {
-                    Text("Bridge once to ${target.spaceLabel()}")
+                    Text("Share once to ${target.spaceLabel()} · 15 minutes")
                 }
             }
         }
@@ -514,7 +519,7 @@ fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
         val bridge = op == "bridge"
         AlertDialog(
             onDismissRequest = { pending = null },
-            title = { Text(if (bridge) "Bridge once to ${target.spaceLabel()}?" else "Move to ${target.spaceLabel()}?") },
+            title = { Text(if (bridge) "Share once to ${target.spaceLabel()}?" else "Move to ${target.spaceLabel()}?") },
             text = {
                 Text(if (bridge) {
                     "Devices allowed in ${target.spaceLabel()} can receive this clip for up to 15 minutes. The original stays in ${source.spaceLabel()}."
@@ -524,7 +529,7 @@ fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
             },
             confirmButton = {
                 TextButton(onClick = { pending = null; submit(op, target) }) {
-                    Text(if (bridge) "Bridge once" else "Move")
+                    Text(if (bridge) "Share once" else "Move")
                 }
             },
             dismissButton = { TextButton(onClick = { pending = null }) { Text("Cancel") } }

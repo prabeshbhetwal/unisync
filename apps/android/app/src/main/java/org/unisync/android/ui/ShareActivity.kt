@@ -111,7 +111,13 @@ class ShareActivity : ComponentActivity() {
                             repository = model.repository,
                             onDone = {},
                             onDismiss = { finish() },
-                            retained = model.draft
+                            retained = model.draft,
+                            onPairDevice = {
+                                startActivity(Intent(this@ShareActivity, MainActivity::class.java).apply {
+                                    putExtra(UniSyncForegroundService.EXTRA_OPEN_TAB, UniSyncForegroundService.TAB_CIRCLE)
+                                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                })
+                            }
                         )
                     }
                     else -> LaunchedEffect(current) {
@@ -197,6 +203,7 @@ internal class ShareCaptureModel(
             val problem = when {
                 payload.sensitive -> CaptureResult.SKIPPED
                 payload.attachments.isEmpty() && payload.text.isEmpty() -> CaptureResult.EMPTY
+                UniSyncForegroundService.isStoppedByUser(context) -> CaptureResult.SYNC_OFF
                 !start(context) -> CaptureResult.UNAVAILABLE
                 else -> null
             }

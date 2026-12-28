@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -28,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -109,6 +111,7 @@ fun SendFilesScreen(
     status: EngineStatus?,
     actions: ClipActions,
     modifier: Modifier = Modifier,
+    onPairDevice: () -> Unit = {},
     listState: LazyListState = rememberLazyListState()
 ) {
     val c = UniSyncTheme.colors
@@ -206,6 +209,144 @@ fun SendFilesScreen(
         model.acknowledge()
     }
 
+    fun LazyListScope.transferGroup(title: String, group: List<FileTransfer>) {
+        if (group.isEmpty()) return
+        item(key = title) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                color = c.text.secondary,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+        items(group, key = { it.transferId }) { t ->
+            val progress = if (t.totalBytes > 0L) {
+                (t.transferredBytes.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
+            } else if (t.status == "completed") 1f else 0f
+
+            UniSyncCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${if (t.direction == "outgoing") "To" else "From"} ${t.peerDeviceName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = c.text.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    UniSyncPill(t.statusLabel(), uppercase = false)
+                }
+                Text(
+                    text = "${t.totalFiles} file(s) · ${formatBytes(t.transferredBytes)} / ${formatBytes(t.totalBytes)}" +
+                        if (t.status == "transferring" && t.bytesPerSec > 0L) " · ${formatBytes(t.bytesPerSec)}/s" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.text.secondary,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                if (t.status == "completed" && t.direction == "incoming") {
+                    t.savedPaths.forEach { path ->
+                        Text(
+                            File(path).name,
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = { actions.transferFile(t.transferId, path, FileAction.OPEN) },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Open") }
+                            TextButton(
+                                onClick = { actions.transferFile(t.transferId, path, FileAction.SAVE) },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Save as") }
+                            TextButton(
+                                onClick = { actions.transferFile(t.transferId, path, FileAction.SHARE) },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Share") }
+                            TextButton(
+                                onClick = { actions.transferFile(t.transferId, path, FileAction.COPY) },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Copy") }
+                        }
+                    }
+                } else if (!t.currentFile.isNullOrBlank()) {
+                    Text(
+                        text = t.currentFile,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.text.tertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (t.status == "transferring" || t.status == "completed") {
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        color = c.accent.solid,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (!t.error.isNullOrBlank()) {
+                    Text(
+                        text = t.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.status.danger.fg,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+                val transferBusy = t.transferId in pendingTransferIds
+                Row(
+                    modifier = Modifier.padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (t.isIncomingOffer()) {
+                        Button(
+                            enabled = !transferBusy,
+                            onClick = {
+                                runTransferAction(
+                                    transferId = t.transferId,
+                                    successMessage = "Transfer accepted",
+                                    failureFallback = "Couldn't accept transfer"
+                                ) { UniSyncBridge.acceptTransfer(t.transferId, downloadDir) }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = c.accent.solid,
+                                contentColor = c.accent.onSolid
+                            ),
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("Accept") }
+                        TextButton(
+                            enabled = !transferBusy,
+                            onClick = {
+                                runTransferAction(
+                                    transferId = t.transferId,
+                                    successMessage = "Transfer declined",
+                                    failureFallback = "Couldn't decline transfer"
+                                ) { UniSyncBridge.declineTransfer(t.transferId, "Declined") }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("Decline", color = c.status.danger.fg) }
+                    }
+                    if (t.status == "transferring" || (t.direction == "outgoing" && (t.status == "offered" || t.needsSources))) {
+                        TextButton(
+                            enabled = !transferBusy,
+                            onClick = {
+                                val ask = t.status == "transferring" && t.transferredBytes > CONFIRM_CANCEL_BYTES
+                                if (ask) confirmCancelId = t.transferId else cancelTransfer(t.transferId)
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("Cancel", color = c.status.danger.fg) }
+                    }
+                }
+            }
+        }
+    }
+
+    val (incomingOffers, otherTransfers) = transfers.partition { it.isIncomingOffer() }
     LazyColumn(
         state = listState,
         modifier = modifier
@@ -219,8 +360,9 @@ fun SendFilesScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
+        transferGroup("Incoming offers", incomingOffers)
         item {
-            SettingsGroup("File Transfers", UniSyncIcons.Transfers) {
+            SettingsGroup("File transfers", UniSyncIcons.Transfers) {
                 Column(
                     modifier = Modifier.padding(vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -232,10 +374,13 @@ fun SendFilesScreen(
                     )
                     if (recipients.isEmpty()) {
                         Text(
-                            "No other devices are paired. Pair one in Circle to send or receive files.",
+                            "Pair another device to send and receive files.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = c.text.tertiary
+                            color = c.text.secondary
                         )
+                        Button(onClick = onPairDevice, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text("Pair a device")
+                        }
                     } else {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -302,7 +447,7 @@ fun SendFilesScreen(
                                     )
                                 }
                                 if (peer.connected) TransportBadge(peer.tier())
-                                Checkbox(checked = selected, onCheckedChange = null, enabled = !busy)
+                                Checkbox(checked = selected, onCheckedChange = null, enabled = !busy, colors = CheckboxDefaults.colors(uncheckedColor = UniSyncTheme.colors.border.control))
                             }
                         }
                         if (recipients.any { it.deviceId in selectedIds && !it.connected }) {
@@ -360,7 +505,7 @@ fun SendFilesScreen(
         item {
             SettingsGroup("Receiving", UniSyncIcons.TypeFolder) {
                 SettingRow(
-                    title = "Auto-accept from trusted Circle",
+                    title = "Automatically accept files from my devices",
                     subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         "Received files go to Downloads/UniSync."
                     } else {
@@ -386,140 +531,20 @@ fun SendFilesScreen(
             }
         }
 
-        if (transfers.isNotEmpty()) {
-            item {
-                Text(
-                    "Active & recent transfers (${transfers.size})",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = c.text.secondary,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-            }
-            items(transfers, key = { it.transferId }) { t ->
-                val progress = if (t.totalBytes > 0L) {
-                    (t.transferredBytes.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
-                } else if (t.status == "completed") 1f else 0f
+        transferGroup("Active and recent transfers", otherTransfers)
 
-                UniSyncCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${if (t.direction == "outgoing") "To" else "From"} ${t.peerDeviceName}",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = c.text.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        UniSyncPill(t.status, modifier = Modifier.announced(), uppercase = false)
-                    }
-                    Text(
-                        text = "${t.totalFiles} file(s) · ${formatBytes(t.transferredBytes)} / ${formatBytes(t.totalBytes)}" +
-                            if (t.status == "transferring" && t.bytesPerSec > 0L) " · ${formatBytes(t.bytesPerSec)}/s" else "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = c.text.secondary,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                    if (t.status == "completed" && t.direction == "incoming") {
-                        t.savedPaths.forEach { path ->
-                            Text(
-                                File(path).name,
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.padding(top = 8.dp)
-                            )
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(
-                                    onClick = { actions.transferFile(t.transferId, path, FileAction.OPEN) },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) { Text("Open") }
-                                TextButton(
-                                    onClick = { actions.transferFile(t.transferId, path, FileAction.SAVE) },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) { Text("Save as") }
-                                TextButton(
-                                    onClick = { actions.transferFile(t.transferId, path, FileAction.SHARE) },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) { Text("Share") }
-                                TextButton(
-                                    onClick = { actions.transferFile(t.transferId, path, FileAction.COPY) },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) { Text("Copy") }
-                            }
-                        }
-                    } else if (!t.currentFile.isNullOrBlank()) {
-                        Text(
-                            text = t.currentFile,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = c.text.tertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (t.status == "transferring" || t.status == "completed") {
-                        Spacer(Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { progress },
-                            color = c.accent.solid,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    if (!t.error.isNullOrBlank()) {
-                        Text(
-                            text = t.error,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = c.status.danger.fg,
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
-                    }
-                    val transferBusy = t.transferId in pendingTransferIds
-                    Row(
-                        modifier = Modifier.padding(top = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (t.direction == "incoming" && t.status == "offered") {
-                            Button(
-                                enabled = !transferBusy,
-                                onClick = {
-                                    runTransferAction(
-                                        transferId = t.transferId,
-                                        successMessage = "Transfer accepted",
-                                        failureFallback = "Couldn't accept transfer"
-                                    ) { UniSyncBridge.acceptTransfer(t.transferId, downloadDir) }
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = c.accent.solid,
-                                    contentColor = c.accent.onSolid
-                                ),
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Accept") }
-                            TextButton(
-                                enabled = !transferBusy,
-                                onClick = {
-                                    runTransferAction(
-                                        transferId = t.transferId,
-                                        successMessage = "Transfer declined",
-                                        failureFallback = "Couldn't decline transfer"
-                                    ) { UniSyncBridge.declineTransfer(t.transferId, "Declined") }
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Decline", color = c.status.danger.fg) }
-                        }
-                        if (t.status == "transferring" || (t.direction == "outgoing" && (t.status == "offered" || t.needsSources))) {
-                            TextButton(
-                                enabled = !transferBusy,
-                                onClick = {
-                                    val ask = t.status == "transferring" && t.transferredBytes > CONFIRM_CANCEL_BYTES
-                                    if (ask) confirmCancelId = t.transferId else cancelTransfer(t.transferId)
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Cancel", color = c.status.danger.fg) }
-                        }
-                    }
-                }
-            }
-        }
     }
+}
+
+
+internal fun FileTransfer.isIncomingOffer(): Boolean = direction == "incoming" && status == "offered"
+
+internal fun FileTransfer.statusLabel(): String = when (status) {
+    "offered" -> if (isIncomingOffer()) "Ready to accept" else "Waiting for acceptance"
+    "transferring" -> if (direction == "incoming") "Receiving" else "Sending"
+    "completed" -> if (direction == "incoming") "Received" else "Sent"
+    "declined" -> "Declined"
+    "cancelled" -> "Cancelled"
+    "failed" -> "Failed"
+    else -> "Status unavailable"
 }

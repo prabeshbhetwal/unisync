@@ -54,6 +54,18 @@ class ClipboardHistoryTest {
     }
 
     @Test
+    fun appliesTheContentTypeAndPinnedFilterBeforePaging() = runBlocking {
+        val history = ClipboardHistory("", ClipFilter.IMAGES, null, pinnedOnly = true) { _, args ->
+            assertEquals("image", args.getString("type_filter"))
+            assertTrue(args.getBoolean("pinned_only"))
+            assertFalse(args.has("smart_lens"))
+            page(listOf(image(1).put("is_pinned", true)))
+        }
+        history.load()
+        assertEquals(listOf("image-1"), history.visibleItems(0).map { it.id })
+    }
+
+    @Test
     fun liveGrantsExpireAndPageFromAnotherSpaceCannotBeMerged() = runBlocking {
         val history = ClipboardHistory("", ClipFilter.PINNED, null) { _, args ->
             assertTrue(args.getBoolean("pinned_only"))
@@ -88,7 +100,7 @@ class ClipboardHistoryTest {
                 else -> page((1..80).map(::image), "next")
             }
         }
-        val history = ClipboardHistory("", ClipFilter.ALL, null, transport)
+        val history = ClipboardHistory("", ClipFilter.ALL, null, transport = transport)
         history.load()
         val pending = launch { history.load(append = true) }
         withTimeout(5_000) { waiting.await() }

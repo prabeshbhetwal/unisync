@@ -1016,7 +1016,9 @@ test("every button/control ID in popup.html and options.html is wired to a handl
     "dismiss-update",
     "reset-vault",
     "undo",
-    "check-updates",
+    "connect-desktop",
+    "more-filters",
+    "pinned-filter",
     "choose-file",
     "import-file",
     "search",
@@ -1047,6 +1049,9 @@ test("every button/control ID in popup.html and options.html is wired to a handl
     "theme",
     "accents",
     "test",
+    "check-updates",
+    "clear-clips",
+    "clear-dialog",
     "bridge",
     "count",
     "options-status",
@@ -1057,10 +1062,10 @@ test("every button/control ID in popup.html and options.html is wired to a handl
     assert.ok(wired || id === "space-profile-save" || id === "mute-domain-add", `options control #${id} has no handler reference`);
   }
 
-  // Verify popup.js explicitly respects Copy Only (forceBurn=false) vs Copy & Burn (forceBurn=true)
+  // Verify popup.js explicitly respects Copy only (forceBurn=false) vs Copy and delete (forceBurn=true)
   assert.match(popupJs, /typeof forceBurn === "boolean" \? forceBurn : Boolean\(otpSettings\.burnAfterPaste\)/);
-  assert.match(popupJs, /"Copy & Burn", \(\) => copy\(item, false, true\)/);
-  assert.match(popupJs, /"Copy Only", \(\) => copy\(item, false, false\)/);
+  assert.match(popupJs, /"Copy and delete", \(\) => copy\(item, false, true\)/);
+  assert.match(popupJs, /"Copy only", \(\) => copy\(item, false, false\)/);
 
   // Verify options.js wraps unmute_otp_domain in try/catch AND checks res?.ok === false
   assert.match(optionsJs, /try \{\s*const res = await sendRuntimeMessage\(\{ type: "unmute_otp_domain", domain \}\);/);
@@ -1226,7 +1231,7 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
   );
 
   const buttons = chip.getShadowRoot().querySelectorAll("button");
-  const revealBtn = buttons.find((b) => b.textContent === "Reveal");
+  const revealBtn = buttons.find((b) => b.textContent === "Show");
   assert.ok(revealBtn, "expected Reveal button when maskByDefault is true");
   assert.ok(chip.getShadowRoot().textContent.includes("••• •••"));
 
@@ -1234,8 +1239,11 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
   revealBtn.dispatchEvent({ type: "click" });
   assert.equal(revealBtn.textContent, "Hide");
   assert.ok(chip.getShadowRoot().textContent.includes("654 321"));
+  const pasteLabel = () => buttons.find((b) => b.className === "paste-btn").getAttribute("aria-label");
+  assert.equal(pasteLabel(), "Paste code 654 321");
   revealBtn.dispatchEvent({ type: "click" });
-  assert.equal(revealBtn.textContent, "Reveal");
+  assert.equal(revealBtn.textContent, "Show");
+  assert.equal(pasteLabel(), "Paste code");
   assert.ok(chip.getShadowRoot().textContent.includes("••• •••"));
 
   // Click Paste button -> fills input & calls consumeOtp
@@ -1475,7 +1483,7 @@ test("desktop OTPs require a positive operation acknowledgement from a reachable
 test("popup keeps unrelated clips and ignores pre-action OTPs after burn, copy-and-burn or dismissal", async () => {
   const source = fs.readFileSync(path.join(extDir, "popup.js"), "utf8");
   // Exercise the popup handlers with real clipboard helpers and a deferred runtime bridge.
-  const body = source.slice(source.indexOf("const $ ="), source.indexOf('if ($("check-updates"))'));
+  const body = source.slice(source.indexOf("const $ ="), source.indexOf('void sendRuntimeMessage({ type: "CHECK_UPDATES", automatic: true })'));
   for (const action of ["burnOtp", "copy", "dismissOtp"]) {
     const item = { id: "desktop", fromDesktop: true, otpInfo: { code: "123456" } };
     const other = { id: "other", text: "unrelated" };
@@ -1483,7 +1491,7 @@ test("popup keeps unrelated clips and ignores pre-action OTPs after burn, copy-a
     const sandbox = {
       ...clipboard,
       document: {
-        getElementById: () => ({ append() {} }),
+        getElementById: () => ({ append() {}, before() {} }),
         createElement: () => ({ dataset: {} }),
         querySelectorAll: () => [],
         addEventListener() {},
@@ -1514,7 +1522,7 @@ test("popup keeps unrelated clips and ignores pre-action OTPs after burn, copy-a
     run("toast = report; sendRuntimeMessage = async () => ({ ok: false, error: 'offline' })");
     if (action === "copy") {
       await run(invoke);
-      assert.match(notices.at(-1), /burn failed/);
+      assert.match(notices.at(-1), /couldn’t delete it/);
     } else {
       await assert.rejects(run(invoke), /offline/);
     }
