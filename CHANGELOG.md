@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Cleaning up storage on a phone waits briefly when UniSync is saving a clip, and tells you if it could not run. Before, it could finish without cleaning anything.
+
 ## [0.13.0] - 2026-12-28
 
 A reliability, privacy and safety release for every app. The look stays the same. It also contains the changes prepared for 0.12.2, 0.12.3 and 0.12.4, which were not published.
