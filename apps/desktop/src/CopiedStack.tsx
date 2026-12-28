@@ -218,6 +218,7 @@ export interface CopiedStackProps {
   targetAppId?: string | null;
   targetIsElevated?: boolean;
   canAutoPaste?: boolean;
+  needsPastePermission?: boolean;
   peekSide?: "right" | "left";
   bareDigitsFastPaste?: boolean;
   isDeleteConfirmOpen?: boolean;
@@ -255,6 +256,7 @@ function VisibleCopiedStack({
   targetAppId = null,
   targetIsElevated = false,
   canAutoPaste = true,
+  needsPastePermission = false,
   peekSide = "right",
   bareDigitsFastPaste = false,
   isDeleteConfirmOpen = false,
@@ -1722,7 +1724,7 @@ function VisibleCopiedStack({
 
         {/* 26px Truthful Micro-Footer */}
         <footer className="stack-foot">
-          {messageNode ?? (isMac && !canAutoPaste && !targetIsElevated
+          {messageNode ?? (needsPastePermission
             ? <PastePermissionButton onProblem={failed("Couldn't open the permission")} />
             : <span className="trunc" title={`${footerPasteHint} · ⇧↵ plain text`}>{footerPasteHint}</span>)}
           <div style={{ display: "flex", alignItems: "center", flexShrink: 0 }}>

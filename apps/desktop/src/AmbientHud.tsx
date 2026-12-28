@@ -67,10 +67,10 @@ export function PasteStackHudPill({
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
-    if (stack.items.length <= 1) {
+    if (!stack.armed && stack.items.length === 0) {
       setMenuOpen(false);
     }
-  }, [stack.items.length]);
+  }, [stack.armed, stack.items.length]);
 
   if (!stack.armed && stack.items.length === 0 && !justCompleted) {
     return null;
@@ -78,7 +78,7 @@ export function PasteStackHudPill({
 
   const nextItem = queueInOrder(stack)[0];
   const nextShortcut = formatShortcut(detectOs() === "mac" ? "Ctrl+Shift+V" : "Ctrl+Alt+Shift+V");
-  const isMenuOpen = menuOpen && Boolean(onCopyJoined) && stack.items.length > 1;
+  const isMenuOpen = menuOpen && !(justCompleted && stack.items.length === 0);
   const dropdownPositionStyle =
     menuPlacement === "down"
       ? { right: 0, top: "calc(100% + 6px)", bottom: "auto", zIndex: 60 }
@@ -141,8 +141,7 @@ export function PasteStackHudPill({
             </button>
           )}
 
-          {onCopyJoined && stack.items.length > 1 && (
-            <div style={{ position: "relative" }}>
+          <div style={{ position: "relative" }}>
               <button
                 type="button"
                 className="btn xs icon-only"
@@ -172,6 +171,7 @@ export function PasteStackHudPill({
                   >
                     <span>Reverse the order</span>
                   </button>
+                  {onCopyJoined && stack.items.length > 1 && <>
                   <button
                     type="button"
                     className="dropdown-item"
@@ -205,10 +205,10 @@ export function PasteStackHudPill({
                   >
                     <span>Copy all, split by commas</span>
                   </button>
+                  </>}
                 </div>
               )}
-            </div>
-          )}
+          </div>
 
           <button
             type="button"

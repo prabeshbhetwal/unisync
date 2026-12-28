@@ -407,6 +407,8 @@ export interface OverlayOpenPayload {
   target_app_id?: string | null;
   target_is_elevated?: boolean;
   can_auto_paste?: boolean;
+  /** macOS only: the permission to paste is missing, whatever the target app is. */
+  needs_paste_permission?: boolean;
   initial_query?: string;
   initial_device_id?: string | null;
   initial_space?: SpaceScope;

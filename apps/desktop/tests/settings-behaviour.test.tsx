@@ -282,17 +282,42 @@ test("saving copies from unknown apps is offered only where Wayland hides the ap
 
 test("a deleted routing rule can be brought back unchanged", async () => {
   answers.delete_space_routing_rule = { enabled: true, device_roles: {}, routing_rules: [] };
-  const undo: (() => void)[] = [];
-  const notify = (title: string, _detail?: string, action?: { onAction?: () => void }) => {
-    notes.push(title);
-    if (action?.onAction) undo.push(action.onAction);
-  };
-  await mount({ initialTab: "spaces", notify: notify as unknown as SettingsModalProps["notify"] });
+  await mount({ initialTab: "spaces" });
   await click("Delete the rule for linear.app");
   expect(calls.find(c => c.command === "delete_space_routing_rule")!.args).toEqual({ ruleId: RULE.rule_id });
-  expect(notes).toContain("Rule deleted");
-  await act(async () => undo[0]());
+  // Undo is inside Settings and has focus, so the keyboard can reach it.
+  expect(document.querySelector('.settings-modal [role="status"]')!.textContent).toContain("linear.app");
+  expect(document.activeElement).toBe(button("Undo"));
+  await click("Undo");
   expect(calls.find(c => c.command === "upsert_space_routing_rule")!.args.rule).toEqual(RULE);
+  expect(button("Undo")).toBeUndefined();
+  expect(document.activeElement).toBe(field("Routing match pattern"));
+});
+
+test("every setting can be found by the name it shows", async () => {
+  const tabs = ["general", "transfers", "clipboard", "hotkeys", "spaces", "otp", "updates", "developer"] as const;
+  answers.get_otp_config = {
+    enabled: true, auto_copy_incoming: true, auto_clear_clipboard_on_expiry: true, burn_after_paste: true, mask_by_default: true, default_ttl_secs: 300,
+    dedup_window_secs: 5, suppressed_senders: [], suppressed_apps: [], allowlist_senders: [], custom_rules: [],
+  };
+  answers.get_otp_capture_status = {
+    platform: "windows", notification_access: "allowed", native_host_browsers: [], native_host_extension_ids: [],
+    imap_summary: { enabled: false, has_password: false, host: "", port: 993, username: "", mailbox: "INBOX", use_tls: true, use_idle: true },
+  };
+  const missing: string[] = [];
+  for (const tab of tabs) {
+    await act(async () => root.render(<Settings key={tab} initialTab={tab} />));
+    const name = document.querySelector('.settings-nav-item[aria-current]')!.textContent!;
+    const labels = [...document.querySelectorAll(".settings-card strong, .settings-card .setting-label > span:first-child")]
+      .map(label => label.textContent!.trim());
+    expect(labels.length).toBeGreaterThan(0);
+    for (const label of labels) {
+      await type("Find a setting", label.replace(/\s*\(.*?\)/g, ""));
+      const found = [...document.querySelectorAll(".settings-nav-item")].map(item => item.textContent);
+      if (!found.includes(name)) missing.push(`${tab}: ${label}`);
+    }
+  }
+  expect(missing).toEqual([]);
 });
 
 test("finding a setting looks past tab names and says when nothing matches", async () => {

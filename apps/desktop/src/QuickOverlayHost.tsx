@@ -108,12 +108,14 @@ export function QuickOverlayHost() {
     appId: string | null;
     isElevated: boolean;
     canAutoPaste: boolean;
+    needsPastePermission: boolean;
     peekSide: "right" | "left";
   }>({
     appName: null,
     appId: null,
     isElevated: false,
     canAutoPaste: true,
+    needsPastePermission: false,
     peekSide: "right",
   });
   const [sessionNonce, setSessionNonce] = useState(0);
@@ -293,6 +295,7 @@ export function QuickOverlayHost() {
           appId: payload.target_app_id ?? prev.appId,
           isElevated: payload.target_is_elevated ?? false,
           canAutoPaste: payload.can_auto_paste ?? true,
+          needsPastePermission: payload.needs_paste_permission ?? false,
           peekSide: payload.peek_side ?? prev.peekSide,
         }));
         if (payload.initial_space !== undefined) spaceScopeRef.current = payload.initial_space;
@@ -639,6 +642,7 @@ export function QuickOverlayHost() {
             targetAppId={targetMeta.appId}
             targetIsElevated={targetMeta.isElevated}
             canAutoPaste={targetMeta.canAutoPaste}
+            needsPastePermission={targetMeta.needsPastePermission}
             peekSide={targetMeta.peekSide}
             bareDigitsFastPaste={Boolean(hotkeys?.bare_digits_fast_paste)}
             isDeleteConfirmOpen={isDeleteConfirmOpen}
@@ -676,6 +680,7 @@ export function QuickOverlayHost() {
           targetAppName={targetMeta.appName}
           targetIsElevated={targetMeta.isElevated}
           canAutoPaste={targetMeta.canAutoPaste}
+          needsPastePermission={targetMeta.needsPastePermission}
           bareDigitsFastPaste={Boolean(hotkeys?.bare_digits_fast_paste)}
           sessionNonce={sessionNonce}
           isDeleteConfirmOpen={isDeleteConfirmOpen}

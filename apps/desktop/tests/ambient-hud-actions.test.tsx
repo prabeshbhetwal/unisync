@@ -96,6 +96,16 @@ test("paste stack buttons invoke distinct callbacks and joined separators", asyn
   expect(document.body.textContent).toContain("second");
 });
 
+test("a queue with one clip can still be reversed", async () => {
+  const onToggleMode = mock();
+  const stack = { armed: true, mode: "fifo", can_undo_last_pop: false, auto_pop_experimental: false, items: [{ item_id: "a", preview_text: "first" }] } as PasteStackStateDto;
+  await render(<PasteStackHudPill stack={stack} onPasteNext={mock()} onToggleMode={onToggleMode} onUndo={mock()} onCopyJoined={mock()} onDisarm={mock()} />);
+  await click('[aria-label="More queue actions"]');
+  expect(document.body.textContent).not.toContain("Copy all");
+  await clickText("Reverse the order");
+  expect(onToggleMode).toHaveBeenCalledTimes(1);
+});
+
 test("team arrival gates sensitive previews and submits selected items or decline", async () => {
   const onRespond = mock();
   const offer = { dispatch_id: "d", team_circle_name: "Team", sender_display_name: "Alex", sender_initials: "A", sender_device_name: "Phone", total_bytes: 2, has_sensitive_items: true, items: [

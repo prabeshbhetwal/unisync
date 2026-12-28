@@ -237,6 +237,7 @@ export interface QuickShelfProps {
   targetAppName?: string | null;
   targetIsElevated?: boolean;
   canAutoPaste?: boolean;
+  needsPastePermission?: boolean;
   bareDigitsFastPaste?: boolean;
   sessionNonce?: number;
   isDeleteConfirmOpen?: boolean;
@@ -301,6 +302,7 @@ function VisibleQuickShelf({
   targetAppName = null,
   targetIsElevated = false,
   canAutoPaste = true,
+  needsPastePermission = false,
   bareDigitsFastPaste = false,
   sessionNonce = 0,
   isDeleteConfirmOpen = false,
@@ -3155,7 +3157,7 @@ function VisibleQuickShelf({
               ))}
             </div>
 
-            {isMac && !canAutoPaste && !targetIsElevated && <PastePermissionButton onProblem={failed("Couldn't open the permission")} />}
+            {needsPastePermission && <PastePermissionButton onProblem={failed("Couldn't open the permission")} />}
 
             <div className="hide-md" style={{ color: "var(--ink-3)", fontSize: 12 }}>
               {pasteFooterHint} · {formatShortcut("Shift+Enter", os)} plain text · {formatShortcut("Mod+1", os)}–9 paste by number

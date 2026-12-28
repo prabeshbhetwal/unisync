@@ -666,8 +666,7 @@ select:focus-visible {
 }
 /* A field drawn by its wrapper shows the ring there, once. */
 .search-box input:focus-visible,
-.qs-search input:focus-visible,
-.stack-head input:focus-visible {
+.qs-search input:focus-visible {
   outline: none;
 }
 
@@ -2424,9 +2423,12 @@ kbd {
   overflow-y: auto;
 }
 .settings-search { width: 100%; flex: none; height: 30px; margin-bottom: 6px; }
+.settings-nav-item .trunc { white-space: normal; text-align: left; }
 .settings-nav-item {
-  height: 32px;
-  padding: 0 9px;
+  min-height: 32px;
+  flex-shrink: 0;
+  padding: 4px 9px;
+  line-height: 1.25;
   border-radius: 8px;
   font-size: 13px;
   font-weight: 500;
@@ -3233,6 +3235,9 @@ kbd {
 }
 .stack-head input {
   flex: 1;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 8px;
   min-width: 0;
   font-size: 12px;
   color: var(--ink-1);

@@ -132,6 +132,20 @@ test("reopening the main window refreshes history even if it missed the backgrou
   }
 });
 
+test("closing the devices panel with Escape returns focus to its button", async () => {
+  await mount(<App />);
+  const opener = document.querySelector<HTMLButtonElement>('[aria-expanded][title*="Ctrl+D"], [aria-expanded][title*="⌘D"]')!;
+  await act(async () => opener.click());
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search your devices"]')!;
+  expect(document.activeElement).toBe(search);
+  await act(async () => {
+    search.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event);
+    await Bun.sleep(10);
+  });
+  expect(document.querySelector(".device-popover")).toBeNull();
+  expect(document.activeElement).toBe(opener);
+});
+
 test("main history search and content tabs send their active filters and clear correctly", async () => {
   await mount(<App />);
   const input = document.querySelector<HTMLInputElement>('[aria-label="Search clipboard history"]')!;
@@ -1218,6 +1232,13 @@ async function openOverlay(mode: "shelf" | "stack", more: object = {}) {
 const pasted = () => callsWithArgs.filter(call => call.command === "paste_item").map(call => (call.args as { itemId: string }).itemId);
 
 for (const mode of ["shelf", "stack"] as const) {
+  test(`${mode}: asks for the Mac paste permission only when it is missing`, async () => {
+    await openOverlay(mode, { can_auto_paste: false, needs_paste_permission: false });
+    expect(document.body.textContent).not.toContain("Turn on pasting");
+    await openOverlay(mode, { can_auto_paste: false, needs_paste_permission: true });
+    expect(document.body.textContent).toContain("Turn on pasting");
+  });
+
   test(`${mode}: typing then Enter pastes the match, and editing the search never deletes`, async () => {
     replies.list_items = clips;
     replies.paste_item = clip;

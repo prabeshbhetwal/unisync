@@ -589,28 +589,27 @@ impl UniSyncEngine {
         if rule.enabled && matches!(rule.match_kind, SpaceRuleMatchKind::WifiSsid | SpaceRuleMatchKind::OsFocus) {
             return Err(EngineError::State("this device cannot observe Wi-Fi or OS Focus changes for clipboard routing".into()));
         }
-        self.storage.upsert_space_routing_rule(&rule)?;
-        let rules = self.storage.list_space_routing_rules()?;
-        let next = {
-            let mut st = self.spaces_runtime.state.write().expect("spaces lock");
-            st.routing_rules = rules;
-            st.clone()
-        };
+        self.change_routing_rules(|storage| storage.upsert_space_routing_rule(&rule).map(|_| ()))
+    }
+
+    /// Saves a rule change, reloads the rules and publishes them under one lock. Without it, two
+    /// changes at once could leave an older list in memory, and a deleted rule would keep sorting clips.
+    fn change_routing_rules(
+        &self,
+        change: impl FnOnce(&Storage) -> Result<(), StorageError>,
+    ) -> Result<SpacesState, EngineError> {
+        let mut st = self.spaces_runtime.state.write().expect("spaces lock");
+        change(&self.storage)?;
+        st.routing_rules = self.storage.list_space_routing_rules()?;
+        let next = st.clone();
+        // Sent under the lock too, so listeners see the changes in the order they were saved.
         let _ = self.events.send(EngineEvent::SpacesChanged(next.clone()));
         Ok(next)
     }
 
     /// Deletes a Space auto-routing rule by `rule_id` and emits `SpacesChanged`.
     pub fn delete_space_routing_rule(&self, rule_id: &str) -> Result<SpacesState, EngineError> {
-        self.storage.delete_space_routing_rule(rule_id)?;
-        let rules = self.storage.list_space_routing_rules()?;
-        let next = {
-            let mut st = self.spaces_runtime.state.write().expect("spaces lock");
-            st.routing_rules = rules;
-            st.clone()
-        };
-        let _ = self.events.send(EngineEvent::SpacesChanged(next.clone()));
-        Ok(next)
+        self.change_routing_rules(|storage| storage.delete_space_routing_rule(rule_id).map(|_| ()))
     }
 
     /// Moves an existing clipboard item to `space_id` (`Personal` or `Work`) via CRDT `PasteMutation::SetSpace`

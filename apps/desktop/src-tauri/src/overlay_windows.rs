@@ -130,6 +130,9 @@ pub struct OverlayOpenPayload {
     pub target_is_elevated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_auto_paste: Option<bool>,
+    /// macOS only: pasting is blocked by the missing permission, not by a missing target app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_paste_permission: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +156,7 @@ impl OverlayOpenPayload {
             target_app_id: None,
             target_is_elevated: None,
             can_auto_paste: None,
+            needs_paste_permission: None,
             initial_query: None,
             initial_device_id: None,
             initial_space: None,
@@ -1049,6 +1053,14 @@ fn present_overlay(
     .map_err(|err| err.to_string())
 }
 
+/// Whether macOS still has to allow UniSync to paste. Never asks; other systems have no such setting.
+fn needs_paste_permission() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    return Some(!unisync_platform_macos::is_accessibility_trusted(false));
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// Summons the pre-warmed `quick-overlay` window in either `"stack"` (Copied Stack) or `"shelf"`
 /// (Quick Shelf) mode, capturing the active external app + caret/cursor anchor, positioning via
 /// `positioning.rs`, and emitting `"unisync://overlay-open"`.
@@ -1087,6 +1099,7 @@ pub fn open_quick_overlay(
     if payload.can_auto_paste.is_none() {
         payload.can_auto_paste = Some(target.can_auto_paste);
     }
+    payload.needs_paste_permission = needs_paste_permission();
 
     let win = match app.get_webview_window(QUICK_OVERLAY_LABEL) {
         Some(existing) => existing,
@@ -1143,6 +1156,7 @@ pub fn switch_quick_overlay_mode(
         target_app_id: partial.target_app_id.or(target.app_id),
         target_is_elevated: partial.target_is_elevated.or(Some(target.is_elevated)),
         can_auto_paste: partial.can_auto_paste.or(Some(target.can_auto_paste)),
+        needs_paste_permission: needs_paste_permission(),
         initial_query: partial.initial_query,
         initial_device_id: partial.initial_device_id,
         initial_space: partial.initial_space,
@@ -2244,6 +2258,7 @@ mod tests {
             target_app_id: Some("Code.exe".into()),
             target_is_elevated: Some(false),
             can_auto_paste: Some(true),
+            needs_paste_permission: None,
             initial_query: Some("token".into()),
             initial_device_id: None,
             initial_space: Some("work".into()),

@@ -481,6 +481,14 @@ export default function App() {
 
   // Popovers & Modals
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const devicesButton = useRef<HTMLButtonElement>(null);
+  // Closing the devices panel removes the field that had focus. Put focus back on its button.
+  useEffect(() => {
+    if (!devicesOpen) return;
+    return () => {
+      if (!document.activeElement || document.activeElement === document.body) devicesButton.current?.focus({ preventScroll: true });
+    };
+  }, [devicesOpen]);
   const [deviceSearch, setDeviceSearch] = useState("");
   const [deviceStatusTab, setDeviceStatusTab] = useState<"all" | "online" | "offline">("all");
   const [activity, setActivity] = useState(emptyActivity);
@@ -2817,6 +2825,7 @@ export default function App() {
             </button>
 
             <button
+              ref={devicesButton}
               type="button"
               className={`btn pill ${devicesOpen ? "accent" : ""}`}
               title={`${others.label} (${formatShortcut("Mod+D", OS)})`}
@@ -3636,7 +3645,7 @@ export default function App() {
                     {/* Always visible, whatever the clip's length */}
                     <div className="detail-actions">
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <button type="button" className="btn pri" onClick={() => copyClip(selectedItem)}>
+                        <button type="button" className={history.multi.length > 0 ? "btn" : "btn pri"} onClick={() => copyClip(selectedItem)}>
                           <CopyIcon size={12} /> {selectedCleanUrl?.changed ? "Copy clean link" : "Copy"} <span className="mono" style={{ opacity: 0.8 }}>↵</span>
                         </button>
                         {(hasRichFormatting(selectedItem) || selectedItem.is_code_snippet) && (

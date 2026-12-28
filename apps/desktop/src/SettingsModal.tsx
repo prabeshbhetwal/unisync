@@ -37,6 +37,7 @@ import {
   TeamDiamondMark,
   TerminalIcon,
   TrashIcon,
+  UndoIcon,
   UploadIcon,
   UsersGroupIcon,
   WifiIcon,
@@ -973,6 +974,8 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [navSearch, setNavSearch] = useState("");
+  const [deletedRule, setDeletedRule] = useState<SpaceRoutingRuleDto | null>(null);
+  const spacesChange = useRef<Promise<void>>(Promise.resolve());
   const [deviceName, setDeviceName] = useState(status.device_name);
   const [ttlDays, setTtlDays] = useState(String(status.media_ttl_days));
   const [maxMb, setMaxMb] = useState(String(status.max_storage_mb));
@@ -1271,6 +1274,13 @@ export function SettingsModal({
 
   const canAddRule = canSubmitSpaceRoutingRule(rulePattern, addingRule);
 
+  /** One change at a time, so a slow answer never paints an older list over a newer one. */
+  function changeSpaces(change: () => Promise<SpacesStateDto>) {
+    const done = spacesChange.current.then(change).then(onSpacesStateChange);
+    spacesChange.current = done.catch(() => {});
+    return done;
+  }
+
   async function handleAddSpaceRule() {
     if (!canAddRule) return;
     const field = rulePatternInput.current;
@@ -1287,8 +1297,7 @@ export function SettingsModal({
         priority: saved?.priority ?? spacesState.routing_rules.length * 10 + 10,
         enabled: saved?.enabled ?? true,
       };
-      const next = await api.upsertSpaceRoutingRule(rule);
-      onSpacesStateChange(next);
+      await changeSpaces(() => api.upsertSpaceRoutingRule(rule));
       setRulePattern("");
       setEditingRule(null);
       notify(editingRule ? "Rule changed" : "Rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
@@ -1406,18 +1415,18 @@ export function SettingsModal({
   ).length;
   const strength = backupMode === "export" ? passphraseStrength(backupPassphrase) : null;
 
-  // The words after each name are what people look for there, so the search box finds them.
+  // The words after each name are what people look for there, so the search box finds them. A test checks that every setting's own name is here.
   const navItems: readonly { id: SettingsTabId; label: string; words: string; Icon: typeof SettingsIcon }[] = [
-    { id: "general", label: "General", words: "device name open at login start appearance theme dark light accent color density text size history storage limit clear", Icon: SettingsIcon },
-    { id: "transfers", label: "Devices and transfers", words: "pair phone remove send files folder relay address phone controls", Icon: UsersGroupIcon },
-    { id: "clipboard", label: "Clipboard and privacy", words: "sync save history download limit attachments ignored apps passwords notify link titles delete", Icon: ClipboardIcon },
-    { id: "hotkeys", label: "Shortcuts", words: "keyboard keys hotkeys copied stack quick shelf paste queue", Icon: KeyboardIcon },
-    { id: "spaces", label: "Personal and Work", words: "spaces work safe rules routing website app", Icon: LayersIcon },
-    { id: "otp", label: "Verification codes", words: "otp 2fa sms messages browser extension email imap", Icon: ShieldKeyholeIcon },
-    { id: "updates", label: "Updates and backup", words: "version check install export import passphrase license", Icon: SparklesIcon },
-    { id: "developer", label: "AI tools and plugins", words: "mcp server token claude developer", Icon: TerminalIcon },
+    { id: "general", label: "General", words: "name this device open at login start appearance theme dark light accent color density text size history and storage keep images and files days storage limit mb clear delete everything that isn’t pinned unpinned list", Icon: SettingsIcon },
+    { id: "transfers", label: "Devices and transfers", words: "your devices pair phone remove send files to your devices folder save incoming files without asking relay address access token phone controls control this computer from your phone", Icon: UsersGroupIcon },
+    { id: "clipboard", label: "Clipboard and privacy", words: "history and sync save clipboard history sync the clipboard with your devices save the clipboard now download limit the size attachments privacy and ignored apps passwords notify when clips arrive show link titles delete only on this device save copies when the app is unknown clips from your other devices", Icon: ClipboardIcon },
+    { id: "hotkeys", label: "Shortcuts", words: "keyboard keys hotkeys your shortcut sets copied stack quick shelf paste queue pasting from the quick windows paste with 1–9 alone standard set keep plain-text paste copied stack only open the main window ctrl+v moves to the next queued clip", Icon: KeyboardIcon },
+    { id: "spaces", label: "Personal and Work", words: "use separate personal and work spaces work safe what each device receives sort clips automatically rules routing website app", Icon: LayersIcon },
+    { id: "otp", label: "Verification codes", words: "otp 2fa sms messages find verification codes auto-copy incoming codes clear the clipboard when a code expires delete codes after pasting hide codes until you show them keep codes for browser extension your own rules codes from email imap codes from windows macos mac messages desktop linux notifications", Icon: ShieldKeyholeIcon },
+    { id: "updates", label: "Updates and backup", words: "software updates version automatically check for updates install encrypted backup export import passphrase license unisync", Icon: SparklesIcon },
+    { id: "developer", label: "AI tools and plugins", words: "ai tools run the mcp server token claude developer plugins", Icon: TerminalIcon },
   ];
-  const wanted = navSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const wanted = navSearch.trim().toLowerCase().split(/[\s()]+/).filter(Boolean);
   const shownNavItems = navItems.filter(item => wanted.every(word => `${item.label} ${item.words}`.toLowerCase().includes(word)));
 
   return (
@@ -1691,12 +1700,9 @@ export function SettingsModal({
                           aria-label={`Delete the rule for ${rule.pattern}`}
                           onClick={async () => {
                             try {
-                              onSpacesStateChange(await api.deleteSpaceRoutingRule(rule.rule_id));
+                              await changeSpaces(() => api.deleteSpaceRoutingRule(rule.rule_id));
                               if (editingRule?.rule_id === rule.rule_id) { setEditingRule(null); setRulePattern(""); }
-                              notify("Rule deleted", rule.pattern, {
-                                actionLabel: "Undo",
-                                onAction: () => void run(async () => onSpacesStateChange(await api.upsertSpaceRoutingRule(rule))),
-                              });
+                              setDeletedRule(rule);
                             } catch (err) {
                               notify("Couldn't delete the rule", describeError(err).message);
                             }
@@ -1712,8 +1718,8 @@ export function SettingsModal({
                           checked={rule.enabled}
                           onChange={async e => {
                             try {
-                              const next = await api.upsertSpaceRoutingRule({ ...rule, enabled: e.target.checked });
-                              onSpacesStateChange(next);
+                              const enabled = e.target.checked;
+                              await changeSpaces(() => api.upsertSpaceRoutingRule({ ...rule, enabled }));
                             } catch (err) {
                               notify("Couldn't change the rule", describeError(err).message);
                             }
@@ -1723,6 +1729,28 @@ export function SettingsModal({
                       </div>
                     ))}
                   </div>
+                  {deletedRule && (
+                    <div className="setting-row">
+                      <span role="status">Deleted the rule for {deletedRule.pattern}.</span>
+                      <button
+                        key={deletedRule.rule_id}
+                        type="button"
+                        className="btn xs"
+                        autoFocus
+                        onClick={async () => {
+                          try {
+                            await changeSpaces(() => api.upsertSpaceRoutingRule(deletedRule));
+                            setDeletedRule(null);
+                            rulePatternInput.current?.focus();
+                          } catch (err) {
+                            notify("Couldn't bring the rule back", describeError(err).message);
+                          }
+                        }}
+                      >
+                        <UndoIcon size={11} /> Undo
+                      </button>
+                    </div>
+                  )}
                   <div className="routing-controls-wrap">
                     <form
                       className="routing-controls-form"
