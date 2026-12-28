@@ -664,7 +664,7 @@ export const ClipView = memo(function ClipView({
         <div className="file-preview pdf-folio">
           <FileIcon size={24} active color="var(--us-sig-rose)" />
           <span className="file-meta">
-            {middleTruncate(item.name || item.text, detail ? 64 : 46)}
+            {!detail && middleTruncate(item.name || item.text, 46)}
             <small>
               {bytes(totalBytes)}
               {entryCount > 1 ? ` · ${entryCount} entries` : ""}
@@ -673,7 +673,7 @@ export const ClipView = memo(function ClipView({
           </span>
           <span className={"pill " + (item.lazy ? "lazy" : "cached")}>
             {item.lazy ? <CloudIcon size={12} /> : <HardDriveIcon size={12} />}
-            {item.lazy ? "On native device" : "Cached"}
+            {item.lazy ? "Details only" : "This browser"}
           </span>
         </div>
       );

@@ -3,7 +3,7 @@ const CACHE = "unisync-web-v1";
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET" || new URL(request.url).origin !== location.origin) return;
-  if (!/\/(assets\/[^/]+|index\.html|icon\.svg|manifest\.webmanifest)?$/.test(new URL(request.url).pathname)) return;
+  if (!/\/(assets\/[^/]+|index\.html|theme\.js|icon\.svg|manifest\.webmanifest)?$/.test(new URL(request.url).pathname)) return;
   event.respondWith(
     fetch(request)
       .then((response) => {

@@ -1692,7 +1692,7 @@ export function deriveReceiptState(
   return {
     state: "local",
     label: "Saved in this browser",
-    shortLabel: "Local only",
+    shortLabel: "This browser",
     detail: context.relayConnected
       ? "Kept in this browser. Not uploaded to the relay."
       : "Kept in this browser only",

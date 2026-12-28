@@ -94,7 +94,7 @@ export interface InlineClipRowProps {
   onTogglePin: (item: Clip) => void;
   onChangeSpace: (item: Clip, target: ClipSpace) => void;
   onRemove: (item: Clip) => void;
-  onOpenInspector: (item: Clip) => void;
+  onOpenInspector: (item: Clip, trigger?: HTMLElement) => void;
   onSendRelay?: (item: Clip) => void;
 }
 
@@ -235,7 +235,6 @@ export const InlineClipRow = memo(function InlineClipRow({
           type="button"
           className="card-hit"
           aria-current={focused ? "true" : undefined}
-          aria-expanded={expanded}
           aria-label={
             (isOtp ? "OTP code" : smartLensLabels[lens]) +
             " (" +
@@ -324,12 +323,14 @@ export const InlineClipRow = memo(function InlineClipRow({
           <button
             type="button"
             className="row-quick-act"
+            aria-label={quickAction.label}
+            title={quickAction.label}
             onClick={(e) => {
               e.stopPropagation();
               runQuickAction();
             }}
           >
-            {quickAction.label}
+            {quickAction.id === "download" ? <DownloadIcon size={14} /> : <CopyIcon size={14} />}
           </button>
           {isOtp && item.expiresAtMs ? (
             <OtpCountdown expiresAtMs={item.expiresAtMs} compact />
@@ -350,7 +351,7 @@ export const InlineClipRow = memo(function InlineClipRow({
           <button
             type="button"
             className="row-chev-btn"
-            title={expanded ? "Collapse inline preview" : "Expand inline preview (Space)"}
+            title={expanded ? "Collapse inline preview" : "Expand inline preview"}
             aria-label={expanded ? "Collapse inline preview" : "Expand inline preview"}
             aria-expanded={expanded}
             onClick={(e) => {
@@ -676,7 +677,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                 <button
                   type="button"
                   className="chip-act mobile-only-act"
-                  onClick={() => onOpenInspector(item)}
+                  onClick={(e) => onOpenInspector(item, e.currentTarget)}
                 >
                   <SlidersIcon size={12} />
                   Inspect
@@ -698,7 +699,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                   onClick={() => onRemove(item)}
                 >
                   <TrashIcon size={12} />
-                  Remove
+                  Delete
                 </button>
               </div>
 
