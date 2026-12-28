@@ -4947,10 +4947,7 @@ private fun DeviceTargetChip(
             selected = selected,
             borderColor = c.border.default,
             selectedBorderColor = c.accent.border
-        ),
-        modifier = Modifier.semantics {
-            contentDescription = "${device.name}, $statusWord" + if (selected) ", selected" else ""
-        }
+        )
     )
 }
 
