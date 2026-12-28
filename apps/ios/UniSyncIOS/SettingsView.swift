@@ -104,8 +104,10 @@ struct SettingsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .readableWidth()
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
             .task(id: hostRefresh) { await refreshHosts() }
             .task(id: active && scenePhase == .active) {
                 guard active, scenePhase == .active else { return }
@@ -134,7 +136,7 @@ struct SettingsView: View {
     @ViewBuilder private func section(_ setting: IOSSetting) -> some View {
         switch setting {
             case .appearance:
-                Section("Appearance") {
+                TitledSection("Appearance") {
                     Picker("Theme", selection: $appearance.mode) {
                         ForEach(ThemeMode.allCases) { Text($0.displayName).tag($0) }
                     }
@@ -161,7 +163,7 @@ struct SettingsView: View {
                     NavigationLink("Shortcuts") { shortcuts }
                 }
             case .device:
-                Section("Device") {
+                TitledSection("Device") {
                     HStack(spacing: 12) {
                         TextField("Device name", text: $deviceNameDraft)
                             .textInputAutocapitalization(.words)
@@ -181,14 +183,14 @@ struct SettingsView: View {
                 }
 
             case .privacy:
-                Section("Spaces & Privacy") {
+                TitledSection("Spaces & privacy") {
                     NavigationLink("Visible spaces & Work Safe") { SpacesView().navigationTitle("Spaces") }
                     Toggle(isOn: $store.localOnlyDeletes) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Local-only deletes")
                             Text("Remove clips from this device and keep them on your other devices.")
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.secondaryText)
                         }
                     }
                     .tint(appearance.accent.solid(for: effectiveScheme))
@@ -217,12 +219,12 @@ struct SettingsView: View {
                     }))
                     .disabled(savingPreviewPreference || !store.nativeReady)
                     Text("Fetching a title visits the eligible public URL when you copy it. The site sees your network address and the title can sync with the clip.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondaryText)
                     E2EEStatusChip(status: store.circle, accessibilityID: nil)
                     Label {
                         Text("Device keys stay encrypted on this device and are excluded from iCloud backups.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     } icon: {
                         Image(systemName: "lock.shield")
                             .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
@@ -231,23 +233,23 @@ struct SettingsView: View {
                 }
 
             case .storage:
-                Section("Storage & backup") {
+                TitledSection("Storage & backup") {
                     NavigationLink("Storage & transfers") { StorageControlsView().navigationTitle("Storage & transfers") }
                     NavigationLink("Encrypted backup") { VaultBackupView().navigationTitle("Encrypted backup") }
                 }
 
             case .relay:
-                Section("Relay") {
+                TitledSection("Relay") {
                     if let warning = store.relayWarning {
                         Label(warning, systemImage: "exclamationmark.triangle")
                             .font(.footnote)
                             .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
                             .accessibilityIdentifier("settings.relay.warning")
                     }
-                    DisclosureGroup("Custom Relay Server") {
+                    DisclosureGroup("Custom relay server") {
                         Text("Connect a self-hosted relay for offline syncing. The relay only sees encrypted data.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                         TextField("Relay URL (optional)", text: $relayURLDraft)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
@@ -259,7 +261,7 @@ struct SettingsView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         HStack(spacing: 12) {
-                            Button("Save Relay") {
+                            Button("Save relay") {
                                 store.configureRelay(url: relayURLDraft, token: relayTokenDraft)
                                 relayTokenDraft = ""
                             }
@@ -277,12 +279,12 @@ struct SettingsView: View {
                 }
 
             case .updates:
-                Section("Software Updates") {
+                TitledSection("Software updates") {
                     Button {
                         store.checkForUpdates()
                     } label: {
                         Label(
-                            store.checkingUpdates ? "Checking for updates…" : "Check for Updates",
+                            store.checkingUpdates ? "Checking for updates…" : "Check for updates",
                             systemImage: "arrow.triangle.2.circlepath"
                         )
                     }
@@ -290,15 +292,15 @@ struct SettingsView: View {
                     if let info = store.updateInfo {
                         Text(info.update_available ? "Version \(info.latest_version) is available" : "Up to date · v\(info.current_version)")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                         if let notes = info.release_notes, !notes.isEmpty {
                             Text(notes)
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.secondaryText)
                         }
                         #if UNISYNC_SIDELOAD_UPDATER
                         if info.update_available, let url = info.download_url, URL(string: url)?.pathExtension.lowercased() == "ipa" {
-                            Button("Download Update") { store.openUpdateRelease(url) }
+                            Button("Download update") { store.openUpdateRelease(url) }
                         }
                         #endif
                         if info.update_available, let releases = URL(string: "https://github.com/prabeshbhetwal/unisync/releases/latest") {
@@ -308,13 +310,13 @@ struct SettingsView: View {
                 }
 
             case .about:
-                Section("About UniSync") {
+                TitledSection("About UniSync") {
                     LabeledContent("License", value: "GPL-3.0")
                     LabeledContent("Privacy", value: "Encrypted · No tracking")
                     #if !UNISYNC_APP_STORE
                     if let supportURL = URL(string: "https://github.com/prabeshbhetwal/unisync") {
                         Link(destination: supportURL) {
-                            Label("Source Code & Support", systemImage: "safari")
+                            Label("Source code & support", systemImage: "safari")
                         }
                     }
                     #endif
@@ -346,23 +348,24 @@ struct SettingsView: View {
 
     private var shortcuts: some View {
         List {
-            Section("Share Extension") {
+            TitledSection("Share extension") {
                 LabeledContent("Shared storage", value: UniSyncSharedContainer.isAvailable ? "Available" : "Unavailable")
-                Text("Choose UniSync in Share → More. Only iOS can show whether it’s in your favourites.")
+                Text("Choose UniSync in Share → More. Only iOS can show whether it’s in your favorites.")
             }
             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-            Section("Shortcuts automations") {
-                Text("In Shortcuts, create a Message or Email automation. Pass the message to Capture OTP in UniSync.")
+            TitledSection("Shortcuts automations") {
+                Text("In Shortcuts, create a Message or Email automation. Pass the message to Capture code in UniSync.")
                 if let url = URL(string: "shortcuts://") { Link("Open Shortcuts", destination: url) }
             }
             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-            Section("Background transfers") {
+            TitledSection("Background transfers") {
                 LabeledContent("Background grace", value: "Automatic on background")
                 Text("iOS limits how long transfers can continue after you leave. Keep UniSync open for longer transfers.")
             }
             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
         }
         .scrollContentBackground(.hidden)
+        .readableWidth()
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .navigationTitle("Shortcuts")
     }
@@ -376,7 +379,7 @@ struct SettingsView: View {
                     Text("Automatic clipboard sync")
                     Text("Prepare incoming text for Paste while UniSync is open.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondaryText)
                 }
             }
             .tint(appearance.accent.solid(for: effectiveScheme))
@@ -384,7 +387,7 @@ struct SettingsView: View {
 
             if store.activeClipboardPolicy == nil {
                 if let error = store.policyError {
-                    Text(error).foregroundStyle(.secondary)
+                    Text(error).foregroundStyle(.secondaryText)
                     Button("Retry") { store.refreshClipboardPolicy() }
                 } else {
                     ProgressView("Loading clipboard rule…")
@@ -395,7 +398,7 @@ struct SettingsView: View {
                         Label("Active on this device", systemImage: state.effective.mode.symbol)
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        UniSyncPill(text: state.usesShared ? "Circle rule" : "This device", variant: .accent)
+                        UniSyncPill(text: state.usesShared ? "Rule for all devices" : "This device", variant: .accent)
                     }
                     Text(state.effective.summaryText)
                         .font(.body)
@@ -403,15 +406,15 @@ struct SettingsView: View {
                     if state.usesShared {
                         Text("This device local override: \(state.local.summaryText)")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     } else if let shared = state.shared {
-                        Text("Circle shared rule: \(shared.summaryText) (overridden locally)")
+                        Text("Rule for all devices: \(shared.summaryText) (this device uses its own)")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     } else {
-                        Text("No Circle-wide rule set yet.")
+                        Text("No rule for all devices yet.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     }
                 }
                 .padding(.vertical, 4)
@@ -437,7 +440,7 @@ struct SettingsView: View {
 
                 Text(state.effective.mode.descriptionText(automaticClipboardSync: store.automaticClipboardSync))
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
 
                 if state.effective.mode == .sizeLimit {
                     Toggle("Set a custom limit", isOn: Binding(
@@ -455,13 +458,21 @@ struct SettingsView: View {
                     if state.effective.isUnlimited {
                         Text("Unlimited by size. Large attachments can use more data and storage.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     } else {
                         HStack {
                             TextField("Limit in MB", text: $draftLimitMiB)
                                 .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .padding(.horizontal, 10)
+                                .frame(maxWidth: 120, minHeight: 44)
+                                .background(UniSyncTokens.color("surface.recess", effectiveScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(UniSyncTokens.color("border.control", effectiveScheme), lineWidth: 1)
+                                }
                                 .accessibilityIdentifier("settings.policy.limitValue")
-                            Text("MB per item").foregroundStyle(.secondary)
+                            Text("MB per item").foregroundStyle(.secondaryText)
                             Button("Save") {
                                 if let draftPolicy {
                                     store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: false)
@@ -501,9 +512,9 @@ struct SettingsView: View {
                 .padding(.vertical, 4)
             }
         } header: {
-            Text("Clipboard & Sync")
+            Text("Clipboard & sync").foregroundStyle(.secondaryText)
         } footer: {
-            Text("The limit applies to the combined size of each copied selection. Larger attachments stay available on demand.")
+            Text("The limit applies to the combined size of each copied selection. Larger attachments stay available on demand.").foregroundStyle(.secondaryText)
         }
     }
 
@@ -521,10 +532,10 @@ struct SettingsView: View {
                 )
             ) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Enable OTP Sync")
-                    Text("Sync extracted verification codes ephemerally across your Circle.")
+                    Text("Sync verification codes")
+                    Text("Codes found on one device appear on your other devices for a short time.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondaryText)
                 }
             }
             .tint(appearance.accent.solid(for: effectiveScheme))
@@ -541,10 +552,10 @@ struct SettingsView: View {
                 )
             ) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Burn after paste")
-                    Text("Immediately purge a code from your Circle after copying it.")
+                    Text("Delete after copying")
+                    Text("Deletes a code from all your devices after you copy it.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondaryText)
                 }
             }
             .tint(appearance.accent.solid(for: effectiveScheme))
@@ -561,10 +572,10 @@ struct SettingsView: View {
                 )
             ) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Mask codes by default")
-                    Text("Hide verification digits until you tap the eye icon (safe for screen sharing).")
+                    Text("Hide codes until you show them")
+                    Text("Keeps codes private while you share your screen.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondaryText)
                 }
             }
             .tint(appearance.accent.solid(for: effectiveScheme))
@@ -592,12 +603,12 @@ struct SettingsView: View {
 
             NavigationLink("Email accounts (IMAP)") { MailCodesView().navigationTitle("Email codes") }
             Text("Use a Shortcuts automation for Messages and Mail, or share selected text to UniSync.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(.secondaryText)
             VStack(alignment: .leading, spacing: 10) {
                 Button {
                     store.runTestOtpCapture()
                 } label: {
-                    Label("Test OTP Capture", systemImage: "key.fill")
+                    Label("Test code capture", systemImage: "key.fill")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
@@ -611,9 +622,9 @@ struct SettingsView: View {
             }
             .padding(.vertical, 6)
         } header: {
-            Text("Verification codes & Email")
+            Text("Verification codes & email").foregroundStyle(.secondaryText)
         } footer: {
-            Text("Shortcuts extracts the code locally. Sharing to Clipboard saves the text you select.")
+            Text("Shortcuts extracts the code locally. Sharing to Clipboard saves the text you select.").foregroundStyle(.secondaryText)
         }
     }
 
@@ -628,7 +639,7 @@ struct SettingsView: View {
         .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
         .accessibilityIdentifier("settings.policy.applyCircle")
         .confirmationDialog("Change this rule on all your devices?", isPresented: $confirmingApplyToAll, titleVisibility: .visible) {
-            Button("Apply to All") {
+            Button("Apply to all") {
                 if let draftPolicy { store.updateClipboardDownloadPolicy(draftPolicy, applyToCircle: true) }
             }
             Button("Cancel", role: .cancel) {}

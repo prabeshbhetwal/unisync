@@ -36,7 +36,7 @@ struct ComputerSnapshot: Decodable {
             case "os_accessibility": "Accessibility"
             case "mcp_server_auth": "MCP server access"
             case "script_plugin_approval": "Scripts and plug-ins"
-            case "quick_save_folder": "Quick Save folder"
+            case "quick_save_folder": "Quick save folder"
             case "backup_passphrase": "Backup passphrase"
             case "os_permissions": "OS permissions"
             default: capability.replacingOccurrences(of: "_", with: " ").capitalized

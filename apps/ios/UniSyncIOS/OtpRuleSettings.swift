@@ -3,12 +3,14 @@ import SwiftUI
 
 struct OtpRuleSettings: View {
     @EnvironmentObject private var store: UniSyncStore
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
     @State private var editing: CustomOtpRule?
 
     var body: some View {
-        NavigationLink("Custom rules & suppressed sources") {
+        NavigationLink("Custom rules and blocked senders") {
             Form {
-                Section("Custom OTP rules") {
+                TitledSection("Custom code rules") {
                     ForEach(store.otpConfig.customRules) { rule in
                         HStack {
                             Toggle(isOn: Binding(
@@ -22,7 +24,7 @@ struct OtpRuleSettings: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(rule.name)
                                     if let hint = rule.serviceHint { Text(hint).font(.caption) }
-                                    Text(rule.pattern).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    Text(rule.pattern).font(.caption.monospaced()).foregroundStyle(.secondaryText)
                                 }
                             }
                             Menu {
@@ -44,10 +46,12 @@ struct OtpRuleSettings: View {
                     .disabled(store.otpConfig.customRules.count >= 64)
                     .accessibilityIdentifier("settings.otp.addRule")
                 }
-                suppressed("Suppressed senders", \.suppressedSenders)
-                suppressed("Suppressed apps", \.suppressedApps)
+                .listRowBackground(rowColor)
+                suppressed("Blocked senders", \.suppressedSenders)
+                suppressed("Blocked apps", \.suppressedApps)
             }
-            .navigationTitle("OTP rules")
+            .themedForm()
+            .navigationTitle("Code rules")
             .sheet(item: $editing) { rule in
                 OtpRuleEditor(rule: rule, onSave: save)
             }
@@ -69,7 +73,7 @@ struct OtpRuleSettings: View {
     private func suppressed(_ title: String, _ key: WritableKeyPath<OtpConfig, [String]>) -> some View {
         let entries = store.otpConfig[keyPath: key]
         if !entries.isEmpty {
-            Section(title) {
+            TitledSection(title) {
                 ForEach(entries, id: \.self) { entry in
                     LabeledContent(entry) {
                         Button("Allow") {
@@ -81,11 +85,16 @@ struct OtpRuleSettings: View {
                     }
                 }
             }
+            .listRowBackground(rowColor)
         }
     }
+
+    private var rowColor: Color { UniSyncTokens.color("surface.raised", appearance.effectiveScheme(for: scheme)) }
 }
 
 private struct OtpRuleEditor: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State var rule: CustomOtpRule
     let onSave: (CustomOtpRule) -> Void
@@ -100,7 +109,7 @@ private struct OtpRuleEditor: View {
             Form {
                 Section {
                     TextField("Rule name", text: $rule.name)
-                    TextField("Regex pattern", text: $rule.pattern)
+                    TextField("Pattern (regular expression)", text: $rule.pattern)
                         .font(.body.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -110,13 +119,15 @@ private struct OtpRuleEditor: View {
                 } footer: {
                     if invalid {
                         Text(tooLong ? "Use at most 512 bytes." : "Check the regular expression.")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(UniSyncTokens.color("status.danger.fg", appearance.effectiveScheme(for: scheme)))
                     } else {
-                        Text("Put the code in the first capture group, for example ACME-(\\d{6}).")
+                        Text("Put the code in the first capture group, for example ACME-(\\d{6}).").foregroundStyle(.secondaryText)
                     }
                 }
+                .listRowBackground(UniSyncTokens.color("surface.raised", appearance.effectiveScheme(for: scheme)))
             }
-            .navigationTitle("Custom OTP rule")
+            .themedForm()
+            .navigationTitle("Custom code rule")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

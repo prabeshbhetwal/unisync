@@ -78,6 +78,11 @@ public struct OtpInfo: Codable, Hashable, Sendable {
         self.consumedAtMs = consumedAtMs
     }
 
+    /// Spoken one character at a time, so 482913 is never read as a number.
+    public var spokenLabel: String {
+        "Verification code " + normalizedCode.map(String.init).joined(separator: " ")
+    }
+
     public var displayServiceName: String {
         if let serviceName, !serviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return serviceName
@@ -88,7 +93,7 @@ public struct OtpInfo: Codable, Hashable, Sendable {
         if let domainHint, !domainHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return domainHint
         }
-        return "Verification Code"
+        return "Verification code"
     }
 
     public var formattedDisplayCode: String {
@@ -129,9 +134,9 @@ public enum SmartLens: String, CaseIterable, Codable, Identifiable, Hashable, Se
     public var title: String {
         switch self {
         case .codes: "Codes"
-        case .notes: "Notes & Docs"
-        case .webContacts: "Web & Contacts"
-        case .devDesign: "Dev & Design"
+        case .notes: "Text"
+        case .webContacts: "Links"
+        case .devDesign: "Code and colors"
         case .media: "Media"
         case .files: "Files"
         }
@@ -681,7 +686,7 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
             let date = Date(timeIntervalSince1970: exp)
             parts.append(date > Date() ? "valid" : "expired")
         }
-        return parts.isEmpty ? "JWT payload" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "Token contents" : parts.joined(separator: " · ")
     }
 
     /// Promotes a re-copied clip into canonical history order (`pinned DESC, updatedAt DESC`) without duplicates.
@@ -706,7 +711,7 @@ public enum TransportTier: String, Codable, Sendable {
         case .p2p: "P2P"
         case .relay: "Relay"
         case .offline: "Offline"
-        case .seenOnLan: "Seen on LAN"
+        case .seenOnLan: "Seen on this network"
         }
     }
     public var statusTitle: String {
@@ -1165,7 +1170,7 @@ public extension PasteItem {
         return DecodedJWTInfo(
             headerJSON: header?.pretty,
             payloadJSON: payload.pretty,
-            summary: summaryParts.isEmpty ? "JWT payload" : summaryParts.joined(separator: " · "),
+            summary: summaryParts.isEmpty ? "Token contents" : summaryParts.joined(separator: " · "),
             isExpired: isExpired
         )
     }
@@ -1176,7 +1181,7 @@ public extension PasteItem {
         downloadPolicy: ClipboardDownloadPolicy? = nil
     ) -> String {
         if isOtp {
-            return "Copy & Burn"
+            return "Copy and delete"
         }
         switch type {
         case .file:
@@ -1186,27 +1191,27 @@ public extension PasteItem {
                 }
                 return "Download"
             }
-            return keptOffline ? "Copy File" : "Keep Offline"
+            return keptOffline ? "Copy file" : "Keep offline"
         case .color:
             return "Copy HEX"
         case .image:
             if let ocr = ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return "Copy OCR"
+                return "Copy text"
             }
-            return "Extract Text"
+            return "Extract text"
         case .url:
-            return hasCleanableTrackingURL ? "Copy Clean URL" : "Copy Link"
+            return hasCleanableTrackingURL ? "Copy clean URL" : "Copy link"
         case .code:
             if let lang = codeLanguage, !lang.isEmpty {
                 return "Copy \(lang.capitalized)"
             }
-            return "Copy Code"
+            return "Copy code"
         case .richHtml:
-            return "Copy Formatted"
+            return "Copy formatted"
         case .plainText:
             if decodedJWT() != nil { return "Decode JWT" }
             if prettyPrintedJSON() != nil { return "Prettify JSON" }
-            return "Copy Text"
+            return "Copy text"
         }
     }
 
@@ -1298,44 +1303,6 @@ public struct StatusToast: Identifiable, Equatable, Sendable {
         self.symbol = symbol
         self.kind = kind
         self.actionTitle = actionTitle
-    }
-}
-
-public enum FeedFilter: String, CaseIterable, Identifiable, Sendable {
-    case all = "All"
-    case pinned = "Pinned"
-    case codes = "Codes"
-    case notes = "Notes & Docs"
-    case webContacts = "Web & Contacts"
-    case devDesign = "Dev & Design"
-    case media = "Media"
-    case files = "Files"
-
-    public var id: String { rawValue }
-
-    public var smartLens: SmartLens? {
-        switch self {
-        case .all, .pinned: nil
-        case .codes: .codes
-        case .notes: .notes
-        case .webContacts: .webContacts
-        case .devDesign: .devDesign
-        case .media: .media
-        case .files: .files
-        }
-    }
-
-    public func matches(_ item: PasteItem) -> Bool {
-        switch self {
-        case .all: true
-        case .pinned: item.pinned
-        case .codes: item.resolvedSmartLens == .codes
-        case .notes: item.resolvedSmartLens == .notes
-        case .webContacts: item.resolvedSmartLens == .webContacts
-        case .devDesign: item.resolvedSmartLens == .devDesign
-        case .media: item.resolvedSmartLens == .media
-        case .files: item.resolvedSmartLens == .files
-        }
     }
 }
 

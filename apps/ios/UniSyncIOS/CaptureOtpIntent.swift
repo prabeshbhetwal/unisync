@@ -9,7 +9,7 @@ enum OtpChannelAppEnum: String, AppEnum {
     case notification
     case shortcut
 
-    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "OTP Channel")
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Where the code came from")
 
     static let caseDisplayRepresentations: [OtpChannelAppEnum: DisplayRepresentation] = [
         .sms: DisplayRepresentation(title: "SMS", subtitle: "Messages automation", image: .init(systemName: "message.fill")),
@@ -35,14 +35,14 @@ enum OtpChannelAppEnum: String, AppEnum {
 /// SMS/email message bodies are never stored or synced to the Circle.
 @available(iOS 16.0, *)
 struct CaptureOtpIntent: AppIntent {
-    static let title: LocalizedStringResource = "Capture OTP in UniSync"
+    static let title: LocalizedStringResource = "Capture code in UniSync"
     static let description = IntentDescription(
-        "Extracts a one-time verification code locally and syncs only the ephemeral code to your UniSync Circle."
+        "Finds a verification code in a message on this device and syncs only the code to your devices."
     )
     static let openAppWhenRun: Bool = false
 
     @Parameter(
-        title: "Message Text",
+        title: "Message text",
         description: "The incoming SMS, email, or notification text containing a verification code."
     )
     var messageText: String
@@ -96,10 +96,11 @@ struct UniSyncShortcutsProvider: AppShortcutsProvider {
         AppShortcut(
             intent: CaptureOtpIntent(),
             phrases: [
+                "Capture code in \(.applicationName)",
                 "Capture OTP in \(.applicationName)",
                 "Sync verification code with \(.applicationName)",
             ],
-            shortTitle: "Capture OTP",
+            shortTitle: "Capture code",
             systemImageName: "key.fill"
         )
     }

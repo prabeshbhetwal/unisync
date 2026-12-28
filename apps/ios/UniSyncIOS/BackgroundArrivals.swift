@@ -27,7 +27,7 @@ struct BackgroundTeamHistory: Decodable, Sendable {
             switch self {
             case .code: "A verification code is available."
             case .file: "An incoming file transfer is available."
-            case .team: "A Team Inbox offer is available."
+            case .team: "Your team inbox has something new."
             }
         }
     }
