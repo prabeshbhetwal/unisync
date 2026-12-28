@@ -76,6 +76,14 @@ export interface SpacesStateDto {
   routing_rules: SpaceRoutingRuleDto[];
   auto_detect_app_space: boolean;
   require_biometric_personal_unlock: boolean;
+  /** Goes up with every change. See `isOlderSpacesState`. */
+  revision?: number;
+}
+
+/** Answers and events travel separately, so an older state can arrive last. Showing it could say
+ *  Work Safe is on after it was turned off. */
+export function isOlderSpacesState(next: SpacesStateDto | undefined, shown: SpacesStateDto | null): boolean {
+  return (next?.revision ?? 0) < (shown?.revision ?? 0);
 }
 
 // =============================================================================

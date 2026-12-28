@@ -170,6 +170,7 @@ import type {
   UpdateCheckDto,
   UpdateProgressDto,
 } from "./types";
+import { isOlderSpacesState } from "./types";
 
 interface Confirmation {
   title: string;
@@ -538,7 +539,15 @@ export default function App() {
     bare_digits_fast_paste: false,
     experimental_auto_pop: false,
   });
-  const spacesReadSeqRef = useRef(0);
+  const latestSpacesRef = useRef<SpacesStateDto | null>(null);
+  /** Shows `next` unless something newer is already on screen. */
+  const applySpacesState = useCallback((next: SpacesStateDto) => {
+    if (isOlderSpacesState(next, latestSpacesRef.current)) return false;
+    latestSpacesRef.current = next;
+    setSpacesState(next);
+    if (next.work_safe) setActiveSpace("work");
+    return true;
+  }, []);
   const hotkeySeqRef = useRef(0);
   const hotkeyAppliedSeqRef = useRef(0);
   const pendingHotkeyReadSeqsRef = useRef(new Set<number>());
@@ -1107,10 +1116,8 @@ export default function App() {
 
   useEffect(() => {
     let disposed = false;
-    const spacesSeq = ++spacesReadSeqRef.current;
     void api.getSpacesState().then(st => {
-      if (disposed || spacesSeq !== spacesReadSeqRef.current) return;
-      setSpacesState(st);
+      if (disposed || !applySpacesState(st)) return;
       setActiveSpace(st.work_safe ? "work" : st.active_scope);
     }, () => {});
     void refreshHotkeyPrefs(() => disposed);
@@ -1335,10 +1342,7 @@ export default function App() {
         focusMainItemRef.current(itemId);
       }),
       api.onSpacesChanged(st => {
-        if (disposed) return;
-        spacesReadSeqRef.current += 1;
-        setSpacesState(st);
-        if (st.work_safe) setActiveSpace("work");
+        if (!disposed) applySpacesState(st);
       }),
       api.onRemoteSettingsChanged(change => {
         if (disposed) return;
@@ -1347,12 +1351,8 @@ export default function App() {
         }
         scheduleRefresh();
         void refreshHotkeyPrefs(() => disposed);
-        const spacesSeq = ++spacesReadSeqRef.current;
         void api.getSpacesState().then(st => {
-          if (!disposed && spacesSeq === spacesReadSeqRef.current) {
-            setSpacesState(st);
-            if (st.work_safe) setActiveSpace("work");
-          }
+          if (!disposed) applySpacesState(st);
         }, () => {});
       }),
       api.onPasteStackChanged(nextStack => {
@@ -1627,7 +1627,7 @@ export default function App() {
               enabled: true,
             }).then(
               next => {
-                setSpacesState(next);
+                applySpacesState(next);
                 notify(`Clips from ${appName} will go to ${name}`);
               },
               error => notify("Couldn't save the rule", String(error), { tone: "error" }),
@@ -1654,10 +1654,8 @@ export default function App() {
     if (!spacesState.enabled) return;
     try {
       const next = await api.setWorkSafe(!spacesState.work_safe);
-      spacesReadSeqRef.current += 1;
-      setSpacesState(next);
+      applySpacesState(next);
       if (next.work_safe) {
-        setActiveSpace("work");
         notify("Work Safe is on", "Personal clips are hidden");
       } else {
         notify("Work Safe is off", "Personal clips are visible again");
@@ -2621,7 +2619,7 @@ export default function App() {
             // Before anything is saved, so the first clips already land in the right Space.
             // Off is saved too: a failed try may already have turned them on. A switch left alone
             // changes nothing, as it may only be showing that the saved setting isn't known yet.
-            if (spaces !== null) setSpacesState(await api.setSpacesEnabled(spaces));
+            if (spaces !== null) applySpacesState(await api.setSpacesEnabled(spaces));
             await api.completeSetup(name, capture, auto);
           }, undefined, "Couldn't finish setup")}
         />
@@ -4129,11 +4127,7 @@ export default function App() {
           appearance={appearance}
           changeAppearance={changeAppearance}
           spacesState={spacesState}
-          onSpacesStateChange={next => {
-            spacesReadSeqRef.current += 1;
-            setSpacesState(next);
-            if (next.work_safe) setActiveSpace("work");
-          }}
+          onSpacesStateChange={applySpacesState}
           hotkeyPrefs={hotkeyPrefs}
           onHotkeyPrefsChange={handleHotkeyPrefsChange}
           onSaveHotkeyPrefs={saveHotkeyPrefs}

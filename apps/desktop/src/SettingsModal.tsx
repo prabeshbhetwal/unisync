@@ -71,6 +71,7 @@ import type {
   UpdateCheckDto,
   UpdateProgressDto,
 } from "./types";
+import { isOlderSpacesState } from "./types";
 import type { Notify } from "./toasts";
 
 type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
@@ -888,7 +889,7 @@ export interface SettingsModalProps {
   appearance: Appearance;
   changeAppearance: (value: Appearance) => void;
   spacesState: SpacesStateDto;
-  onSpacesStateChange: (next: SpacesStateDto) => void;
+  onSpacesStateChange: (next: SpacesStateDto) => unknown;
   hotkeyPrefs: HotkeyPrefsDto;
   onHotkeyPrefsChange: (next: HotkeyPrefsDto) => void;
   /** Optional host-sequenced hotkey save handler shared with host reads. */
@@ -974,8 +975,11 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [navSearch, setNavSearch] = useState("");
-  const [deletedRule, setDeletedRule] = useState<SpaceRoutingRuleDto | null>(null);
-  const spacesChange = useRef<Promise<void>>(Promise.resolve());
+  const [deletedRules, setDeletedRules] = useState<SpaceRoutingRuleDto[]>([]);
+  const [deletingRules, setDeletingRules] = useState<string[]>([]);
+  const spacesChange = useRef<Promise<unknown>>(Promise.resolve());
+  const latestSpaces = useRef(spacesState);
+  if (!isOlderSpacesState(spacesState, latestSpaces.current)) latestSpaces.current = spacesState;
   const [deviceName, setDeviceName] = useState(status.device_name);
   const [ttlDays, setTtlDays] = useState(String(status.media_ttl_days));
   const [maxMb, setMaxMb] = useState(String(status.max_storage_mb));
@@ -1274,11 +1278,36 @@ export function SettingsModal({
 
   const canAddRule = canSubmitSpaceRoutingRule(rulePattern, addingRule);
 
-  /** One change at a time, so a slow answer never paints an older list over a newer one. */
-  function changeSpaces(change: () => Promise<SpacesStateDto>) {
-    const done = spacesChange.current.then(change).then(onSpacesStateChange);
+  /** One change at a time, in the order they were made. Each starts from the result of the one before. */
+  function changeSpaces(change: (latest: SpacesStateDto) => Promise<SpacesStateDto>) {
+    const done = spacesChange.current.then(() => change(latestSpaces.current)).then(next => {
+      if (!isOlderSpacesState(next, latestSpaces.current)) latestSpaces.current = next;
+      onSpacesStateChange(next);
+      return next;
+    });
     spacesChange.current = done.catch(() => {});
     return done;
+  }
+
+  async function deleteRule(rule: SpaceRoutingRuleDto, button: HTMLButtonElement) {
+    setDeletingRules(ids => [...ids, rule.rule_id]);
+    if (editingRule?.rule_id === rule.rule_id) { setEditingRule(null); setRulePattern(""); }
+    let failed = false;
+    let removed = rule;
+    try {
+      await changeSpaces(latest => {
+        removed = latest.routing_rules.find(saved => saved.rule_id === rule.rule_id) ?? rule;
+        return api.deleteSpaceRoutingRule(rule.rule_id);
+      });
+      setDeletedRules(rules => [...rules.filter(old => old.rule_id !== rule.rule_id), removed]);
+    } catch (err) {
+      failed = true;
+      notify("Couldn't delete the rule", describeError(err).message);
+    } finally {
+      setDeletingRules(ids => ids.filter(id => id !== rule.rule_id));
+      // The button was off while deleting, which drops keyboard focus.
+      if (failed) requestAnimationFrame(() => { if (document.activeElement === document.body) button.focus(); });
+    }
   }
 
   async function handleAddSpaceRule() {
@@ -1287,20 +1316,22 @@ export function SettingsModal({
     const restoreFocus = field?.form?.contains(document.activeElement);
     setAddingRule(true);
     try {
-      // The rule may have been switched on or off since Edit was pressed.
-      const saved = spacesState.routing_rules.find(rule => rule.rule_id === editingRule?.rule_id) ?? editingRule;
-      const rule: SpaceRoutingRuleDto = {
-        rule_id: saved?.rule_id ?? `rule-${Date.now().toString(36)}`,
-        match_kind: ruleKind,
-        pattern: rulePattern.trim(),
-        target_space: ruleTarget,
-        priority: saved?.priority ?? spacesState.routing_rules.length * 10 + 10,
-        enabled: saved?.enabled ?? true,
-      };
-      await changeSpaces(() => api.upsertSpaceRoutingRule(rule));
+      const pattern = rulePattern.trim();
+      await changeSpaces(({ routing_rules }) => {
+        // The rule may have been switched on or off since Edit was pressed.
+        const saved = routing_rules.find(rule => rule.rule_id === editingRule?.rule_id) ?? editingRule;
+        return api.upsertSpaceRoutingRule({
+          rule_id: saved?.rule_id ?? `rule-${Date.now().toString(36)}`,
+          match_kind: ruleKind,
+          pattern,
+          target_space: ruleTarget,
+          priority: saved?.priority ?? routing_rules.length * 10 + 10,
+          enabled: saved?.enabled ?? true,
+        });
+      });
       setRulePattern("");
       setEditingRule(null);
-      notify(editingRule ? "Rule changed" : "Rule added", `${rule.pattern} → ${rule.target_space === "work" ? "Work" : "Personal"}`);
+      notify(editingRule ? "Rule changed" : "Rule added", `${pattern} → ${ruleTarget === "work" ? "Work" : "Personal"}`);
     } catch (err) {
       notify(editingRule ? "Couldn't change the rule" : "Couldn't add the rule", describeError(err).message);
     } finally {
@@ -1589,8 +1620,8 @@ export function SettingsModal({
                       checked={spacesState.enabled}
                       onChange={async e => {
                         try {
-                          const next = await api.setSpacesEnabled(e.target.checked);
-                          onSpacesStateChange(next);
+                          const enabled = e.target.checked;
+                          const next = await changeSpaces(() => api.setSpacesEnabled(enabled));
                           notify(next.enabled ? "Spaces turned on" : "Spaces turned off");
                         } catch (err) {
                           notify("Couldn't update Spaces", describeError(err).message);
@@ -1611,8 +1642,8 @@ export function SettingsModal({
                       checked={spacesState.work_safe}
                       onChange={async e => {
                         try {
-                          const next = await api.setWorkSafe(e.target.checked);
-                          onSpacesStateChange(next);
+                          const enabled = e.target.checked;
+                          const next = await changeSpaces(() => api.setWorkSafe(enabled));
                           notify(next.work_safe ? "Work Safe is on" : "Work Safe is off");
                         } catch (err) {
                           notify("Couldn't update Work Safe", describeError(err).message);
@@ -1682,6 +1713,7 @@ export function SettingsModal({
                         <button
                           type="button"
                           className="btn xs"
+                          disabled={deletingRules.includes(rule.rule_id)}
                           aria-label={`Edit the rule for ${rule.pattern}`}
                           onClick={() => {
                             setEditingRule(rule);
@@ -1697,16 +1729,9 @@ export function SettingsModal({
                           type="button"
                           className="btn xs icon-only"
                           title="Delete this rule"
+                          disabled={deletingRules.includes(rule.rule_id)}
                           aria-label={`Delete the rule for ${rule.pattern}`}
-                          onClick={async () => {
-                            try {
-                              await changeSpaces(() => api.deleteSpaceRoutingRule(rule.rule_id));
-                              if (editingRule?.rule_id === rule.rule_id) { setEditingRule(null); setRulePattern(""); }
-                              setDeletedRule(rule);
-                            } catch (err) {
-                              notify("Couldn't delete the rule", describeError(err).message);
-                            }
-                          }}
+                          onClick={e => void deleteRule(rule, e.currentTarget)}
                         >
                           <TrashIcon size={12} />
                         </button>
@@ -1714,12 +1739,17 @@ export function SettingsModal({
                           className="switch"
                           type="checkbox"
                           role="switch"
+                          disabled={deletingRules.includes(rule.rule_id)}
                           aria-label={`Use the rule for ${rule.pattern}`}
                           checked={rule.enabled}
                           onChange={async e => {
                             try {
                               const enabled = e.target.checked;
-                              await changeSpaces(() => api.upsertSpaceRoutingRule({ ...rule, enabled }));
+                              await changeSpaces(({ routing_rules }) => {
+                                const saved = routing_rules.find(r => r.rule_id === rule.rule_id);
+                                if (!saved) throw new Error("It was already deleted.");
+                                return api.upsertSpaceRoutingRule({ ...saved, enabled });
+                              });
                             } catch (err) {
                               notify("Couldn't change the rule", describeError(err).message);
                             }
@@ -1729,18 +1759,18 @@ export function SettingsModal({
                       </div>
                     ))}
                   </div>
-                  {deletedRule && (
-                    <div className="setting-row">
+                  {deletedRules.map(deletedRule => (
+                    <div className="setting-row" key={deletedRule.rule_id}>
                       <span role="status">Deleted the rule for {deletedRule.pattern}.</span>
                       <button
-                        key={deletedRule.rule_id}
                         type="button"
                         className="btn xs"
+                        aria-label={`Undo deleting the rule for ${deletedRule.pattern}`}
                         autoFocus
                         onClick={async () => {
                           try {
                             await changeSpaces(() => api.upsertSpaceRoutingRule(deletedRule));
-                            setDeletedRule(null);
+                            setDeletedRules(rules => rules.filter(old => old.rule_id !== deletedRule.rule_id));
                             rulePatternInput.current?.focus();
                           } catch (err) {
                             notify("Couldn't bring the rule back", describeError(err).message);
@@ -1750,7 +1780,7 @@ export function SettingsModal({
                         <UndoIcon size={11} /> Undo
                       </button>
                     </div>
-                  )}
+                  ))}
                   <div className="routing-controls-wrap">
                     <form
                       className="routing-controls-form"

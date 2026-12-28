@@ -42,6 +42,7 @@ pub fn spaces_state_to_dto(state: SpacesState) -> SpacesStateDto {
         routing_rules,
         auto_detect_app_space: state.auto_detect_app_space,
         require_biometric_personal_unlock: state.require_biometric_personal_unlock,
+        revision: state.revision,
     }
 }
 

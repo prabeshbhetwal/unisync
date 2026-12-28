@@ -23,6 +23,7 @@ import type {
   SpacesStateDto,
   TeamInboxBundleDto,
 } from "./types";
+import { isOlderSpacesState } from "./types";
 
 const EMPTY_PASTE_STACK: PasteStackStateDto = {
   armed: false,
@@ -102,6 +103,7 @@ export function QuickOverlayHost() {
   const [payloadHidden, setPayloadHidden] = useState(false);
   const privacyVeil = hidden || payloadHidden;
   const [workSafeHint, setWorkSafeHint] = useState(false);
+  const latestSpacesRef = useRef<SpacesStateDto | null>(null);
   const [localOnlyDelete, setLocalOnlyDelete] = useState(false);
   const [targetMeta, setTargetMeta] = useState<{
     appName: string | null;
@@ -184,7 +186,7 @@ export function QuickOverlayHost() {
     async ({ adoptSavedSpace = false }: { adoptSavedSpace?: boolean } = {}) => {
       const refreshSeq = ++refreshSeqRef.current;
       try {
-        const [list, otps, shelfState, inbox, status, spaceState, stackState, hk] = await Promise.all([
+        const [list, otps, shelfState, inbox, status, readSpaces, stackState, hk] = await Promise.all([
           // A read that fails keeps what is on screen. An empty list would claim there is nothing.
           api.listItems({ limit: RECENT_LIMIT, offset: 0, sortOrder: "chronological" }).catch(() => null),
           api.listActiveOtps().catch(() => null),
@@ -205,7 +207,11 @@ export function QuickOverlayHost() {
           setPeers(status.peers);
           setLocalOnlyDelete(Boolean(status.local_only_delete));
         }
-        if (spaceState) {
+        if (readSpaces) {
+          // An event may have brought a newer state while this was being read.
+          const shown = latestSpacesRef.current;
+          const spaceState = shown && isOlderSpacesState(readSpaces, shown) ? shown : readSpaces;
+          latestSpacesRef.current = spaceState;
           setSpaces(spaceState);
           setWorkSafeHint(Boolean(spaceState.work_safe));
           savedScopeRef.current = spaceState.active_scope;
@@ -310,6 +316,8 @@ export function QuickOverlayHost() {
         setActiveOtps((prev) => prev.filter((i) => i.id !== expired.item_id));
       }),
       api.onSpacesChanged((nextSpaces) => {
+        if (isOlderSpacesState(nextSpaces, latestSpacesRef.current)) return;
+        latestSpacesRef.current = nextSpaces;
         setSpaces(nextSpaces);
         setWorkSafeHint(Boolean(nextSpaces.work_safe));
         // Other Space settings change too. The view follows only a new choice of Space.

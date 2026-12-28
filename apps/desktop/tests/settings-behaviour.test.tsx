@@ -282,6 +282,7 @@ test("saving copies from unknown apps is offered only where Wayland hides the ap
 
 test("a deleted routing rule can be brought back unchanged", async () => {
   answers.delete_space_routing_rule = { enabled: true, device_roles: {}, routing_rules: [] };
+  answers.upsert_space_routing_rule = { enabled: true, device_roles: {}, routing_rules: [RULE] };
   await mount({ initialTab: "spaces" });
   await click("Delete the rule for linear.app");
   expect(calls.find(c => c.command === "delete_space_routing_rule")!.args).toEqual({ ruleId: RULE.rule_id });
@@ -292,6 +293,62 @@ test("a deleted routing rule can be brought back unchanged", async () => {
   expect(calls.find(c => c.command === "upsert_space_routing_rule")!.args.rule).toEqual(RULE);
   expect(button("Undo")).toBeUndefined();
   expect(document.activeElement).toBe(field("Routing match pattern"));
+});
+
+const FIGMA: SpaceRoutingRuleDto = { ...RULE, rule_id: "rule-2", match_kind: "app_id", pattern: "Figma" };
+type Spaces = SettingsModalProps["spacesState"];
+const spacesWith = (routing_rules: SpaceRoutingRuleDto[], revision: number) =>
+  ({ enabled: true, work_safe: false, device_roles: {}, routing_rules, revision }) as unknown as Spaces;
+
+/** Settings with Spaces kept by its owner, the way the main window does it. */
+function LiveSettings({ start }: { start: Spaces }) {
+  const [spaces, setSpaces] = useState(start);
+  return <Settings initialTab="spaces" spacesState={spaces} onSpacesStateChange={setSpaces} />;
+}
+
+test("a rule can't be switched, edited or deleted again while it is being deleted", async () => {
+  let finish!: (next: unknown) => void;
+  answers.delete_space_routing_rule = new Promise(done => { finish = done; });
+  await act(async () => root.render(<LiveSettings start={spacesWith([RULE, FIGMA], 1)} />));
+  await click("Edit the rule for linear.app");
+  await click("Delete the rule for linear.app");
+  // Its form closes too, so Save can't bring it back.
+  expect(field("Routing match pattern").value).toBe("");
+  expect(field("Use the rule for linear.app").disabled).toBe(true);
+  expect(button("Edit the rule for linear.app").disabled).toBe(true);
+  expect(button("Delete the rule for linear.app").disabled).toBe(true);
+  expect(field("Use the rule for Figma").disabled).toBe(false);
+  await act(async () => { finish(spacesWith([FIGMA], 2)); await Bun.sleep(5); });
+  expect(field("Use the rule for linear.app")).toBeNull();
+  expect(calls.some(c => c.command === "upsert_space_routing_rule")).toBe(false);
+});
+
+test("each deleted rule keeps its own Undo", async () => {
+  await act(async () => root.render(<LiveSettings start={spacesWith([RULE, FIGMA], 1)} />));
+  answers.delete_space_routing_rule = spacesWith([FIGMA], 2);
+  await click("Delete the rule for linear.app");
+  answers.delete_space_routing_rule = spacesWith([], 3);
+  await click("Delete the rule for Figma");
+  expect(document.activeElement).toBe(button("Undo deleting the rule for Figma"));
+  answers.upsert_space_routing_rule = spacesWith([FIGMA], 4);
+  await click("Undo deleting the rule for Figma");
+  answers.upsert_space_routing_rule = spacesWith([FIGMA, RULE], 5);
+  await click("Undo deleting the rule for linear.app");
+  expect(calls.filter(c => c.command === "upsert_space_routing_rule").map(c => c.args.rule)).toEqual([FIGMA, RULE]);
+  expect(button("Undo")).toBeUndefined();
+});
+
+test("switching a rule right after editing it keeps the edit", async () => {
+  let finish!: (next: unknown) => void;
+  answers.upsert_space_routing_rule = new Promise(done => { finish = done; });
+  await act(async () => root.render(<LiveSettings start={spacesWith([RULE], 1)} />));
+  await click("Edit the rule for linear.app");
+  await type("Routing match pattern", "github.com");
+  await click("Save");
+  await act(async () => field("Use the rule for linear.app").click());
+  await act(async () => { finish(spacesWith([{ ...RULE, pattern: "github.com" }], 2)); await Bun.sleep(5); });
+  expect(calls.filter(c => c.command === "upsert_space_routing_rule").at(-1)!.args.rule)
+    .toEqual({ ...RULE, pattern: "github.com", enabled: true });
 });
 
 test("every setting can be found by the name it shows", async () => {

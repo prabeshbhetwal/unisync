@@ -216,6 +216,26 @@ test("Work Safe invokes its own command and locks the Personal scope", async () 
   }
 });
 
+test("an older Spaces answer never shows Work Safe as on after it was turned off", async () => {
+  const previous = replies.get_spaces_state;
+  const spaces = (work_safe: boolean, revision: number) =>
+    ({ active_scope: "personal", enabled: true, work_safe, device_roles: {}, routing_rules: [], revision });
+  const shown = () => document.body.textContent!.includes("Work Safe on");
+  replies.get_spaces_state = spaces(true, 5);
+  try {
+    await mount(<App />);
+    expect(shown()).toBe(true);
+    await act(() => emit("unisync://spaces-changed", spaces(false, 6)));
+    expect(shown()).toBe(false);
+    await act(() => emit("unisync://spaces-changed", spaces(true, 5)));
+    expect(shown()).toBe(false);
+    await act(() => emit("unisync://spaces-changed", spaces(true, 7)));
+    expect(shown()).toBe(true);
+  } finally {
+    replies.get_spaces_state = previous;
+  }
+});
+
 test("hiding removes stale arrivals and gates actions until an explicit reveal", async () => {
   await mount(<App />);
   expect(document.body.textContent).toContain("private clip");
