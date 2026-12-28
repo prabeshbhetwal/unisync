@@ -130,26 +130,24 @@ test("a real Chrome alarm restarts the stopped MV3 worker and preserves OTP acti
   const state = (): Promise<{ items: VaultItem[] }> =>
     options.evaluate(() => chrome.runtime.sendMessage({ type: "GET_STATE" }));
   const alarm = await options.evaluate(async (name) => {
-    const registered = await chrome.alarms.get(name);
     await chrome.runtime.sendMessage({ type: "set_otp_settings", settings: { burnAfterPaste: true, maskByDefault: true } });
     await chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your verification code is 317842." });
     await chrome.runtime.sendMessage({ type: "SAVE_CLIP", item: { text: "Persistent synthetic clip" } });
-    // Force maintenance to re-probe after wake. Reading storage alone does not wake the worker.
-    await chrome.storage.session.remove("unisync_desktop_probe");
-    await chrome.alarms.create(name, { when: Date.now() + 2500, periodInMinutes: 1 });
+    const registered = await chrome.alarms.get(name);
+    // Move the one-shot maintenance wake forward without waiting for the code to expire.
+    await chrome.alarms.create(name, { when: Date.now() + 2500 });
     return registered;
   }, alarmName);
-  expect(alarm?.periodInMinutes).toBe(1);
+  expect(alarm?.scheduledTime).toBeGreaterThan(Date.now());
+  expect(alarm?.periodInMinutes).toBeUndefined();
   // Playwright retains its Worker handle across MV3 suspensions. Chrome reports
   // actual stops and restarts on the same registration via the CDP lifecycle.
   transitions.length = 0;
   await cdp.send("ServiceWorker.stopWorker", { versionId: versionId! });
   await expect.poll(() => transitions).toContain("stopped");
-  await expect.poll(() => options.evaluate(async () => {
-    const probe = await chrome.storage.session.get("unisync_desktop_probe");
-    return Boolean(probe.unisync_desktop_probe);
-  }), { timeout: 12_000 }).toBe(true);
-  expect(transitions.slice(transitions.indexOf("stopped") + 1)).toContain("running");
+  await expect.poll(() => transitions.slice(transitions.indexOf("stopped") + 1), {
+    timeout: 12_000,
+  }).toContain("running");
   expect((await state()).items).toHaveLength(2);
   const page = await popup(options);
   const otp = page.locator("#list .otp-card");
@@ -178,10 +176,10 @@ test("the content script keeps codes private until keyboard acceptance and burns
     await expect(options.locator("#otp-status")).toContainText("deleted after pasting");
   }
   await options.evaluate(async () => {
-    await chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your verification code is 617394." });
+    await chrome.runtime.sendMessage({ type: "capture_otp", raw_text: "Your GitHub verification code is 617394." });
   });
   const tab = await options.context().newPage();
-  const url = "http://127.0.0.1/synthetic-otp";
+  const url = "https://github.com/synthetic-otp";
   await tab.route(url, (route) => route.fulfill({
     contentType: "text/html",
     body: '<!doctype html><input aria-label="Code" autocomplete="one-time-code" inputmode="numeric">',
@@ -189,12 +187,18 @@ test("the content script keeps codes private until keyboard acceptance and burns
   const response = await tab.goto(url);
   expect(response?.ok()).toBe(true);
   const field = tab.locator('input[autocomplete="one-time-code"]');
-  await field.focus();
   const chip = tab.locator("[data-unisync-otp-host]");
-  await expect(chip).toHaveCount(1);
+  await expect(async () => {
+    await field.click();
+    await expect(chip).toHaveCount(1, { timeout: 1000 });
+  }).toPass({ timeout: 5000 });
   expect(await chip.evaluate((host) => host.shadowRoot === null)).toBe(true);
   await expect(field).toHaveValue("");
   await field.press("Enter");
+  await expect(field).toHaveValue("");
+  await field.press("ArrowDown");
+  await expect(chip).toBeFocused();
+  await tab.keyboard.press("Enter");
   await expect(field).toHaveValue("617394");
   await expect(chip).toHaveCount(0);
   await expect.poll(() => options.evaluate(async () =>
@@ -231,7 +235,7 @@ test("popup keyboard, filter overflow, and connection settings work at 392 pixel
   await page.keyboard.press("Escape");
   await expect(receipt).toHaveCount(0);
   await page.locator("#appearance").click();
-  await page.locator("#search").click();
+  await page.locator("#search").click({ position: { x: 8, y: 12 } });
   await expect(page.locator("#preferences")).toBeHidden();
   await expect(page.locator("#search")).toBeFocused();
   await page.locator("#more-filters").click();

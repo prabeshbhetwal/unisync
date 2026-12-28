@@ -139,13 +139,8 @@ export function RelayPanel({
               <dd>{session.base}</dd>
               <dt>Key fingerprint</dt>
               <dd className="mono">{session.fingerprint}</dd>
-              <dt>State</dt>
-              <dd>
-                {problem ??
-                  (session.afterSeq > 0
-                    ? `Received up to item ${session.afterSeq}`
-                    : "Ready")}
-              </dd>
+              <dt>Last item received</dt>
+              <dd>{session.afterSeq > 0 ? "Received up to item " + session.afterSeq : "No clips received yet"}</dd>
               <dt>Last reached</dt>
               <dd>{lastOk ? new Date(lastOk).toLocaleTimeString() : "Not yet"}</dd>
               <dt>Session</dt>

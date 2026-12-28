@@ -82,7 +82,7 @@ test("manual errors, retry after failed vault write, and persisted clip actions"
     await send(peer, text);
     await receive.click();
     await expect(page.locator(".page").getByRole("alert").filter({ hasText: "Synthetic write failure" })).toBeVisible();
-    await expect(page.getByText("Ready", { exact: true })).toBeVisible();
+    await expect(page.getByText("No clips received yet", { exact: true })).toBeVisible();
     await send(peer, otp);
     await send(peer, file);
     await receive.click();
