@@ -4,6 +4,7 @@ import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
 import { act, useState } from "react";
 import type { Root } from "react-dom/client";
+import { OnboardingFlow } from "../src/Onboarding";
 import { ConfirmModal, SettingsModal, type SettingsModalProps } from "../src/SettingsModal";
 import { recordShortcut } from "../src/shortcuts";
 import type { HotkeyPrefsDto, PeerDto, SpaceRoutingRuleDto } from "../src/types";
@@ -396,4 +397,73 @@ test("finding a setting looks past tab names and says when nothing matches", asy
   await type("Find a setting", "zzz");
   expect(tabs()).toEqual([]);
   expect(document.querySelector('.settings-sidebar [role="status"]')!.textContent).toContain("zzz");
+});
+
+test("macOS Shortcuts shows Accessibility permission status, opens settings, and re-checks on focus", async () => {
+  answers.check_paste_permission = false;
+  answers.request_paste_permission = false;
+  await mount({
+    initialTab: "hotkeys",
+    status: {
+      platform: "macos",
+      paste_permission_granted: false,
+      peers: [peer("a", "Studio")],
+      excluded_apps: [],
+      circle_id: "",
+    } as unknown as SettingsModalProps["status"],
+  });
+  const row = document.querySelector('[data-testid="macos-paste-permission"]')!;
+  expect(row.textContent).toContain("Allow automatic paste on Mac");
+  expect(button("Turn on pasting")).toBeTruthy();
+
+  await click("Turn on pasting");
+  expect(calls.some(c => c.command === "request_paste_permission")).toBe(true);
+
+  answers.check_paste_permission = true;
+  await act(async () => {
+    window.dispatchEvent(new win.Event("focus") as unknown as Event);
+    await Bun.sleep(5);
+  });
+  expect(document.querySelector('[data-testid="macos-paste-permission"]')!.textContent).toContain(
+    "Automatic paste is allowed",
+  );
+  expect(button("Turn on pasting")).toBeUndefined();
+});
+
+test("Windows Shortcuts hides the macOS Accessibility permission row", async () => {
+  await mount({ initialTab: "hotkeys" });
+  expect(document.querySelector('[data-testid="macos-paste-permission"]')).toBeNull();
+});
+
+test("macOS Onboarding shows a non-blocking Accessibility permission CTA on the device step", async () => {
+  answers.check_paste_permission = false;
+  answers.request_paste_permission = true;
+  await act(async () => root.render(
+    <OnboardingFlow
+      status={{
+        platform: "macos",
+        device_name: "MacBook Pro",
+        native_clipboard: true,
+        paste_permission_granted: false,
+        peers: [],
+      } as unknown as SettingsModalProps["status"]}
+      nearby={[]}
+      onRefreshNearby={async () => {}}
+      onComplete={async () => true}
+      onOpenTeamJoin={() => {}}
+      onPaired={() => {}}
+      teamReady={false}
+      spacesEnabled={false}
+    />,
+  ));
+  await click("Just this device");
+  expect(document.querySelector('[data-testid="macos-paste-permission"]')!.textContent).toContain(
+    "Allow automatic paste on Mac",
+  );
+  expect(button("Start using UniSync").disabled).toBe(false);
+  await click("Turn on pasting");
+  expect(calls.some(c => c.command === "request_paste_permission")).toBe(true);
+  expect(document.querySelector('[data-testid="macos-paste-permission"]')!.textContent).toContain(
+    "Automatic paste is allowed",
+  );
 });

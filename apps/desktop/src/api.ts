@@ -536,9 +536,9 @@ function defaultHotkeyPrefs(): HotkeyPrefsDto {
   const isMac = /Mac/i.test(ua);
   const isLinux = /Linux/i.test(ua) && !/Android/i.test(ua);
   return {
-    preset: "standard",
-    copied_stack: isMac ? "Alt+Shift+V" : "Alt+Shift+V",
-    quick_shelf: isMac ? "Command+Shift+V" : isLinux ? "Super+Shift+V" : "Ctrl+Shift+V",
+    preset: isMac ? "plain_text_purist" : "standard",
+    copied_stack: "Alt+Shift+V",
+    quick_shelf: isMac ? "Alt+Shift+S" : isLinux ? "Super+Shift+V" : "Ctrl+Shift+V",
     paste_next: isMac ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
     main_window: null,
     bare_digits_fast_paste: false,
@@ -1949,6 +1949,10 @@ export const api = {
         emitLocalEvent("unisync://overlay-open", payload);
       },
     ),
+
+  /** Checks whether macOS currently allows UniSync to paste without showing a prompt. */
+  checkPastePermission: () =>
+    invokeWithFallback<boolean>("check_paste_permission", undefined, () => true),
 
   /** Asks macOS to let UniSync paste for you. Resolves to whether it already may. */
   requestPastePermission: () => invoke<boolean>("request_paste_permission"),

@@ -531,9 +531,9 @@ export default function App() {
   const hideButton = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   const [hotkeyPrefs, setHotkeyPrefs] = useState<HotkeyPrefsDto>({
-    preset: "standard",
+    preset: IS_MAC ? "plain_text_purist" : "standard",
     copied_stack: "Alt+Shift+V",
-    quick_shelf: IS_MAC ? "Command+Shift+V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+V",
+    quick_shelf: IS_MAC ? "Alt+Shift+S" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+V",
     paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
     main_window: null,
     bare_digits_fast_paste: false,

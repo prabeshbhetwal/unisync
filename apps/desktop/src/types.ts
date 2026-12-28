@@ -838,6 +838,7 @@ export interface StatusDto extends Appearance {
   nearby_pairing: NearbyPairingPrompt | null;
   capture_now_available: boolean;
   native_clipboard: boolean;
+  paste_permission_granted?: boolean;
   remote_arrivals: boolean;
   clipboard_download_policy: ClipboardDownloadPolicyState;
 }

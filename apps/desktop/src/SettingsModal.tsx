@@ -44,6 +44,7 @@ import {
 } from "./icons";
 import { VerificationMotif } from "./motif";
 import { OtpSettingsSection } from "./OtpSettingsSection";
+import { PastePermissionRow } from "./PastePermission";
 import { RemotePhoneControlsCard } from "./RemotePhoneControlsCard";
 import { resolveDeviceTintColor } from "./ShelfPopover";
 import { detectOs, formatShortcut, recordShortcut } from "./shortcuts";
@@ -919,14 +920,18 @@ const HOTKEY_PRESETS: Record<
 > = {
   standard: {
     name: "Standard",
-    subtitle: "Copied Stack, Quick Shelf and pasting the next queued clip",
+    subtitle: IS_MAC
+      ? "Uses ⇧⌘V for the Quick Shelf, which replaces plain-text paste in apps that use it"
+      : "Copied Stack, Quick Shelf and pasting the next queued clip",
     copied_stack: "Alt+Shift+V",
     quick_shelf: IS_MAC ? "Command+Shift+V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+V",
     paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
   },
   plain_text_purist: {
     name: "Keep plain-text paste",
-    subtitle: `Many apps paste plain text with ${formatShortcut("CmdOrCtrl+Shift+V", OS)}. This moves the Quick Shelf to other keys.`,
+    subtitle: IS_MAC
+      ? "Default on Mac. Keeps ⇧⌘V free for plain-text paste and puts Quick Shelf on ⌥⇧S."
+      : `Many apps paste plain text with ${formatShortcut("CmdOrCtrl+Shift+V", OS)}. This moves the Quick Shelf to other keys.`,
     copied_stack: "Alt+Shift+V",
     quick_shelf: "Alt+Shift+S",
     paste_next: IS_MAC ? "Control+Shift+V" : "Ctrl+Alt+Shift+V",
@@ -1453,7 +1458,7 @@ export function SettingsModal({
     { id: "general", label: "General", words: "name this device open at login start appearance theme dark light accent color density text size history and storage keep images and files days storage limit mb clear delete everything that isn’t pinned unpinned list", Icon: SettingsIcon },
     { id: "transfers", label: "Devices and transfers", words: "your devices pair phone remove send files to your devices folder save incoming files without asking relay address access token phone controls control this computer from your phone", Icon: UsersGroupIcon },
     { id: "clipboard", label: "Clipboard and privacy", words: "history and sync save clipboard history sync the clipboard with your devices save the clipboard now download limit the size attachments privacy and ignored apps passwords notify when clips arrive show link titles delete only on this device save copies when the app is unknown clips from your other devices", Icon: ClipboardIcon },
-    { id: "hotkeys", label: "Shortcuts", words: "keyboard keys hotkeys your shortcut sets copied stack quick shelf paste queue pasting from the quick windows paste with 1–9 alone standard set keep plain-text paste copied stack only open the main window ctrl+v moves to the next queued clip", Icon: KeyboardIcon },
+    { id: "hotkeys", label: "Shortcuts", words: "keyboard keys hotkeys your shortcut sets copied stack quick shelf paste queue pasting from the quick windows paste with 1–9 alone standard set keep plain-text paste copied stack only open the main window ctrl+v moves to the next queued clip accessibility permission allow automatic paste on mac automatic paste is allowed", Icon: KeyboardIcon },
     { id: "spaces", label: "Personal and Work", words: "use separate personal and work spaces work safe what each device receives sort clips automatically rules routing website app", Icon: LayersIcon },
     { id: "otp", label: "Verification codes", words: "otp 2fa sms messages find verification codes auto-copy incoming codes clear the clipboard when a code expires delete codes after pasting hide codes until you show them keep codes for browser extension your own rules codes from email imap codes from windows macos mac messages desktop linux notifications", Icon: ShieldKeyholeIcon },
     { id: "updates", label: "Updates and backup", words: "software updates version automatically check for updates install encrypted backup export import passphrase license unisync", Icon: SparklesIcon },
@@ -1952,6 +1957,11 @@ export function SettingsModal({
                   <div className="ws-section-head">
                     <strong>Pasting from the quick windows</strong>
                   </div>
+                  <PastePermissionRow
+                    platform={status.platform}
+                    initialGranted={status.paste_permission_granted}
+                    onProblem={error => notify("Couldn't open Accessibility settings", describeError(error).message, { tone: "error" })}
+                  />
                   <label className="setting-row">
                     <span className="setting-label">
                       <span>Paste with 1–9 alone</span>

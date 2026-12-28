@@ -4,7 +4,8 @@
 //! Actions supported:
 //! - [`HotkeyAction::CopiedStack`] — Cursor/caret-anchored Quick Copied Stack (`Alt+Shift+V`)
 //! - [`HotkeyAction::QuickShelf`] — Bottom-docked visual Quick Shelf
-//!   (`Command+Shift+V` macOS · `Ctrl+Shift+V` Windows · `Super+Shift+V` Linux)
+//!   (`Alt+Shift+S` default on macOS to preserve `⇧⌘V` plain-text paste, `Command+Shift+V` in
+//!   `Standard` · `Ctrl+Shift+V` Windows · `Super+Shift+V` Linux)
 //! - [`HotkeyAction::PasteNext`] — Zero-focus sequential FIFO/LIFO Paste Next
 //!   (`Control+Shift+V` macOS · `Ctrl+Alt+Shift+V` Windows/Linux)
 //! - [`HotkeyAction::MainWindow`] — Optional Main Split Studio shortcut (`None` by default)
@@ -151,12 +152,18 @@ impl Default for HotkeyPrefs {
 }
 
 impl HotkeyPrefs {
-    /// Returns the canonical `CD-01`–`CD-05` standard defaults for `platform`:
-    /// - macOS: `Alt+Shift+V` (Stack), `Command+Shift+V` (Shelf), `Control+Shift+V` (Paste Next)
-    /// - Linux: `Alt+Shift+V` (Stack), `Super+Shift+V` (Shelf), `Ctrl+Alt+Shift+V` (Paste Next)
-    /// - Windows: `Alt+Shift+V` (Stack), `Ctrl+Shift+V` (Shelf), `Ctrl+Alt+Shift+V` (Paste Next)
+    /// Returns the canonical `CD-01`–`CD-05` defaults for `platform`:
+    /// - macOS: `PlainTextPurist` (`Alt+Shift+V` Stack, `Alt+Shift+S` Shelf, `Control+Shift+V`
+    ///   Paste Next) so `⇧⌘V` stays free for Paste and Match Style in macOS apps.
+    /// - Linux: `Standard` (`Alt+Shift+V` Stack, `Super+Shift+V` Shelf, `Ctrl+Alt+Shift+V` Paste Next)
+    /// - Windows: `Standard` (`Alt+Shift+V` Stack, `Ctrl+Shift+V` Shelf, `Ctrl+Alt+Shift+V` Paste Next)
     pub fn default_for_platform(platform: TargetPlatform) -> Self {
-        Self::for_preset(HotkeyPresetId::Standard, platform)
+        match platform {
+            TargetPlatform::MacOs => Self::for_preset(HotkeyPresetId::PlainTextPurist, platform),
+            TargetPlatform::Windows | TargetPlatform::Linux => {
+                Self::for_preset(HotkeyPresetId::Standard, platform)
+            }
+        }
     }
 
     /// Returns the canonical shortcut set for a given [`HotkeyPresetId`] and [`TargetPlatform`].
@@ -525,8 +532,8 @@ fn is_legacy_default_hotkey(raw: &str) -> bool {
 /// - If `existing` is `Some(prefs)`, preserves the user's v5.1 preferences untouched.
 /// - If `existing` is `None`:
 ///   - Stock v0.7.1 defaults (`"Ctrl+Shift+V"` / `"CommandOrControl+Shift+V"`) upgrade cleanly
-///     to the `CD-02` platform defaults (notably `"Super+Shift+V"` on Linux to avoid terminal paste
-///     collisions, and `"Command+Shift+V"` on macOS).
+///     to the `CD-02` platform defaults (`"Super+Shift+V"` on Linux to avoid terminal paste
+///     collisions, and `"Alt+Shift+S"` on macOS so `⇧⌘V` stays free for plain-text paste).
 ///   - A valid custom v0.7.1 shortcut is preserved as `quick_shelf` (resolving any collision with
 ///     default `copied_stack` or `paste_next` so the migrated preferences always pass validation).
 ///   - Any invalid or banned (`CD-04` quit) legacy value falls back safely to platform defaults.
@@ -923,11 +930,16 @@ mod tests {
         assert!(validate_hotkey_prefs_for_platform(&linux, TargetPlatform::Linux).is_ok());
 
         let mac = HotkeyPrefs::default_for_platform(TargetPlatform::MacOs);
+        assert_eq!(mac.preset, HotkeyPresetId::PlainTextPurist);
         assert_eq!(mac.copied_stack, "Alt+Shift+V");
-        assert_eq!(mac.quick_shelf, "Command+Shift+V");
+        assert_eq!(mac.quick_shelf, "Alt+Shift+S");
         assert_eq!(mac.paste_next, "Control+Shift+V");
         assert_eq!(mac.main_window, None);
         assert!(validate_hotkey_prefs_for_platform(&mac, TargetPlatform::MacOs).is_ok());
+
+        let mac_standard = HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::MacOs);
+        assert_eq!(mac_standard.quick_shelf, "Command+Shift+V");
+        assert!(validate_hotkey_prefs_for_platform(&mac_standard, TargetPlatform::MacOs).is_ok());
 
         let win = HotkeyPrefs::default_for_platform(TargetPlatform::Windows);
         assert_eq!(win.copied_stack, "Alt+Shift+V");
@@ -1027,7 +1039,7 @@ mod tests {
         assert!(err.contains("Quick Shelf"));
 
         // Synonym duplicates on macOS: Cmd+Shift+V == Command+Shift+V == Super+Shift+V == CommandOrControl+Shift+V
-        let mut mac_dup = HotkeyPrefs::default_for_platform(TargetPlatform::MacOs);
+        let mut mac_dup = HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::MacOs);
         mac_dup.main_window = Some("CommandOrControl+Shift+V".to_string());
         assert!(validate_hotkey_prefs_for_platform(&mac_dup, TargetPlatform::MacOs).is_err());
 
@@ -1063,13 +1075,14 @@ mod tests {
         assert_eq!(linux_mig.paste_next, "Ctrl+Alt+Shift+V");
         assert!(validate_hotkey_prefs_for_platform(&linux_mig, TargetPlatform::Linux).is_ok());
 
-        // 3. Legacy v0.7.1 default on macOS upgrades cleanly to Command+Shift+V.
+        // 3. Legacy v0.7.1 default on macOS upgrades cleanly to PlainTextPurist (leaving ⇧⌘V free).
         let mac_mig = migrate_from_legacy_hotkey_for_platform(
             "CommandOrControl+Shift+V",
             None,
             TargetPlatform::MacOs,
         );
-        assert_eq!(mac_mig.quick_shelf, "Command+Shift+V");
+        assert_eq!(mac_mig.preset, HotkeyPresetId::PlainTextPurist);
+        assert_eq!(mac_mig.quick_shelf, "Alt+Shift+S");
         assert_eq!(mac_mig.paste_next, "Control+Shift+V");
 
         // 4. Custom v0.7.1 hotkey is preserved in quick_shelf.

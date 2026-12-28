@@ -1805,7 +1805,14 @@ mod tests {
             .expect("join team");
 
         let backend = MockBackend::default();
-        let (adapter, _, _) = make_adapter(&host_dir, DesktopPrefs::default(), backend.clone());
+        let initial_hotkeys =
+            HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::current());
+        let initial_prefs = DesktopPrefs {
+            hotkey: initial_hotkeys.legacy_hotkey(),
+            hotkeys: Some(initial_hotkeys),
+            ..DesktopPrefs::default()
+        };
+        let (adapter, _, _) = make_adapter(&host_dir, initial_prefs, backend.clone());
         host.set_remote_host_delegate(Some(Arc::new(adapter)));
 
         // Eligible controllers must strictly include ONLY Personal Circle mobile devices.
@@ -2018,7 +2025,13 @@ mod tests {
         let register_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let main_dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let prefs = Arc::new(RwLock::new(DesktopPrefs::default()));
+        let initial_hotkeys =
+            HotkeyPrefs::for_preset(HotkeyPresetId::Standard, TargetPlatform::current());
+        let prefs = Arc::new(RwLock::new(DesktopPrefs {
+            hotkey: initial_hotkeys.legacy_hotkey(),
+            hotkeys: Some(initial_hotkeys),
+            ..DesktopPrefs::default()
+        }));
         let prefs_writer = Arc::new(Mutex::new(()));
         let hotkey_registered = Arc::new(AtomicBool::new(true));
         let effective_os = Arc::new(Mutex::new(EffectiveOsSettings::new(
