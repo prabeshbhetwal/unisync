@@ -491,7 +491,7 @@ kbd {
   gap: 3.5px;
   padding: 1px 5.5px;
   border-radius: var(--us-radius-xs);
-  font-family: var(--us-font-mono);
+  font-family: var(--us-font-sans);
   font-size: 12px;
   font-weight: 600;
   flex-shrink: 0;
@@ -1334,7 +1334,7 @@ kbd {
 }
 
 .rp-r {
-  font-family: var(--us-font-mono);
+  font-family: var(--us-font-sans);
   font-size: 12px;
   color: var(--us-ink-3);
   flex-shrink: 0;
@@ -1831,7 +1831,7 @@ kbd {
 .codeblock small {
   display: block;
   color: var(--us-ink-3);
-  font: 600 12px var(--us-font-mono);
+  font: 600 12px var(--us-font-sans);
   margin-bottom: 5px;
 }
 
@@ -1913,7 +1913,7 @@ kbd {
 
 .otp-countdown {
   margin-left: auto;
-  font-family: var(--us-font-mono);
+  font-family: var(--us-font-sans);
   font-weight: 600;
   color: var(--us-sig-amber);
   background: var(--us-sig-amber-sub);
@@ -2435,7 +2435,7 @@ dd {
 }
 
 .status-bar-right {
-  font-family: var(--us-font-mono);
+  font-family: var(--us-font-sans);
   font-size: 12px;
   flex-shrink: 0;
 }

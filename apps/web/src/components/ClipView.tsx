@@ -725,7 +725,7 @@ export const ClipView = memo(function ClipView({
             {detail ? item.text : middleTruncate(item.text, 78)}
           </small>
           {cleaned.cleaned && (
-            <small className="mono cleaned-url-preview" title={cleaned.url}>
+            <small className="cleaned-url-preview" title={cleaned.url}>
               Clean: {middleTruncate(cleaned.url, 72)}
             </small>
           )}

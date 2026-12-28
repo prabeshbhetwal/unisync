@@ -1936,7 +1936,7 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <span className="mono dock-count">
+                  <span className="dock-count">
                     {multi.length} selected
                   </span>
                   <button

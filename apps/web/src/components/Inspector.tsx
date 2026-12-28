@@ -288,8 +288,8 @@ export function Inspector({
               <ul className="manifest-list">
                 {item.fileManifest.map((entry, idx) => (
                   <li key={entry.path + idx}>
-                    <span className="mono">{entry.path}</span>
-                    <small className="mono">
+                    <span>{entry.path}</span>
+                    <small>
                       {entry.isDir ? "Folder" : bytes(entry.size)}
                     </small>
                   </li>

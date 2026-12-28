@@ -263,7 +263,7 @@ export const InlineClipRow = memo(function InlineClipRow({
             }}
           >
             {order >= 0 ? (
-              <span className="mono">{order + 1}</span>
+              <span>{order + 1}</span>
             ) : (
               <CheckIcon size={10} />
             )}
