@@ -431,6 +431,7 @@ private fun MainScaffold(
             page = null
             sourceId = null
             filterOrdinal = ClipFilter.CODES.ordinal
+            pinnedOnly = false
             onConsumeOpenCodes()
         }
     }
@@ -452,10 +453,11 @@ private fun MainScaffold(
                 }
             }
             DockTab.CODES -> {
-                if (tab == AppTab.CLIPBOARD && filter == ClipFilter.CODES) {
+                if (tab == AppTab.CLIPBOARD && filter == ClipFilter.CODES && !pinnedOnly) {
                     scope.launch { clipboardListState.animateScrollToItem(0) }
                 } else {
                     filterOrdinal = ClipFilter.CODES.ordinal
+                    pinnedOnly = false
                     onTabChange(AppTab.CLIPBOARD)
                 }
             }
@@ -499,6 +501,9 @@ private fun MainScaffold(
             }
         }
     }
+
+    // A notification can leave Devices without Back, and that visit must not decide where a later one returns.
+    LaunchedEffect(tab) { if (tab != AppTab.CIRCLE) pairingReturn = null }
 
     fun openDevices(from: AppTab? = null) {
         pairingReturn = from
@@ -780,7 +785,7 @@ private fun MainScaffold(
                     onCaptureNow = (actions::captureNow).takeUnless { tab == AppTab.CLIPBOARD || tab == AppTab.CAPTURE }
                 )
                 // Capture has its own Start and Stop control.
-                if (page == null && tab != AppTab.CAPTURE) SyncOffBar { actions.message("Couldn't start background sync") }
+                if (page != null || tab != AppTab.CAPTURE) SyncOffBar { actions.message("Couldn't start background sync") }
                 updateInfo?.takeIf {
                     page == null && tab != AppTab.SETTINGS && it.shouldPrompt(dismissedVersion)
                 }?.let { info ->
@@ -848,7 +853,7 @@ private fun MainScaffold(
                 val workspace = page
                 if (workspace != null) {
                     // Several selected clips arrive as one comma-separated value.
-                    WorkspaceDetail(workspace, sourceId?.split(',').orEmpty(), actions, { openDevices(tab) }) {
+                    WorkspaceDetail(workspace, sourceId?.split(',').orEmpty(), actions, hideContent, { openDevices(tab) }) {
                         page = null
                         sourceId = null
                     }
@@ -925,6 +930,7 @@ private fun MainScaffold(
                             onOpenDevices = { openDevices(AppTab.SETTINGS) },
                             onOpenCodes = {
                                 filterOrdinal = ClipFilter.CODES.ordinal
+                                pinnedOnly = false
                                 onTabChange(AppTab.CLIPBOARD)
                             },
                             initialUpdate = updateInfo,

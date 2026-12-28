@@ -2354,6 +2354,7 @@ internal fun QuickShelfContent(
     var showTabPrefsSheet by remember { mutableStateOf(false) }
     var showOverflowSheet by remember { mutableStateOf(false) }
     var showSpacesSheet by remember { mutableStateOf(false) }
+    BackHandler(enabled = ui.selectedClipIds.isNotEmpty(), onBack = controller::clearSelection)
     var quickDeviceMenuTarget by remember { mutableStateOf<ShelfDeviceTab?>(null) }
     var beamTargetClipIds by remember { mutableStateOf<List<String>?>(null) }
     LaunchedEffect(ui.activeTab, ui.spaces, ui.query, ui.typeFilter, ui.pinnedOnly) {

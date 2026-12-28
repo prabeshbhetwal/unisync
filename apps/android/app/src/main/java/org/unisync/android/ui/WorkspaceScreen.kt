@@ -43,6 +43,7 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
+import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.screens.CopiedStackScreen
 import org.unisync.android.ui.screens.MailCodesScreen
@@ -142,6 +143,7 @@ internal fun WorkspaceDetail(
     page: WorkspacePage,
     initialIds: List<String>,
     actions: ClipActions,
+    hideContent: () -> Unit,
     onPairDevice: () -> Unit,
     back: () -> Unit
 ) {
@@ -156,9 +158,15 @@ internal fun WorkspaceDetail(
             IconButton(onClick = back) { Icon(UniSyncIcons.ArrowBack, "Back") }
             Text(
                 page.title,
-                Modifier.asHeading(),
+                Modifier.weight(1f).asHeading(),
                 style = MaterialTheme.typography.titleLarge,
                 color = UniSyncTheme.colors.text.primary
+            )
+            UniSyncIconButton(
+                icon = UniSyncIcons.VisibilityOff,
+                contentDescription = "Hide content",
+                onClick = hideContent,
+                tint = UniSyncTheme.colors.text.secondary
             )
         }
         val content = Modifier.fillMaxWidth().weight(1f)
