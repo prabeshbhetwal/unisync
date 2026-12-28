@@ -25,12 +25,13 @@ object UniSyncPalettes {
         border = BorderTokens(
             subtle = ca(0xFFFFFF, 0x12),
             default = ca(0xFFFFFF, 0x1F),
-            strong = ca(0xFFFFFF, 0x47)
+            strong = ca(0xFFFFFF, 0x47),
+            control = ca(0xFFFFFF, 0x61)
         ),
         text = TextTokens(
             primary = c(0xF3F5FA),
             secondary = c(0xA6AEBD),
-            tertiary = c(0x747E90),
+            tertiary = c(0x8A94A6),
             disabled = c(0x4D5566),
             inverse = c(0x0A0C10)
         ),
@@ -40,7 +41,7 @@ object UniSyncPalettes {
         status = StatusTokens(
             success = StatusTone(fg = c(0x2FE39A), solid = c(0x2FE39A), onSolid = c(0x041F13)),
             warning = StatusTone(fg = c(0xF5B94E), solid = c(0xF5B94E), onSolid = c(0x2A1902)),
-            danger = StatusTone(fg = c(0xF47E96), solid = c(0xE14D6C), onSolid = c(0xFFFFFF)),
+            danger = StatusTone(fg = c(0xF47E96), solid = c(0xCF3B58), onSolid = c(0xFFFFFF)),
             info = StatusTone(fg = c(0x67E3F9), solid = c(0x67E3F9), onSolid = c(0x051B22))
         ),
         transport = TransportTokens(
@@ -48,7 +49,7 @@ object UniSyncPalettes {
             meshVpn = c(0x60A5FA),
             p2p = c(0xC49BFF),
             relay = c(0xF5B94E),
-            offline = c(0x747E90)
+            offline = c(0x8A94A6)
         ),
         contentType = ContentTypeTokens(
             text = c(0xA6AEBD),
@@ -75,7 +76,7 @@ object UniSyncPalettes {
         code = CodeTokens(
             bg = ca(0x080A0E, 0xC2),
             fg = c(0xF3F5FA),
-            comment = c(0x747E90),
+            comment = c(0x8A94A6),
             keyword = c(0xC49BFF),
             string = c(0x2FE39A),
             number = c(0xF5B94E),
@@ -97,12 +98,13 @@ object UniSyncPalettes {
         border = BorderTokens(
             subtle = ca(0x0F141E, 0x14),
             default = ca(0x0F141E, 0x21),
-            strong = ca(0xFFFFFF, 0xF5)
+            strong = ca(0x0F141E, 0x42),
+            control = ca(0x0F141E, 0x80)
         ),
         text = TextTokens(
             primary = c(0x11141B),
             secondary = c(0x4B5361),
-            tertiary = c(0x687080),
+            tertiary = c(0x565E6D),
             disabled = c(0x9CA3B2),
             inverse = c(0xF8F9FB)
         ),
@@ -110,48 +112,48 @@ object UniSyncPalettes {
         highlight = ca(0xFFFFFF, 0xF5),
         focusRingOffset = c(0xEBE9E4),
         status = StatusTokens(
-            success = StatusTone(fg = c(0x0E8A58), solid = c(0x0E8A58), onSolid = c(0xFFFFFF)),
-            warning = StatusTone(fg = c(0xA66109), solid = c(0xA66109), onSolid = c(0xFFFFFF)),
-            danger = StatusTone(fg = c(0xBE3B58), solid = c(0xBE3B58), onSolid = c(0xFFFFFF)),
-            info = StatusTone(fg = c(0x0D799E), solid = c(0x0D799E), onSolid = c(0xFFFFFF))
+            success = StatusTone(fg = c(0x076B44), solid = c(0x076B44), onSolid = c(0xFFFFFF)),
+            warning = StatusTone(fg = c(0x8C5006), solid = c(0x8C5006), onSolid = c(0xFFFFFF)),
+            danger = StatusTone(fg = c(0xA92F4C), solid = c(0xA92F4C), onSolid = c(0xFFFFFF)),
+            info = StatusTone(fg = c(0x0A6687), solid = c(0x0A6687), onSolid = c(0xFFFFFF))
         ),
         transport = TransportTokens(
-            lan = c(0x0E8A58),
+            lan = c(0x076B44),
             meshVpn = c(0x1D4ED8),
             p2p = c(0x6D3CC9),
-            relay = c(0xA66109),
-            offline = c(0x687080)
+            relay = c(0x8C5006),
+            offline = c(0x565E6D)
         ),
         contentType = ContentTypeTokens(
             text = c(0x4B5361),
             code = c(0x6D3CC9),
-            url = c(0x0E8A58),
-            html = c(0x4353D8),
+            url = c(0x076B44),
+            html = c(0x3C4BCB),
             rtf = c(0x4B5361),
-            image = c(0x4353D8),
-            file = c(0xBE3B58),
+            image = c(0x3C4BCB),
+            file = c(0xA92F4C),
             color = c(0x11141B)
         ),
         e2ee = E2eeTokens(
-            online = ChipTone(fg = c(0x0E8A58), bg = ca(0x0E8A58, 0x1C), border = ca(0x0E8A58, 0x57)),
+            online = ChipTone(fg = c(0x076B44), bg = ca(0x076B44, 0x1C), border = ca(0x076B44, 0x57)),
             localOnly = ChipTone(fg = c(0x4B5361), bg = ca(0x0F141E, 0x0D), border = ca(0x0F141E, 0x21)),
-            syncing = ChipTone(fg = c(0x0D799E), bg = ca(0x0D799E, 0x1C), border = ca(0x0D799E, 0x57)),
-            attention = ChipTone(fg = c(0xA66109), bg = ca(0xA66109, 0x1C), border = ca(0xA66109, 0x57))
+            syncing = ChipTone(fg = c(0x0A6687), bg = ca(0x0A6687, 0x1C), border = ca(0x0A6687, 0x57)),
+            attention = ChipTone(fg = c(0x8C5006), bg = ca(0x8C5006, 0x1C), border = ca(0x8C5006, 0x57))
         ),
         receipt = ReceiptTokens(
             local = ReceiptTone(bg = ca(0x000000, 0x00), ring = ca(0x0F141E, 0x29), ink = ca(0x4B5361, 0xA6)),
-            online = ReceiptTone(bg = ca(0x000000, 0x00), ring = ca(0x0E8A58, 0x57), ink = c(0x0E8A58)),
-            limit = ReceiptTone(bg = ca(0xA66109, 0x1C), ring = ca(0xA66109, 0x57), ink = c(0xA66109)),
-            all = ReceiptTone(bg = ca(0x0E8A58, 0x1C), ring = ca(0x0E8A58, 0x57), ink = c(0x0E8A58), bgHover = ca(0x0E8A58, 0x2E))
+            online = ReceiptTone(bg = ca(0x000000, 0x00), ring = ca(0x076B44, 0x57), ink = c(0x076B44)),
+            limit = ReceiptTone(bg = ca(0x8C5006, 0x1C), ring = ca(0x8C5006, 0x57), ink = c(0x8C5006)),
+            all = ReceiptTone(bg = ca(0x076B44, 0x1C), ring = ca(0x076B44, 0x57), ink = c(0x076B44), bgHover = ca(0x076B44, 0x2E))
         ),
         code = CodeTokens(
             bg = ca(0xE2E0DA, 0x8C),
             fg = c(0x11141B),
-            comment = c(0x687080),
+            comment = c(0x565E6D),
             keyword = c(0x6D3CC9),
-            string = c(0x0E8A58),
-            number = c(0xA66109),
-            function = c(0x4353D8),
+            string = c(0x076B44),
+            number = c(0x8C5006),
+            function = c(0x3C4BCB),
             punctuation = c(0x4B5361)
         )
     )
@@ -163,29 +165,29 @@ object UniSyncPalettes {
         AccentName.INDIGO to Pair(
             AccentTokens(
                 solid = c(0x60A5FA),
-                solidHover = c(0x3B82F6),
-                solidPressed = c(0x2563EB),
+                solidHover = c(0x4D94F6),
+                solidPressed = c(0x3B82F6),
                 onSolid = c(0x04152D),
-                fg = c(0x60A5FA),
-                subtle = ca(0x60A5FA, 0x24),
+                fg = c(0x7BB8FF),
+                subtle = ca(0x60A5FA, 0x26),
                 subtleHover = ca(0x60A5FA, 0x38),
-                subtleOnCanvas = ca(0x60A5FA, 0x1A),
-                border = ca(0x60A5FA, 0x66),
-                ring = ca(0x60A5FA, 0x8C),
-                glow = ca(0x60A5FA, 0x38)
+                subtleOnCanvas = ca(0x60A5FA, 0x17),
+                border = ca(0x60A5FA, 0x75),
+                ring = ca(0x60A5FA, 0xD9),
+                glow = ca(0x60A5FA, 0x3D)
             ),
             AccentTokens(
                 solid = c(0x1D4ED8),
                 solidHover = c(0x1E40AF),
                 solidPressed = c(0x1E3A8A),
-                onSolid = c(0xF7FAFF),
-                fg = c(0x1D4ED8),
+                onSolid = c(0xFFFFFF),
+                fg = c(0x1B46C2),
                 subtle = ca(0x1D4ED8, 0x1C),
-                subtleHover = ca(0x1D4ED8, 0x29),
-                subtleOnCanvas = ca(0x1D4ED8, 0x14),
-                border = ca(0x1D4ED8, 0x57),
-                ring = ca(0x1D4ED8, 0x73),
-                glow = ca(0x1D4ED8, 0x1A)
+                subtleHover = ca(0x1D4ED8, 0x2B),
+                subtleOnCanvas = ca(0x1D4ED8, 0x12),
+                border = ca(0x1D4ED8, 0x6B),
+                ring = ca(0x1D4ED8, 0xD1),
+                glow = ca(0x1D4ED8, 0x24)
             )
         ),
         AccentName.TEAL to Pair(
@@ -195,81 +197,81 @@ object UniSyncPalettes {
                 solidPressed = c(0x22C4E3),
                 onSolid = c(0x051B22),
                 fg = c(0x67E3F9),
-                subtle = ca(0x67E3F9, 0x1F),
+                subtle = ca(0x67E3F9, 0x21),
                 subtleHover = ca(0x67E3F9, 0x33),
-                subtleOnCanvas = ca(0x67E3F9, 0x17),
-                border = ca(0x67E3F9, 0x5C),
-                ring = ca(0x67E3F9, 0x8C),
-                glow = ca(0x67E3F9, 0x33)
+                subtleOnCanvas = ca(0x67E3F9, 0x14),
+                border = ca(0x67E3F9, 0x70),
+                ring = ca(0x67E3F9, 0xD9),
+                glow = ca(0x67E3F9, 0x38)
             ),
             AccentTokens(
-                solid = c(0x0D799E),
-                solidHover = c(0x0A6483),
-                solidPressed = c(0x08516B),
-                onSolid = c(0xF7FCFE),
-                fg = c(0x0D799E),
-                subtle = ca(0x0D799E, 0x1C),
-                subtleHover = ca(0x0D799E, 0x2B),
-                subtleOnCanvas = ca(0x0D799E, 0x14),
-                border = ca(0x0D799E, 0x57),
-                ring = ca(0x0D799E, 0x73),
-                glow = ca(0x0D799E, 0x1A)
+                solid = c(0x0B7285),
+                solidHover = c(0x095F6F),
+                solidPressed = c(0x074E5C),
+                onSolid = c(0xFFFFFF),
+                fg = c(0x085E6E),
+                subtle = ca(0x0B7285, 0x1C),
+                subtleHover = ca(0x0B7285, 0x2B),
+                subtleOnCanvas = ca(0x0B7285, 0x12),
+                border = ca(0x0B7285, 0x6B),
+                ring = ca(0x0B7285, 0xD9),
+                glow = ca(0x0B7285, 0x24)
             )
         ),
         AccentName.SKY to Pair(
             AccentTokens(
-                solid = c(0x8AC4FF),
-                solidHover = c(0x6AB2FF),
-                solidPressed = c(0x489DF5),
+                solid = c(0x38BDF8),
+                solidHover = c(0x22B0F2),
+                solidPressed = c(0x0EA5E9),
                 onSolid = c(0x03192A),
-                fg = c(0x8AC4FF),
-                subtle = ca(0x8AC4FF, 0x21),
-                subtleHover = ca(0x8AC4FF, 0x33),
-                subtleOnCanvas = ca(0x8AC4FF, 0x17),
-                border = ca(0x8AC4FF, 0x61),
-                ring = ca(0x8AC4FF, 0x8C),
-                glow = ca(0x8AC4FF, 0x33)
+                fg = c(0x5CCBFF),
+                subtle = ca(0x38BDF8, 0x24),
+                subtleHover = ca(0x38BDF8, 0x38),
+                subtleOnCanvas = ca(0x38BDF8, 0x14),
+                border = ca(0x38BDF8, 0x73),
+                ring = ca(0x38BDF8, 0xD9),
+                glow = ca(0x38BDF8, 0x38)
             ),
             AccentTokens(
-                solid = c(0x2563EB),
-                solidHover = c(0x1D4ED8),
-                solidPressed = c(0x1E40AF),
+                solid = c(0x0566B3),
+                solidHover = c(0x045494),
+                solidPressed = c(0x03457A),
                 onSolid = c(0xFFFFFF),
-                fg = c(0x2563EB),
-                subtle = ca(0x2563EB, 0x1C),
-                subtleHover = ca(0x2563EB, 0x29),
-                subtleOnCanvas = ca(0x2563EB, 0x14),
-                border = ca(0x2563EB, 0x57),
-                ring = ca(0x2563EB, 0x73),
-                glow = ca(0x2563EB, 0x1A)
+                fg = c(0x045799),
+                subtle = ca(0x0566B3, 0x1C),
+                subtleHover = ca(0x0566B3, 0x2B),
+                subtleOnCanvas = ca(0x0566B3, 0x12),
+                border = ca(0x0566B3, 0x6B),
+                ring = ca(0x0566B3, 0xD9),
+                glow = ca(0x0566B3, 0x24)
             )
         ),
         AccentName.VIOLET to Pair(
             AccentTokens(
                 solid = c(0xC49BFF),
-                solidHover = c(0xB180FF),
-                solidPressed = c(0x9B62F7),
+                solidHover = c(0xB384FF),
+                solidPressed = c(0x9F68FA),
                 onSolid = c(0x190833),
-                fg = c(0xC49BFF),
-                subtle = ca(0xC49BFF, 0x21),
-                subtleHover = ca(0xC49BFF, 0x33),
+                fg = c(0xCDA8FF),
+                subtle = ca(0xC49BFF, 0x24),
+                subtleHover = ca(0xC49BFF, 0x38),
                 subtleOnCanvas = ca(0xC49BFF, 0x17),
-                border = ca(0xC49BFF, 0x5C),
-                ring = ca(0xC49BFF, 0x8C),
-                glow = ca(0xC49BFF, 0x38)
+                border = ca(0xC49BFF, 0x73),
+                ring = ca(0xC49BFF, 0xD9),
+                glow = ca(0xC49BFF, 0x3D)
             ),
             AccentTokens(
                 solid = c(0x6D3CC9),
                 solidHover = c(0x5B2EB1),
                 solidPressed = c(0x4C2597),
                 onSolid = c(0xFFFFFF),
-                fg = c(0x6D3CC9),
+                fg = c(0x5E32B5),
                 subtle = ca(0x6D3CC9, 0x1A),
                 subtleHover = ca(0x6D3CC9, 0x29),
                 subtleOnCanvas = ca(0x6D3CC9, 0x12),
-                border = ca(0x6D3CC9, 0x52),
-                ring = ca(0x6D3CC9, 0x73),
-                glow = ca(0x6D3CC9, 0x1A)
+                border = ca(0x6D3CC9, 0x66),
+                ring = ca(0x6D3CC9, 0xD1),
+                glow = ca(0x6D3CC9, 0x24)
             )
         ),
         AccentName.EMERALD to Pair(
@@ -278,26 +280,26 @@ object UniSyncPalettes {
                 solidHover = c(0x22D08A),
                 solidPressed = c(0x15B876),
                 onSolid = c(0x041F13),
-                fg = c(0x2FE39A),
-                subtle = ca(0x2FE39A, 0x21),
-                subtleHover = ca(0x2FE39A, 0x33),
-                subtleOnCanvas = ca(0x2FE39A, 0x17),
-                border = ca(0x2FE39A, 0x61),
-                ring = ca(0x2FE39A, 0x8C),
+                fg = c(0x3AE8A2),
+                subtle = ca(0x2FE39A, 0x24),
+                subtleHover = ca(0x2FE39A, 0x36),
+                subtleOnCanvas = ca(0x2FE39A, 0x14),
+                border = ca(0x2FE39A, 0x70),
+                ring = ca(0x2FE39A, 0xD9),
                 glow = ca(0x2FE39A, 0x38)
             ),
             AccentTokens(
-                solid = c(0x0E8A58),
-                solidHover = c(0x0B7349),
-                solidPressed = c(0x095F3C),
+                solid = c(0x0B7A4D),
+                solidHover = c(0x096640),
+                solidPressed = c(0x075434),
                 onSolid = c(0xFFFFFF),
-                fg = c(0x0E8A58),
-                subtle = ca(0x0E8A58, 0x1C),
-                subtleHover = ca(0x0E8A58, 0x2B),
-                subtleOnCanvas = ca(0x0E8A58, 0x14),
-                border = ca(0x0E8A58, 0x57),
-                ring = ca(0x0E8A58, 0x73),
-                glow = ca(0x0E8A58, 0x1A)
+                fg = c(0x086640),
+                subtle = ca(0x0B7A4D, 0x1C),
+                subtleHover = ca(0x0B7A4D, 0x2B),
+                subtleOnCanvas = ca(0x0B7A4D, 0x12),
+                border = ca(0x0B7A4D, 0x6B),
+                ring = ca(0x0B7A4D, 0xDB),
+                glow = ca(0x0B7A4D, 0x24)
             )
         ),
         AccentName.AMBER to Pair(
@@ -305,27 +307,27 @@ object UniSyncPalettes {
                 solid = c(0xF5B94E),
                 solidHover = c(0xF0A82C),
                 solidPressed = c(0xD99116),
-                onSolid = c(0x2A1902),
-                fg = c(0xF5B94E),
-                subtle = ca(0xF5B94E, 0x21),
-                subtleHover = ca(0xF5B94E, 0x33),
+                onSolid = c(0x241400),
+                fg = c(0xF7C363),
+                subtle = ca(0xF5B94E, 0x24),
+                subtleHover = ca(0xF5B94E, 0x38),
                 subtleOnCanvas = ca(0xF5B94E, 0x17),
-                border = ca(0xF5B94E, 0x61),
-                ring = ca(0xF5B94E, 0x8C),
+                border = ca(0xF5B94E, 0x70),
+                ring = ca(0xF5B94E, 0xD9),
                 glow = ca(0xF5B94E, 0x38)
             ),
             AccentTokens(
-                solid = c(0xA66109),
-                solidHover = c(0x8C5106),
-                solidPressed = c(0x754304),
+                solid = c(0x9A5506),
+                solidHover = c(0x804604),
+                solidPressed = c(0x6B3A03),
                 onSolid = c(0xFFFFFF),
-                fg = c(0xA66109),
-                subtle = ca(0xA66109, 0x1C),
-                subtleHover = ca(0xA66109, 0x2B),
-                subtleOnCanvas = ca(0xA66109, 0x14),
-                border = ca(0xA66109, 0x57),
-                ring = ca(0xA66109, 0x73),
-                glow = ca(0xA66109, 0x1A)
+                fg = c(0x854904),
+                subtle = ca(0x9A5506, 0x1C),
+                subtleHover = ca(0x9A5506, 0x2B),
+                subtleOnCanvas = ca(0x9A5506, 0x12),
+                border = ca(0x9A5506, 0x6B),
+                ring = ca(0x9A5506, 0xDB),
+                glow = ca(0x9A5506, 0x24)
             )
         )
     )

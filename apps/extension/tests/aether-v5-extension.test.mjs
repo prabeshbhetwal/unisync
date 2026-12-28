@@ -78,8 +78,8 @@ test("design.css aligns 1:1 with design/tokens.json v5.1 --us-* tokens and retir
   ]) {
     assert.ok(designCss.includes(`--us-radius-${key}: ${val};`), `missing radius ${key}`);
   }
-  assert.ok(designCss.includes("--solar-secondary-opacity: 0.38;"));
-  assert.ok(designCss.includes("--solar-secondary-opacity: 0.30;"));
+  assert.ok(designCss.includes(`--us-solar-secondary-opacity: ${tokens.opacity.duotoneDark};`));
+  assert.ok(designCss.includes(`--us-solar-secondary-opacity: ${tokens.opacity.duotoneLight};`));
   assert.ok(designCss.includes("--us-accent-solid-hover:"));
 
   // Zero legacy camelCase hover token anywhere in apps/extension/**

@@ -1,6 +1,6 @@
 // Generates Aether v5.1 --us-* CSS tokens from design/tokens.json.
-// Defaults to --web-only (writes ONLY apps/web/src/design.css) so running this
-// script never clobbers apps/extension/** unless --all is explicitly passed.
+// Writes apps/web/src/design.css and apps/extension/design.css.
+// Pass --check to fail when either file is out of date instead of writing it.
 import { readFile, writeFile } from "node:fs/promises";
 
 const root = new URL("../../../", import.meta.url);
@@ -46,6 +46,7 @@ function buildModeVariables(mode) {
     `  --us-rim: ${glass.rim};`,
     `  --us-rim-hi: ${glass.rimHi};`,
     `  --us-rim-lo: ${glass.rimLo};`,
+    `  --us-rim-control: ${tokens.color[mode].border.control};`,
     `  --us-ink-1: ${glass.ink1};`,
     `  --us-ink-2: ${glass.ink2};`,
     `  --us-ink-3: ${glass.ink3};`,
@@ -86,7 +87,7 @@ function buildModeVariables(mode) {
     "  /* Caustic Ambient & Split-Flap Surfaces */",
     `  --us-dot-off: ${isDark ? "rgba(255, 255, 255, 0.24)" : "rgba(17, 20, 27, 0.25)"};`,
     `  --us-caustic-a: ${isDark ? "rgba(47, 227, 154, 0.075)" : "rgba(255, 255, 255, 0.72)"};`,
-    `  --us-caustic-b: ${isDark ? "rgba(103, 227, 249, 0.045)" : "rgba(14, 138, 88, 0.065)"};`,
+    `  --us-caustic-b: ${isDark ? "rgba(103, 227, 249, 0.045)" : "rgba(7, 107, 68, 0.065)"};`,
     `  --us-flap-top: ${isDark ? "linear-gradient(180deg, #232833 0%, #151921 100%)" : "linear-gradient(180deg, #FFFFFF 0%, #EFECE5 100%)"};`,
     `  --us-flap-hinge: ${isDark ? "rgba(0, 0, 0, 0.46)" : "rgba(17, 20, 27, 0.14)"};`,
     "",
@@ -118,6 +119,7 @@ function buildModeVariables(mode) {
     "  --rim: var(--us-rim);",
     "  --rim-hi: var(--us-rim-hi);",
     "  --rim-lo: var(--us-rim-lo);",
+    "  --rim-control: var(--us-rim-control);",
     "  --ink-1: var(--us-ink-1);",
     "  --ink-2: var(--us-ink-2);",
     "  --ink-3: var(--us-ink-3);",
@@ -152,6 +154,27 @@ function buildModeVariables(mode) {
   return variables;
 }
 
+// Names the extension's stylesheets use for the same tokens.
+function buildExtensionAliases(mode) {
+  const glass = tokens.planes.plane4_glass_materials[mode];
+  const p1 = tokens.planes.plane1_trust_and_spaces;
+  const signal = (name, token) => [
+    `  --us-sig-${name}: ${token.fg};`,
+    `  --us-sig-${name}-sub: ${token.sub};`,
+    `  --us-sig-${name}-bdr: ${token.bdr};`,
+    `  --us-sig-${name}-ink: ${token.ink};`,
+  ];
+  return [
+    "",
+    "  /* Extension names */",
+    ...signal("personal", p1.personal[mode]),
+    ...signal("team", p1.team[mode]),
+    `  --us-rim-hover: ${mode === "dark" ? "rgba(255, 255, 255, 0.24)" : "rgba(15, 20, 30, 0.24)"};`,
+    `  --us-focus-ring-offset: ${glass.void};`,
+    ...Object.entries(tokens.color[mode].contentType).map(([type, value]) => `  --us-content-${type}: ${value};`),
+  ];
+}
+
 const rootStatic = [
   ":root {",
   `  --us-font-sans: ${tokens.typography.family.sans.web};`,
@@ -182,45 +205,68 @@ const rootStatic = [
   "}",
 ];
 
-const blocks = [
-  "/* Generated from design/tokens.json (Aether v5.1) by apps/web/scripts/sync-design.mjs */",
-  rootStatic.join("\n"),
-];
-
 const defaultTheme = tokens.meta.default_theme || "dark";
 const defaultAccent = tokens.accent.default || "indigo";
 const orderedModes = defaultTheme === "dark" ? ["dark", "light"] : ["light", "dark"];
 
-for (const mode of orderedModes) {
-  const isDefault = mode === defaultTheme;
-  const selector = `[data-theme="${mode}"]`;
-  const variables = buildModeVariables(mode);
-  blocks.push(
-    `${isDefault ? `:root,\n:root${selector}` : `:root${selector}`} {\n${variables.join("\n")}\n}`,
-  );
-  if (mode === "light") {
+function buildStylesheet({ rootVariables = [], modeVariables = () => [] } = {}) {
+  const blocks = [
+    "/* Generated from design/tokens.json by apps/web/scripts/sync-design.mjs. Do not edit. */",
+    [...rootStatic.slice(0, -1), ...rootVariables, "}"].join("\n"),
+  ];
+  for (const mode of orderedModes) {
+    const isDefault = mode === defaultTheme;
+    const selector = `[data-theme="${mode}"]`;
+    const variables = [...buildModeVariables(mode), ...modeVariables(mode)];
     blocks.push(
-      `@media (prefers-color-scheme: light) {\n  :root[data-theme="system"] {\n${variables
-        .map((line) => (line ? `  ${line}` : ""))
-        .join("\n")}\n  }\n}`,
+      `${isDefault ? `:root,\n:root${selector}` : `:root${selector}`} {\n${variables.join("\n")}\n}`,
     );
-  }
-  for (const [name, palette] of Object.entries(tokens.accent.palettes)) {
-    const accentDecls = declarations(palette[mode], "us-accent");
-    const isDefaultAccent = isDefault && name === defaultAccent;
-    const accentSelector = isDefaultAccent
-      ? `:root,\n:root${selector}[data-accent="${name}"],\n:root[data-theme="system"][data-accent="${name}"]`
-      : `:root${selector}[data-accent="${name}"]`;
-    blocks.push(`${accentSelector} {\n${accentDecls.join("\n")}\n}`);
     if (mode === "light") {
       blocks.push(
-        `@media (prefers-color-scheme: light) {\n  :root[data-theme="system"][data-accent="${name}"] {\n${accentDecls
-          .map((line) => `  ${line}`)
+        `@media (prefers-color-scheme: light) {\n  :root[data-theme="system"] {\n${variables
+          .map((line) => (line ? `  ${line}` : ""))
           .join("\n")}\n  }\n}`,
       );
     }
+    for (const [name, palette] of Object.entries(tokens.accent.palettes)) {
+      const accentDecls = declarations(palette[mode], "us-accent");
+      const isDefaultAccent = isDefault && name === defaultAccent;
+      const accentSelector = isDefaultAccent
+        ? `:root,\n:root${selector}[data-accent="${name}"],\n:root[data-theme="system"][data-accent="${name}"]`
+        : `:root${selector}[data-accent="${name}"]`;
+      blocks.push(`${accentSelector} {\n${accentDecls.join("\n")}\n}`);
+      if (mode === "light") {
+        blocks.push(
+          `@media (prefers-color-scheme: light) {\n  :root[data-theme="system"][data-accent="${name}"] {\n${accentDecls
+            .map((line) => `  ${line}`)
+            .join("\n")}\n  }\n}`,
+        );
+      }
+    }
   }
+  return blocks.join("\n\n") + "\n";
 }
 
-await writeFile(at("apps/web/src/design.css"), blocks.join("\n\n") + "\n");
-console.log("Updated apps/web/src/design.css from design/tokens.json (Aether v5.1).");
+const outputs = {
+  "apps/web/src/design.css": buildStylesheet(),
+  "apps/extension/design.css": buildStylesheet({
+    rootVariables: [
+      `  --us-font-feature-sans: ${tokens.typography.features.sansFeatureSettings};`,
+      "  --solar-stroke-width: 1.75;",
+      `  --us-opacity-duotone-dark: ${tokens.opacity.duotoneDark};`,
+      `  --us-opacity-duotone-light: ${tokens.opacity.duotoneLight};`,
+    ],
+    modeVariables: buildExtensionAliases,
+  }),
+};
+
+const check = process.argv.includes("--check");
+for (const [path, css] of Object.entries(outputs)) {
+  if (!check) {
+    await writeFile(at(path), css);
+    console.log(`Updated ${path}`);
+  } else if ((await readFile(at(path), "utf8")).replace(/\r\n/g, "\n") !== css) {
+    console.error(`${path} is out of date. Run: node apps/web/scripts/sync-design.mjs`);
+    process.exitCode = 1;
+  }
+}

@@ -195,7 +195,7 @@ class DeliveryReceiptsAndSmartActionsTest {
 
         // AccentName.INDIGO enum name stays stable while label matches v2.0 Cobalt branding.
         assertEquals(AccentName.INDIGO, AccentName.fromName("INDIGO"))
-        assertEquals("Cobalt", AccentName.INDIGO.label)
+        assertEquals("Blue", AccentName.INDIGO.label)
     }
 
     private fun peer(

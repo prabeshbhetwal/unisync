@@ -630,7 +630,7 @@ final class MobileOverhaulTests: XCTestCase {
         XCTAssertEqual(find("graphite"), [.appearance])
         XCTAssertEqual(find("paired computers"), [.computers])
         XCTAssertEqual(find("download limit"), [.clipboard])
-        XCTAssertEqual(find("Cobalt"), [.appearance])
+        XCTAssertEqual(find("Blue"), [.appearance])
         XCTAssertEqual(find("Unlimited MB"), [.clipboard])
         XCTAssertEqual(find("E2EE"), [.privacy])
         XCTAssertEqual(find("Retention"), [.storage])

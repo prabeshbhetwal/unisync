@@ -892,16 +892,16 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(UniSyncTokens.hex("text.tertiary", .light), "#606879")
 
         // Cobalt default accent on preserved `indigo` key
-        XCTAssertEqual(AccentPalette.indigo.displayName, "Cobalt")
+        XCTAssertEqual(AccentPalette.indigo.displayName, "Blue")
         XCTAssertEqual(AccentPalette.indigo.hex("solid", for: .dark), "#60A5FA")
-        XCTAssertEqual(AccentPalette.indigo.hex("fg", for: .dark), "#60A5FA")
-        XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .dark), "#60A5FA24")
-        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .dark), "#60A5FA66")
+        XCTAssertEqual(AccentPalette.indigo.hex("fg", for: .dark), "#7BB8FF")
+        XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .dark), "#60A5FA26")
+        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .dark), "#60A5FA75")
         XCTAssertEqual(AccentPalette.indigo.hex("solid", for: .light), "#1D4ED8")
         XCTAssertEqual(AccentPalette.indigo.hex("subtle", for: .light), "#1D4ED81C")
-        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .light), "#1D4ED857")
+        XCTAssertEqual(AccentPalette.indigo.hex("border", for: .light), "#1D4ED86B")
 
-        XCTAssertEqual(AccentPalette.teal.displayName, "Aether Cyan")
+        XCTAssertEqual(AccentPalette.teal.displayName, "Teal")
         for palette in AccentPalette.allCases {
             for key in ["solid", "solidHover", "solidPressed", "onSolid", "fg", "subtle", "border", "ring"] {
                 XCTAssertNotNil(palette.hex(key, for: .dark))
@@ -931,15 +931,15 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(darkAll.inkHex, "#2FE39A")
 
         let lightAll = USReceiptTokens.all(for: .light)
-        XCTAssertEqual(lightAll.bgHex, "#0E8A581C")
-        XCTAssertEqual(lightAll.bgHoverHex, "#0E8A582E")
-        XCTAssertEqual(lightAll.ringHex, "#0E8A5857")
-        XCTAssertEqual(lightAll.inkHex, "#0E8A58")
+        XCTAssertEqual(lightAll.bgHex, "#076B441C")
+        XCTAssertEqual(lightAll.bgHoverHex, "#076B442E")
+        XCTAssertEqual(lightAll.ringHex, "#076B4457")
+        XCTAssertEqual(lightAll.inkHex, "#076B44")
 
         let lightLimit = USReceiptTokens.limit(for: .light)
-        XCTAssertEqual(lightLimit.bgHex, "#A661091C")
-        XCTAssertEqual(lightLimit.ringHex, "#A6610957")
-        XCTAssertEqual(lightLimit.inkHex, "#A66109")
+        XCTAssertEqual(lightLimit.bgHex, "#8C50061C")
+        XCTAssertEqual(lightLimit.ringHex, "#8C500657")
+        XCTAssertEqual(lightLimit.inkHex, "#8C5006")
     }
 }
 

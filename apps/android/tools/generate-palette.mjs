@@ -51,7 +51,7 @@ function mode(m, name) {
 ${args(12, tone(m.surface, ["sunken", "canvas", "base", "recess", "raised", "overlay", "floating"]))}
         ),
         border = BorderTokens(
-${args(12, tone(m.border, ["subtle", "default", "strong"]))}
+${args(12, tone(m.border, ["subtle", "default", "strong", "control"]))}
         ),
         text = TextTokens(
 ${args(12, tone(m.text, ["primary", "secondary", "tertiary", "disabled", "inverse"]))}
@@ -103,6 +103,10 @@ const accentEntries = order
             ${accent(tokens.accent.palettes[n].light)}
         )`
   )
+  .join(",\n");
+
+const deviceTints = tokens.planes.plane3_device_hardware_tints
+  .map((t) => `    ShelfDeviceTintSpec(${t.slot}, "${t.name}", Color(0xFF${t.dark.slice(1).toUpperCase()}), Color(0xFF${t.light.slice(1).toUpperCase()}))`)
   .join(",\n");
 
 const b = tokens.brand.gradient;
@@ -158,6 +162,18 @@ ${accentEntries}
         )
     }
 }
+
+internal data class ShelfDeviceTintSpec(
+    val slot: Int,
+    val name: String,
+    val dark: Color,
+    val light: Color
+)
+
+/** Deterministic 8-slot hardware tint palette matching desktop \`DEVICE_TINTS\` (\`CD-13\`). */
+internal val SHELF_DEVICE_TINTS: List<ShelfDeviceTintSpec> = listOf(
+${deviceTints}
+)
 `;
 writeFileSync(outPath, out);
 console.log(`wrote ${outPath} (${out.split("\n").length} lines)`);

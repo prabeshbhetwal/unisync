@@ -619,14 +619,14 @@
         color: #11141B;
       }
       .unisync-otp-chip:not([data-theme="dark"]) .countdown {
-        background: rgba(166, 97, 9, 0.11);
-        border-color: rgba(166, 97, 9, 0.34);
-        color: #A66109;
+        background: rgba(140, 80, 6, 0.11);
+        border-color: rgba(140, 80, 6, 0.34);
+        color: #8C5006;
       }
       .unisync-otp-chip:not([data-theme="dark"]) .countdown.urgent {
-        background: rgba(190, 59, 88, 0.11);
-        border-color: rgba(190, 59, 88, 0.34);
-        color: #BE3B58;
+        background: rgba(169, 47, 76, 0.11);
+        border-color: rgba(169, 47, 76, 0.34);
+        color: #A92F4C;
       }
       .unisync-otp-chip:not([data-theme="dark"]) .paste-btn {
         background: #1D4ED8;
@@ -653,14 +653,14 @@
       color: #11141B;
     }
     .unisync-otp-chip[data-theme="light"] .countdown {
-      background: rgba(166, 97, 9, 0.11);
-      border-color: rgba(166, 97, 9, 0.34);
-      color: #A66109;
+      background: rgba(140, 80, 6, 0.11);
+      border-color: rgba(140, 80, 6, 0.34);
+      color: #8C5006;
     }
     .unisync-otp-chip[data-theme="light"] .countdown.urgent {
-      background: rgba(190, 59, 88, 0.11);
-      border-color: rgba(190, 59, 88, 0.34);
-      color: #BE3B58;
+      background: rgba(169, 47, 76, 0.11);
+      border-color: rgba(169, 47, 76, 0.34);
+      color: #A92F4C;
     }
     .unisync-otp-chip[data-theme="light"] .paste-btn {
       background: #1D4ED8;

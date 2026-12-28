@@ -18,11 +18,11 @@ const themes: { value: Theme; name: string; subtitle: string; Icon: SolarIconCom
 ];
 
 export const accentLabels: Record<Accent, string> = {
-  indigo: "Cobalt",
-  teal: "Cyan",
+  indigo: "Blue",
+  teal: "Teal",
   sky: "Sky",
   violet: "Violet",
-  emerald: "Emerald",
+  emerald: "Green",
   amber: "Amber",
 };
 
