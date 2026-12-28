@@ -10,13 +10,11 @@ struct PasteDetailSheet: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @State private var item: PasteItem
-    @State private var tag = ""
+    @StateObject private var draft: ClipDraft
     @State private var confirmingDiscard = false
     @State private var pinnedDeletion: PasteItem?
     @State private var operation: DetailAction?
     @State private var errorText: String?
-    @State private var fullText: String?
     @State private var imageBytes: Data?
     @State private var original: UIImage?
     @State private var showingImage = false
@@ -37,10 +35,20 @@ struct PasteDetailSheet: View {
     /// Set when the clip is shown beside the list instead of in a sheet.
     private let onClose: (() -> Void)?
 
-    init(item: PasteItem, onClose: (() -> Void)? = nil) {
-        _item = State(initialValue: item)
+    init(item: PasteItem) {
+        self.init(draft: ClipDraft(item))
+    }
+
+    init(draft: @autoclosure @escaping () -> ClipDraft, onClose: (() -> Void)? = nil) {
+        _draft = StateObject(wrappedValue: draft())
         self.onClose = onClose
     }
+
+    private var item: PasteItem {
+        get { draft.item }
+        nonmutating set { draft.item = newValue }
+    }
+    private var fullText: String? { draft.fullText }
 
     private func close() {
         if let onClose { onClose() } else { dismiss() }
@@ -50,14 +58,8 @@ struct PasteDetailSheet: View {
     private var attachment: Bool { item.type == .file || item.type == .image }
     private var liveItem: PasteItem { store.items.first { $0.id == item.id } ?? item }
     private var available: Bool { liveItem.cached || !attachments.isEmpty || imageBytes != nil }
-    private var editing: Bool { !attachment && (!store.nativeMode || fullText != nil) }
-    private var hasUnsavedChanges: Bool {
-        let originalText = fullText ?? liveItem.text
-        let textChanged = editing && item.text != originalText
-        let tagsChanged = item.tags != liveItem.tags
-        return textChanged || tagsChanged || !typedTag.isEmpty
-    }
-    private var typedTag: String { tag.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var editing: Bool { draft.canEditText(nativeMode: store.nativeMode) }
+    private var hasUnsavedChanges: Bool { draft.hasUnsavedChanges(from: liveItem, nativeMode: store.nativeMode) }
     private var activeError: String? { errorText ?? store.itemErrors[item.id] ?? store.message }
 
     var body: some View {
@@ -405,10 +407,7 @@ struct PasteDetailSheet: View {
                     }
                 } }
             }
-            .confirmationDialog("Discard changes?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
-                Button("Discard changes", role: .destructive) { close() }
-                Button("Keep editing", role: .cancel) {}
-            }
+            .confirmsDiscard(isPresented: $confirmingDiscard) { close() }
             .onAppear {
                 store.refreshDeliveryStatus(for: item.id)
                 if !attachment && store.nativeMode && fullText == nil { operation = .readText }
@@ -465,8 +464,9 @@ struct PasteDetailSheet: View {
                 } label: { Label(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin").labelStyle(.iconOnly) }
                     .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
                 Button {
-                    if pinned { pinnedDeletion = liveItem } else {
-                        store.delete(liveItem)
+                    let current = liveItem
+                    if current.pinned { pinnedDeletion = current } else {
+                        store.delete(current)
                         close()
                     }
                 } label: { Label("Delete", systemImage: "trash").labelStyle(.iconOnly) }
@@ -483,9 +483,9 @@ struct PasteDetailSheet: View {
     }
 
     private func addTypedTag() {
-        let clean = typedTag
+        let clean = draft.typedTag
         if !clean.isEmpty && !item.tags.contains(clean) { item.tags.append(clean) }
-        tag = ""
+        draft.tag = ""
     }
 
     private var availabilityLabel: String {
@@ -562,7 +562,7 @@ struct PasteDetailSheet: View {
             }
         }
         if editing {
-            TextEditor(text: $item.text)
+            TextEditor(text: $draft.item.text)
                 .frame(minHeight: 120)
                 .font(item.type == .code ? .system(.body, design: .monospaced) : .body)
         } else {
@@ -634,7 +634,7 @@ struct PasteDetailSheet: View {
                 }
             }
             HStack {
-                TextField("Add tag", text: $tag)
+                TextField("Add tag", text: $draft.tag)
                 Button("Add") { addTypedTag() }
                 .frame(minWidth: 44, minHeight: 44)
             }
@@ -646,7 +646,9 @@ struct PasteDetailSheet: View {
         case .readText:
             let text = try await store.fullText(item)
             try await store.requireVisible(item.id)
-            fullText = text
+            // The pane and the sheet share the draft, so a late read must not replace newer edits.
+            guard fullText == nil else { return }
+            draft.fullText = text
             item.text = text
         case .keepOffline:
             try await store.keepItemOffline(liveItem)

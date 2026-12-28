@@ -36,7 +36,9 @@ struct ClipboardFeedView: View {
     @AppStorage("clipboard.viewMode") private var viewModeRaw = ClipboardViewMode.inlineStream.rawValue
     @State private var width: CGFloat = 0
     @State private var expandedItemID: UUID?
-    @State private var detail: PasteItem?
+    @State private var detail: ClipDraft?
+    /// The clip to open once the person agrees to drop the edits in the open one.
+    @State private var nextDetail: PasteItem?
     @State private var shareItem: PasteItem?
     @State private var selecting = false
     @State private var workspaceSelection: WorkspaceSelection?
@@ -80,6 +82,8 @@ struct ClipboardFeedView: View {
     }
 
     private var masonryColumns: [GridItem] {
+        // Half the width breaks words in the middle at these sizes.
+        if dynamicTypeSize.isAccessibilitySize { return [GridItem(.flexible(), alignment: .top)] }
         if horizontalSizeClass == .regular {
             return [GridItem(.adaptive(minimum: 196, maximum: 260), spacing: 10, alignment: .top)]
         }
@@ -93,7 +97,26 @@ struct ClipboardFeedView: View {
 
     /// Room for the list and the open clip side by side. Split View and Slide Over fall back to the sheet.
     /// Accessibility text sizes need the full width, or the list breaks words in half.
-    private var showsDetailPane: Bool { horizontalSizeClass == .regular && width >= 760 && !dynamicTypeSize.isAccessibilitySize }
+    private var showsDetailPane: Bool { horizontalSizeClass == .regular && width >= Self.paneMinimumWidth && !dynamicTypeSize.isAccessibilitySize }
+
+    private static let paneMinimumWidth: CGFloat = {
+        #if DEBUG && targetEnvironment(simulator)
+        // UI tests cannot resize the window, so they raise this and turn the iPad instead.
+        if let width = ProcessInfo.processInfo.environment["UNISYNC_UI_TEST_PANE_WIDTH"].flatMap(Double.init) { return width }
+        #endif
+        return 760
+    }()
+
+    /// Every way to open a clip comes through here, so edits in the open one are never dropped without asking.
+    private func open(_ item: PasteItem) {
+        guard let detail else {
+            self.detail = ClipDraft(item)
+            return
+        }
+        guard detail.id != item.id else { return }
+        let stored = store.items.first { $0.id == detail.id } ?? detail.item
+        if detail.hasUnsavedChanges(from: stored, nativeMode: store.nativeMode) { nextDetail = item } else { self.detail = ClipDraft(item) }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -101,15 +124,19 @@ struct ClipboardFeedView: View {
             if showsDetailPane {
                 Divider().ignoresSafeArea()
                 detailPane.frame(maxWidth: .infinity)
+                    .confirmsDiscard(isPresented: Binding(get: { nextDetail != nil }, set: { if !$0 { nextDetail = nil } })) {
+                        if let nextDetail { detail = ClipDraft(nextDetail) }
+                    }
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onChange(of: showsDetailPane) { nextDetail = nil }
         .deletesPinnedClip($pinnedDeletion)
     }
 
     @ViewBuilder private var detailPane: some View {
         if let detail {
-            PasteDetailSheet(item: detail, onClose: { self.detail = nil }).id(detail.id)
+            PasteDetailSheet(draft: detail, onClose: { self.detail = nil }).id(detail.id)
         } else {
             NavigationStack {
                 ContentUnavailableView("No clip open", systemImage: "doc.text", description: Text("Choose a clip to see it here.").foregroundStyle(.secondaryText))
@@ -197,7 +224,9 @@ struct ClipboardFeedView: View {
                 expandedItemID = nil
             }
             .toolbar {
-                e2eeToolbarItem(placement: .topBarLeading, status: store.circle)
+                // “Both spaces” does not fit beside the words at the largest sizes. Holding the icon still shows them.
+                e2eeToolbarItem(placement: .topBarLeading, status: store.circle,
+                                iconOnly: dynamicTypeSize.isAccessibilitySize && store.workspaceSummary?.spaceTitle != nil)
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if selecting {
                         Menu {
@@ -290,9 +319,9 @@ struct ClipboardFeedView: View {
                     }
                 }
             }
-            .sheet(item: Binding(get: { showsDetailPane ? nil : detail }, set: { if !showsDetailPane { detail = $0 } })) { item in
-                PasteDetailSheet(item: item)
-                    .presentationDetents(item.type == .file || item.type == .image ? [.large] : [.medium, .large])
+            .sheet(item: Binding(get: { showsDetailPane ? nil : detail }, set: { if !showsDetailPane { detail = $0 } })) { draft in
+                PasteDetailSheet(draft: draft)
+                    .presentationDetents(draft.item.type == .file || draft.item.type == .image ? [.large] : [.medium, .large])
                     .presentationDragIndicator(.visible)
             }
         }
@@ -329,7 +358,7 @@ struct ClipboardFeedView: View {
                             onAutoFillAndBurn: { store.copyAndBurnOtp(item) },
                             onDismissNotOtp: { store.dismissOtp(item, suppressSender: $0) },
                             onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) },
-                            onOpenDetails: { detail = item }
+                            onOpenDetails: { open(item) }
                         )
                         .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                         .listRowSeparator(.hidden)
@@ -352,7 +381,7 @@ struct ClipboardFeedView: View {
                             Menu("Not a code", systemImage: "hand.raised.slash") {
                                 NotACodeButtons { store.dismissOtp(item, suppressSender: $0) }
                             }
-                            Button("Show details", systemImage: "info.circle") { detail = item }
+                            Button("Show details", systemImage: "info.circle") { open(item) }
                         }
                     } else {
                         InlineStreamRow(
@@ -375,7 +404,7 @@ struct ClipboardFeedView: View {
                                         expandedItemID = (expandedItemID == item.id) ? nil : item.id
                                     }
                                     if expandedItemID == item.id {
-                                        if showsDetailPane { detail = item }
+                                        if showsDetailPane { open(item) }
                                         store.refreshDeliveryStatus(for: item.id)
                                     }
                                 }
@@ -393,7 +422,7 @@ struct ClipboardFeedView: View {
                             onOpenURL: { url in store.whenVisible(item.id) { openURL(url) } },
                             onTogglePin: { store.togglePin(item) },
                             onShare: { shareItem = item },
-                            onOpenDetails: { detail = item },
+                            onOpenDetails: { open(item) },
                             onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) }
                         )
                         .padding(.trailing, showsHandle(item.id) ? 48 : 0)
@@ -476,7 +505,7 @@ struct ClipboardFeedView: View {
                                     if selecting {
                                         store.toggleSelection(item.id)
                                     } else {
-                                        detail = item
+                                        open(item)
                                     }
                                 },
                                 onSmartAction: { performQuickSmartAction(for: item) },
@@ -717,7 +746,7 @@ struct ClipboardFeedView: View {
             }
             Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
             pinButton(item)
-            Button("Show details", systemImage: "info.circle") { detail = item }
+            Button("Show details", systemImage: "info.circle") { open(item) }
             Divider()
             if item.type == .url, let clean = item.cleanURLString, item.hasCleanableTrackingURL {
                 Button("Copy clean URL", systemImage: "sparkles") {
@@ -876,7 +905,9 @@ struct ClipboardFeedView: View {
     }
 
     private func delete(_ item: PasteItem) {
-        if item.pinned { pinnedDeletion = item } else { store.delete(item) }
+        // The row can be older than the store when the clip was pinned a moment ago.
+        let current = store.items.first { $0.id == item.id } ?? item
+        if current.pinned { pinnedDeletion = current } else { store.delete(current) }
     }
 }
 
@@ -1683,6 +1714,7 @@ struct MasonryClipTile: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isExtractingOCR)
+                .layoutPriority(1)
 
                 Spacer(minLength: 2)
 

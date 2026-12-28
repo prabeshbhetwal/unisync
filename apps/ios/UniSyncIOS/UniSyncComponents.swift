@@ -13,6 +13,7 @@ struct UniSyncLogoMark: View {
 struct E2EEStatusChip: View {
     let status: CircleStatus
     var accessibilityID: String? = "app.devices"
+    var iconOnly = false
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
@@ -27,9 +28,11 @@ struct E2EEStatusChip: View {
                     .font(.caption.weight(.semibold))
                     .symbolEffect(.pulse, isActive: status.syncing && !reduceMotion)
                     .accessibilityHidden(true)
-                Text(status.label)
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .lineLimit(1)
+                if !iconOnly {
+                    Text(status.label)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .lineLimit(1)
+                }
             }
             .fixedSize()
             .padding(.horizontal, 10)
@@ -64,22 +67,23 @@ struct E2EEStatusChip: View {
 func e2eeToolbarItem(
     placement: ToolbarItemPlacement,
     status: CircleStatus,
-    accessibilityID: String? = "app.devices"
+    accessibilityID: String? = "app.devices",
+    iconOnly: Bool = false
 ) -> some ToolbarContent {
 #if compiler(>=6.2)
     if #available(iOS 26.0, *) {
         ToolbarItem(placement: placement) {
-            E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+            E2EEStatusChip(status: status, accessibilityID: accessibilityID, iconOnly: iconOnly)
         }
         .sharedBackgroundVisibility(.hidden)
     } else {
         ToolbarItem(placement: placement) {
-            E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+            E2EEStatusChip(status: status, accessibilityID: accessibilityID, iconOnly: iconOnly)
         }
     }
 #else
     ToolbarItem(placement: placement) {
-        E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+        E2EEStatusChip(status: status, accessibilityID: accessibilityID, iconOnly: iconOnly)
     }
 #endif
 }

@@ -2055,7 +2055,9 @@ struct QuickShelfView: View {
 
     /// A pinned clip was kept on purpose, so ask first.
     private func requestDelete(_ ids: [String]) {
-        if controller.items.contains(where: { ids.contains($0.id) && $0.isPinned }) {
+        let pinned = controller.items.contains { ids.contains($0.id) && $0.isPinned }
+            || store.items.contains { $0.pinned && ids.contains($0.id.uuidString.lowercased()) }
+        if pinned {
             pinnedDeletion = ids
         } else {
             deleteClips(ids)
