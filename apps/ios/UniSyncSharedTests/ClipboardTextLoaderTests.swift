@@ -42,8 +42,39 @@ final class ClipboardTextLoaderTests: XCTestCase {
         XCTAssertEqual(native, "Hello")
     }
 
+    func testAnAppThatNeverAnswersDoesNotHoldUpAPaste() async {
+        let silent = NSItemProvider()
+        for type in [UTType.url, .utf8PlainText] {
+            silent.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .all) { _ in Progress() }
+        }
+        let start = ContinuousClock.now
+        let url = await ClipboardTextLoader.url(from: silent, within: .milliseconds(200))
+        XCTAssertNil(url)
+        let text = await ClipboardTextLoader.text(from: silent, within: .milliseconds(200))
+        XCTAssertNil(text)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(5))
+    }
+
+    func testOnlyTheFirstAnswerCounts() async {
+        let twice: String? = await ProviderReply.wait(until: .now + .seconds(5)) { reply in
+            reply.send("first")
+            XCTAssertFalse(reply.isWanted)
+            reply.send("second")
+            return nil
+        }
+        XCTAssertEqual(twice, "first")
+
+        var late: ProviderReply<String>?
+        let missed: String? = await ProviderReply.wait(until: .now + .milliseconds(50)) { reply in
+            late = reply
+            return nil
+        }
+        XCTAssertNil(missed)
+        late?.send("too late")
+    }
+
     func testReadErrorsAreWrittenForPeople() {
-        for error in [ClipboardReadError.empty, .unsupported, .unreadable] {
+        for error in [ClipboardReadError.empty, .unsupported, .unreadable, .spaceChanged] {
             let text = error.localizedDescription
             XCTAssertFalse(text.contains("NS"), text)
             XCTAssertFalse(text.lowercased().contains("type"), text)

@@ -2369,6 +2369,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return
         }
         beginCapture { staging in
+            #if DEBUG && targetEnvironment(simulator)
+            // Stands in for an app that takes its time to hand over what was copied.
+            if let delay = ProcessInfo.processInfo.environment["UNISYNC_UI_TEST_PASTE_DELAY"].flatMap(Double.init) {
+                try await Task.sleep(for: .seconds(delay))
+            }
+            #endif
             var payloads: [ClipboardPayload] = []
             for provider in providers {
                 if let payload = try await ClipboardProvider.read(provider, formats: formats, into: staging) {
@@ -2401,6 +2407,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     private func beginCapture(load: @escaping @MainActor (URL) async throws -> [ClipboardPayload]) {
         capturing = true
+        let tappedIn = workspaceSummary?.access
         Task { [weak self] in
             guard let self else { return }
             defer { self.capturing = false }
@@ -2414,6 +2421,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             }
 
             let native = self.nativeReady
+            // Right after launch the space is not known at the tap, so take it as soon as it can be read.
+            let space: WorkspaceSummary.Access?
+            if native, tappedIn == nil { space = await self.currentAccess() } else { space = tappedIn }
             let root = native ? self.profileDirectory : self.cacheDirectory
             let imports = root.appending(path: "clipboard-imports", directoryHint: .isDirectory)
             let staging = imports.appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -2429,6 +2439,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 guard self.appActive else { throw NativeError(message: "Return to UniSync to capture clipboard content.") }
                 guard !payloads.isEmpty else { throw ClipboardReadError.unsupported }
                 if native {
+                    // Reading a paste can take a while. Ask UniSync itself, because the last refresh can be old.
+                    guard let space, await self.currentAccess() == space else { throw ClipboardReadError.spaceChanged }
                     try await self.captureNative(payloads)
                 } else {
                     self.captureLocal(payloads)
@@ -2449,6 +2461,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 try? FileManager.default.removeItem(at: staging)
             }
         }
+    }
+
+    private func currentAccess() async -> WorkspaceSummary.Access? {
+        let response = await NativeCalls.run { UniSyncIOSBridge.shared.workspace("workspace.summary", "{}") }
+        let summary: WorkspaceSummary? = try? Self.decode(response)
+        return summary?.access
     }
 
     private var captureTickets: [UUID: (ticket: UUID, expires: Date)] = [:]
@@ -3915,9 +3933,9 @@ private enum ClipboardFiles {
         }
         if let advertised = types.first(where: { $0.conforms(to: .image) }) {
             let bytes: Data
-            if let loaded = try? await data(provider, as: advertised.identifier), !loaded.isEmpty {
+            if let loaded = await data(provider, as: advertised.identifier), !loaded.isEmpty {
                 bytes = loaded
-            } else if let image = try? await loadUIImage(provider), let png = image.pngData(), !png.isEmpty {
+            } else if let image = await loadUIImage(provider), let png = image.pngData(), !png.isEmpty {
                 bytes = png
             } else {
                 throw ClipboardReadError.unreadable
@@ -3950,9 +3968,9 @@ private enum ClipboardFiles {
             return .file(try await loadFile(provider, as: fileType, into: directory), formats: formats)
         }
         let htmlData = provider.hasItemConformingToTypeIdentifier(UTType.html.identifier)
-            ? try? await data(provider, as: UTType.html.identifier) : nil
+            ? await data(provider, as: UTType.html.identifier, within: ClipboardTextLoader.timeLimit) : nil
         let rtf = provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier)
-            ? try? await data(provider, as: UTType.rtf.identifier) : nil
+            ? await data(provider, as: UTType.rtf.identifier, within: ClipboardTextLoader.timeLimit) : nil
         let html = htmlData.flatMap { String(data: $0, encoding: .utf8) }
         var resolvedText = await ClipboardTextLoader.text(from: provider)
         if resolvedText == nil, let rtf {
@@ -4017,46 +4035,42 @@ private enum ClipboardFiles {
         return bytes as Data
     }
 
-    private static func data(_ provider: NSItemProvider, as identifier: String) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: identifier) { bytes, error in
-                if let bytes { continuation.resume(returning: bytes) }
-                else { continuation.resume(throwing: error ?? NativeError(message: "The clipboard data is unavailable.")) }
-            }
+    /// Photos and files can come from another device, so they get longer than text. The wait still ends.
+    private static let attachmentTimeLimit = Duration.seconds(120)
+
+    private static func data(
+        _ provider: NSItemProvider, as identifier: String, within limit: Duration = attachmentTimeLimit
+    ) async -> Data? {
+        await ProviderReply.wait(until: .now + limit) { reply in
+            provider.loadDataRepresentation(forTypeIdentifier: identifier) { bytes, _ in reply.send(bytes) }
         }
     }
 
     private static func loadFileURL(_ provider: NSItemProvider) async throws -> URL {
-        if let bytes = try? await data(provider, as: UTType.fileURL.identifier),
+        if let bytes = await data(provider, as: UTType.fileURL.identifier, within: ClipboardTextLoader.timeLimit),
            let url = URL(dataRepresentation: bytes, relativeTo: nil), url.isFileURL { return url }
         guard let url = await ClipboardTextLoader.url(from: provider), url.isFileURL else { throw ClipboardReadError.unreadable }
         return url
     }
 
-    private static func loadUIImage(_ provider: NSItemProvider) async throws -> UIImage {
-        try await withCheckedThrowingContinuation { continuation in
-            provider.loadObject(ofClass: UIImage.self) { object, error in
-                if let image = object as? UIImage { continuation.resume(returning: image) }
-                else { continuation.resume(throwing: error ?? NativeError(message: "The clipboard image is unavailable.")) }
-            }
+    private static func loadUIImage(_ provider: NSItemProvider) async -> UIImage? {
+        await ProviderReply.wait(until: .now + attachmentTimeLimit) { reply in
+            provider.loadObject(ofClass: UIImage.self) { object, _ in reply.send(object as? UIImage) }
         }
     }
 
     private static func loadFile(_ provider: NSItemProvider, as type: UTType, into directory: URL) async throws -> URL {
         let name = provider.suggestedName
         let ext = type.preferredFilenameExtension
-        return try await withCheckedThrowingContinuation { continuation in
-            provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
-                guard let url else {
-                    continuation.resume(throwing: error ?? NativeError(message: "The clipboard attachment is unavailable."))
-                    return
-                }
+        let staged: Result<URL, any Error>? = await ProviderReply.wait(until: .now + attachmentTimeLimit) { reply in
+            provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
                 // The temporary provider URL expires when this callback returns.
-                continuation.resume(with: Result {
-                    try ClipboardFiles.stage(url, in: directory, suggestedName: name, fileExtension: ext)
-                })
+                guard let url, reply.isWanted else { return reply.send(nil) }
+                reply.send(Result { try ClipboardFiles.stage(url, in: directory, suggestedName: name, fileExtension: ext) })
             }
         }
+        guard let staged else { throw ClipboardReadError.unreadable }
+        return try staged.get()
     }
 }
 #endif
