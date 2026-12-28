@@ -694,8 +694,24 @@ struct StatusDto {
     appearance: Appearance,
     capture_now_available: bool,
     native_clipboard: bool,
+    paste_permission_granted: bool,
     remote_arrivals: bool,
     clipboard_download_policy: ClipboardDownloadPolicyState,
+}
+
+fn paste_permission_granted_now() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unisync_platform_macos::is_accessibility_trusted(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+const fn tray_opens_menu_on_left_click() -> bool {
+    cfg!(target_os = "macos")
 }
 
 #[derive(Clone, Serialize)]
@@ -1391,6 +1407,7 @@ impl AppState {
             appearance: prefs.appearance,
             capture_now_available: true,
             native_clipboard: cfg!(any(windows, target_os = "macos", target_os = "linux")),
+            paste_permission_granted: paste_permission_granted_now(),
             remote_arrivals: prefs.remote_arrivals,
             clipboard_download_policy: self.engine.clipboard_download_policy(),
         }
@@ -8242,7 +8259,8 @@ pub fn run() {
                 auto_sync_item: toggle_auto_sync_item,
             });
 
-            let tray = TrayIconBuilder::with_id(TRAY_ID).show_menu_on_left_click(false);
+            let tray = TrayIconBuilder::with_id(TRAY_ID)
+                .show_menu_on_left_click(tray_opens_menu_on_left_click());
             let tray = if cfg!(target_os = "macos") {
                 tray.icon_templated(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/tray.png"
@@ -8322,13 +8340,15 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        toggle_main_window(tray.app_handle());
+                    if !tray_opens_menu_on_left_click() {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            toggle_main_window(tray.app_handle());
+                        }
                     }
                 })
                 .build(app)?;
@@ -8610,6 +8630,7 @@ pub fn run() {
             v5_commands::overlay::acknowledge_work_overlay,
             v5_commands::overlay::hide_quick_overlay,
             v5_commands::overlay::resize_ambient_hud,
+            v5_commands::overlay::check_paste_permission,
             v5_commands::overlay::request_paste_permission,
             v5_commands::overlay::resize_quick_overlay_stack,
             v5_commands::overlay::switch_quick_overlay_mode,
@@ -9148,6 +9169,7 @@ mod tests {
             parse_cli_overlay_action_from_args(["unisync-desktop", "--minimized"]),
             None
         );
+        assert_eq!(tray_opens_menu_on_left_click(), cfg!(target_os = "macos"));
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@ import { platformName } from "./clips";
 import { describeError } from "./errors";
 import { ArrowRightIcon, LockIcon, RadarIcon, RefreshIcon, TeamDiamondMark } from "./icons";
 import { VerificationMotif } from "./motif";
+import { PastePermissionRow } from "./PastePermission";
 import { JoinReview, sortNearbyPeers } from "./SettingsModal";
 import type { DiscoveredPeerDto, PairingJoinDetails, StatusDto } from "./types";
 
@@ -33,6 +34,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   const [spacesChoice, setSpacesChoice] = useState<boolean | null>(null);
   const enableSpaces = spacesChoice ?? spacesEnabled;
   const [busy, setBusy] = useState(false);
+  const [pastePermissionError, setPastePermissionError] = useState("");
   const [scanning, setScanning] = useState(false);
   const [requestingId, setRequestingId] = useState<string | null>(null);
   const [showAddress, setShowAddress] = useState(false);
@@ -250,6 +252,12 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
                   <input className="switch" type="checkbox" role="switch" checked={autostart} onChange={event => setAutostart(event.target.checked)} />
                 </label>
               )}
+              <PastePermissionRow
+                platform={status.platform}
+                initialGranted={status.paste_permission_granted}
+                onProblem={error => setPastePermissionError(describeError(error).message)}
+              />
+              {pastePermissionError && <p role="alert" className="setup-error">{pastePermissionError}</p>}
               <div className="setup-between" style={{ paddingTop: 4 }}>
                 <button type="button" className="btn sm" onClick={() => setStep(cameFromPairing ? "pair" : "welcome")}>Back</button>
                 <button type="submit" className="btn sm pri" disabled={busy}>

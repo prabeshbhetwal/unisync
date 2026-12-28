@@ -119,6 +119,21 @@ pub async fn resize_ambient_hud(
     Ok(())
 }
 
+/// Returns whether macOS currently allows UniSync to paste automatically without showing a prompt.
+#[tauri::command]
+pub async fn check_paste_permission() -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(|| unisync_platform_macos::is_accessibility_trusted(false))
+            .await
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(true)
+    }
+}
+
 /// Shows the macOS prompt that lets UniSync paste. Returns whether pasting is already allowed.
 #[tauri::command]
 pub async fn request_paste_permission() -> Result<bool, String> {
