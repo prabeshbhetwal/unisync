@@ -56,6 +56,7 @@ class UniSyncQuickTileService : TileService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
                 !hasProfile -> "Set up UniSync"
+                UniSyncForegroundService.isStoppedByUser(this) -> "Sync is off"
                 engineState == UniSyncForegroundService.EngineState.READY -> {
                     val status = UniSyncBridge.status.value
                     val relay = UniSyncBridge.relayConfigured.value || UniSyncPrefs.relayActive(this)

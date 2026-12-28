@@ -18,6 +18,10 @@ import org.unisync.android.nativebridge.PeerInfo
 import org.robolectric.annotation.Config
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
+import org.unisync.android.clipboard.ShareBatch
+import org.unisync.android.clipboard.ShareCaptureDetails
+import org.unisync.android.testClip
+import org.unisync.android.ui.screens.InAppShare
 import org.unisync.android.ui.screens.MultiTeamSubmission
 import org.unisync.android.ui.screens.ShareDestination
 import org.unisync.android.ui.screens.ShareDraftState
@@ -43,6 +47,47 @@ import org.unisync.android.ui.screens.pollUntilDone
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ShareSheetLogicTest {
+    @Test
+    fun inAppShareOpensOnDevicesAndKeepsAnActiveSend() {
+        val share = InAppShare()
+        val clip = testClip("Example")
+        share.open(listOf(clip))
+        val draft = checkNotNull(share.draft)
+        assertEquals(ShareDestination.CIRCLE, draft.state.destination)
+        draft.state.beginSend()
+        share.close()
+        assertEquals(draft, share.draft)
+        assertEquals(listOf(clip.id), share.batch?.itemIds)
+        draft.state.stop(null)
+        draft.onDone("Sent to 1 device")
+        assertNull(share.batch)
+        assertEquals("Sent to 1 device", share.finished)
+    }
+
+    @Test
+    fun savingShareTagsKeepsExistingTagsAndUsesTheMatchingTicket() = runBlocking {
+        val calls = mutableListOf<JSONObject>()
+        val repository = ShareSheetRepository(WorkspaceTransport { op, args ->
+            assertEquals("share.tag", op)
+            calls.add(args)
+            JSONObject().put("updated", true)
+        })
+        val first = testClip("First").copy(id = "first", tags = listOf("source"))
+        val second = testClip("Second").copy(id = "second")
+        val batch = ShareBatch(listOf(
+            ShareCaptureDetails(first, "one"),
+            ShareCaptureDetails(second, "two")
+        ))
+        val state = ShareDraftState().apply { tagsText = "new, new" }
+        repository.saveTags(batch, state)
+        repository.saveTags(batch, state)
+        repository.saveTags(ShareBatch(listOf(ShareCaptureDetails(first, null))), state)
+        assertEquals(listOf("first", "second"), calls.map { it.getString("item_id") })
+        assertEquals(listOf("one", "two"), calls.map { it.getString("ticket") })
+        assertEquals("[\"source\",\"new\"]", calls.first().getJSONArray("tags").toString())
+        assertEquals("[\"new\"]", calls.last().getJSONArray("tags").toString())
+    }
+
     private val teamAId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     private val teamBId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     private val selfUserId = "00000000000000000000000000000001"

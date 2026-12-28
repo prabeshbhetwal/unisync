@@ -111,7 +111,13 @@ class ShareActivity : ComponentActivity() {
                             repository = model.repository,
                             onDone = {},
                             onDismiss = { finish() },
-                            retained = model.draft
+                            retained = model.draft,
+                            onPairDevice = {
+                                startActivity(Intent(this@ShareActivity, MainActivity::class.java).apply {
+                                    putExtra(UniSyncForegroundService.EXTRA_OPEN_TAB, UniSyncForegroundService.TAB_CIRCLE)
+                                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                })
+                            }
                         )
                     }
                     else -> LaunchedEffect(current) {

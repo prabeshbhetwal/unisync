@@ -29,17 +29,18 @@ internal class InAppShare(val repository: ShareSheetRepository = ShareSheetRepos
 
     fun open(items: List<PasteItem>) {
         close()
-        if (items.isEmpty()) return
+        if (draft != null || items.isEmpty()) return
         val scope = CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext[Job]))
         draft = ShareDraft(scope, repository, caption = "") { message ->
             finished = message
             close()
         }
-        // No capture ticket, so the Clipboard destination shows the saved description read-only.
+        draft?.state?.destination = ShareDestination.CIRCLE
         batch = ShareBatch(items.map { ShareCaptureDetails(it, null) })
     }
 
     fun close() {
+        if (draft?.state?.busy == true) return
         draft?.scope?.cancel()
         draft = null
         batch = null

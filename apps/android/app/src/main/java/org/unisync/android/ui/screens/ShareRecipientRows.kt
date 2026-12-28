@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -54,7 +55,7 @@ internal fun ShareCheckRow(
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = detailColor)
             }
         }
-        Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+        Checkbox(checked = checked, onCheckedChange = null, enabled = enabled, colors = CheckboxDefaults.colors(uncheckedColor = LocalUniSyncColors.current.border.control))
     }
 }
 

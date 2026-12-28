@@ -373,6 +373,19 @@ class AutomaticClipboardSyncAndTileTest {
     }
 
     @Test
+    fun tileCaptureLeavesExplicitlyStoppedSyncOff() {
+        assertTrue(UniSyncForegroundService.profileDirectory(context).mkdirs())
+        UniSyncForegroundService.stop(context)
+
+        val controller = Robolectric.buildActivity(ClipboardGrabActivity::class.java).create()
+
+        assertTrue(controller.get().isFinishing)
+        assertTrue(UniSyncForegroundService.isStoppedByUser(context))
+        assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity)
+        assertEquals("Sync is off. Turn it on in UniSync to capture clips.", ShadowToast.getTextOfLatestToast())
+    }
+
+    @Test
     fun tileCaptureOpensMainActivityInOwnTaskOnlyWhenProfileNotSetUp() {
         UniSyncForegroundService.profileDirectory(context).deleteRecursively()
 
