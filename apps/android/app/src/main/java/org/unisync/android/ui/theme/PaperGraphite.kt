@@ -1,6 +1,7 @@
 package org.unisync.android.ui.theme
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 
 /*
  * PRO-86 Wave 2 — Paper & Graphite neutrals.
@@ -32,20 +33,20 @@ object PaperGraphite {
             SurfaceTokens(
                 sunken = GraphiteCanvas,
                 canvas = GraphiteCanvas,
-                base = GraphiteCard,
-                recess = GraphiteWell,
+                base = lerp(GraphiteCanvas, GraphiteCard, 0.55f),
+                recess = lerp(GraphiteCanvas, GraphiteCard, 0.25f),
                 raised = GraphiteCard,
-                overlay = GraphiteWell,
+                overlay = lerp(GraphiteCard, GraphiteWell, 0.5f),
                 floating = GraphiteWell
             )
         } else {
             SurfaceTokens(
                 sunken = PaperWell,
                 canvas = PaperCanvas,
-                base = PaperCard,
+                base = lerp(PaperCanvas, PaperCard, 0.35f),
                 recess = PaperWell,
-                raised = PaperCard,
-                overlay = PaperCard,
+                raised = lerp(PaperCanvas, PaperCard, 0.75f),
+                overlay = lerp(PaperWell, PaperCanvas, 0.4f),
                 floating = PaperCard
             )
         }

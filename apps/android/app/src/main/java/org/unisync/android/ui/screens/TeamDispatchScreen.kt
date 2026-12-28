@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -122,7 +123,7 @@ internal enum class DispatchSection(val label: String) {
 
 internal enum class DispatchMode(val label: String) {
     TEAM_SEND("Team Send"),
-    SPLIT_ROUTE("Split & Route")
+    SPLIT_ROUTE("Send different clips")
 }
 
 internal enum class TeamSendScope(val label: String) {
@@ -746,7 +747,7 @@ internal object TeamDispatchWireCodec {
             for (i in 0 until teamsArr.length()) {
                 val t = teamsArr.optJSONObject(i) ?: continue
                 val teamId = t.optCleanString("id") ?: continue
-                val teamName = t.optCleanString("name") ?: "Team Circle"
+                val teamName = t.optCleanString("name") ?: "team"
                 val membersArr = t.optJSONArray("members") ?: JSONArray()
                 val members = buildList(membersArr.length()) {
                     for (mIdx in 0 until membersArr.length()) {
@@ -913,7 +914,7 @@ internal object TeamDispatchWireCodec {
         return BatchDispatchReceipt(
             batchId = batchId,
             teamCircleId = o.optCleanString("team_circle_id").orEmpty(),
-            teamCircleName = o.optCleanString("team_circle_name") ?: "Team Circle",
+            teamCircleName = o.optCleanString("team_circle_name") ?: "team",
             createdAtMs = o.optLong("created_at_ms", 0L),
             ttlSecs = o.optLong("ttl_secs", DispatchTtlPreset.SESSION_4H.secs),
             activeDevices = activeCount,
@@ -971,7 +972,7 @@ internal object TeamDispatchWireCodec {
                         dispatchId = dispatchId,
                         batchId = o.optCleanString("batch_id"),
                         teamCircleId = o.optCleanString("team_circle_id").orEmpty(),
-                        teamCircleName = o.optCleanString("team_circle_name") ?: "Team Circle",
+                        teamCircleName = o.optCleanString("team_circle_name") ?: "team",
                         direction = o.optCleanString("direction") ?: "outgoing",
                         senderUserId = o.optCleanString("sender_user_id").orEmpty(),
                         senderUserName = o.optCleanString("sender_user_name") ?: "Sender",
@@ -1200,11 +1201,11 @@ internal object TeamDispatchLogic {
         recommendedOverrideTtlSecs: Long = DispatchTtlPreset.OVERRIDE_MAX_TTL_SECS
     ): DispatchValidationResult {
         if (team == null) {
-            return DispatchValidationResult(false, "Select a Team Circle before dispatching.")
+            return DispatchValidationResult(false, "Select a team before sending.")
         }
         val members = nonSelfMembers(team, localUserId)
         if (members.isEmpty()) {
-            return DispatchValidationResult(false, "No other teammates are in this Team Circle yet.")
+            return DispatchValidationResult(false, "No other teammates are in this team yet.")
         }
         val selectedClips = selectedClipIds.mapNotNull { clipsById[it] }
         if (selectedClips.size != selectedClipIds.size) {
@@ -1271,7 +1272,7 @@ internal object TeamDispatchLogic {
                 if (targetDevices == 0) {
                     return DispatchValidationResult(
                         false,
-                        if (onlineOnly) "No online teammate devices are currently available." else "No teammate devices are registered in this circle."
+                        if (onlineOnly) "No online teammate devices are currently available." else "No teammate devices are registered in this team."
                     )
                 }
             }
@@ -1337,11 +1338,11 @@ internal object TeamDispatchLogic {
         recommendedOverrideTtlSecs: Long = DispatchTtlPreset.OVERRIDE_MAX_TTL_SECS
     ): DispatchValidationResult {
         if (team == null) {
-            return DispatchValidationResult(false, "Select a Team Circle before beaming.")
+            return DispatchValidationResult(false, "Select a team before sending.")
         }
         val members = nonSelfMembers(team, localUserId)
         if (members.isEmpty()) {
-            return DispatchValidationResult(false, "No other teammates are in this Team Circle yet.")
+            return DispatchValidationResult(false, "No other teammates are in this team yet.")
         }
 
         val lookup = clips.associateBy { it.id }
@@ -2109,12 +2110,12 @@ internal class TeamDispatchController(
         }
         val validation = state.validateSplitRoute()
         if (!validation.isValid) {
-            val msg = validation.errorMessage ?: "Split & Route plan is incomplete."
+            val msg = validation.errorMessage ?: "Choose clips for each recipient."
             state = state.copy(dispatchError = msg)
             return Result.failure(IllegalArgumentException(msg))
         }
         val team = requireNotNull(state.activeTeam)
-        return dispatch(team.id, "Split & Route dispatch failed.", visibleVersions, validation.reviewVersions) {
+        return dispatch(team.id, "Couldn’t send the selected clips.", visibleVersions, validation.reviewVersions) {
             repository.splitRoute(
                 teamCircleId = team.id,
                 routes = validation.routes,
@@ -2392,7 +2393,7 @@ fun TeamDispatchScreen(
         if (pending != null || holder.sending || reviewed.loading || reviewed.dispatching ||
             owner.lifecycle.currentState != Lifecycle.State.RESUMED) return
         // Mobile previews can be truncated. Confirm every send, including unclassified codes.
-        val name = reviewed.activeTeam?.name ?: "this circle"
+        val name = reviewed.activeTeam?.name ?: "this team"
         reviewTitle = when {
             retry -> "Retry for the original recipient?"
             reviewed.mode == DispatchMode.TEAM_SEND && reviewed.sendScope == TeamSendScope.ENTIRE_TEAM ->
@@ -2580,7 +2581,7 @@ fun TeamDispatchScreen(
                 }
             }
         }
-        // 1. Team Circle Selector Header Card (Single-Circle Lock)
+        // 1. team Selector Header Card (Single-Circle Lock)
         item(key = "team-header") {
             TeamCircleSelectorCard(
                 teams = state.teams,
@@ -2646,7 +2647,7 @@ fun TeamDispatchScreen(
                             color = c.accent.solid
                         )
                         Text(
-                            "Loading Team Circles and clips…",
+                            "Loading teams and clips…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.text.secondary
                         )
@@ -2937,7 +2938,7 @@ fun TeamDispatchScreen(
                             item(key = "split-no-recipients") {
                                 UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                                     Text(
-                                        "No other teammates in this Team Circle yet. Join or invite teammates first.",
+                                        "No other teammates in this team yet. Join or invite teammates first.",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = c.text.secondary
                                     )
@@ -3015,7 +3016,7 @@ fun TeamDispatchScreen(
                                             actions.message("Sent to ${batch.totalDevices} device(s)")
                                         } else {
                                             actions.rejectFeedback()
-                                            actions.message(result.exceptionOrNull()?.message ?: "Split & Route failed")
+                                            actions.message(result.exceptionOrNull()?.message ?: "Couldn’t send the selected clips")
                                         }
                                     }
                                 }
@@ -3078,7 +3079,7 @@ fun TeamDispatchScreen(
                         item(key = "receipts-empty") {
                             UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                                 Text(
-                                    "No dispatch receipts yet for this Team Circle. Send or Split & Route clips to track live BLAKE3 verification.",
+                                    "Send clips to see who received them.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = c.text.secondary,
                                     modifier = Modifier.padding(vertical = 8.dp)
@@ -3215,13 +3216,13 @@ private fun TeamCircleSelectorCard(
                     text = activeTeam?.monogram ?: "TC",
                     style = MaterialTheme.typography.titleSmall,
                     color = c.accent.fg,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.SemiBold
                 )
             }
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = activeTeam?.name ?: "No active Team Circle",
+                    text = activeTeam?.name ?: "No active team",
                     style = MaterialTheme.typography.titleMedium,
                     color = c.text.primary,
                     maxLines = 1,
@@ -3231,7 +3232,7 @@ private fun TeamCircleSelectorCard(
                     text = if (activeTeam != null) {
                         "$recipientsCount teammate(s) · $onlineDeviceCount online device(s)"
                     } else {
-                        "Create or join a LAN Team Circle to dispatch"
+                        "Create or join a team to share clips"
                     },
                     style = UniSyncCaption,
                     color = c.text.secondary
@@ -3244,11 +3245,11 @@ private fun TeamCircleSelectorCard(
                         onClick = { menuOpen = true },
                         border = BorderStroke(1.dp, c.accent.border),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 40.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text(if (activeTeam == null) "Choose team" else "Switch", style = MaterialTheme.typography.labelMedium, color = c.accent.fg)
                         Spacer(Modifier.width(2.dp))
-                        Icon(UniSyncIcons.Expand, contentDescription = "Switch Team Circle", tint = c.accent.fg, modifier = Modifier.size(16.dp))
+                        Icon(UniSyncIcons.Expand, contentDescription = "Switch team", tint = c.accent.fg, modifier = Modifier.size(16.dp))
                     }
                     DropdownMenu(
                         expanded = menuOpen,
@@ -3323,7 +3324,7 @@ private fun TeamCircleSelectorCard(
                 )
                 UniSyncIconButton(
                     icon = UniSyncIcons.Close,
-                    contentDescription = "Dismiss circle switch notice",
+                    contentDescription = "Dismiss team switch notice",
                     onClick = onDismissSwitchNotice,
                     tint = c.accent.fg,
                     iconSize = 16.dp
@@ -3642,7 +3643,7 @@ private fun ShieldPolicyAndTtlCard(
                                             if (confirming) c.status.danger.fg else c.e2ee.attention.border
                                         ),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.heightIn(min = 36.dp)
+                                        modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Text(
                                             text = when {
@@ -3810,7 +3811,7 @@ private fun DispatchClipRowCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Checkbox(checked = checked, onCheckedChange = null)
+            Checkbox(checked = checked, onCheckedChange = null, colors = CheckboxDefaults.colors(uncheckedColor = UniSyncTheme.colors.border.control))
             ClipTypeGlyph(clip)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -4037,7 +4038,7 @@ private fun TeamSendTargetsCard(
 
             if (state.recipients.isEmpty()) {
                 Text(
-                    "No other teammates in this Team Circle yet.",
+                    "No other teammates in this team yet.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = c.text.tertiary
                 )
@@ -4229,7 +4230,7 @@ private fun SplitRouteMemberCard(
                             contentColor = c.accent.onSolid
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 40.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text("+ Add $checkedClipCount")
                     }
@@ -4239,7 +4240,7 @@ private fun SplitRouteMemberCard(
                         onClick = onAssignRest,
                         border = BorderStroke(1.dp, c.border.default),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 40.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text("+ Rest ($unassignedCount)", color = c.text.primary)
                     }
@@ -4268,7 +4269,7 @@ private fun SplitRouteMemberCard(
                         onClick = { onPinCheckedToDevice(dev) },
                         border = BorderStroke(1.dp, c.accent.border),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.heightIn(min = 34.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text(
                             "Pin $checkedClipCount → ${dev.name.substringBefore(' ')}",
@@ -4622,7 +4623,7 @@ private fun RecipientReceiptGroupCard(
                         }
                         DispatchWireState.QUEUED_OFFLINE -> {
                             Text(
-                                text = "Queued offline — auto-offers when device joins LAN.",
+                                text = "Queued offline — auto-offers when the device comes online.",
                                 style = UniSyncCaption,
                                 color = c.e2ee.attention.fg
                             )
@@ -4645,7 +4646,7 @@ private fun RecipientReceiptGroupCard(
                                     onClick = { onCancel(dv) },
                                     enabled = !cancelling,
                                     border = BorderStroke(1.dp, c.status.danger.fg.copy(alpha = 0.5f)),
-                                    modifier = Modifier.heightIn(min = 40.dp)
+                                    modifier = Modifier.heightIn(min = 48.dp)
                                 ) {
                                     if (cancelling) {
                                         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = c.status.danger.fg)
@@ -4661,7 +4662,7 @@ private fun RecipientReceiptGroupCard(
                                     onClick = { onRetry(dv) },
                                     enabled = !retrying,
                                     border = BorderStroke(1.dp, c.accent.border),
-                                    modifier = Modifier.heightIn(min = 40.dp)
+                                    modifier = Modifier.heightIn(min = 48.dp)
                                 ) {
                                     if (retrying) {
                                         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = c.accent.fg)
@@ -4720,8 +4721,8 @@ private fun HistoryControlsCard(
             )
 
             SwitchRow(
-                title = "All Team Circles",
-                subtitle = "Include history across every Team Circle instead of only the active one.",
+                title = "All teams",
+                subtitle = "Include history across every team instead of only the active one.",
                 checked = allTeams,
                 onCheckedChange = onToggleAllTeams
             )
@@ -4795,7 +4796,7 @@ private fun HistoryEntryCard(
 
             if (!entry.blake3Receipt.isNullOrBlank()) {
                 Text(
-                    text = "BLAKE3 ${entry.blake3Receipt.take(18)}…",
+                    text = "Delivery verified",
                     style = UniSyncCode,
                     color = c.status.success.fg
                 )
@@ -4846,7 +4847,7 @@ private fun HistoryEntryCard(
                             onClick = onCancel,
                             enabled = !cancelling,
                             border = BorderStroke(1.dp, c.status.danger.fg.copy(alpha = 0.5f)),
-                            modifier = Modifier.heightIn(min = 40.dp)
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Text(if (cancelling) "Cancelling…" else "Cancel", color = c.status.danger.fg)
                         }
@@ -4856,7 +4857,7 @@ private fun HistoryEntryCard(
                             onClick = onRetry,
                             enabled = !retrying,
                             border = BorderStroke(1.dp, c.accent.border),
-                            modifier = Modifier.heightIn(min = 40.dp)
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Text(if (retrying) "Retrying…" else "Retry", color = c.accent.fg)
                         }

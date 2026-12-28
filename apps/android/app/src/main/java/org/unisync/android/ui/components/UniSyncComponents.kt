@@ -73,11 +73,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.unisync.android.nativebridge.DeliveryReceiptState
@@ -131,7 +133,7 @@ fun Modifier.announced(): Modifier = semantics { liveRegion = LiveRegionMode.Pol
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
-        text = text.uppercase(Locale.ROOT),
+        text = text,
         style = UniSyncMicroName,
         color = UniSyncTheme.colors.text.tertiary,
         modifier = modifier.asHeading().padding(horizontal = 4.dp, vertical = 4.dp)
@@ -160,7 +162,7 @@ fun UniSyncPill(
     modifier: Modifier = Modifier,
     style: PillStyle = PillStyle.NEUTRAL,
     icon: ImageVector? = null,
-    uppercase: Boolean = true
+    uppercase: Boolean = false
 ) {
     val tone = pillTone(style)
     Row(
@@ -216,7 +218,12 @@ fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
                 .clip(CircleShape)
                 .background(color)
         )
-        Text(text = tier.statusLabel.uppercase(Locale.ROOT), style = UniSyncMicroName, color = color, maxLines = 1)
+        Text(
+            text = tier.statusLabel.replaceFirstChar { it.uppercase() },
+            modifier = Modifier.clearAndSetSemantics {},
+            style = UniSyncMicroName,
+            color = color
+        )
     }
 }
 
@@ -285,9 +292,9 @@ fun E2eeStatusChip(model: E2eeChipModel, onClick: () -> Unit, modifier: Modifier
             )
             Text(
                 text = model.label,
+                modifier = Modifier.clearAndSetSemantics {},
                 style = MaterialTheme.typography.labelSmall,
-                color = tone.fg,
-                maxLines = 1
+                color = tone.fg
             )
         }
     }
@@ -377,7 +384,7 @@ fun <T> SegmentedControl(
                 horizontalArrangement = Arrangement.Center
             ) {
                 val fg = if (isSelected) c.accent.fg else c.text.secondary
-                if (icon != null) {
+                if (icon != null && LocalDensity.current.fontScale <= 1.3f) {
                     Icon(icon(option), contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                 }
@@ -385,8 +392,7 @@ fun <T> SegmentedControl(
                     text = label(option),
                     style = MaterialTheme.typography.labelLarge,
                     color = fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    textAlign = TextAlign.Center
                 )
             }
         }
@@ -682,7 +688,7 @@ fun PeerFilterStrip(
             }
             Column(
                 modifier = Modifier
-                    .widthIn(min = 48.dp, max = 68.dp)
+                    .widthIn(min = 48.dp, max = (92 * LocalDensity.current.fontScale).dp)
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .selectable(selected = selected, role = Role.RadioButton) {
@@ -690,7 +696,7 @@ fun PeerFilterStrip(
                     }
                     .padding(horizontal = 4.dp, vertical = 2.dp)
                     .semantics {
-                        contentDescription = "$displayName, $stateWord" + if (selected) ", selected" else ""
+                        contentDescription = "$displayName, $stateWord"
                     },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -706,6 +712,7 @@ fun PeerFilterStrip(
                 )
                 Text(
                     text = displayName,
+                    modifier = Modifier.clearAndSetSemantics {},
                     style = UniSyncMicroName,
                     color = if (selected) c.accent.fg else c.text.tertiary,
                     maxLines = 1,
@@ -746,7 +753,7 @@ fun DeliveryReceiptSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -893,7 +900,7 @@ fun DeliveryReceiptSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "End-to-end encrypted · QUIC delivery acks",
+                    text = "End-to-end encrypted",
                     style = UniSyncCaption,
                     color = c.text.tertiary
                 )

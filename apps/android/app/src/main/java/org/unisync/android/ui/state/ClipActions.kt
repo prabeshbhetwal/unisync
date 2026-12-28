@@ -358,7 +358,7 @@ class ClipActions internal constructor(
 
     private fun withAttachments(item: PasteItem, action: (List<LocalAttachment>) -> Unit) {
         scope.launch {
-            if (!item.blobCached) message("Downloading from your Circle…")
+            if (!item.blobCached) message("Downloading from your devices…")
             try {
                 val files = ClipboardFiles.get(context, item)
                 if (isVisible(item)) action(files)

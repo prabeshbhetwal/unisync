@@ -132,6 +132,7 @@ import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
+import org.unisync.android.ui.components.UniSyncFilterChips
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
 import org.unisync.android.ui.components.announced
@@ -255,7 +256,7 @@ internal enum class ShelfQueryTabKind(val wireValue: String) {
 
 internal enum class ShelfTypeFilter(val wireValue: String, val label: String) {
     ALL("all", "All"),
-    OTP("otp", "2FA Codes"),
+    OTP("otp", "Codes"),
     IMAGE("image", "Images"),
     LINK("link", "Links"),
     CODE("code", "Code"),
@@ -2494,7 +2495,6 @@ internal fun QuickShelfContent(
                 pinnedOnly = ui.pinnedOnly,
                 showPinnedToggle = ui.activeTab != TAB_PINNED,
                 spacesEnabled = ui.spaces.enabled,
-                workSafe = ui.spaces.workSafe,
                 onSelectType = { filter -> scope.launch { controller.setTypeFilter(filter) } },
                 onTogglePinnedOnly = { scope.launch { controller.togglePinnedOnly() } },
                 onOpenSpaces = { showSpacesSheet = true }
@@ -2727,7 +2727,7 @@ internal fun QuickShelfContent(
                                                             text = if (isPinSwipe) {
                                                                 if (clip.isPinned) "Unpin" else "Pin"
                                                             } else {
-                                                                "Remove"
+                                                                "Delete"
                                                             },
                                                             style = MaterialTheme.typography.labelLarge,
                                                             color = fg
@@ -3173,7 +3173,7 @@ internal fun QuickShelfContent(
             title = { Text("Send ${ids.size} clip(s) to device") },
             text = {
                 if (onlinePeers.isEmpty()) {
-                    Text("No other Circle devices are online right now.")
+                    Text("None of your other devices are online.")
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         onlinePeers.forEach { peer ->
@@ -3223,9 +3223,9 @@ internal fun QuickShelfContent(
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("Remove pinned clip?") },
+            title = { Text("Delete pinned clip?") },
             text = {
-                val where = if (actions.localOnlyDeletes) "this device" else "every device in your Circle"
+                val where = if (actions.localOnlyDeletes) "this device" else "all your paired devices"
                 Text("It will disappear from $where. You can restore it right away with Undo.")
             },
             confirmButton = {
@@ -3690,100 +3690,25 @@ private fun ShelfFilterStrip(
     pinnedOnly: Boolean,
     showPinnedToggle: Boolean,
     spacesEnabled: Boolean,
-    workSafe: Boolean,
     onSelectType: (ShelfTypeFilter) -> Unit,
     onTogglePinnedOnly: () -> Unit,
     onOpenSpaces: () -> Unit
 ) {
-    val c = UniSyncTheme.colors
-    LazyRow(
-        modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = UniSyncSpacing.screen),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        if (!spacesEnabled) {
-            item(key = "filter-spaces-off") {
-                FilterChip(
-                    selected = false,
-                    onClick = onOpenSpaces,
-                    label = { Text("Spaces", style = MaterialTheme.typography.labelMedium) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = if (workSafe) UniSyncIcons.LocalOnly else Icons.Rounded.Work,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = c.surface.overlay,
-                        labelColor = c.text.secondary,
-                        iconColor = c.text.secondary
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = false,
-                        borderColor = c.border.default
-                    )
-                )
-            }
-        }
-        if (showPinnedToggle) {
-            item(key = "filter-pinned-only") {
-                FilterChip(
-                    selected = pinnedOnly,
-                    onClick = onTogglePinnedOnly,
-                    label = { Text("Pinned only", style = MaterialTheme.typography.labelMedium) },
-                    leadingIcon = {
-                        Icon(UniSyncIcons.Pin, contentDescription = null, modifier = Modifier.size(15.dp))
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = c.surface.overlay,
-                        labelColor = c.text.secondary,
-                        iconColor = c.text.secondary,
-                        selectedContainerColor = c.accent.subtle,
-                        selectedLabelColor = c.accent.fg,
-                        selectedLeadingIconColor = c.accent.fg
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = pinnedOnly,
-                        borderColor = c.border.default,
-                        selectedBorderColor = c.accent.border
-                    )
-                )
-            }
-        }
-        items(ShelfTypeFilter.entries, key = { "type-${it.wireValue}" }) { opt ->
-            val selected = opt == selectedType
-            FilterChip(
-                selected = selected,
-                onClick = { onSelectType(opt) },
-                label = { Text(opt.label, style = MaterialTheme.typography.labelMedium) },
-                leadingIcon = if (selected) {
-                    { Icon(UniSyncIcons.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
-                } else {
-                    null
-                },
-                shape = RoundedCornerShape(8.dp),
-                colors = FilterChipDefaults.filterChipColors(
-                    containerColor = c.surface.overlay,
-                    labelColor = c.text.secondary,
-                    iconColor = c.text.secondary,
-                    selectedContainerColor = c.accent.subtle,
-                    selectedLabelColor = c.accent.fg,
-                    selectedLeadingIconColor = c.accent.fg
-                ),
-                border = FilterChipDefaults.filterChipBorder(
-                    enabled = true,
-                    selected = selected,
-                    borderColor = c.border.default,
-                    selectedBorderColor = c.accent.border
-                )
-            )
-        }
+    if (!spacesEnabled) {
+        TextButton(onClick = onOpenSpaces, modifier = Modifier.heightIn(min = 48.dp)) { Text("Spaces") }
     }
+    UniSyncFilterChips(
+        options = listOf(
+            ShelfTypeFilter.ALL, ShelfTypeFilter.OTP, ShelfTypeFilter.TEXT, ShelfTypeFilter.LINK,
+            ShelfTypeFilter.IMAGE, ShelfTypeFilter.FILE, ShelfTypeFilter.CODE, ShelfTypeFilter.COLOR
+        ),
+        selected = selectedType,
+        label = { it.label },
+        onSelect = onSelectType,
+        overflow = true,
+        pinned = if (showPinnedToggle) pinnedOnly else null,
+        onTogglePinned = onTogglePinnedOnly
+    )
 }
 
 @Composable
@@ -4292,7 +4217,7 @@ private fun TabPreferencesSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -4638,7 +4563,7 @@ private fun DeviceTintSwatchesRow(
             val isSelected = selectedSlot == spec.slot
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .border(
                         BorderStroke(2.dp, if (isSelected) c.text.primary else Color.Transparent),
@@ -4647,8 +4572,8 @@ private fun DeviceTintSwatchesRow(
                     .padding(3.dp)
                     .clip(CircleShape)
                     .background(swatchColor)
-                    .clickable(role = Role.RadioButton) { onSelectSlot(spec.slot) }
-                    .semantics { contentDescription = "${spec.name} tint" + if (isSelected) ", selected" else "" },
+                    .selectable(selected = isSelected, role = Role.RadioButton) { onSelectSlot(spec.slot) }
+                    .semantics { contentDescription = "${spec.name} tint" },
                 contentAlignment = Alignment.Center
             ) {
                 if (isSelected) {
@@ -4698,7 +4623,7 @@ private fun DeviceOverflowSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -4963,7 +4888,7 @@ private fun SpacesConfigSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -5116,7 +5041,7 @@ private fun ClipQuickActionsSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -5294,7 +5219,7 @@ private fun DeviceTabQuickMenuSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier

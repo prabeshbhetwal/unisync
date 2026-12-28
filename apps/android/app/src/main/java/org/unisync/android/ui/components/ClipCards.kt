@@ -31,6 +31,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -524,7 +525,6 @@ private fun InlineExpandedDrawer(
     onCopyFencedCode: () -> Unit,
     onTogglePin: () -> Unit,
     onShare: () -> Unit,
-    onOpenDetail: () -> Unit,
     onOpenReceipts: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -562,7 +562,7 @@ private fun InlineExpandedDrawer(
             item.isAttachment && !item.blobCached -> {
                 Text(
                     text = if (attachmentRequest != null) {
-                        "Downloading from your Circle…"
+                        "Downloading from your devices…"
                     } else if (onRaiseDownloadLimit == null) {
                         "Not downloaded"
                     } else {
@@ -970,19 +970,10 @@ private fun InlineExpandedDrawer(
                 tint = if (item.isPinned) c.accent.fg else c.text.secondary,
                 iconSize = 18.dp
             )
-            UniSyncIconButton(
-                icon = UniSyncIcons.More,
-                contentDescription = "Details",
-                onClick = onOpenDetail,
-                iconSize = 18.dp
-            )
-            UniSyncIconButton(
-                icon = UniSyncIcons.Delete,
-                contentDescription = "Remove",
-                onClick = onDelete,
-                tint = c.status.danger.fg,
-                iconSize = 18.dp
-            )
+        }
+        HorizontalDivider(color = c.border.subtle)
+        TextButton(onClick = onDelete, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text("Delete", color = c.text.secondary)
         }
     }
 }
@@ -1051,7 +1042,7 @@ fun ClipCard(
             add(CustomAccessibilityAction("Copy clean URL") { onCopyCleanUrl(); true })
             add(CustomAccessibilityAction("Open link") { onOpenLink(true); true })
         }
-        add(CustomAccessibilityAction("Remove") { onDelete(); true })
+        add(CustomAccessibilityAction("Delete") { onDelete(); true })
     }
 
     val motionModifier = if (animatorsEnabled) {
@@ -1132,36 +1123,33 @@ fun ClipCard(
                     onCopyFencedCode = onCopyFencedCode,
                     onTogglePin = onTogglePin,
                     onShare = onShare,
-                    onOpenDetail = onOpenDetail,
                     onOpenReceipts = onOpenReceipts,
                     onDelete = onDelete
                 )
             }
         }
-        if (!expanded) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(top = 4.dp)
-            ) {
-                Box(Modifier.weight(1f)) { CardPills(item, kind) }
-                if (item.isAttachment && !item.blobCached) {
-                    InlineActionChip(
-                        label = if (attachmentRequest != null) "Fetching…" else "Download",
-                        icon = UniSyncIcons.Lazy,
-                        tone = InlineChipTone.LIMIT,
-                        enabled = attachmentRequest == null,
-                        onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) }
-                    )
-                } else {
-                    UniSyncIconButton(
-                        icon = UniSyncIcons.Copy,
-                        contentDescription = if (hasRichFormat && plainMode) "Copy plain text" else "Copy",
-                        onClick = activeCopy
-                    )
-                    UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
-                    UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
-                }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(top = 4.dp)
+        ) {
+            Box(Modifier.weight(1f)) { CardPills(item, kind) }
+            if (!expanded && item.isAttachment && !item.blobCached) {
+                InlineActionChip(
+                    label = if (attachmentRequest != null) "Fetching…" else "Download",
+                    icon = UniSyncIcons.Lazy,
+                    tone = InlineChipTone.LIMIT,
+                    enabled = attachmentRequest == null,
+                    onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) }
+                )
+            } else if (!expanded) {
+                UniSyncIconButton(
+                    icon = UniSyncIcons.Copy,
+                    contentDescription = if (hasRichFormat && plainMode) "Copy plain text" else "Copy",
+                    onClick = activeCopy
+                )
+                UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
             }
+            UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
         }
     }
 }

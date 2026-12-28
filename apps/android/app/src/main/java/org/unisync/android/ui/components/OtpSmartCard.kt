@@ -196,9 +196,9 @@ fun OtpClipCard(
                     text = shownCode,
                     style = MaterialTheme.typography.headlineMedium.copy(
                         fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         fontSize = 26.sp,
-                        letterSpacing = 2.sp
+                        letterSpacing = 0.sp
                     ),
                     color = c.text.primary,
                     maxLines = 1,
@@ -346,6 +346,7 @@ fun SmartEntityChipsRow(
                     .clip(CircleShape)
                     .background(if (hasAction) c.accent.subtle else c.surface.overlay)
                     .border(1.dp, if (hasAction) c.accent.border else c.border.subtle, CircleShape)
+                    .heightIn(min = 48.dp)
                     .clickable(role = Role.Button) { onActivate(entity) }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,

@@ -60,7 +60,7 @@ internal fun Context.imeLabel(
     includeFontPadding = false
     typeface = when {
         mono -> Typeface.MONOSPACE
-        bold -> Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        bold -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
         else -> Typeface.DEFAULT
     }
 }

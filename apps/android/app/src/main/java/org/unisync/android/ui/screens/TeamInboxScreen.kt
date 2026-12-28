@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -498,7 +500,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 UniSyncPill(past.status, style = if (past.status == "Received") PillStyle.SUCCESS else PillStyle.NEUTRAL)
                 Text(if (past.status == "Received") "${past.accepted} of ${past.count} received · ${past.size} offered"
                     else "${past.count} offered · ${past.size}", style = MaterialTheme.typography.bodySmall)
-                past.receipt?.let { Text("BLAKE3 · ${it.take(16)}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace) }
+                if (past.receipt != null) Text("Delivery verified", style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -512,7 +514,7 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             containerColor = UniSyncTheme.colors.surface.base,
             contentColor = UniSyncTheme.colors.text.primary
         ) {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
                 .padding(horizontal = UniSyncSpacing.screen).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("${item.kind} · ${item.size}", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
@@ -621,7 +623,7 @@ internal fun OfferCard(
             Row(Modifier.fillMaxWidth().toggleable(item.id in chosen, enabled = !busy, role = Role.Checkbox) {
                 unticked = if (it) unticked - item.id else unticked + item.id
             }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = item.id in chosen, onCheckedChange = null, enabled = !busy)
+                Checkbox(checked = item.id in chosen, onCheckedChange = null, enabled = !busy, colors = CheckboxDefaults.colors(uncheckedColor = UniSyncTheme.colors.border.control))
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
                     Text(item.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                     Text("${item.kind} · ${item.size}" + if (item.sensitive) " · Sensitive" else "",

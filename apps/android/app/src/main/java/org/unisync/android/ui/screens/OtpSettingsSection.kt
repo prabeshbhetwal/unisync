@@ -280,7 +280,7 @@ fun OtpSettingsSection(
         SettingsDivider()
         SettingRow(
             title = "Burn after paste",
-            subtitle = "Deletes a received code across your Circle right after you copy or insert it. Text you copied yourself is kept.",
+            subtitle = "Deletes a received code on your paired devices right after you copy or insert it. Text you copied yourself is kept.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(
@@ -480,7 +480,7 @@ fun OtpSettingsSection(
         SettingRow(
             title = "Foreground sync service",
             subtitle = if (health.foregroundServiceActive) {
-                "Active · ready to relay OTPs across your Circle."
+                "On · ready to sync codes with your paired devices."
             } else {
                 "Not running · tap to start encrypted background sync."
             },
@@ -574,7 +574,7 @@ fun OtpSettingsSection(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                "Run a simulated verification SMS through the native Rust OTP extractor and Circle sync pipeline to confirm end-to-end delivery.",
+                "Send a test code to check that your paired devices can receive it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = c.text.secondary
             )

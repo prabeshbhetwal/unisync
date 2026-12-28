@@ -54,8 +54,8 @@ class ImeClipAccessTest {
             keyguard.setKeyguardLocked(keyguardShowing)
             val shown = visibleText()
             assertTrue(shown.toString(), "Unlock to see clips" in shown)
-            assertTrue("⌨" in shown)
-            assertFalse("⚡ Grab" in shown)
+            assertTrue(shown.any { it.startsWith("Return to previous keyboard") })
+            assertFalse("Capture" in shown)
             assertFalse("Recent" in shown)
         }
     }
@@ -143,6 +143,6 @@ class ImeClipAccessTest {
         visibility != View.VISIBLE -> emptyList()
         this is TextView -> listOf(text.toString())
         this is ViewGroup -> (0 until childCount).flatMap { getChildAt(it).visibleLabels() }
-        else -> emptyList()
+        else -> listOfNotNull(contentDescription?.toString())
     }
 }

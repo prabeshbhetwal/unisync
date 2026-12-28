@@ -502,7 +502,7 @@ fun ClipDetailSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) }
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) }
     ) {
         Column(
             modifier = Modifier
@@ -695,7 +695,7 @@ fun ClipDetailSheet(
                 if (item.isAttachment) {
                     when {
                         attachmentRequest != null -> Text(
-                            "Waiting for the original from your Circle…",
+                            "Waiting for the original from your devices…",
                             style = MaterialTheme.typography.bodySmall,
                             color = c.text.secondary
                         )
