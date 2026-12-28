@@ -103,6 +103,9 @@ private let c_offer_pin = unisync_ffi_offer_ios_pin
 private let c_cancel_pin = unisync_ffi_cancel_ios_pin
 private let c_join_pin = unisync_ffi_join_ios_pin
 private let c_pair = unisync_ffi_pair_with_qr
+private let c_join_details = unisync_ffi_pairing_join_details
+private let c_join_with_pin = unisync_ffi_join_with_pin
+private let c_join_with_qr = unisync_ffi_join_with_qr
 private let c_request_nearby = unisync_ffi_request_nearby_pairing
 private let c_respond_nearby = unisync_ffi_respond_to_nearby_pairing
 private let c_revoke_device = unisync_ffi_revoke_device
@@ -161,6 +164,14 @@ final class NativeCallGate: @unchecked Sendable {
         condition.lock()
         while inFlight != 0 { condition.wait() }
         condition.unlock()
+    }
+
+    /// Stops the engine before waiting for running calls. The engine interrupts calls that wait for another
+    /// device, so waiting first could outlast the background time iOS grants.
+    func shutdown<Value>(_ stop: () -> Value) -> Value {
+        close()
+        defer { waitUntilIdle() }
+        return stop()
     }
 
     func open() {
@@ -238,7 +249,8 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         #endif
     }
 
-    @discardableResult
+    /// Returns whether the Keychain vault is in use. `false` alone is not a failure: `start` accepts a build
+    /// without Keychain access and returns an error when the Keychain can't be used right now.
     public func registerSharedKeychainVault() -> Bool {
         #if UNISYNC_FFI_LINKED
         // A build without Keychain entitlements (unsigned test hosts, some re-signed installs) never
@@ -298,9 +310,7 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     public func stop() -> String {
         #if UNISYNC_FFI_LINKED
-        calls.close()
-        calls.waitUntilIdle()
-        return takeRaw(c_stop())
+        return calls.shutdown { takeRaw(c_stop()) }
         #else
         return unavailable
         #endif
@@ -510,6 +520,43 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func pairWithQr(_ uri: String) -> String {
         #if UNISYNC_FFI_LINKED
         return uri.withCString { take(c_pair($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    /// What joining would do: the name in the link, whether it leaves the current Circle, and `circle`
+    /// to pass back when joining. Use an empty link for a PIN. Contacts no device.
+    func pairingJoinDetails(_ uri: String) -> String {
+        #if UNISYNC_FFI_LINKED
+        return uri.withCString { take(c_join_details($0)) }
+        #else
+        return unavailable
+        #endif
+    }
+
+    /// `replaceCircle` is the person's agreement to leave a Circle that has other devices. `circle` is the
+    /// Circle they were shown. If it changed, nothing is saved and the call fails.
+    func joinWithPin(address: String, pin: String, replaceCircle: Bool, circle: String? = nil) -> String {
+        #if UNISYNC_FFI_LINKED
+        return address.withCString { target in
+            pin.withCString { code in
+                guard let circle else { return take(c_join_with_pin(target, code, replaceCircle, nil)) }
+                return circle.withCString { take(c_join_with_pin(target, code, replaceCircle, $0)) }
+            }
+        }
+        #else
+        return unavailable
+        #endif
+    }
+
+    /// See `joinWithPin`.
+    func joinWithQr(_ uri: String, replaceCircle: Bool, circle: String? = nil) -> String {
+        #if UNISYNC_FFI_LINKED
+        return uri.withCString { link in
+            guard let circle else { return take(c_join_with_qr(link, replaceCircle, nil)) }
+            return circle.withCString { take(c_join_with_qr(link, replaceCircle, $0)) }
+        }
         #else
         return unavailable
         #endif

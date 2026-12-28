@@ -8,6 +8,7 @@ import kotlinx.coroutines.ensureActive
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.copyAttachments
 import org.unisync.android.clipboard.writeTextClip
+import org.unisync.android.ui.state.spokenSummary
 import org.unisync.android.ui.theme.UniSyncPrefs
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -100,11 +101,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.GlyphCircle
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.SegmentedControl
-import org.unisync.android.ui.components.SettingRow
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.SettingsDivider
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncFilterChips
@@ -112,7 +114,6 @@ import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSearchField
-import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.kindIcon
 import org.unisync.android.ui.components.kindTint
 import org.unisync.android.ui.state.ClipActions
@@ -129,7 +130,7 @@ import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.state.urlDomain
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncCode
-import org.unisync.android.ui.theme.UniSyncMicro
+import org.unisync.android.ui.theme.UniSyncMicroName
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.Locale
@@ -967,8 +968,9 @@ internal class CopiedStackController(
         _uiState.update { it.copy(plainTextOnly = enabled) }
     }
 
-    fun updatePickerFilter(filter: ClipFilter) {
+    suspend fun updatePickerFilter(filter: ClipFilter) {
         _uiState.update { it.copy(pickerFilter = filter) }
+        if (_uiState.value.pickerOpen) updatePickerQuery(_uiState.value.pickerQuery)
     }
 
     fun closePicker() {
@@ -1596,7 +1598,10 @@ internal class CopiedStackController(
             return
         }
         val search = searchSeq.incrementAndGet()
-        val clips = historySource.searchHistory(query, limit = 120)
+        // shortcut: the engine can't filter by type here, so look through its maximum of 500 clips.
+        // Pass the type to the engine if people keep longer histories and miss older ones.
+        val limit = if (_uiState.value.pickerFilter == ClipFilter.ALL) 120 else 500
+        val clips = historySource.searchHistory(query, limit)
         val state = _uiState.value
         if (securityEpoch.get() == expectedEpoch && searchSeq.get() == search &&
             state.pickerOpen && state.pickerQuery == query && !state.session.locked
@@ -1619,7 +1624,21 @@ internal class CopiedStackController(
         val raw = withContext(NonCancellable) {
             transport.call(StackOps.ACK, JSONObject().put("ticket", ticket))
         }
-        return applyMutationEnvelopeIfCurrent(epoch, seq, CopiedStackCodec.parseStateResponse(raw))
+        val payload = CopiedStackCodec.unwrapPayload(raw)
+        val warning = if (payload.isNull("warning")) "" else payload.optString("warning")
+        // The clip is copied even when the engine can't return the new queue with the answer.
+        val current = if (payload.has("state") || !payload.optBoolean("committed")) {
+            applyMutationEnvelopeIfCurrent(epoch, seq, CopiedStackCodec.parseStateResponse(raw))
+        } else {
+            refresh()
+            epoch == securityEpoch.get() && seq == mutationSeq.get()
+        }
+        if (current && warning.isNotBlank()) {
+            clipboardSink.feedbackConfirm()
+            clipboardSink.notify(warning)
+            return false
+        }
+        return current
     }
 
     private suspend fun handleCopyError(epoch: Long, seq: Long, error: Throwable) {
@@ -2203,48 +2222,36 @@ internal fun CopiedStackScreenBody(
                         )
                         Spacer(Modifier.height(6.dp))
                         SettingsDivider()
-                        SettingRow(
+                        SwitchRow(
                             title = "Keep & loop items",
                             subtitle = "Keep clips in the stack and cycle back to the start after staging the last item.",
-                            trailing = {
-                                UniSyncSwitch(
-                                    checked = session.keepItems,
-                                    onCheckedChange = { checked ->
-                                        scope.launch { controller.setKeepItems(checked) }
-                                    },
-                                    enabled = !ui.busy,
-                                )
+                            checked = session.keepItems,
+                            onCheckedChange = { checked ->
+                                scope.launch { controller.setKeepItems(checked) }
                             },
+                            enabled = !ui.busy
                         )
                         SettingsDivider()
-                        SettingRow(
+                        SwitchRow(
                             title = "Stage as plain text",
                             subtitle = "Copy unformatted text without rich HTML when staging text clips.",
-                            trailing = {
-                                UniSyncSwitch(
-                                    checked = ui.plainTextOnly,
-                                    onCheckedChange = controller::setPlainTextOnly,
-                                    enabled = !ui.busy,
-                                )
-                            },
+                            checked = ui.plainTextOnly,
+                            onCheckedChange = controller::setPlainTextOnly,
+                            enabled = !ui.busy
                         )
                         SettingsDivider()
-                        SettingRow(
+                        SwitchRow(
                             title = "Armed for sequential paste",
                             subtitle = if (session.armed) {
                                 "Active · switch apps and tap Stage Next between pastes."
                             } else {
                                 "Paused · arm the stack to prepare sequential staging."
                             },
-                            trailing = {
-                                UniSyncSwitch(
-                                    checked = session.armed,
-                                    onCheckedChange = { checked ->
-                                        scope.launch { controller.setArmed(checked) }
-                                    },
-                                    enabled = !ui.busy,
-                                )
+                            checked = session.armed,
+                            onCheckedChange = { checked ->
+                                scope.launch { controller.setArmed(checked) }
                             },
+                            enabled = !ui.busy
                         )
                     }
                 }
@@ -2386,7 +2393,7 @@ internal fun CopiedStackScreenBody(
             busy = ui.busy,
             nowMs = nowMs,
             onQueryChange = { q -> scope.launch { controller.updatePickerQuery(q) } },
-            onFilterChange = controller::updatePickerFilter,
+            onFilterChange = { filter -> scope.launch { controller.updatePickerFilter(filter) } },
             onToggleClip = { item -> scope.launch { controller.toggleClipInStack(item.id) } },
             onCaptureNow = actions::captureNow,
             onDismiss = controller::closePicker,
@@ -2448,6 +2455,16 @@ private fun StackLockedCard(
     onClear: () -> Unit,
 ) {
     val c = UniSyncTheme.colors
+    var confirmingClear by remember { mutableStateOf(false) }
+    if (confirmingClear) {
+        ConfirmDialog(
+            title = "Clear the Copied Stack?",
+            text = "Every queued clip leaves the stack. The clips stay in your history.",
+            confirmLabel = "Clear and reset",
+            onConfirm = onClear,
+            onDismiss = { confirmingClear = false },
+        )
+    }
     UniSyncCard(
         modifier = Modifier.fillMaxWidth(),
         borderColor = c.e2ee.attention.border,
@@ -2504,7 +2521,7 @@ private fun StackLockedCard(
                 Text("Unlock Stack")
             }
             OutlinedButton(
-                onClick = onClear,
+                onClick = { confirmingClear = true },
                 enabled = !busy,
                 border = BorderStroke(1.dp, c.border.default),
                 shape = RoundedCornerShape(10.dp),
@@ -2598,7 +2615,7 @@ private fun NextUpPreviewWell(
         ) {
             Text(
                 text = "NEXT UP",
-                style = UniSyncMicro,
+                style = UniSyncMicroName,
                 color = c.accent.fg,
             )
             Icon(
@@ -2676,7 +2693,7 @@ private fun CurrentlyStagedBanner(
             ) {
                 Text(
                     text = "STAGED ON CLIPBOARD",
-                    style = UniSyncMicro,
+                    style = UniSyncMicroName,
                     color = tone.fg,
                 )
                 if (stagedAtMs != null && stagedAtMs > 0L) {
@@ -2990,10 +3007,11 @@ private fun ClipPickerBottomSheet(
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                                 .semantics {
+                                    val summary = item.spokenSummary()
                                     contentDescription = if (inStack) {
-                                        "Queued at position $position. Tap to remove from Copied Stack."
+                                        "$summary. Queued at position $position. Tap to remove from Copied Stack."
                                     } else {
-                                        "Tap to add clip to Copied Stack."
+                                        "$summary. Tap to add clip to Copied Stack."
                                     }
                                 },
                             verticalAlignment = Alignment.CenterVertically,

@@ -1,7 +1,7 @@
 //! UniSync canonical wire protocol v1.
 //!
 //! Defines strongly typed clipboard records (7 multi-representation types),
-//! Hybrid Logical Clock (HLC) causal ordering, CRDT mutations, RFC 9382 SPAKE2
+//! Hybrid Logical Clock (HLC) causal ordering, CRDT mutations, SPAKE2
 //! pairing envelopes, Signed Device Circle epochs, and length-prefixed CBOR
 //! wire framing shared across all platforms and transports.
 
@@ -52,7 +52,7 @@ pub const DEFAULT_WAN_MAX_FILE_BYTES: u64 = u64::MAX;
 /// NEVER shares a handler or cert verifier with `UNISYNC_ALPN` (`/unisync/sync/1`).
 pub const TEAM_DISPATCH_ALPN: &[u8] = b"/unisync/team/1";
 
-/// Dedicated QUIC ALPN for RFC 9382 SPAKE2 Team Circle joining (Room Code / QR).
+/// Dedicated QUIC ALPN for SPAKE2 Team Circle joining (Room Code / QR).
 pub const TEAM_JOIN_ALPN: &[u8] = b"/unisync/team/join/1";
 
 /// Dedicated QUIC ALPN for LAN-only Nearby Host Approval joining (SAS + 4-tile Motif).

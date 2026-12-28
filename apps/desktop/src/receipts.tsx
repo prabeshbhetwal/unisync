@@ -1,5 +1,4 @@
 import { attachmentLimit } from "./clipboard-policy";
-import { useEffect, useRef } from "react";
 import type {
   ClipboardDownloadPolicyState,
   PasteItemDto,
@@ -21,7 +20,6 @@ export interface PeerReceiptRow {
   gated: boolean;
   statusLabel: string;
   tone: PeerDeliveryTone;
-  glyph: "check" | "double" | "down" | "clock" | "dot";
 }
 
 export interface DeliveryReceiptSummary {
@@ -38,7 +36,6 @@ export interface DeliveryReceiptSummary {
   countLabel: string;
   summaryText: string;
   tooltip: string;
-  footerHint: string;
   rows: PeerReceiptRow[];
 }
 
@@ -54,21 +51,6 @@ function formatLimitShort(bytes: number): string {
   }
   if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${Math.round(bytes)} B`;
-}
-
-/** Deterministic compact BLAKE3-256 display fingerprint derived from clip metadata. */
-export function computeBlake3DisplayHash(item: Pick<PasteItemDto, "id" | "updated_ms" | "total_size_bytes">): string {
-  const seed = `${item.id}:${item.updated_ms}:${item.total_size_bytes}`;
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < seed.length; i++) {
-    const ch = seed.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
-    h2 = Math.imul(h2 ^ (ch + i * 7), 2246822519) >>> 0;
-  }
-  const left = h1.toString(16).padStart(8, "0").slice(0, 4);
-  const right = h2.toString(16).padStart(8, "0").slice(0, 4);
-  return `b3:${left}…${right}`;
 }
 
 /**
@@ -126,15 +108,14 @@ export function computeDeliveryReceipt(
     gated: false,
     statusLabel: uncached
       ? limitLabel && exceedsPolicyBytes
-        ? `On demand · >${limitLabel}`
-        : "On demand"
+        ? `Not downloaded · over ${limitLabel}`
+        : "Not downloaded"
       : selfIsOrigin
-        ? "Origin · BLAKE3 ✓"
+        ? "Copied here"
         : item.kept_offline
-          ? "Kept offline · ✓✓"
-          : "Cached · BLAKE3 ✓✓",
+          ? "Kept offline"
+          : "Saved here",
     tone: uncached ? "limit" : state === "all" ? "all" : "local",
-    glyph: uncached ? "down" : "check",
   });
 
   const sortedRemotes = [...paired].sort(
@@ -152,20 +133,16 @@ export function computeDeliveryReceipt(
     const acked = !gated && ackedSet.has(peer.device_id);
     let statusLabel: string;
     let tone: PeerDeliveryTone;
-    let glyph: PeerReceiptRow["glyph"];
 
     if (gated) {
-      statusLabel = "Not eligible";
+      statusLabel = "Not shared with this device";
       tone = "local";
-      glyph = "dot";
     } else if (acked) {
-      statusLabel = isAttachment ? "Metadata confirmed" : isOrigin ? "Origin · Confirmed" : "Confirmed";
+      statusLabel = isAttachment ? "Details received" : "Delivered";
       tone = state === "all" ? "all" : "online";
-      glyph = "double";
     } else {
-      statusLabel = peer.connected ? "Online · Unconfirmed" : "Offline · Unconfirmed";
+      statusLabel = peer.connected ? "Online · not confirmed yet" : "Offline · not confirmed yet";
       tone = peer.connected ? "local" : "limit";
-      glyph = peer.connected ? "dot" : "clock";
     }
 
     rows.push({
@@ -179,56 +156,33 @@ export function computeDeliveryReceipt(
       gated,
       statusLabel,
       tone,
-      glyph,
     });
   }
 
-  const unconfirmedCount = Math.max(0, remotePeerCount - ackedRemoteCount);
   const countLabel = `${deliveredCount}/${totalCircleCount}`;
+  const others = remotePeerCount === 1 ? remotePeers[0].device_name : `${remotePeerCount} other devices`;
+  // A peer acknowledges an attachment's record, not its bytes, so never call that "delivered".
+  const verb = isAttachment ? "Details received by" : "Delivered to";
 
   let summaryText: string;
-  let tooltip: string;
-  let footerHint: string;
-
-  if (state === "limit") {
-    const limitPart =
-      exceedsPolicyBytes && limitLabel
-        ? `>${limitLabel}`
-        : effectivePolicy?.mode === "text_only"
-          ? "Text-only rule"
-          : effectivePolicy?.mode === "off"
-            ? "Auto-download off"
-            : "On demand";
-    summaryText = `${deliveredCount}/${totalCircleCount} meta · ${limitPart}`;
-    tooltip =
-      exceedsPolicyBytes && limitLabel
-        ? `Metadata synced · Held above ${limitLabel} auto-sync limit (click for BLAKE3 proof)`
-        : "Metadata synced · Available on demand (click for BLAKE3 proof)";
-    footerHint = "Amber = metadata-first / on-demand";
+  if (uncached) {
+    summaryText = exceedsPolicyBytes && limitLabel
+      ? `Not downloaded · over your ${limitLabel} limit`
+      : "Not downloaded yet";
+  } else if (remotePeerCount === 0) {
+    summaryText = "Only on this device";
   } else if (state === "all") {
-    summaryText = `BLAKE3 Verified ${totalCircleCount}/${totalCircleCount}`;
-    tooltip = `BLAKE3 verified revision on ${totalCircleCount} eligible devices`;
-    footerHint = "All eligible devices confirmed this revision";
+    summaryText = `${verb} ${remotePeerCount === 1 ? others : `all ${others}`}`;
   } else if (state === "online") {
-    summaryText =
-      unconfirmedCount > 0
-        ? `${deliveredCount}/${totalCircleCount} verified · ${unconfirmedCount} unconfirmed`
-        : `${deliveredCount}/${totalCircleCount} online verified`;
-    tooltip = `Delivered to ${ackedRemoteCount} of ${remotePeerCount} eligible ${remotePeerCount === 1 ? "device" : "devices"} · ${unconfirmedCount} unconfirmed`;
-    footerHint = "Acknowledgements track this clip revision";
+    summaryText = `${verb} ${ackedRemoteCount} of ${others}`;
   } else {
-    summaryText = remotePeerCount > 0 ? `Local only (1/${totalCircleCount})` : "Local only";
-    tooltip =
-      remotePeerCount > 0
-        ? "Saved locally · Waiting for peer delivery confirmation"
-        : "Saved locally on this device only";
-    footerHint = "Local vault copy";
+    summaryText = `Waiting to reach ${others}`;
   }
 
-  if (paired.length > remotePeerCount) {
-    tooltip += ` · ${paired.length - remotePeerCount} not eligible`;
-    footerHint = "Only eligible devices count towards delivery";
-  }
+  const excluded = paired.length - remotePeerCount;
+  const tooltip = excluded > 0
+    ? `${summaryText} · not shared with ${excluded} ${excluded === 1 ? "device" : "devices"}`
+    : summaryText;
   return {
     state,
     isOverLimit: exceedsPolicyBytes,
@@ -243,191 +197,20 @@ export function computeDeliveryReceipt(
     countLabel,
     summaryText,
     tooltip,
-    footerHint,
     rows,
   };
 }
 
-/** Crisp 12px Translucent Whisper-Glass Circular Receipt Badge with 24px invisible hit target. */
-export function DeliveryReceiptBadge({
-  receipt,
-  fresh = false,
-  promoted = false,
-  onClick,
-}: {
-  receipt: DeliveryReceiptSummary;
-  fresh?: boolean;
-  promoted?: boolean;
-  onClick?: (anchor: HTMLButtonElement) => void;
-}) {
-  const cls = [
-    "tick-circle",
-    `rc-${receipt.state}`,
-    promoted && receipt.state === "all" ? "promoted" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
-  return (
-    <button
-      type="button"
-      className={cls}
-      data-receipt-state={receipt.state}
-      title={receipt.tooltip}
-      aria-label={receipt.tooltip}
-      onClick={event => {
-        event.stopPropagation();
-        onClick?.(event.currentTarget);
-      }}
-    >
-      {receipt.state === "limit" ? (
-        <svg className="tc-svg" viewBox="0 0 12 12" aria-hidden="true">
-          <path d="M6 2.3v6.8M3.3 6.6 6 9.3l2.7-2.7" />
-        </svg>
-      ) : receipt.state === "local" ? (
-        <svg className={"tc-svg" + (fresh ? " fresh" : "")} viewBox="0 0 12 12" aria-hidden="true">
-          <path d="M2.6 6.3 5 8.7 9.6 3.5" />
-        </svg>
-      ) : (
-        <svg className={"tc-svg" + (fresh ? " fresh" : "")} viewBox="0 0 13 11" aria-hidden="true">
-          <path d="M1.1 6 3.4 8.4 8.0 2.7" />
-          <path d="M4.8 6 7.1 8.4 11.7 2.7" />
-        </svg>
-      )}
-    </button>
-  );
+export interface ReceiptMark {
+  kind: "waiting" | "remote";
+  glyph: string;
+  label: string;
 }
 
-function PeerRowGlyph({ glyph }: { glyph: PeerReceiptRow["glyph"] }) {
-  switch (glyph) {
-    case "double":
-      return (
-        <svg className="tc-svg" viewBox="0 0 13 11" aria-hidden="true">
-          <path d="M1.1 6 3.4 8.4 8.0 2.7" />
-          <path d="M4.8 6 7.1 8.4 11.7 2.7" />
-        </svg>
-      );
-    case "down":
-      return (
-        <svg className="tc-svg" viewBox="0 0 12 12" aria-hidden="true">
-          <path d="M6 2.3v6.8M3.3 6.6 6 9.3l2.7-2.7" />
-        </svg>
-      );
-    case "clock":
-      return (
-        <svg className="tc-svg" viewBox="0 0 12 12" aria-hidden="true">
-          <circle cx="6" cy="6" r="4" />
-          <path d="M6 3.8V6l1.7 1" />
-        </svg>
-      );
-    case "dot":
-      return (
-        <svg className="tc-svg" viewBox="0 0 12 12" aria-hidden="true">
-          <circle cx="6" cy="6" r="1.4" fill="currentColor" stroke="none" />
-        </svg>
-      );
-    default:
-      return (
-        <svg className="tc-svg" viewBox="0 0 12 12" aria-hidden="true">
-          <path d="M2.6 6.3 5 8.7 9.6 3.5" />
-        </svg>
-      );
-  }
-}
-
-/** Floating Per-Device Delivery Receipt Popover anchored cleanly within the viewport. */
-export function ReceiptPopover({
-  title,
-  receipt,
-  anchorRect,
-  onClose,
-}: {
-  title: string;
-  receipt: DeliveryReceiptSummary;
-  anchorRect: { top: number; bottom: number; left: number; right: number } | null;
-  onClose: () => void;
-}) {
-  const popRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const onPointerDown = (event: MouseEvent) => {
-      if (popRef.current && !popRef.current.contains(event.target as Node)) {
-        onClose();
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [onClose]);
-
-  const width = 272;
-  const estHeight = Math.min(320, 96 + Math.min(receipt.rows.length, 6) * 26);
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1040;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 720;
-
-  let left = 16;
-  let top = 64;
-  if (anchorRect) {
-    left = Math.min(Math.max(12, anchorRect.right - width), vw - width - 12);
-    const below = anchorRect.bottom + 8;
-    top = below + estHeight > vh - 12 ? Math.max(12, anchorRect.top - estHeight - 8) : below;
-  }
-
-  const visibleRows = receipt.rows.slice(0, 6);
-  const hiddenRows = receipt.rows.slice(6);
-  const hiddenEligible = hiddenRows.filter(row => !row.gated);
-  const hiddenAcked = hiddenEligible.filter(row => row.acked).length;
-  const shortTitle = title.length > 26 ? `${title.slice(0, 25)}…` : title;
-
-  return (
-    <div
-      ref={popRef}
-      className="receipt-pop open"
-      role="dialog"
-      aria-label="Delivery receipt breakdown"
-      style={{ left, top }}
-      onClick={event => event.stopPropagation()}
-    >
-      <div className="rp-head">
-        <strong title={title}>{shortTitle}</strong>
-        <span>{receipt.countLabel}</span>
-      </div>
-      <div className="rp-rows">
-        {visibleRows.map(row => (
-          <div className="rp-row" key={row.deviceId}>
-            <span className="rp-l">
-              <span className={`rp-dot tone-${row.tone}`} aria-hidden="true">
-                <PeerRowGlyph glyph={row.glyph} />
-              </span>
-              <span className="rp-name" title={`${row.deviceName} (${row.platform})`}>
-                {row.deviceName}
-              </span>
-            </span>
-            <span className="rp-r">{row.statusLabel}</span>
-          </div>
-        ))}
-        {hiddenRows.length > 0 && (
-          <div className="rp-row rp-more">
-            <span className="rp-l">+ {hiddenRows.length} Circle peers</span>
-            <span className="rp-r">
-              {hiddenAcked}/{hiddenEligible.length} confirmed · {hiddenRows.length - hiddenEligible.length} excluded
-            </span>
-          </div>
-        )}
-      </div>
-      <div className="rp-foot">
-        <span>{receipt.footerHint}</span>
-        <span className="mono">BLAKE3</span>
-      </div>
-    </div>
-  );
+/** List marker for clips that still need attention. Fully delivered and local-only clips show nothing. */
+export function receiptMark(receipt: DeliveryReceiptSummary | null): ReceiptMark | null {
+  if (!receipt) return null;
+  if (receipt.state === "limit") return { kind: "remote", glyph: "↓", label: receipt.tooltip };
+  if (receipt.remotePeerCount === 0 || receipt.state === "all") return null;
+  return { kind: "waiting", glyph: "…", label: receipt.tooltip };
 }

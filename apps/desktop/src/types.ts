@@ -137,6 +137,12 @@ export interface DeviceTabPrefUpdate {
 
 export type PasteStackMode = "fifo" | "lifo";
 
+/** How a queue paste ended. Sent only when there is something to tell the person. */
+export interface PasteStackResultDto {
+  outcome?: "empty" | "pasted" | "copied_only" | "missing" | "failed";
+  message?: string | null;
+}
+
 export interface PasteStackItemDto {
   item_id: string;
   preview_text: string;
@@ -439,6 +445,8 @@ export interface TeamDispatchStudioProps {
   open: boolean;
   onClose: () => void;
   stagedItemIds: string[];
+  /** The person already chosen when the sender opens, if any. */
+  initialRecipientId?: string | null;
   items: PasteItemDto[];
   circles: TeamCircleDto[];
   activeCircleId: string | null;
@@ -452,6 +460,7 @@ export interface TeamDispatchStudioProps {
 // =============================================================================
 
 export interface OtpInfoDto {
+  badge_expires_at_ms?: number | null;
   code: string;
   normalized_code: string;
   service_name?: string | null;
@@ -686,9 +695,22 @@ export interface NearbyPairingPrompt {
   request_id: string;
   device_name: string;
   platform: string;
+  /** Six digits to compare on both screens. Empty when a PIN or QR code was used. */
   verification_code: string;
   expires_at_ms?: number;
+  /** The other device asked to pair with this one. */
   incoming: boolean;
+  /** This device approved and the other one has not answered yet. */
+  approved?: boolean;
+}
+
+export interface PairingJoinDetails {
+  device_name: string | null;
+  expired: boolean;
+  leaves_circle: boolean;
+  other_circle_members: number;
+  /** The Circle these details describe. Joining fails if it changed since. */
+  circle: string;
 }
 
 export interface PairingOfferDto {
@@ -790,7 +812,10 @@ export interface StatusDto extends Appearance {
   relay_url: string | null;
   relay_token_configured?: boolean;
   hotkey_registered?: boolean;
+  /** True only on Linux with Wayland, and only while at least one app is ignored. */
   wayland_exclusion_limited?: boolean;
+  /** Saves copies whose app Wayland does not name. Missing when the program has no such setting. */
+  wayland_capture_unknown_source?: boolean;
   excluded_apps: string[];
   all_tags: string[];
   peers: PeerDto[];
@@ -838,5 +863,6 @@ export interface RevokeRemoteControlGrantDto {
 }
 
 export interface RemoteSettingsChangedEventDto {
+  controller_name?: string;
   change: string;
 }

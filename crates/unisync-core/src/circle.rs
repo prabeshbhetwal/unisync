@@ -216,6 +216,18 @@ impl CircleManager {
         &self.snapshot.circle_secret_epoch_key
     }
 
+    /// Identifies this Circle and its set of members. Renames and other profile changes keep it.
+    pub fn membership_tag(&self) -> String {
+        let mut ids: Vec<_> = self.active_members().iter().map(|m| m.device_id).collect();
+        ids.sort_unstable();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.circle_id().to_hex().as_bytes());
+        for id in ids {
+            hasher.update(id.to_hex().as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
     pub fn active_members(&self) -> &[DeviceProfile] {
         &self.snapshot.latest_epoch.body.members
     }
@@ -274,6 +286,14 @@ impl CircleManager {
         if DeviceId::from_ed25519_pub(&new_member.ed25519_pub) != new_member.device_id {
             return Err(CircleError::InvalidState(
                 "member device_id does not match ed25519_pub".into(),
+            ));
+        }
+        if self
+            .find_member(&new_member.device_id)
+            .is_some_and(|existing| existing.x25519_pub != new_member.x25519_pub)
+        {
+            return Err(CircleError::InvalidState(
+                "an active member's keys cannot be replaced by another device".into(),
             ));
         }
         let prev = &self.snapshot.latest_epoch;
@@ -413,6 +433,7 @@ impl CircleManager {
     /// Verifies and applies a single incoming next epoch from a trusted peer.
     pub fn apply_remote_epoch(&mut self, next: CircleEpoch) -> Result<(), CircleError> {
         verify_next_epoch(&self.snapshot.latest_epoch, &next)?;
+        check_received_epoch(&self.snapshot.latest_epoch, &next)?;
         let old_rotation = self.rotation_epoch_hash()?;
         self.snapshot.epoch_chain.push(next.clone());
         self.snapshot.latest_epoch = next;
@@ -691,6 +712,9 @@ impl CircleManager {
                 ChainMerge::RemoteBehind
             });
         }
+        for pair in remote[d - 1..].windows(2) {
+            check_received_epoch(&pair[0], &pair[1])?;
+        }
         if d == local.len() {
             let applied = remote.len() - local.len();
             self.replace_chain(remote)?;
@@ -839,6 +863,35 @@ fn author_seniority(prefix: &[CircleEpoch], author: &DeviceId) -> u64 {
         })
         .map(|e| e.body.epoch)
         .unwrap_or(u64::MAX)
+}
+
+/// Limits on epochs newly received from another member. Chains already stored on this device
+/// are not re-judged by these rules, so an existing Circle always loads.
+fn check_received_epoch(prev: &CircleEpoch, next: &CircleEpoch) -> Result<(), CircleError> {
+    match &next.body.action {
+        CircleAction::AddMember { member }
+            if prev.body.members.iter().any(|existing| {
+                existing.device_id == member.device_id && existing.x25519_pub != member.x25519_pub
+            }) =>
+        {
+            Err(CircleError::InvalidState(
+                "an active member's keys cannot be replaced by another device".into(),
+            ))
+        }
+        CircleAction::RevokeMember {
+            revoked_device_id, ..
+        } if !prev
+            .body
+            .members
+            .iter()
+            .any(|existing| existing.device_id == *revoked_device_id) =>
+        {
+            Err(CircleError::InvalidState(
+                "revocation names a device that is not a member".into(),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Total order over competing epochs at the same height (lower wins).
@@ -1293,6 +1346,59 @@ mod tests {
         assert!(lin_c.is_revoked(&did(&lin)));
         assert!(mac_c.replay_plan(&orphaned, did(&mac)).is_empty());
         assert!(win_c.replay_plan(&orphaned, did(&win)).is_empty());
+    }
+
+    #[test]
+    fn received_epochs_cannot_replace_member_keys_or_revoke_strangers() {
+        let (mac, win, phone, stranger) = (dev("mac"), dev("win"), dev("phone"), dev("stranger"));
+        let mut mac_c = CircleManager::create(&mac.id, mac.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, win.prof.clone()).unwrap();
+        mac_c.add_member(&mac.id, phone.prof.clone()).unwrap();
+        let mut phone_c = CircleManager::from_verified_snapshot(mac_c.snapshot().clone()).unwrap();
+        let prev = mac_c.snapshot().latest_epoch.clone();
+
+        let mut rewritten = phone.prof.clone();
+        rewritten.x25519_pub = stranger.prof.x25519_pub;
+        assert!(mac_c.add_member(&mac.id, rewritten.clone()).is_err());
+
+        let sign = |action: CircleAction, members: Vec<DeviceProfile>, revoked_ids| {
+            sign_epoch(
+                CircleEpochBody {
+                    circle_id: prev.body.circle_id,
+                    epoch: prev.body.epoch + 1,
+                    prev_epoch_hash: prev.epoch_hash().unwrap(),
+                    author_device_id: did(&win),
+                    timestamp_ms: now_unix_ms(),
+                    action,
+                    members,
+                    revoked_ids,
+                },
+                &win.id,
+            )
+            .unwrap()
+        };
+        let mut members = prev.body.members.clone();
+        members.retain(|m| m.device_id != did(&phone));
+        members.push(rewritten.clone());
+        members.sort_by_key(|m| m.device_id);
+        let rewrite = sign(CircleAction::AddMember { member: rewritten }, members, vec![]);
+        let stranger_revoked = sign(
+            CircleAction::RevokeMember {
+                revoked_device_id: did(&stranger),
+                reason: String::new(),
+            },
+            prev.body.members.clone(),
+            vec![did(&stranger)],
+        );
+        for epoch in [rewrite, stranger_revoked] {
+            assert!(phone_c
+                .merge_remote_chain(std::slice::from_ref(&epoch), false)
+                .is_err());
+            assert!(phone_c.apply_remote_epoch(epoch).is_err());
+        }
+        // Pairing an existing member again with its own keys still works.
+        let again = mac_c.add_member(&mac.id, phone.prof.clone()).unwrap();
+        phone_c.apply_remote_epoch(again).unwrap();
     }
 
     #[test]

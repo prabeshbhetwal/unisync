@@ -21,6 +21,8 @@ import org.unisync.android.nativebridge.OtpInfo
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.SmartLens
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.codeUseMessage
+import org.unisync.android.nativebridge.codeWasBurned
 import org.unisync.android.nativebridge.parseOtpConfig
 import org.unisync.android.nativebridge.parseSmartLensCounts
 import org.unisync.android.ui.state.ClipFilter
@@ -36,6 +38,49 @@ import org.unisync.android.ui.state.parseColorClip
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class SmartViewsAndBridgeTest {
+
+    @Test
+    fun aCodeIsOnlyCalledBurnedWhenTheEngineDeletedIt() {
+        fun response(ok: Boolean, burned: Boolean) =
+            JSONObject().put("ok", ok).put("data", JSONObject().put("consumed", true).put("burned", burned))
+        assertTrue(codeWasBurned(response(ok = true, burned = true)))
+        assertFalse(codeWasBurned(response(ok = true, burned = false)))
+        assertFalse(codeWasBurned(response(ok = false, burned = true)))
+        assertFalse(codeWasBurned(JSONObject().put("ok", true)))
+        assertFalse(codeWasBurned(null))
+
+        assertEquals("Code copied but could not be burned", codeUseMessage("copied", burnRequested = true, burned = false))
+        // The engine's own setting can burn a code this app only marked as used.
+        assertEquals("Code copied & burned", codeUseMessage("copied", burnRequested = false, burned = true))
+        assertEquals("Code inserted", codeUseMessage("inserted", burnRequested = false, burned = false))
+    }
+
+    @Test
+    fun aCopiedCodeKeepsItsTextWhenTheCodeLabelEnds() {
+        val item = UniSyncBridge.parsePasteItem(
+            JSONObject()
+                .put("id", "item-copied-code")
+                .put("origin_device_id", "dev-1")
+                .put("origin_device_name", "Desk")
+                .put("created_ms", 1_700_000_000_000L)
+                .put("updated_ms", 1_700_000_000_000L)
+                .put("primary_type", "PlainText")
+                .put("preview_text", "482910")
+                .put("expires_at_ms", JSONObject.NULL)
+                .put(
+                    "otp_info",
+                    JSONObject().put("code", "482910").put("normalized_code", "482910")
+                        .put("channel", "clipboard").put("badge_expires_at_ms", 1_700_000_300_000L)
+                )
+        )
+        assertTrue(item.isOtp)
+        assertEquals(1_700_000_300_000L, item.codeExpiresAtMs)
+        assertFalse(item.isExpired(1_700_000_400_000L))
+        assertFalse(item.codeExpired(1_700_000_299_999L))
+        assertTrue(item.codeExpired(1_700_000_300_000L))
+        assertFalse(item.codeCanBeBurned)
+        assertTrue(item.copy(expiresAtMs = 1_700_000_300_000L).codeCanBeBurned)
+    }
 
     @Test
     fun bridgeParsesOtpInfoSmartLensExpiryAndDetectedEntities() {

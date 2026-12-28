@@ -3,7 +3,6 @@ package org.unisync.android.ui.state
 import android.content.Context
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,16 +13,20 @@ import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.LocalAttachment
+import org.unisync.android.clipboard.ReceivedFiles
 import org.unisync.android.clipboard.copyAttachments
 import org.unisync.android.clipboard.openAttachment
 import org.unisync.android.clipboard.receivedAttachment
 import org.unisync.android.clipboard.shareAttachments
+import org.unisync.android.clipboard.writeItemClip
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.ClipboardDownloadMode
 import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.DetectedEntity
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.codeUseMessage
+import org.unisync.android.nativebridge.codeWasBurned
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefsState
 
@@ -32,10 +35,10 @@ enum class AttachmentRequest { DOWNLOAD, KEEP_OFFLINE }
 
 /** UI-facing clip operations; every engine call runs off the main thread with tactile haptic feedback. */
 class ClipActions internal constructor(
-    private val context: Context,
-    private val scope: CoroutineScope,
-    private val snackbar: SnackbarHostState,
-    private val prefs: UniSyncPrefsState,
+    internal val context: Context,
+    internal val scope: CoroutineScope,
+    internal val snackbar: SnackbarHostState,
+    internal val prefs: UniSyncPrefsState,
     private val hasWindowFocus: () -> Boolean,
     private val hapticConfirm: () -> Unit = {},
     private val hapticReject: () -> Unit = {},
@@ -56,10 +59,9 @@ class ClipActions internal constructor(
         }
     }
 
-    private suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
+    internal suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
         if (!isVisible(item)) return null
-        val previewBytes = item.previewText.encodeToByteArray().size.toLong()
-        if (item.totalSizeBytes <= previewBytes && item.clipboardHtml == null) {
+        if (item.previewIsWholeText && item.clipboardHtml == null) {
             return item.previewText to item.clipboardHtml
         }
         val hydrated = withContext(Dispatchers.IO) {
@@ -85,12 +87,14 @@ class ClipActions internal constructor(
     }
 
     fun copy(item: PasteItem) {
-        if (item.isAttachment) {
+        if (item.otpInfo != null) {
+            copyOtp(item)
+        } else if (item.isAttachment) {
             withAttachments(item) { performFileAction(it, FileAction.COPY, sourceItem = item) }
         } else {
             scope.launch {
                 val (fullText, fullHtml) = hydrateText(item) ?: return@launch
-                val ok = runCatching { context.writeTextClip("UniSync", fullText, fullHtml) }.isSuccess
+                val ok = runCatching { context.writeItemClip(item, fullText, fullHtml) }.isSuccess
                 if (ok) {
                     hapticConfirm()
                     promoteInBackground(item)
@@ -103,9 +107,10 @@ class ClipActions internal constructor(
     }
 
     fun copyAsPlainText(item: PasteItem) {
+        if (item.otpInfo != null) return copyOtp(item)
         scope.launch {
             val (fullText, _) = hydrateText(item) ?: return@launch
-            val ok = runCatching { context.writeTextClip("UniSync", fullText, html = null) }.isSuccess
+            val ok = runCatching { context.writeItemClip(item, fullText) }.isSuccess
             if (ok) {
                 hapticConfirm()
                 promoteInBackground(item)
@@ -133,7 +138,7 @@ class ClipActions internal constructor(
         sourceItem: PasteItem,
         promote: Boolean = sourceItem.kind() == ClipKind.COLOR
     ) = whenVisible(sourceItem) {
-        val ok = runCatching { context.writeTextClip("UniSync", value) }.isSuccess
+        val ok = runCatching { context.writeItemClip(sourceItem, value) }.isSuccess
         if (ok) {
             hapticConfirm()
             if (promote) promoteInBackground(sourceItem)
@@ -160,7 +165,7 @@ class ClipActions internal constructor(
     fun copyCleanUrl(item: PasteItem) = scope.launch {
         val raw = hydrateText(item)?.first?.trim() ?: return@launch
         val cleaned = cleanTrackingUrl(raw)
-        val ok = runCatching { context.writeTextClip("UniSync", cleaned) }.isSuccess
+        val ok = runCatching { context.writeItemClip(item, cleaned) }.isSuccess
         if (ok) {
             hapticConfirm()
             promoteInBackground(item)
@@ -210,25 +215,21 @@ class ClipActions internal constructor(
                 return@launch
             }
             hapticConfirm()
-            val consumed = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.consumeOtp(item.id, burnAfterPaste).optBoolean("ok") }.getOrDefault(false)
+            val burn = burnAfterPaste && item.codeCanBeBurned
+            val response = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn) }.getOrNull()
             }
-            message(when {
-                !burnAfterPaste -> "Verification code copied"
-                consumed -> "Code copied & burned"
-                else -> "Code copied but could not be burned"
-            })
+            message(codeUseMessage("copied", burn, codeWasBurned(response)))
         }
     }
 
     fun burnOtp(item: PasteItem) {
         hapticConfirm()
         scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.consumeOtp(item.id, burn = true).optBoolean("ok", false) }
-                    .getOrDefault(false)
+            val response = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.consumeOtp(item.id, burn = true) }.getOrNull()
             }
-            if (ok) {
+            if (codeWasBurned(response)) {
                 message("Verification code burned")
             } else {
                 hapticReject()
@@ -237,15 +238,15 @@ class ClipActions internal constructor(
         }
     }
 
-    fun dismissOtp(item: PasteItem, suppressSender: Boolean = true) {
+    /** Dismisses this code only. Muting its sender is a separate choice: [muteOtpSender]. */
+    fun dismissOtp(item: PasteItem) {
         hapticConfirm()
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
-                runCatching { UniSyncBridge.dismissOtp(item.id, suppressSender = suppressSender).optBoolean("ok", false) }
-                    .getOrDefault(false)
+                runCatching { UniSyncBridge.dismissOtp(item.id).optBoolean("ok", false) }.getOrDefault(false)
             }
             if (ok) {
-                message(if (suppressSender) "Dismissed · sender muted for OTPs" else "Marked as not an OTP")
+                message("Code dismissed")
             } else {
                 hapticReject()
                 message("Couldn't dismiss verification code")
@@ -261,12 +262,7 @@ class ClipActions internal constructor(
         }
     }
 
-    fun togglePin(item: PasteItem) {
-        hapticConfirm()
-        scope.launch(Dispatchers.IO) {
-            runCatching { UniSyncBridge.setPinned(item.id, !item.isPinned) }
-        }
-    }
+    fun togglePin(item: PasteItem) = pinTogether(listOf(item), !item.isPinned)
 
     fun share(item: PasteItem) {
         if (item.isAttachment) {
@@ -283,33 +279,18 @@ class ClipActions internal constructor(
     }
 
     /** Removes from the feed now; the engine delete commits after the 60 s undo window. */
-    fun delete(item: PasteItem) {
-        hapticConfirm()
-        PendingDeletes.schedule(item.id, prefs.localOnlyDeletes)
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            val result = snackbar.showSnackbar(
-                message = "Clip removed",
-                actionLabel = "Undo",
-                duration = SnackbarDuration.Long
-            )
-            if (result == SnackbarResult.ActionPerformed) {
-                hapticConfirm()
-                PendingDeletes.undo(item.id)
-            }
-        }
-    }
+    fun delete(item: PasteItem) = deleteTogether(listOf(item))
 
-    fun editClip(item: PasteItem, newText: String) {
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    UniSyncBridge.editText(item.id, newText).optBoolean("ok", false)
-                }.getOrDefault(false)
-            }
-            if (ok) hapticConfirm() else hapticReject()
-            message(if (ok) "Clip updated" else "Couldn't save edit")
+    /** Returns true once the new text is stored. */
+    suspend fun editClip(item: PasteItem, newText: String): Boolean {
+        val ok = withContext(Dispatchers.IO) {
+            runCatching {
+                UniSyncBridge.editText(item.id, newText).optBoolean("ok", false)
+            }.getOrDefault(false)
         }
+        if (ok) hapticConfirm() else hapticReject()
+        message(if (ok) "Clip updated" else "Couldn't save edit")
+        return ok
     }
 
     fun saveEditAsNew(text: String) {
@@ -390,9 +371,11 @@ class ClipActions internal constructor(
         }
     }
 
-    internal fun transferFile(path: String, action: FileAction) {
+    internal fun transferFile(transferId: String, path: String, action: FileAction) {
         scope.launch {
-            val file = withContext(Dispatchers.IO) { runCatching { receivedAttachment(context, path) }.getOrNull() }
+            val file = withContext(Dispatchers.IO) {
+                runCatching { receivedAttachment(context, ReceivedFiles.locate(context, transferId, path)) }.getOrNull()
+            }
             if (file == null) {
                 hapticReject()
                 message("This file is unavailable")

@@ -603,6 +603,23 @@ class QuickShelfScreenTest {
         controller.restoreDeletedClips()
         assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
         assertEquals("restore", transport.calls.last { it.operation == "shelf.clip.action" }.args.getString("action"))
+        controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true)
+        controller.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = true)
+        assertEquals(listOf(CLIP_PERSONAL_URL, CLIP_WORK_TEXT), controller.uiState.value.lastDeletedClipIds)
+
+        // A removal the engine may have cleaned up already must not block Undo for a later one.
+        var clock = 0L
+        val late = QuickShelfController(transport, now = { clock })
+        late.loadInitial()
+        late.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true)
+        clock = 60_000L
+        late.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = true)
+        clock = 130_000L
+        late.restoreDeletedClips()
+        val lateUndo = transport.calls.last { it.operation == "shelf.clip.action" }.args
+        assertEquals("restore", lateUndo.getString("action"))
+        assertEquals(CLIP_WORK_TEXT, lateUndo.getString("item_id"))
+
         controller.deleteClips(listOf(CLIP_WORK_TEXT, CLIP_PERSONAL_URL), localOnly = true)
         val batchDelete = transport.calls.last { it.operation == "shelf.clip.action" }.args
         assertTrue(batchDelete.getBoolean("local_only"))

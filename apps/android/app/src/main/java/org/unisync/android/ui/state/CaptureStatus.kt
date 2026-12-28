@@ -2,6 +2,7 @@ package org.unisync.android.ui.state
 
 import android.content.ComponentName
 import android.content.Context
+import org.unisync.android.ui.theme.UniSyncPrefs
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import org.unisync.android.ime.UniSyncImeService
@@ -15,8 +16,8 @@ data class CaptureLayers(
 
 enum class CaptureCoverage(val label: String, val explanation: String) {
     KEYBOARD(
-        "Keyboard enabled",
-        "UniSync Clipboard Keyboard is enabled for one-tap history pasting and grabbing from any text field — tap ⌨ anytime to return to your typing keyboard."
+        "Keyboard selected",
+        "UniSync Clipboard Keyboard is selected for one-tap history pasting and grabbing from any text field — tap ⌨ anytime to return to your typing keyboard."
     ),
     SHORTCUTS(
         "Shortcuts ready",
@@ -29,7 +30,8 @@ enum class CaptureCoverage(val label: String, val explanation: String) {
 }
 
 fun CaptureLayers.coverage(): CaptureCoverage = when {
-    imeEnabled -> CaptureCoverage.KEYBOARD
+    // The keyboard only captures while it is the selected one; having it enabled does nothing.
+    imeDefault -> CaptureCoverage.KEYBOARD
     tileAdded -> CaptureCoverage.SHORTCUTS
     else -> CaptureCoverage.BASIC
 }
@@ -49,7 +51,7 @@ internal fun isUniSyncKeyboardDefault(context: Context): Boolean = runCatching {
     ComponentName.unflattenFromString(current) == keyboardComponent(context)
 }.getOrDefault(false)
 
-fun readCaptureLayers(context: Context, tileRequested: Boolean): CaptureLayers =
+fun readCaptureLayers(context: Context, tileRequested: Boolean = UniSyncPrefs.tileAdded(context)): CaptureLayers =
     CaptureLayers(
         tileAdded = tileRequested,
         imeEnabled = isImeEnabled(context),

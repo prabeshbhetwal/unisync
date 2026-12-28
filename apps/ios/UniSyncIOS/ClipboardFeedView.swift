@@ -165,7 +165,6 @@ struct ClipboardFeedView: View {
                         prompt: "Search \(store.filter.title.lowercased())")
             .onChange(of: store.filter) { _, _ in
                 store.selected = []
-                store.query = ""
                 selecting = false
                 expandedItemID = nil
             }
@@ -211,7 +210,7 @@ struct ClipboardFeedView: View {
                                 Button("Undo delete", systemImage: "arrow.uturn.backward") { store.undo(deletion) }
                             }
                             Button(
-                                viewMode == .inlineStream ? "Switch to Visual Masonry" : "Switch to Inline Stream",
+                                viewMode == .inlineStream ? "Show as Grid" : "Show as List",
                                 systemImage: viewMode == .inlineStream ? "square.grid.2x2" : "list.bullet.below.rectangle"
                             ) {
                                 withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
@@ -219,7 +218,6 @@ struct ClipboardFeedView: View {
                                 }
                             }
                             Divider()
-                            Button("Capture Clipboard", systemImage: "doc.on.clipboard") { store.captureFromPasteboard() }
                             Button("Import Files", systemImage: "folder") { importing = true }
                             Button("Hide content", systemImage: "eye.slash") { contentHidden = true }
                                 .keyboardShortcut("h", modifiers: [.command, .shift])
@@ -247,13 +245,21 @@ struct ClipboardFeedView: View {
             }
             .sheet(item: $shareItem) { item in
                 NavigationStack { ShareSheetView(ids: [item.id]) }
+                    .modifier(SpaceChangeCover(itemID: item.id, close: { shareItem = nil }))
                     .tint(appearance.accent.fg(for: effectiveScheme))
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
             .onChange(of: store.items.map(\.id)) { _, ids in
-                if let detail, !ids.contains(detail.id) { self.detail = nil }
-                if let shareItem, !ids.contains(shareItem.id) { self.shareItem = nil }
+                // Leaving the loaded pages is not the same as being deleted, so ask before closing a sheet.
+                let open = [detail?.id, shareItem?.id].compactMap { $0 }.filter { !ids.contains($0) }
+                guard !open.isEmpty else { return }
+                Task {
+                    for id in open where await store.isRemoved(id) {
+                        if detail?.id == id { detail = nil }
+                        if shareItem?.id == id { shareItem = nil }
+                    }
+                }
             }
             .sheet(item: $detail) { item in
                 PasteDetailSheet(item: item)
@@ -277,7 +283,7 @@ struct ClipboardFeedView: View {
                 }
             }
             Section {
-                if store.filtered.isEmpty && !store.loadingHistory && !store.historyError {
+                if store.filtered.isEmpty && !store.loadingHistory && !store.historyError && !store.refreshFailed {
                     emptyStateView
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -293,7 +299,7 @@ struct ClipboardFeedView: View {
                             onCopy: { store.copyOtp(item) },
                             onBurn: { store.burnOtp(item) },
                             onAutoFillAndBurn: { store.copyAndBurnOtp(item) },
-                            onDismissNotOtp: { store.dismissOtp(item, suppressSender: true) },
+                            onDismissNotOtp: { store.dismissOtp(item, suppressSender: $0) },
                             onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) },
                             onOpenDetails: { detail = item }
                         )
@@ -306,7 +312,7 @@ struct ClipboardFeedView: View {
                             }
                         }
                         .contextMenu {
-                            Button("Auto-Fill & Burn", systemImage: "bolt.fill") { store.copyAndBurnOtp(item) }
+                            Button("Copy & Burn", systemImage: "bolt.fill") { store.copyAndBurnOtp(item) }
                             Button("Copy Code", systemImage: "doc.on.doc") { store.copyOtp(item) }
                             Button(
                                 store.isOtpMasked(item) ? "Reveal Code" : "Mask Code",
@@ -315,7 +321,9 @@ struct ClipboardFeedView: View {
                                 store.toggleRevealOtp(item)
                             }
                             Button("Burn Code", systemImage: "flame", role: .destructive) { store.burnOtp(item) }
-                            Button("Not an OTP", systemImage: "hand.raised.slash") { store.dismissOtp(item, suppressSender: true) }
+                            Menu("Not a Code", systemImage: "hand.raised.slash") {
+                                NotACodeButtons { store.dismissOtp(item, suppressSender: $0) }
+                            }
                             Button("Show Details", systemImage: "info.circle") { detail = item }
                         }
                     } else {
@@ -348,6 +356,7 @@ struct ClipboardFeedView: View {
                             onCopyValue: { value, toast in
                                 store.copyDerivedText(value, from: item, toast: toast)
                             },
+                            onCopyDerived: { toast, derive in store.copyDerived(from: item, toast: toast, derive) },
                             onDownload: { store.downloadAttachmentInBackground(item) },
                             onKeepOffline: { store.keepItemOfflineInBackground(item) },
                             onRaiseLimit: { store.raiseAutoSyncLimit(to: item.nextSuggestedSizeLimitBytes) },
@@ -374,6 +383,8 @@ struct ClipboardFeedView: View {
                             if !selecting {
                                 Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
                                     .disabled(store.nativeMode && !store.nativeReady)
+                                Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
+                                    .tint(appearance.accent.solid(for: effectiveScheme))
                             }
                         }
                         .contextMenu {
@@ -416,7 +427,7 @@ struct ClipboardFeedView: View {
                     }
                 }
 
-                if store.filtered.isEmpty && !store.loadingHistory && !store.historyError {
+                if store.filtered.isEmpty && !store.loadingHistory && !store.historyError && !store.refreshFailed {
                     emptyStateView
                         .padding(.top, 36)
                 } else {
@@ -464,6 +475,10 @@ struct ClipboardFeedView: View {
         if store.loadingHistory {
             ProgressView("Loading clips…")
                 .frame(maxWidth: .infinity, minHeight: 44)
+        } else if store.refreshFailed {
+            Button("Couldn't Refresh. Retry") { store.refresh() }
+                .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
+                .accessibilityIdentifier("clipboard.retryRefresh")
         } else if store.historyError || store.historyCursor != nil {
             Button(store.historyError ? "Retry Loading Clips" : "Load More Clips") {
                 store.loadHistory()
@@ -577,16 +592,7 @@ struct ClipboardFeedView: View {
                         )
 
                     if showOnlineDot {
-                        Circle()
-                            .fill(
-                                isOnline
-                                    ? UniSyncTokens.color("status.success.solid", effectiveScheme)
-                                    : UniSyncTokens.color("text.disabled", effectiveScheme)
-                            )
-                            .frame(width: 5, height: 5)
-                            .overlay(
-                                Circle().stroke(UniSyncTokens.color("surface.canvas", effectiveScheme), lineWidth: 1.5)
-                            )
+                        PresenceDot(online: isOnline, size: 7, scheme: effectiveScheme)
                             .offset(x: -1, y: -1)
                     }
                 }
@@ -672,6 +678,7 @@ struct ClipboardFeedView: View {
                         .id(destination)
                         .accessibilityIdentifier("smartView.\(destination.id)")
                         .accessibilityLabel(destination.rawValue)
+                        .accessibilityValue(destination == .all || count == 0 ? "" : "\(count) \(count == 1 ? "clip" : "clips")")
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
@@ -790,6 +797,14 @@ struct ClipboardFeedView: View {
                 .background(.regularMaterial, in: Circle())
                 .contentShape(Rectangle())
                 .accessibilityLabel("Drag selected clips")
+                .accessibilityAction(named: "Add to Paste Queue") {
+                    workspaceSelection = WorkspaceSelection(stack: true, items: store.selected)
+                }
+                .accessibilityActions {
+                    ForEach(store.circle.peers) { peer in
+                        Button("Send to \(peer.name)") { confirmation = DeviceDrop(peer: peer, ids: store.selected) }
+                    }
+                }
                 .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .updating($drag) { gesture, state, _ in
                         state = ClipDrag(source: id, selection: store.selected, location: gesture.location)
@@ -874,13 +889,19 @@ struct ClipboardFeedView: View {
 
     @ViewBuilder
     private func itemContextMenu(for item: PasteItem) -> some View {
-        workspaceActions([item.id])
         if item.isOtp {
-            Button("Auto-Fill & Burn", systemImage: "bolt.fill") { store.copyAndBurnOtp(item) }
+            Button("Copy & Burn", systemImage: "bolt.fill") { store.copyAndBurnOtp(item) }
             Button("Copy Code", systemImage: "doc.on.doc") { store.copyOtp(item) }
             Button("Burn Code", systemImage: "flame", role: .destructive) { store.burnOtp(item) }
         } else {
             Button("Copy \(item.type.title)", systemImage: "doc.on.doc") { store.copy(item) }
+            if item.type == .richHtml || item.type == .url {
+                Button("Copy Plain Text", systemImage: "text.alignleft") { store.copyPlainText(item) }
+            }
+            Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
+            pinButton(item)
+            Button("Show Details", systemImage: "info.circle") { detail = item }
+            Divider()
             if item.type == .url, let clean = item.cleanURLString, item.hasCleanableTrackingURL {
                 Button("Copy Clean URL", systemImage: "sparkles") {
                     store.copyDerivedText(clean, from: item, toast: "Copied Clean URL")
@@ -896,18 +917,16 @@ struct ClipboardFeedView: View {
                     store.extractImageOcrInBackground(item)
                 }
             }
-            if item.type == .richHtml || item.type == .url {
-                Button("Copy Plain Text", systemImage: "text.alignleft") { store.copyPlainText(item) }
-            }
             if (item.type == .file || item.type == .image) && !item.keptOffline {
                 Button("Keep Offline", systemImage: "arrow.down.to.line.circle") {
                     store.keepItemOfflineInBackground(item)
                 }
                 .disabled(store.keepingOfflineIDs.contains(item.id))
             }
-            Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
-            Button("Show Details", systemImage: "info.circle") { detail = item }
-            pinButton(item)
+        }
+        workspaceActions([item.id])
+        if !item.isOtp {
+            Divider()
             Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
                 .disabled(store.nativeMode && !store.nativeReady)
         }
@@ -950,10 +969,10 @@ struct ClipboardFeedView: View {
         case .richHtml:
             store.copy(item)
         case .plainText:
-            if let pretty = item.prettyPrintedJSON() {
-                store.copyDerivedText(pretty, from: item, toast: "Copied Pretty JSON")
-            } else if let jwt = item.decodedJWT() {
-                store.copyDerivedText(jwt.summary, from: item, toast: "Copied JWT Claims")
+            if ClipJSON.parsed(item) != nil {
+                store.copyDerived(from: item, toast: "Copied Pretty JSON") { $0.prettyPrintedJSON() }
+            } else if item.decodedJWT() != nil {
+                store.copyDerived(from: item, toast: "Copied JWT Claims") { $0.decodedJWT()?.payloadJSON }
             } else {
                 store.copy(item)
             }
@@ -1000,9 +1019,13 @@ struct ClipboardFeedView: View {
             return .cached
         }
         if store.canAutoDownload(item) {
-            return .waiting(sourceDevice: item.sourceDevice, peerOnline: store.circle.onlineCount > 0)
+            return .waiting(sourceDevice: item.sourceDevice, peerOnline: sourceIsOnline(item))
         }
         return .onDemand
+    }
+
+    private func sourceIsOnline(_ item: PasteItem) -> Bool {
+        store.circle.peers.contains { $0.online && ($0.deviceId == item.originDeviceId || $0.name == item.sourceDevice) }
     }
 
     private func pinButton(_ item: PasteItem) -> some View {
@@ -1057,6 +1080,8 @@ struct InlineStreamRow: View {
     let onCopyPrimary: () -> Void
     let onCopyPlainText: () -> Void
     let onCopyValue: (String, String) -> Void
+    /// Copies a value worked out from the whole clip, because `item.text` is only a preview of a large one.
+    let onCopyDerived: (String, @escaping @Sendable (PasteItem) -> String?) -> Void
     let onDownload: () -> Void
     let onKeepOffline: () -> Void
     let onRaiseLimit: () -> Void
@@ -1070,6 +1095,7 @@ struct InlineStreamRow: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showDecodedStructuredPayload = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
@@ -1109,7 +1135,7 @@ struct InlineStreamRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Collapsed / Header Row (Zero Eye-Travel)
-            HStack(spacing: 10) {
+            HStack(spacing: 0) {
                 Button(action: onTapRow) {
                     HStack(alignment: .center, spacing: 10) {
                         leadingGlyph
@@ -1121,7 +1147,7 @@ struct InlineStreamRow: View {
                                           ? .system(.subheadline, design: .monospaced).weight(.medium)
                                           : .subheadline.weight(.medium))
                                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                                    .lineLimit(isExpanded ? 2 : 1)
+                                    .lineLimit(typeSize.isAccessibilitySize ? 3 : isExpanded ? 2 : 1)
                                     .multilineTextAlignment(.leading)
 
                                 if item.pinned {
@@ -1132,21 +1158,24 @@ struct InlineStreamRow: View {
                                 }
                             }
 
-                            HStack(spacing: 6) {
+                            let metadata = typeSize.isAccessibilitySize
+                                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                                : AnyLayout(HStackLayout(spacing: 6))
+                            metadata {
                                 Text(subtitleMeta)
                                     .font(.caption)
                                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
-                                    .lineLimit(1)
+                                    .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
 
                                 if isOverLimit {
-                                    Text("Limit")
+                                    Text("Too large to download")
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
                                         .background(UniSyncTokens.color("e2ee.attention.bg", effectiveScheme), in: Capsule())
                                 } else if item.hasCleanableTrackingURL {
-                                    Text("UTM")
+                                    Text("Tracking link")
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                                         .padding(.horizontal, 5)
@@ -1157,7 +1186,7 @@ struct InlineStreamRow: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        Text(item.updatedAt, style: .relative)
+                        ClipAge(date: item.updatedAt)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                             .lineLimit(1)
@@ -1187,14 +1216,13 @@ struct InlineStreamRow: View {
                                 : UniSyncTokens.color("text.tertiary", effectiveScheme)
                         )
                         .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                        .frame(width: 24, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityHidden(true)
             }
             .padding(.leading, 12)
-            .padding(.trailing, 8)
             .padding(.vertical, 4)
 
             // Recessed Inline Preview & Dynamic Action Drawer (0px Horizontal Eye Travel!)
@@ -1243,10 +1271,8 @@ struct InlineStreamRow: View {
                 .frame(width: 24, height: 24)
                 .overlay(Circle().stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1))
                 .accessibilityLabel(item.resolvedSmartLens.title)
-        } else if item.type == .image, let data = item.data, let image = UIImage(data: data) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
+        } else if item.type == .image, let data = item.data {
+            ClipThumbnail(id: item.id, data: data, maxPixelSize: 120) { Image(systemName: item.type.symbol) }
                 .frame(width: 30, height: 30)
                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .overlay(
@@ -1301,10 +1327,8 @@ struct InlineStreamRow: View {
 
         case .image:
             VStack(alignment: .leading, spacing: 8) {
-                if let data = item.data, let image = UIImage(data: data) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
+                if let data = item.data {
+                    ClipThumbnail(id: item.id, data: data, maxPixelSize: 1200) { Color.clear }
                         .frame(maxWidth: .infinity)
                         .frame(height: 152)
                         .clipped()
@@ -1341,7 +1365,7 @@ struct InlineStreamRow: View {
                         }
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
-                        .buttonStyle(.plain)
+                        .buttonStyle(MinimumTargetButtonStyle())
                     }
                     .padding(8)
                     .background(
@@ -1363,7 +1387,7 @@ struct InlineStreamRow: View {
                             .font(.caption)
                             .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
                             .accessibilityHidden(true)
-                        Text("Metadata synced · Held above \(ClipboardDownloadPolicy.formatLimit(downloadPolicy.limitBytes)) auto-sync limit")
+                        Text("Larger than your \(ClipboardDownloadPolicy.formatLimit(downloadPolicy.limitBytes)) automatic download limit")
                             .font(.caption)
                             .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
                     }
@@ -1441,9 +1465,9 @@ struct InlineStreamRow: View {
                                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                             )
                     }
-                } else if let summary = item.jsonStructureSummary(), let pretty = item.prettyPrintedJSON() {
-                    UniSyncPill(text: "JSON \(summary)", symbol: "curlybraces", variant: .accent)
-                    Text(showDecodedStructuredPayload ? pretty : item.text)
+                } else if let json = ClipJSON.parsed(item) {
+                    UniSyncPill(text: "JSON \(json.summary)", symbol: "curlybraces", variant: .accent)
+                    Text(showDecodedStructuredPayload ? json.pretty : item.text)
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(UniSyncTokens.color("code.fg", effectiveScheme))
                         .lineLimit(showDecodedStructuredPayload ? 8 : 3)
@@ -1545,7 +1569,7 @@ struct InlineStreamRow: View {
                         action: onCopyPrimary
                     )
                     inlineChip("Markdown", symbol: "text.badge.checkmark") {
-                        onCopyValue(item.markdownCodeFence, "Copied Markdown Fence")
+                        onCopyDerived("Copied Markdown Fence") { $0.markdownCodeFence }
                     }
                     inlineChip("Plain", symbol: "text.alignleft", action: onCopyPlainText)
 
@@ -1554,19 +1578,19 @@ struct InlineStreamRow: View {
                     inlineChip("Copy Plain", symbol: "text.alignleft", action: onCopyPlainText)
 
                 case .plainText:
-                    if let jwt = item.decodedJWT() {
+                    if item.decodedJWT() != nil {
                         inlineChip(showDecodedStructuredPayload ? "Hide Payload" : "Decode JWT", symbol: "key.viewfinder", prominent: true) {
                             withAnimation(USMotion.accordion(reduceMotion: reduceMotion)) {
                                 showDecodedStructuredPayload.toggle()
                             }
                         }
                         inlineChip("Copy Claims", symbol: "doc.on.doc") {
-                            onCopyValue(jwt.payloadJSON, "Copied JWT Payload")
+                            onCopyDerived("Copied JWT Payload") { $0.decodedJWT()?.payloadJSON }
                         }
                         inlineChip("Copy Raw", symbol: "text.alignleft", action: onCopyPrimary)
-                    } else if let pretty = item.prettyPrintedJSON() {
+                    } else if ClipJSON.parsed(item) != nil {
                         inlineChip("Copy Pretty JSON", symbol: "curlybraces", prominent: true) {
-                            onCopyValue(pretty, "Copied Pretty JSON")
+                            onCopyDerived("Copied Pretty JSON") { $0.prettyPrintedJSON() }
                         }
                         inlineChip(showDecodedStructuredPayload ? "Compact" : "Inspect", symbol: "eye") {
                             withAnimation(USMotion.accordion(reduceMotion: reduceMotion)) {
@@ -1719,8 +1743,8 @@ struct MasonryClipTile: View {
         Group {
             if item.type == .color, let parsed = ParsedColor(item.text) {
                 colorTile(parsed)
-            } else if item.type == .image, let data = item.data, let uiImage = UIImage(data: data) {
-                imageTile(uiImage)
+            } else if item.type == .image, let data = item.data {
+                imageTile(data)
             } else if let otp = item.otpInfo {
                 otpTile(otp)
             } else {
@@ -1769,8 +1793,7 @@ struct MasonryClipTile: View {
                     Text("Copy OKLCH")
                         .font(.system(.caption2, design: .monospaced).weight(.semibold))
                         .foregroundStyle(fg)
-                        .frame(minHeight: 32)
-                        .contentShape(Rectangle())
+                        .minimumTouchTarget()
                 }
                 .buttonStyle(.plain)
                 Spacer(minLength: 2)
@@ -1796,15 +1819,14 @@ struct MasonryClipTile: View {
         )
     }
 
-    private func imageTile(_ uiImage: UIImage) -> some View {
+    private func imageTile(_ data: Data) -> some View {
         ZStack(alignment: .bottom) {
             Button(action: onTapTile) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
+                ClipThumbnail(id: item.id, data: data, maxPixelSize: 1200) { Color.clear }
                     .frame(maxWidth: .infinity)
                     .frame(height: 168)
                     .clipped()
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("clipboard.row.\(item.type.rawValue).\(item.id.uuidString)")
@@ -1832,6 +1854,7 @@ struct MasonryClipTile: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color.white.opacity(0.18), in: Capsule())
+                    .minimumTouchTarget()
                 }
                 .buttonStyle(.plain)
                 .disabled(isExtractingOCR)
@@ -1864,7 +1887,7 @@ struct MasonryClipTile: View {
 
     private func otpTile(_ otp: OtpInfo) -> some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            let countdown = item.formattedOtpCountdown(at: context.date) ?? "5:00"
+            let countdown = item.formattedOtpCountdown(at: context.date)
             VStack(alignment: .leading, spacing: 8) {
                 Button(action: onTapTile) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -1874,11 +1897,14 @@ struct MasonryClipTile: View {
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                                 .lineLimit(1)
                             Spacer(minLength: 2)
-                            Text(countdown)
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
+                            if let countdown {
+                                Text(countdown)
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
+                            }
                         }
                         Text(maskedOtp ? otp.maskedDisplayCode : otp.formattedDisplayCode)
+                            .speechSpellsOutCharacters()
                             .font(.system(.title3, design: .monospaced).weight(.bold))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                             .lineLimit(1)
@@ -1891,10 +1917,10 @@ struct MasonryClipTile: View {
 
                 HStack(spacing: 4) {
                     Button(action: onSmartAction) {
-                        Text("Fill & Burn")
+                        Text("Copy & Burn")
                             .font(.system(.caption2, design: .monospaced).weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
-                            .frame(minHeight: 32)
+                            .minimumTouchTarget()
                     }
                     .buttonStyle(.plain)
                     Spacer(minLength: 2)
@@ -1928,7 +1954,7 @@ struct MasonryClipTile: View {
             if item.type == .url && item.hasCleanableTrackingURL { return "Clean URL" }
             if item.type == .code { return "Copy Code" }
             if item.decodedJWT() != nil { return "JWT Claims" }
-            if item.prettyPrintedJSON() != nil { return "Pretty JSON" }
+            if ClipJSON.parsed(item) != nil { return "Pretty JSON" }
             return "Copy"
         }()
 
@@ -1971,7 +1997,7 @@ struct MasonryClipTile: View {
                             .lineLimit(2)
                         if let bytes = item.byteSize, bytes > 0 {
                             let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-                            Text(overLimit ? "\(sizeStr) · Limit" : sizeStr)
+                            Text(overLimit ? "\(sizeStr) · Too large to download" : sizeStr)
                                 .font(.system(.caption2, design: .monospaced))
                                 .foregroundStyle(
                                     overLimit
@@ -2004,7 +2030,7 @@ struct MasonryClipTile: View {
                                 : appearance.accent.fg(for: effectiveScheme)
                         )
                         .lineLimit(1)
-                        .frame(minHeight: 32)
+                        .minimumTouchTarget()
                 }
                 .buttonStyle(.plain)
                 .disabled(isDownloading)

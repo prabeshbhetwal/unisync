@@ -19,7 +19,6 @@ const TRACKING_PARAMS = new Set([
   "mc_cid",
   "mc_eid",
   "igshid",
-  "si",
   "yclid",
   "vero_id",
   "_hsenc",
@@ -30,6 +29,16 @@ const TRACKING_PARAMS = new Set([
   "spm",
   "mkt_tok",
 ]);
+
+/** Parameters that only track on specific sites and carry meaning elsewhere. */
+const SITE_TRACKING_PARAMS: readonly { param: string; hosts: RegExp }[] = [
+  { param: "si", hosts: /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|spotify\.com)$/i },
+];
+
+function isTrackingParam(name: string, hostname: string): boolean {
+  return name.startsWith("utm_") || TRACKING_PARAMS.has(name) ||
+    SITE_TRACKING_PARAMS.some(rule => rule.param === name && rule.hosts.test(hostname));
+}
 
 export interface CleanUrlResult {
   cleanUrl: string;
@@ -50,7 +59,7 @@ export function stripTrackingParams(rawUrl: string): CleanUrlResult {
     const keys = Array.from(parsed.searchParams.keys());
     for (const key of keys) {
       const lower = key.toLowerCase();
-      if (lower.startsWith("utm_") || TRACKING_PARAMS.has(lower)) {
+      if (isTrackingParam(lower, parsed.hostname)) {
         if (!removedParams.includes(key)) removedParams.push(key);
         parsed.searchParams.delete(key);
       }

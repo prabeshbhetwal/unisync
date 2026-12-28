@@ -45,7 +45,6 @@ import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.security.AndroidKeystoreVault
-import org.unisync.android.security.VaultKeyProvider
 import org.unisync.android.service.BootReceiver
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.AppTab
@@ -58,26 +57,12 @@ import org.unisync.android.ui.theme.defaultDeviceName
 import java.io.File
 import java.security.GeneralSecurityException
 import java.util.concurrent.TimeUnit
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class HardeningAndPrefsTest {
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val clipboard: ClipboardManager get() = clipboardManager(context)
-
-    private class InMemoryAesKeyProvider : VaultKeyProvider {
-        private val keys = HashMap<String, SecretKey>()
-        override fun getOrCreateKey(alias: String): SecretKey = keys.getOrPut(alias) {
-            KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
-        }
-
-        override fun hasKey(alias: String): Boolean = keys.containsKey(alias)
-        override fun deleteKey(alias: String) {
-            keys.remove(alias)
-        }
-    }
 
     @Before
     fun setUp() {
@@ -150,8 +135,7 @@ class HardeningAndPrefsTest {
         assertFalse(state.relayActive)
         assertFalse(state.hasRelayToken)
 
-        state.updateRelayUrl("https://relay.example.dev")
-        assertTrue(state.updateRelayToken("s3cr3t-token-value"))
+        assertTrue(state.updateRelay("https://relay.example.dev", "s3cr3t-token-value"))
         state.updateRelayActive(true)
         state.updateAutoAcceptTransfers(false)
 
@@ -164,18 +148,18 @@ class HardeningAndPrefsTest {
         assertEquals("https://relay.example.dev", reloaded.relayUrl)
         assertTrue(reloaded.relayActive)
         assertTrue(reloaded.hasRelayToken)
-        assertEquals("s3cr3t-token-value", reloaded.readRelayToken())
+        assertEquals("s3cr3t-token-value", reloaded.readRelay().token)
         assertFalse(reloaded.autoAcceptTransfers)
 
         // Clearing URL clears active flag.
-        reloaded.updateRelayUrl("")
+        assertTrue(reloaded.updateRelay("", null))
         reloaded.updateRelayActive(true)
         assertFalse(reloaded.relayActive)
 
         // Clearing token removes encrypted value.
-        assertTrue(reloaded.updateRelayToken(""))
+        assertTrue(reloaded.updateRelay("", ""))
         assertFalse(reloaded.hasRelayToken)
-        assertEquals("", reloaded.readRelayToken())
+        assertEquals("", reloaded.readRelay().token)
 
         // Manufacturer prefix deduplication
         assertEquals("Google Pixel 9", defaultDeviceName("Google", "Google Pixel 9"))
@@ -489,11 +473,17 @@ class HardeningAndPrefsTest {
         assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
         assertNull(app.nextStartedService)
 
-        // With profile present, MY_PACKAGE_REPLACED starts UniSyncForegroundService.
+        // Stop outlives a restart of the phone or an app update.
         assertTrue(UniSyncForegroundService.profileDirectory(context).mkdirs())
         UniSyncForegroundService.stop(context)
+        UniSyncForegroundService.resetLifecycleForTesting()
         assertFalse(UniSyncForegroundService.resumeIfAllowed(context))
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
         assertNull(app.nextStartedService)
+
+        // With profile present and sync on, MY_PACKAGE_REPLACED starts UniSyncForegroundService.
+        UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_STOPPED_BY_USER, false)
         receiver.onReceive(context, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
         val started = app.nextStartedService
         assertNotNull(started)

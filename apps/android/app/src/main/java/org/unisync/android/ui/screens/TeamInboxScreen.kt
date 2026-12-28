@@ -45,6 +45,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import org.unisync.android.ui.components.SecureWindow
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -501,10 +503,15 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         }
     }
 
+    if (inspected != null || detail != null) SecureWindow()
     detail?.let { shown ->
         val delivery = shown.delivery
         val item = shown.item
-        ModalBottomSheet(onDismissRequest = { detail = null }) {
+        ModalBottomSheet(
+            onDismissRequest = { detail = null },
+            containerColor = UniSyncTheme.colors.surface.base,
+            contentColor = UniSyncTheme.colors.text.primary
+        ) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(horizontal = UniSyncSpacing.screen).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -598,7 +605,11 @@ internal fun OfferCard(
     offer: Delivery, revealed: Boolean, busy: Boolean, onInspect: () -> Unit,
     onAccept: (Set<String>) -> Unit, onDecline: () -> Unit
 ) {
-    var chosen by remember(offer.id, offer.teamId, offer.time, offer.items.map { it.id }) { mutableStateOf(offer.items.map { it.id }.toSet()) }
+    // Saved, so an item the user unticked stays unticked after scrolling or rotating.
+    var unticked by rememberSaveable(offer.id, offer.teamId, offer.time, offer.items.map { it.id }) {
+        mutableStateOf(emptyList<String>())
+    }
+    val chosen = offer.items.map { it.id }.toSet() - unticked.toSet()
     UniSyncCard(Modifier.fillMaxWidth(), borderColor = UniSyncTheme.colors.accent.border) {
         DeliveryHeader(offer)
         if (offer.items.any { it.sensitive }) {
@@ -608,7 +619,7 @@ internal fun OfferCard(
         }
         offer.items.forEach { item ->
             Row(Modifier.fillMaxWidth().toggleable(item.id in chosen, enabled = !busy, role = Role.Checkbox) {
-                chosen = if (it) chosen + item.id else chosen - item.id
+                unticked = if (it) unticked - item.id else unticked + item.id
             }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = item.id in chosen, onCheckedChange = null, enabled = !busy)
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {

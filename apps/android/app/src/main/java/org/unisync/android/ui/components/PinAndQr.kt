@@ -44,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -63,7 +64,7 @@ import org.unisync.android.ui.theme.UniSyncTheme
 
 private const val PIN_LENGTH = 6
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
@@ -78,10 +79,13 @@ private fun PinBox(
 ) {
     val c = UniSyncTheme.colors
     val shape = RoundedCornerShape(8.dp)
+    // Large text needs a taller box, not a box that keeps its shape and clips the digit.
+    val fontScale = LocalDensity.current.fontScale
+    val size = if (fontScale > 1.3f) Modifier.heightIn(min = 60.dp)
+    else Modifier.heightIn(min = 48.dp, max = 60.dp).aspectRatio(0.8f)
     Box(
         modifier = modifier
-            .heightIn(min = 48.dp, max = 60.dp)
-            .aspectRatio(0.8f)
+            .then(size)
             .clip(shape)
             .background(c.surface.sunken)
             .border(
@@ -102,6 +106,7 @@ private fun PinBox(
 /** Read-only 6-digit PIN display (acceptor side): wider 12 dp gap after digit 3. */
 @Composable
 fun PinDisplay(pin: String, modifier: Modifier = Modifier) {
+    SecureWindow()
     val digits = pin.filter { it.isDigit() }.take(PIN_LENGTH)
     Row(
         modifier = modifier
@@ -186,6 +191,7 @@ private fun encodeQr(text: String): BitMatrix? = runCatching {
  */
 @Composable
 fun QrCodeCard(content: String, modifier: Modifier = Modifier, size: Dp = 240.dp) {
+    SecureWindow()
     val context = LocalContext.current
     DisposableEffect(Unit) {
         val window = context.findActivity()?.window

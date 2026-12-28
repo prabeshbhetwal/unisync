@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -90,6 +91,7 @@ import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.theme.ChipTone
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncMicro
+import org.unisync.android.ui.theme.UniSyncMicroName
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.Locale
@@ -119,14 +121,20 @@ fun UniSyncCard(
     Column(modifier = interactive.padding(contentPadding), content = content)
 }
 
+/** Lets TalkBack jump between page titles and sections. */
+fun Modifier.asHeading(): Modifier = semantics { heading() }
+
+/** TalkBack reads this text out when it appears or changes. Not for text that changes every second. */
+fun Modifier.announced(): Modifier = semantics { liveRegion = LiveRegionMode.Polite }
+
 /** `micro` section label (`PINNED`, `TODAY`, …) in `text.tertiary`. */
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text.uppercase(Locale.ROOT),
-        style = UniSyncMicro,
+        style = UniSyncMicroName,
         color = UniSyncTheme.colors.text.tertiary,
-        modifier = modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+        modifier = modifier.asHeading().padding(horizontal = 4.dp, vertical = 4.dp)
     )
 }
 
@@ -208,7 +216,7 @@ fun TransportBadge(tier: TransportTier, modifier: Modifier = Modifier) {
                 .clip(CircleShape)
                 .background(color)
         )
-        Text(text = tier.statusLabel.uppercase(Locale.ROOT), style = UniSyncMicro, color = color, maxLines = 1)
+        Text(text = tier.statusLabel.uppercase(Locale.ROOT), style = UniSyncMicroName, color = color, maxLines = 1)
     }
 }
 
@@ -312,14 +320,15 @@ fun UniSyncIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     tint: Color = UniSyncTheme.colors.text.secondary,
-    iconSize: Dp = 22.dp
+    iconSize: Dp = 22.dp,
+    enabled: Boolean = true
 ) {
     Box(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .size(UniSyncSpacing.hitTarget)
             .clip(CircleShape)
-            .clickable(role = Role.Button, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(iconSize))
@@ -655,7 +664,7 @@ fun PeerFilterStrip(
                 )
                 Text(
                     text = "All",
-                    style = UniSyncMicro,
+                    style = UniSyncMicroName,
                     color = if (selected) c.accent.fg else c.text.tertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -697,7 +706,7 @@ fun PeerFilterStrip(
                 )
                 Text(
                     text = displayName,
-                    style = UniSyncMicro,
+                    style = UniSyncMicroName,
                     color = if (selected) c.accent.fg else c.text.tertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

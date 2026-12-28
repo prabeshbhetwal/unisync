@@ -12,6 +12,7 @@ struct PasteDetailSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var item: PasteItem
     @State private var tag = ""
+    @State private var confirmingDiscard = false
     @State private var operation: DetailAction?
     @State private var errorText: String?
     @State private var fullText: String?
@@ -22,6 +23,8 @@ struct PasteDetailSheet: View {
     @State private var recognition: String?
     @State private var attachments: [URL] = []
     @State private var previewURL: URL?
+    /// The system share or export screen, which SwiftUI does not know about.
+    @State private var systemScreen: UIViewController?
     @State private var richFormatMode: RichDisplayMode = .formatted
 
     private enum RichDisplayMode: String, CaseIterable, Identifiable {
@@ -41,9 +44,10 @@ struct PasteDetailSheet: View {
         let originalText = fullText ?? liveItem.text
         let textChanged = editing && item.text != originalText
         let tagsChanged = item.tags != liveItem.tags
-        return textChanged || tagsChanged
+        return textChanged || tagsChanged || !typedTag.isEmpty
     }
-    private var activeError: String? { errorText ?? store.itemErrors[item.id] }
+    private var typedTag: String { tag.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var activeError: String? { errorText ?? store.itemErrors[item.id] ?? store.message }
 
     var body: some View {
         NavigationStack {
@@ -84,7 +88,7 @@ struct PasteDetailSheet: View {
                                         .frame(maxWidth: .infinity, maxHeight: 240)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                                .accessibilityLabel("View image at actual size")
+                                .accessibilityLabel("View image full screen")
                             } else {
                                 Label("Image", systemImage: "photo")
                             }
@@ -121,8 +125,10 @@ struct PasteDetailSheet: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                if !hasUnsavedChanges && operation == nil && store.nativeReady {
+                // Stays in place while the text loads, so the page does not move.
+                if store.nativeReady {
                     ClipSpaceControls(itemID: item.id) { dismiss() }
+                        .disabled(hasUnsavedChanges || operation != nil)
                     Section("Workspace") {
                         SyncClipMenu(itemID: item.id)
                         Button("Send to Team") { sharingWithTeam = true }
@@ -130,6 +136,7 @@ struct PasteDetailSheet: View {
                             CopiedStackView(initialIDs: [item.id.uuidString]).navigationTitle("Copied Stack")
                         }
                     }
+                    .disabled(hasUnsavedChanges || operation != nil)
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 }
 
@@ -144,7 +151,7 @@ struct PasteDetailSheet: View {
                         }
                         if liveItem.isHeldAboveSizeLimit(localDeviceId: store.currentLocalDeviceID, downloadPolicy: store.activeClipboardPolicy) {
                             let suggested = ClipboardDownloadPolicy.formatLimit(liveItem.nextSuggestedSizeLimitBytes)
-                            Button("Raise Auto-Sync Limit to \(suggested)", systemImage: "arrow.up.circle") {
+                            Button("Raise Download Limit to \(suggested)", systemImage: "arrow.up.circle") {
                                 store.raiseAutoSyncLimit(to: liveItem.nextSuggestedSizeLimitBytes)
                             }
                         }
@@ -152,7 +159,7 @@ struct PasteDetailSheet: View {
                             Button("Open", systemImage: "doc.text.magnifyingglass") { operation = .open }
                                 .accessibilityIdentifier("detail.openFile")
                         } else {
-                            Button("View Actual Size", systemImage: "arrow.up.left.and.arrow.down.right") { operation = .viewImage }
+                            Button("View Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") { operation = .viewImage }
                             Button("Extract Text", systemImage: "text.viewfinder") { operation = .recognise }
                         }
                         Button("Save to Files", systemImage: "folder") { operation = .save }
@@ -223,13 +230,11 @@ struct PasteDetailSheet: View {
                                 }
                                 .frame(minHeight: 44)
                             }
-                        } else if let prettyJSON = item.prettyPrintedJSON() {
+                        } else if let json = ClipJSON.parsed(item) {
                             VStack(alignment: .leading, spacing: 6) {
-                                if let summary = item.jsonStructureSummary() {
-                                    LabeledContent("JSON Structure", value: summary)
-                                        .font(.footnote)
-                                }
-                                Text(prettyJSON)
+                                LabeledContent("JSON Structure", value: json.summary)
+                                    .font(.footnote)
+                                Text(json.pretty)
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundStyle(UniSyncTokens.color("code.fg", effectiveScheme))
                                     .textSelection(.enabled)
@@ -240,7 +245,7 @@ struct PasteDetailSheet: View {
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                 Button("Copy Pretty JSON", systemImage: "curlybraces") {
-                                    copyText(prettyJSON, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
+                                    copyText(json.pretty, toastMessage: "Copied Pretty JSON", promoteItemID: item.id)
                                 }
                                 .frame(minHeight: 44)
                             }
@@ -288,7 +293,7 @@ struct PasteDetailSheet: View {
                             store.copyAndBurnOtp(liveItem)
                             dismiss()
                         } label: {
-                            Label("Auto-Fill & Burn", systemImage: "bolt.fill")
+                            Label("Copy & Burn", systemImage: "bolt.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
@@ -303,9 +308,11 @@ struct PasteDetailSheet: View {
                             store.burnOtp(liveItem)
                             dismiss()
                         }
-                        Button("Not an OTP (Suppress Sender)", systemImage: "hand.raised.slash") {
-                            store.dismissOtp(liveItem, suppressSender: true)
-                            dismiss()
+                        Menu("Not a Code", systemImage: "hand.raised.slash") {
+                            NotACodeButtons {
+                                store.dismissOtp(liveItem, suppressSender: $0)
+                                dismiss()
+                            }
                         }
                     } else {
                         Button {
@@ -348,7 +355,7 @@ struct PasteDetailSheet: View {
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-                Section("Delivery Receipts") {
+                Section("Delivered to") {
                     let breakdown = store.peerReceiptBreakdown(for: liveItem)
                     ForEach(breakdown) { entry in
                         HStack(spacing: 10) {
@@ -400,16 +407,23 @@ struct PasteDetailSheet: View {
             }
             .toolbar {
                 if hasUnsavedChanges || !store.nativeMode {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") {
+                        if hasUnsavedChanges { confirmingDiscard = true } else { dismiss() }
+                    } }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(hasUnsavedChanges || !store.nativeMode ? "Save" : "Done") {
                         if hasUnsavedChanges || !store.nativeMode {
+                            addTypedTag()
                             store.update(item, originalText: fullText ?? liveItem.text)
                         }
                         dismiss()
                     }
                 }
+            }
+            .confirmationDialog("Discard changes?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+                Button("Discard Changes", role: .destructive) { dismiss() }
+                Button("Keep Editing", role: .cancel) {}
             }
             .onAppear {
                 store.refreshDeliveryStatus(for: item.id)
@@ -429,6 +443,21 @@ struct PasteDetailSheet: View {
                 if let original { ImageDetailView(image: original) }
             }
         }
+        .modifier(SpaceChangeCover(itemID: item.id, onCover: {
+            showingImage = false
+            previewURL = nil
+            sharingWithTeam = false
+            systemScreen?.dismiss(animated: false)
+            systemScreen = nil
+        }, close: { dismiss() }))
+        .modifier(ToastOverlay())
+        .interactiveDismissDisabled(hasUnsavedChanges)
+    }
+
+    private func addTypedTag() {
+        let clean = typedTag
+        if !clean.isEmpty && !item.tags.contains(clean) { item.tags.append(clean) }
+        tag = ""
     }
 
     private var availabilityLabel: String {
@@ -524,15 +553,17 @@ struct PasteDetailSheet: View {
     private func otpDetailContent(_ otp: OtpInfo) -> some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let masked = store.isOtpMasked(liveItem)
-            let countdown = liveItem.formattedOtpCountdown(at: context.date) ?? "5:00"
+            let countdown = liveItem.formattedOtpCountdown(at: context.date)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(otp.displayServiceName)
                         .font(.headline)
                     Spacer()
-                    Label(countdown, systemImage: "timer")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(UniSyncTokens.color("status.info.fg", effectiveScheme))
+                    if let countdown {
+                        Label(countdown, systemImage: "timer")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(UniSyncTokens.color("status.info.fg", effectiveScheme))
+                    }
                 }
                 HStack {
                     Text(masked ? otp.maskedDisplayCode : otp.formattedDisplayCode)
@@ -575,11 +606,7 @@ struct PasteDetailSheet: View {
             }
             HStack {
                 TextField("Add tag", text: $tag)
-                Button("Add") {
-                    let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty && !item.tags.contains(clean) { item.tags.append(clean) }
-                    tag = ""
-                }
+                Button("Add") { addTypedTag() }
                 .frame(minWidth: 44, minHeight: 44)
             }
         }
@@ -640,8 +667,12 @@ struct PasteDetailSheet: View {
     private func copyText(_ value: String, toastMessage: String = "Copied", promoteItemID: UUID? = nil) {
         Task {
             do {
+                let expiration = try await store.clipboardExpiration(of: item)
                 try await store.requireVisible(item.id)
-                store.writeLocalText(value, toastMessage: toastMessage, promoteItemID: promoteItemID)
+                store.writeLocalText(
+                    value, expirationDate: expiration,
+                    toastMessage: toastMessage, promoteItemID: promoteItemID
+                )
             } catch {
                 dismiss()
             }
@@ -653,6 +684,7 @@ struct PasteDetailSheet: View {
         guard let host = Self.topViewController() else { return }
         let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
         host.present(picker, animated: true)
+        systemScreen = picker
         #endif
     }
 
@@ -666,6 +698,7 @@ struct PasteDetailSheet: View {
             popover.permittedArrowDirections = []
         }
         host.present(activity, animated: true)
+        systemScreen = activity
         #endif
     }
 

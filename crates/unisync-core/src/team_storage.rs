@@ -16,14 +16,26 @@ use crate::storage::{
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use unisync_protocol::{
     BatchId, DeviceId, DispatchId, HlcTimestamp, PasteRecord, PasteType, PlatformKind, SpaceId,
-    TeamAutoAcceptPolicy, TeamCircleId, TeamCircleSnapshot, TeamConsentDecision, TeamItemPayload, TeamJoinPolicy,
+    TeamAutoAcceptPolicy, TeamCircleId, TeamCircleSnapshot, TeamConsentDecision, TeamEpoch, TeamItemPayload, TeamJoinPolicy,
     TeamOfferItemSummary, TeamRole, TeamTtlMode, UserId,
 };
 use uuid::Uuid;
+
+/// How long a former member can still explain that a team ended.
+const TEAM_FAREWELL_MS: u64 = 30 * 24 * 3_600_000;
+/// An offer nobody answers does not stay open forever, whatever the sender set.
+const TEAM_UNANSWERED_OFFER_MS: u64 = 30 * 24 * 3_600_000;
+
+/// One recipient device of a new batch, ready to be stored.
+pub(crate) struct NewTeamDispatch {
+    pub row: TeamDispatchRow,
+    pub items: Vec<TeamDispatchItemRow>,
+    pub bindings: Vec<[u8; 32]>,
+}
 
 /// Initializes the Team Circle SQLCipher tables and indexes idempotently.
 pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
@@ -208,13 +220,30 @@ pub(crate) fn init_team_schema(conn: &Connection) -> Result<(), StorageError> {
             dispatch_id TEXT PRIMARY KEY REFERENCES team_dispatches(dispatch_id) ON DELETE CASCADE,
             attempted_ms INTEGER NOT NULL DEFAULT 0
         );
-        CREATE TRIGGER IF NOT EXISTS queue_team_dispatch_closure
+        -- Earlier releases did not queue cancellations. Queue the ones they
+        -- left behind, once, and replace their trigger.
+        INSERT OR IGNORE INTO team_dispatch_closures(dispatch_id)
+        SELECT dispatch_id FROM team_dispatches
+        WHERE direction='outgoing' AND status='cancelled' AND NOT EXISTS (
+            SELECT 1 FROM sqlite_master
+            WHERE type='trigger' AND name='queue_team_dispatch_closure' AND sql LIKE '%cancelled%'
+        );
+        DROP TRIGGER IF EXISTS queue_team_dispatch_closure;
+        CREATE TRIGGER queue_team_dispatch_closure
         AFTER UPDATE OF status ON team_dispatches
-        WHEN NEW.direction='outgoing' AND NEW.status='failed'
+        WHEN NEW.direction='outgoing' AND NEW.status IN ('failed','cancelled')
              AND OLD.status IN ('offering','queued_offline','awaiting_consent','streaming')
         BEGIN
             INSERT OR IGNORE INTO team_dispatch_closures(dispatch_id) VALUES (NEW.dispatch_id);
         END;
+
+        -- The signed history of a team this device left or that was dissolved.
+        -- Members that were offline ask for it. It holds no key.
+        CREATE TABLE IF NOT EXISTS team_farewells (
+            team_circle_id TEXT PRIMARY KEY,
+            chain_cbor BLOB NOT NULL,
+            expires_at_ms INTEGER NOT NULL
+        );
 
         CREATE INDEX IF NOT EXISTS idx_team_dispatch_blob_grant
             ON team_dispatch_items (dispatch_id, blob_hash)
@@ -874,6 +903,22 @@ fn row_to_team_inbox_item(
     })())
 }
 
+/// One damaged row must not hide every other delivery.
+fn readable_inbox_rows(
+    rows: impl Iterator<Item = rusqlite::Result<Result<TeamInboxItemRow, StorageError>>>,
+) -> Result<Vec<TeamInboxItemRow>, StorageError> {
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            Ok(Ok(item)) => out.push(item),
+            Ok(Err(err)) => tracing::warn!("Skipped a damaged Team Inbox item: {err}"),
+            Err(err @ rusqlite::Error::SqliteFailure(..)) => return Err(err.into()),
+            Err(err) => tracing::warn!("Skipped a damaged Team Inbox item: {err}"),
+        }
+    }
+    Ok(out)
+}
+
 fn extract_team_inbox_search_text(item: &TeamInboxItemRow) -> String {
     let mut parts = Vec::new();
     if !item.title_preview.trim().is_empty() {
@@ -1061,6 +1106,9 @@ impl Storage {
 
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
+            if install {
+                tx.execute("DELETE FROM team_farewells WHERE team_circle_id = ?1", [&tid_hex])?;
+            }
             tx.execute(
                 "INSERT INTO team_circles (
                     team_circle_id, name, monogram, local_role, ttl_mode, expires_at_ms,
@@ -1463,7 +1511,28 @@ impl Storage {
     // ── 3. Split-Route Batches, Dispatches & Item Capability Grants ────────────────────────────
 
     pub fn create_dispatch_batch(&self, batch: &TeamDispatchBatchRow) -> Result<(), StorageError> {
+        self.with_conn(|conn| Self::insert_dispatch_batch_in(conn, batch))
+    }
+
+    /// Stores a batch and all of its recipients, or nothing at all.
+    pub(crate) fn insert_dispatch_plan(
+        &self,
+        batch: &TeamDispatchBatchRow,
+        dispatches: &[NewTeamDispatch],
+        review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
+    ) -> Result<(), StorageError> {
         self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            Self::insert_dispatch_batch_in(&tx, batch)?;
+            for new in dispatches {
+                Self::insert_bound_dispatch_in(&tx, &new.row, &new.items, review, &new.bindings)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    fn insert_dispatch_batch_in(conn: &Connection, batch: &TeamDispatchBatchRow) -> Result<(), StorageError> {
             conn.execute(
                 "INSERT INTO team_dispatch_batches (
                     batch_id, team_circle_id, total_unique_items,
@@ -1479,7 +1548,6 @@ impl Storage {
                 ],
             )?;
             Ok(())
-        })
     }
 
     fn insert_team_dispatch_in(
@@ -1633,6 +1701,21 @@ impl Storage {
         review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
         bindings: &[[u8; 32]],
     ) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            Self::insert_bound_dispatch_in(&tx, dispatch, items, review, bindings)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    fn insert_bound_dispatch_in(
+        tx: &rusqlite::Transaction<'_>,
+        dispatch: &TeamDispatchRow,
+        items: &[TeamDispatchItemRow],
+        review: Option<(&HashMap<Uuid, SpaceId>, SpaceId)>,
+        bindings: &[[u8; 32]],
+    ) -> Result<(), StorageError> {
         if !bindings.is_empty() && bindings.len() != items.len() {
             return Err(StorageError::Corrupt("Incomplete Team payload binding".into()));
         }
@@ -1641,18 +1724,30 @@ impl Storage {
                 "team dispatch requires at least one item".into(),
             ));
         }
+        Self::insert_team_dispatch_in(tx, dispatch)?;
+        Self::insert_dispatch_manifest_in(tx, items, review)?;
+        for (item, digest) in items.iter().zip(bindings) {
+            tx.execute(
+                "INSERT INTO team_dispatch_payloads(dispatch_id,item_index,digest) VALUES (?1,?2,?3)",
+                params![dispatch.dispatch_id.0.to_string(), item.item_index, digest.as_slice()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The latest batches this device sent, newest first.
+    pub(crate) fn recent_team_batches(
+        &self,
+        since_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<BatchId>, StorageError> {
         self.with_conn(|conn| {
-            let tx = conn.transaction()?;
-            Self::insert_team_dispatch_in(&tx, dispatch)?;
-            Self::insert_dispatch_manifest_in(&tx, items, review)?;
-            for (item, digest) in items.iter().zip(bindings) {
-                tx.execute(
-                    "INSERT INTO team_dispatch_payloads(dispatch_id,item_index,digest) VALUES (?1,?2,?3)",
-                    params![dispatch.dispatch_id.0.to_string(), item.item_index, digest.as_slice()],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
+            let mut stmt = conn.prepare(
+                "SELECT batch_id FROM team_dispatch_batches WHERE created_at_ms >= ?1
+                 ORDER BY created_at_ms DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![since_ms as i64, limit], |r| r.get::<_, String>(0))?;
+            rows.map(|raw| Ok(BatchId(parse_uuid(&raw?, "batch_id")?))).collect()
         })
     }
 
@@ -1892,7 +1987,7 @@ impl Storage {
                  JOIN team_dispatches d USING(dispatch_id)
                  JOIN team_member_devices m ON m.team_circle_id=d.team_circle_id
                     AND m.device_id=d.recipient_device_id AND m.user_id=d.recipient_user_id
-                 WHERE d.status='failed' AND d.direction='outgoing'
+                 WHERE d.status IN ('failed','cancelled') AND d.direction='outgoing'
                     AND (d.expires_at_ms IS NULL OR d.expires_at_ms>?1)
                     AND (?2 IS NULL OR (d.recipient_device_id=?2 AND d.team_circle_id=?3))
                  ORDER BY ROW_NUMBER() OVER (PARTITION BY d.recipient_device_id ORDER BY c.attempted_ms,d.dispatch_id),
@@ -2819,7 +2914,7 @@ impl Storage {
         let sender_fts = tokenize_fts_text(&item.sender_user_name);
         let team_fts = tokenize_fts_text(team_name);
 
-        tx.execute(
+        let written = tx.execute(
             "INSERT INTO team_inbox_items (
                 team_item_id, dispatch_id, team_circle_id,
                 sender_user_id, sender_user_name, sender_device_name,
@@ -2841,7 +2936,9 @@ impl Storage {
                 marked_sensitive = excluded.marked_sensitive,
                 saved_file_dir = COALESCE(excluded.saved_file_dir, team_inbox_items.saved_file_dir),
                 expires_at_ms = excluded.expires_at_ms,
-                payload_cbor = excluded.payload_cbor",
+                payload_cbor = excluded.payload_cbor
+             WHERE team_inbox_items.dispatch_id = excluded.dispatch_id
+                AND team_inbox_items.content_hash = excluded.content_hash",
             params![
                 &item_id_str,
                 item.dispatch_id.0.to_string(),
@@ -2863,6 +2960,10 @@ impl Storage {
                 payload_cbor,
             ],
         )?;
+        if written == 0 {
+            // Another delivery may never replace an item that already arrived.
+            return Err(StorageError::Corrupt("Team item id is already in use".into()));
+        }
 
         tx.execute(
             "DELETE FROM team_inbox_fts WHERE team_item_id = ?1",
@@ -2876,6 +2977,84 @@ impl Storage {
             )?;
         }
         Ok(())
+    }
+
+    /// Whether an earlier incoming dispatch already used one of these item ids.
+    pub(crate) fn team_item_ids_in_use(
+        &self,
+        dispatch: DispatchId,
+        ids: &[Uuid],
+    ) -> Result<bool, StorageError> {
+        let ids = serde_json::to_string(ids).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM team_inbox_items
+                    WHERE team_item_id IN (SELECT value FROM json_each(?2)) AND dispatch_id != ?1
+                    UNION ALL
+                    SELECT 1 FROM team_dispatch_items i JOIN team_dispatches d USING(dispatch_id)
+                    WHERE i.team_item_id IN (SELECT value FROM json_each(?2))
+                      AND i.dispatch_id != ?1 AND d.direction = 'incoming'
+                      AND d.status IN ('awaiting_consent', 'streaming'))",
+                params![dispatch.0.to_string(), ids],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// Hashes of the files that visible Team Inbox items still need.
+    pub(crate) fn referenced_team_files(&self, now_ms: u64) -> Result<HashSet<[u8; 32]>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload_cbor FROM team_inbox_items
+                 WHERE is_dismissed = 0 AND (expires_at_ms IS NULL OR expires_at_ms > ?1)",
+            )?;
+            let mut rows = stmt.query([now_ms as i64])?;
+            let mut used = HashSet::new();
+            while let Some(row) = rows.next()? {
+                let cbor = row.get_ref(0)?.as_blob().unwrap_or_default();
+                let Ok(payload) = ciborium::from_reader::<TeamItemPayload, _>(cbor) else { continue };
+                for blob in payload.representations.iter().filter_map(|r| r.blob_ref.as_ref()) {
+                    used.insert(blob.blob_hash);
+                    used.extend(blob.file_manifest.iter().map(|f| f.blake3));
+                }
+            }
+            Ok(used)
+        })
+    }
+
+    pub(crate) fn save_team_farewell(
+        &self,
+        team: TeamCircleId,
+        chain: &[TeamEpoch],
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        let mut cbor = Vec::new();
+        ciborium::into_writer(chain, &mut cbor).map_err(|e| StorageError::Cbor(e.to_string()))?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO team_farewells(team_circle_id, chain_cbor, expires_at_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(team_circle_id) DO UPDATE SET
+                    chain_cbor = excluded.chain_cbor, expires_at_ms = excluded.expires_at_ms",
+                params![team.to_hex(), cbor, now_ms.saturating_add(TEAM_FAREWELL_MS) as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn team_farewell(
+        &self,
+        team: TeamCircleId,
+        now_ms: u64,
+    ) -> Result<Option<Vec<TeamEpoch>>, StorageError> {
+        self.with_conn(|conn| {
+            let cbor: Option<Vec<u8>> = conn.query_row(
+                "SELECT chain_cbor FROM team_farewells WHERE team_circle_id = ?1 AND expires_at_ms > ?2",
+                params![team.to_hex(), now_ms as i64], |r| r.get(0),
+            ).optional()?;
+            cbor.map(|bytes| ciborium::from_reader(bytes.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))).transpose()
+        })
     }
 
     pub fn get_team_inbox_item(
@@ -2909,6 +3088,26 @@ impl Storage {
         offset: u32,
     ) -> Result<Vec<TeamInboxItemRow>, StorageError> {
         let cap = if limit == 0 { 50 } else { limit.min(500) } as i64;
+        self.query_team_inbox(team_circle_id, include_dismissed, now_ms, cap, offset)
+    }
+
+    /// Every visible item, newest first.
+    pub(crate) fn all_team_inbox_items(
+        &self,
+        team_circle_id: Option<TeamCircleId>,
+        now_ms: u64,
+    ) -> Result<Vec<TeamInboxItemRow>, StorageError> {
+        self.query_team_inbox(team_circle_id, false, now_ms, -1, 0)
+    }
+
+    fn query_team_inbox(
+        &self,
+        team_circle_id: Option<TeamCircleId>,
+        include_dismissed: bool,
+        now_ms: u64,
+        cap: i64,
+        offset: u32,
+    ) -> Result<Vec<TeamInboxItemRow>, StorageError> {
         let off = offset as i64;
         let tid_hex = team_circle_id.map(|t| t.to_hex());
 
@@ -2946,11 +3145,7 @@ impl Storage {
 
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(refs.as_slice(), row_to_team_inbox_item)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row??);
-            }
-            Ok(out)
+            readable_inbox_rows(rows)
         })
     }
 
@@ -3003,11 +3198,7 @@ impl Storage {
 
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(refs.as_slice(), row_to_team_inbox_item)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row??);
-            }
-            Ok(out)
+            readable_inbox_rows(rows)
         })
     }
 
@@ -3161,6 +3352,8 @@ impl Storage {
                 )?;
             }
 
+            tx.execute("DELETE FROM team_farewells WHERE expires_at_ms <= ?1", [now])?;
+
             // 2. Expire non-terminal dispatches past their TTL or belonging to non-active circles
             let expired_dispatches = tx.execute(
                 "UPDATE team_dispatches
@@ -3170,11 +3363,13 @@ impl Storage {
                        (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1
                         AND dispatch_id NOT IN (SELECT dispatch_id FROM team_pending_receipts)
                         AND dispatch_id NOT IN (SELECT value FROM json_each(?2)))
+                       OR (direction = 'incoming' AND status = 'awaiting_consent'
+                           AND updated_at_ms <= ?3)
                        OR team_circle_id IN (
                            SELECT team_circle_id FROM team_circles WHERE status != 'active'
                        )
                    )",
-                params![now, protected],
+                params![now, protected, now_ms.saturating_sub(TEAM_UNANSWERED_OFFER_MS) as i64],
             )?;
 
             // 3. Purge expired unpromoted Team Inbox items (and items from expired ephemeral/today circles)
@@ -4119,5 +4314,151 @@ mod tests {
         assert!(cols.iter().any(|c| c == "last_attempt_ms"));
         // Idempotent second run succeeds cleanly.
         init_team_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn upgrade_queues_cancellations_and_keeps_existing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_team_schema(&conn).unwrap();
+        // The state an earlier release left behind.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE team_farewells;
+             DROP TRIGGER queue_team_dispatch_closure;
+             CREATE TRIGGER queue_team_dispatch_closure
+             AFTER UPDATE OF status ON team_dispatches
+             WHEN NEW.direction='outgoing' AND NEW.status='failed'
+             BEGIN
+                 INSERT OR IGNORE INTO team_dispatch_closures(dispatch_id) VALUES (NEW.dispatch_id);
+             END;",
+        ).unwrap();
+        for (id, status) in [("open", "awaiting_consent"), ("old", "cancelled"), ("lost", "streaming")] {
+            conn.execute(
+                "INSERT INTO team_dispatches(dispatch_id, team_circle_id, direction, sender_user_id,
+                    sender_user_name, sender_device_id, sender_device_name, recipient_user_id,
+                    recipient_user_name, recipient_device_id, recipient_device_name, status,
+                    total_items, total_bytes, created_at_ms, updated_at_ms)
+                 VALUES (?1, 't', 'outgoing', 'u', 'U', 'd', 'D', 'v', 'V', 'e', 'E', ?2, 1, 1, 1, 1)",
+                [id, status],
+            ).unwrap();
+        }
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        init_team_schema(&conn).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM team_dispatch_closures WHERE dispatch_id='old'"), 1);
+        // Once the recipient knows, a restart does not bring it back.
+        conn.execute("DELETE FROM team_dispatch_closures", []).unwrap();
+        init_team_schema(&conn).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM team_dispatches"), 3);
+        assert_eq!(count("SELECT COUNT(*) FROM team_farewells"), 0);
+        conn.execute("UPDATE team_dispatches SET status='cancelled' WHERE dispatch_id='open'", []).unwrap();
+        conn.execute("UPDATE team_dispatches SET status='failed' WHERE dispatch_id='lost'", []).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM team_dispatch_closures WHERE dispatch_id IN ('open','lost')"), 2);
+        assert_eq!(count("SELECT COUNT(*) FROM team_dispatch_closures"), 2);
+    }
+
+    #[test]
+    fn inbox_shows_everything_readable_and_never_replaces_an_item() {
+        let storage = Storage::open_in_memory(&[0x31; 32]).unwrap();
+        let team = TeamCircleId([1; 16]);
+        let (me, peer) = (UserId([1; 16]), UserId([2; 16]));
+        let (my_device, peer_device) = (DeviceId([1; 16]), DeviceId([2; 16]));
+        storage.save_team_circle_snapshot(
+            &make_test_snapshot(team, me, my_device, peer, peer_device, None), TeamRole::Host,
+        ).unwrap();
+        let dispatches = [DispatchId(Uuid::now_v7()), DispatchId(Uuid::now_v7())];
+        for id in dispatches {
+            storage.insert_team_dispatch(&TeamDispatchRow {
+                dispatch_id: id,
+                batch_id: None,
+                team_circle_id: team,
+                direction: TeamDispatchDirection::Incoming,
+                sender_user_id: peer,
+                sender_user_name: "Peer".into(),
+                sender_device_id: peer_device,
+                sender_device_name: "Peer".into(),
+                recipient_user_id: me,
+                recipient_user_name: "Me".into(),
+                recipient_device_id: my_device,
+                recipient_device_name: "Me".into(),
+                status: TeamDispatchStatus::AcceptedVerified,
+                note: None,
+                total_items: 1,
+                accepted_items: 1,
+                total_bytes: 1,
+                transferred_bytes: 1,
+                aggregate_blake3: None,
+                error_reason: None,
+                expires_at_ms: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }).unwrap();
+        }
+        let item = |id: Uuid, dispatch_id, text: &str| {
+            let hash = *blake3::hash(text.as_bytes()).as_bytes();
+            TeamInboxItemRow {
+                team_item_id: id,
+                dispatch_id,
+                team_circle_id: team,
+                sender_user_id: peer,
+                sender_user_name: "Peer".into(),
+                sender_device_name: "Peer".into(),
+                primary_type: PasteType::Text,
+                title_preview: text.into(),
+                content_hash: hash,
+                total_size_bytes: text.len() as u64,
+                marked_sensitive: false,
+                is_read: false,
+                is_dismissed: false,
+                promoted_paste_id: None,
+                saved_file_dir: None,
+                expires_at_ms: None,
+                received_at_ms: 1,
+                payload: TeamItemPayload {
+                    item_index: 0,
+                    team_item_id: id,
+                    primary_type: PasteType::Text,
+                    content_hash: hash,
+                    representations: vec![],
+                    is_code_snippet: false,
+                    code_language: None,
+                    color_info: None,
+                    ocr_text: None,
+                    total_size_bytes: text.len() as u64,
+                },
+            }
+        };
+        let ids: Vec<_> = (0..230).map(|_| Uuid::now_v7()).collect();
+        for id in &ids {
+            storage.insert_team_inbox_item(&item(*id, dispatches[0], "first"), "Team").unwrap();
+        }
+        assert_eq!(storage.all_team_inbox_items(Some(team), 5).unwrap().len(), 230);
+
+        // One damaged row does not hide the others.
+        storage.with_conn(|conn| {
+            conn.execute("UPDATE team_inbox_items SET payload_cbor = x'ff' WHERE team_item_id = ?1",
+                [ids[3].to_string()])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(storage.all_team_inbox_items(Some(team), 5).unwrap().len(), 229);
+
+        // A later delivery cannot take over the id of an item that is here.
+        assert!(storage.team_item_ids_in_use(dispatches[1], &[ids[0]]).unwrap());
+        assert!(!storage.team_item_ids_in_use(dispatches[0], &[ids[0]]).unwrap());
+        assert!(!storage.team_item_ids_in_use(dispatches[1], &[Uuid::now_v7()]).unwrap());
+        assert!(storage.insert_team_inbox_item(&item(ids[0], dispatches[1], "second"), "Team").is_err());
+        assert_eq!(storage.get_team_inbox_item(ids[0]).unwrap().unwrap().title_preview, "first");
+    }
+
+    #[test]
+    fn a_farewell_is_kept_for_offline_members_until_it_expires() {
+        let storage = Storage::open_in_memory(&[0x32; 32]).unwrap();
+        let team = TeamCircleId([1; 16]);
+        let snapshot = make_test_snapshot(
+            team, UserId([1; 16]), DeviceId([1; 16]), UserId([2; 16]), DeviceId([2; 16]), None,
+        );
+        assert!(storage.team_farewell(team, 5).unwrap().is_none());
+        storage.save_team_farewell(team, &snapshot.epoch_chain, 5).unwrap();
+        assert_eq!(storage.team_farewell(team, 6).unwrap().unwrap(), snapshot.epoch_chain);
+        assert!(storage.team_farewell(team, 5 + TEAM_FAREWELL_MS).unwrap().is_none());
     }
 }

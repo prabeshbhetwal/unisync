@@ -259,6 +259,15 @@ enum TeamCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Save copies of the files of a Team Inbox item into a folder
+    Save {
+        /// Team Inbox item ID from `team inbox`
+        item: String,
+        /// Destination folder. Existing files are never replaced.
+        dest: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -377,20 +386,37 @@ enum UpdateCmd {
 
 #[derive(Subcommand)]
 enum PairCmd {
-    /// Display a 6-digit SPAKE2 PIN to let a new device join this circle
+    /// Display a 6-digit PIN for a new device; let it in with `pair approve`
     ShowPin {
         #[arg(long, default_value_t = 180)]
         ttl: u64,
     },
-    /// Display a `unisync://pair/v1/...` QR pairing URI
+    /// Display a `unisync://pair/v1/...` QR pairing URI; let the device in with `pair approve`
     ShowQr {
         #[arg(long, default_value_t = 180)]
         ttl: u64,
     },
     /// Join an existing circle using `host:port` OR an `iroh` NodeId and a 6-digit SPAKE2 PIN
-    Pin { addr: String, pin: String },
+    Pin {
+        addr: String,
+        pin: String,
+        /// Leave the current circle even though it has other devices
+        #[arg(long)]
+        replace_circle: bool,
+    },
     /// Join an existing circle using a `unisync://pair/v1/...` QR URI
-    Qr { uri: String },
+    Qr {
+        uri: String,
+        /// Leave the current circle even though it has other devices
+        #[arg(long)]
+        replace_circle: bool,
+    },
+    /// Show the device waiting to join this circle, if any
+    Request,
+    /// Let the waiting device join (take the request ID from `pair request`)
+    Approve { request_id: uuid::Uuid },
+    /// Turn the waiting device away
+    Deny { request_id: uuid::Uuid },
     /// Revoke a device from the circle and rotate the circle secret key
     Revoke {
         device_id: String,
@@ -808,8 +834,31 @@ async fn run_client(data_dir: &Path, cmd: Commands) -> Result<(), i32> {
         Commands::Pair { action } => match action {
             PairCmd::ShowPin { ttl } => IpcRequest::PairShowPin { ttl },
             PairCmd::ShowQr { ttl } => IpcRequest::PairShowQr { ttl },
-            PairCmd::Pin { addr, pin } => IpcRequest::PairWithPin { addr, pin },
-            PairCmd::Qr { uri } => IpcRequest::PairWithQr { uri },
+            PairCmd::Pin {
+                addr,
+                pin,
+                replace_circle,
+            } => IpcRequest::PairWithPin {
+                addr,
+                pin,
+                replace_circle,
+            },
+            PairCmd::Qr {
+                uri,
+                replace_circle,
+            } => IpcRequest::PairWithQr {
+                uri,
+                replace_circle,
+            },
+            PairCmd::Request => IpcRequest::PairRequest,
+            PairCmd::Approve { request_id } => IpcRequest::PairRespond {
+                request_id,
+                approve: true,
+            },
+            PairCmd::Deny { request_id } => IpcRequest::PairRespond {
+                request_id,
+                approve: false,
+            },
             PairCmd::Revoke {
                 device_id,
                 reason,
@@ -1357,6 +1406,25 @@ async fn run_team_command(data_dir: &Path, action: TeamCmd) -> Result<(), i32> {
             out!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
             Ok(())
         }
+        TeamCmd::Save { item, dest, json } => {
+            let dest = std::path::absolute(dest).map_err(|e| {
+                eprintln!("Error: {e}");
+                1
+            })?;
+            let data = execute_ipc_or_offline(
+                data_dir,
+                IpcRequest::TeamSaveFiles { team_item_id: item, dest },
+            )
+            .await?;
+            if json {
+                out!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                for path in data.as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+                    out!("Saved {path}");
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1540,7 +1608,7 @@ async fn run_update_command(
                     let meta = std::fs::metadata(&path)?;
                     (None, meta.len(), None)
                 };
-                items.push(SparkleItem {
+                let mut item = SparkleItem {
                     title: format!("UniSync {version} ({os} {arch})"),
                     version: build.clone(),
                     short_version: version.clone(),
@@ -1560,8 +1628,13 @@ async fn run_update_command(
                         arch: Some(arch.to_string()),
                         ed_signature,
                         sha256,
+                        manifest_signature: None,
                     },
-                });
+                };
+                if let Some(key) = &priv_b64 {
+                    unisync_core::sign_sparkle_item_metadata(key, &mut item)?;
+                }
+                items.push(item);
             }
 
             let xml =
@@ -1705,6 +1778,102 @@ fn release_notes_for_target(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn generated_appcast_updates_current_and_legacy_readers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("UniSync-x86_64.AppImage");
+        let artifact = b"synthetic package";
+        std::fs::write(&archive, artifact).unwrap();
+        let out = dir.path().join("appcast.xml");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let key = generate_sparkle_keypair();
+        run_update_command(
+            dir.path(),
+            UpdateCmd::GenerateAppcast {
+                version: "0.12.5".into(),
+                build: "125".into(),
+                base_url: base_url.clone(),
+                dist_dir: dir.path().to_owned(),
+                out: out.clone(),
+                private_key: Some(key.private_seed_b64),
+                notes: None,
+                notes_file: None,
+                changelog: None,
+            },
+        )
+        .await
+        .unwrap();
+        let xml = std::fs::read_to_string(out).unwrap();
+
+        // 0.12.x reads the item body and scans the enclosure's quoted attributes by name.
+        let old_item = xml
+            .split_once("<item>")
+            .unwrap()
+            .1
+            .split_once("</item>")
+            .unwrap()
+            .0;
+        assert!(
+            old_item.contains("<sparkle:shortVersionString>0.12.5</sparkle:shortVersionString>")
+        );
+        let old_attrs = old_item
+            .split_once("<enclosure ")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        let attr = |name: &str| {
+            old_attrs
+                .split_once(&format!(" {name}=\""))
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0
+        };
+        assert_eq!(attr("sparkle:os"), "linux");
+        assert_eq!(attr("unisync:arch"), "x86_64");
+        assert_eq!(attr("length").parse::<usize>().unwrap(), artifact.len());
+        unisync_core::verify_sparkle_ed25519_bytes(
+            &key.public_key_b64,
+            attr("sparkle:edSignature"),
+            artifact,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                xml.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(xml.as_bytes()).await.unwrap();
+        });
+        let target = UpdateTarget {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+        };
+        let result = check_sparkle_appcast(
+            &format!("{base_url}/appcast.xml"),
+            "0.12.4",
+            &target,
+            Some(&key.public_key_b64),
+        )
+        .await
+        .unwrap();
+        assert!(result.update_available);
+        assert_eq!(result.latest_version, "0.12.5");
+        server.await.unwrap();
+    }
+
     #[test]
     fn appcast_release_notes_use_html_only_for_macos() {
         let html = unisync_core::render_sparkle_release_notes_html(
@@ -1820,6 +1989,11 @@ mod tests {
             }
             _ => panic!("expected Team::Inbox"),
         }
+
+        let team_save = Cli::try_parse_from(["unisync", "team", "save", "an-id", "copies"]).unwrap();
+        assert!(matches!(team_save.command, Commands::Team {
+            action: TeamCmd::Save { item, dest, json: false },
+        } if item == "an-id" && dest == Path::new("copies")));
 
         // History with optional --space filter
         let hist = Cli::try_parse_from(["unisync", "history", "--space", "work", "--json"]).unwrap();

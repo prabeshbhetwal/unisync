@@ -777,11 +777,6 @@ pub enum TeamWireMessage {
         team_circle_id: TeamCircleId,
         epochs_until_revocation: Vec<TeamEpoch>,
     },
-    /// Active member asking Host to admit another of their own verified personal devices.
-    TeamSelfDeviceAdmissionRequest {
-        team_circle_id: TeamCircleId,
-        device: TeamDeviceEntry,
-    },
 
     // ── Selective Push-Only Batch Dispatch (/unisync/team/1) ───────────────────────────
     /// Step 1 (Sender -> Recipient Device): Manifest-only offer (zero large blobs yet).
@@ -1311,10 +1306,6 @@ mod tests {
             TeamWireMessage::TeamRevocationNotice {
                 team_circle_id: tid,
                 epochs_until_revocation: vec![epoch],
-            },
-            TeamWireMessage::TeamSelfDeviceAdmissionRequest {
-                team_circle_id: tid,
-                device: entry.clone(),
             },
             TeamWireMessage::TeamDispatchOffer {
                 team_circle_id: tid,

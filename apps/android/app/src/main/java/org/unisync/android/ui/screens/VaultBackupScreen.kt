@@ -1,7 +1,6 @@
 package org.unisync.android.ui.screens
 
 import android.content.ActivityNotFoundException
-import android.content.ContentResolver
 import android.content.Context
 import android.database.Cursor
 import android.net.Uri
@@ -37,7 +36,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -52,7 +50,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -63,23 +60,22 @@ import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.BACKUP_LIMIT
+import org.unisync.android.ui.state.BackupNotice
+import org.unisync.android.ui.state.VaultImport
+import org.unisync.android.ui.state.VaultWork
+import org.unisync.android.ui.state.discardStagedBackup
 import org.unisync.android.ui.state.formatBytes
+import org.unisync.android.ui.state.mergeVaultBackup
+import org.unisync.android.ui.state.pickerResolver
+import org.unisync.android.ui.state.skippedNote
+import org.unisync.android.ui.state.stageBackup
 import org.unisync.android.ui.theme.UniSyncTheme
-import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.io.Serializable
-import java.nio.file.Files
-import java.nio.file.StandardOpenOption
 
-private data class VaultImport(val id: String, val file: File, val bytes: Long)
-private data class VaultExport(val file: File, val bytes: Long) : Serializable
-private class BackupNotice(val text: String) : Exception()
-
-private fun File.discardStagedBackup() {
-    Dispatchers.IO.asExecutor().execute { runCatching { delete() } }
-}
-
+private data class VaultExport(val file: File, val bytes: Long, val skipped: String = "") : Serializable
 private fun backupLocked() = UniSyncBridge.workspace("backup.status").getBoolean("work_safe")
 
 @Composable
@@ -88,7 +84,6 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     val context = LocalContext.current.applicationContext
     val activity = LocalActivity.current
     val focus = LocalFocusManager.current
-    val scope = rememberCoroutineScope()
     val engineState by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()
     val ready = engineState == UniSyncForegroundService.EngineState.READY
     var workSafe by remember(ready) { mutableStateOf<Boolean?>(null) }
@@ -100,9 +95,9 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     var selected by remember { mutableStateOf<VaultImport?>(null) }
     var pendingExport by rememberSaveable { mutableStateOf<VaultExport?>(null) }
     var confirming by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var success by remember { mutableStateOf<String?>(null) }
+    val progress = VaultWork.progress
+    val error = VaultWork.error
+    val success = VaultWork.success
     val busy = progress != null || pendingExport != null
 
     DisposableEffect(activity) {
@@ -110,9 +105,12 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         val flag = WindowManager.LayoutParams.FLAG_SECURE
         val alreadySecure = ((window?.attributes?.flags ?: 0) and flag) != 0
         if (!alreadySecure) window?.addFlags(flag)
+        VaultWork.visible = true
         onDispose {
             if (!alreadySecure) window?.clearFlags(flag)
-            selected?.file?.discardStagedBackup()
+            // A restore that is still running deletes its own file when it ends.
+            if (VaultWork.progress == null) selected?.file?.discardStagedBackup()
+            VaultWork.leave()
             if (activity?.isChangingConfigurations != true) pendingExport?.file?.discardStagedBackup()
         }
     }
@@ -124,35 +122,34 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     }
 
     fun reportFailure(message: String) {
-        error = message
-        success = null
+        VaultWork.error = message
+        VaultWork.success = null
         actions.rejectFeedback()
     }
 
     LaunchedEffect(ready, retry) {
         if (ready) {
-            error = null
             try {
                 workSafe = withContext(Dispatchers.IO) { backupLocked() }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                error = "Couldn’t check vault access."
+                VaultWork.error = "Couldn’t check vault access."
             }
         }
         if (!ready || workSafe == true) {
             clearSecret()
             confirming = false
-            selected?.file?.discardStagedBackup()
+            if (VaultWork.progress == null) selected?.file?.discardStagedBackup()
             selected = null
         }
     }
 
     fun perform(label: String, fallback: String, block: suspend () -> Unit) {
-        progress = label
-        error = null
-        success = null
-        scope.launch {
+        VaultWork.progress = label
+        VaultWork.error = null
+        VaultWork.success = null
+        VaultWork.scope.launch {
             try {
                 block()
             } catch (cancelled: CancellationException) {
@@ -170,7 +167,8 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 if (message == LOCKED) workSafe = true
                 reportFailure(message)
             } finally {
-                progress = null
+                VaultWork.progress = null
+                VaultWork.announceIfLeft(context)
             }
         }
     }
@@ -191,7 +189,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         if (backupLocked()) throw BackupNotice(LOCKED)
                         saveBackup(context, encrypted, uri)
                     }
-                    success = "Encrypted backup saved · ${formatBytes(encrypted.bytes)}"
+                    VaultWork.success = "Encrypted backup saved · ${formatBytes(encrypted.bytes)}${if (encrypted.skipped.isEmpty()) "" else ".${encrypted.skipped}"}"
                     actions.confirmFeedback()
                 } finally {
                     encrypted.file.discardStagedBackup()
@@ -208,8 +206,10 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 var copy: VaultImport? = null
                 try {
                     withContext(Dispatchers.IO) { copy = stageBackup(context, uri) }
-                    selected = copy
-                    copy = null
+                    if (VaultWork.visible) {
+                        selected = copy
+                        copy = null
+                    }
                 } finally {
                     copy?.file?.discardStagedBackup()
                 }
@@ -223,14 +223,17 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         perform("Encrypting history…", "Couldn’t create a backup. Check available space and try again.") {
             var file: File? = null
             try {
-                val bytes = withContext(Dispatchers.IO) {
-                    val result = UniSyncBridge.workspace("backup.export", JSONObject().put("passphrase", secret))
-                    file = File(result.getString("path"))
-                    result.getLong("bytes")
+                val result = withContext(Dispatchers.IO) {
+                    UniSyncBridge.workspace("backup.export", JSONObject().put("passphrase", secret))
+                        .also { file = File(it.getString("path")) }
                 }
                 val encrypted = checkNotNull(file)
-                pendingExport = VaultExport(encrypted, bytes)
-                save.launch(encrypted.name)
+                pendingExport = VaultExport(encrypted, result.getLong("bytes"), skippedNote(result))
+                try {
+                    save.launch(encrypted.name)
+                } catch (_: IllegalStateException) {
+                    throw BackupNotice("The backup wasn’t saved because its screen was closed. Export it again.")
+                }
                 file = null
             } finally {
                 if (file != null) {
@@ -247,20 +250,13 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         val secret = passphrase
         clearSecret()
         perform("Verifying and merging…", "Couldn’t restore. Check the passphrase and backup file.") {
-            val count = withContext(Dispatchers.IO) {
-                val args = JSONObject().put("id", source.id).put("passphrase", secret).put("confirmMerge", true)
-                val result = UniSyncBridge.workspace("backup.restore", args)
-                if (result.optBoolean("mergeInterrupted")) {
-                    throw BackupNotice("Merge interrupted. Some clips may have been restored.")
-                }
-                result.getInt("imported")
-            }
-            source.file.discardStagedBackup()
-            selected = null
-            success = when (count) {
-                0 -> "No clips needed to be added or updated."
-                1 -> "Restored 1 clip."
-                else -> "Restored $count clips."
+            try {
+                val restored = withContext(Dispatchers.IO) { mergeVaultBackup(source, secret) }
+                source.file.discardStagedBackup()
+                selected = null
+                VaultWork.success = restored.message
+            } finally {
+                if (!VaultWork.visible) source.file.discardStagedBackup()
             }
             actions.confirmFeedback()
         }
@@ -304,8 +300,8 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     clearSecret()
                     selected?.file?.discardStagedBackup()
                     selected = null
-                    error = null
-                    success = null
+                    VaultWork.error = null
+                    VaultWork.success = null
                     restoring = next
                 }
             },
@@ -338,14 +334,17 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     val tooLong = passphrase.length > 4096 || passphrase.toByteArray().size > 4096
                     BackupPassphraseField(if (restoring) "Backup passphrase" else "New passphrase", passphrase, !busy) {
                         passphrase = it
-                        error = null
-                        success = null
+                        VaultWork.error = null
+                        VaultWork.success = null
                     }
                     if (!restoring) {
                         BackupPassphraseField("Confirm passphrase", repeated, !busy) { repeated = it }
                     }
+                    // Older backups may have a shorter one, so only a new passphrase has a minimum.
+                    val tooShort = !restoring && passphrase.length < MIN_NEW_PASSPHRASE
                     val hint = when {
                         tooLong -> "Use a passphrase of up to 4096 bytes."
+                        tooShort && passphrase.isNotEmpty() -> "Use at least $MIN_NEW_PASSPHRASE characters."
                         mismatch -> "Passphrases don’t match."
                         !restoring -> "Use several unrelated words or a password manager. UniSync can’t recover a lost passphrase."
                         else -> null
@@ -355,7 +354,7 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                         color = if (mismatch || tooLong) c.status.danger.fg else c.text.secondary
                     )
                     Button(
-                        enabled = !busy && passphrase.isNotBlank() && !tooLong && (restoring || repeated == passphrase),
+                        enabled = !busy && passphrase.isNotBlank() && !tooLong && !tooShort && (restoring || repeated == passphrase),
                         onClick = {
                             if (restoring) {
                                 focus.clearFocus()
@@ -383,6 +382,8 @@ fun VaultBackupScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     }
 }
 
+private const val MIN_NEW_PASSPHRASE = 12
+
 @Composable
 private fun BackupPassphraseField(label: String, text: String, enabled: Boolean, onChange: (String) -> Unit) {
     OutlinedTextField(
@@ -399,51 +400,7 @@ private fun BackupPassphraseField(label: String, text: String, enabled: Boolean,
     )
 }
 
-private const val BACKUP_LIMIT = "This backup exceeds the 64 MiB mobile limit. Use UniSync desktop."
 private const val LOCKED = "Work Safe is on. Turn it off in Spaces to use a full vault backup."
-
-private fun pickerResolver(context: Context, uri: Uri): ContentResolver {
-    require(uri.scheme == ContentResolver.SCHEME_CONTENT && !uri.authority.isNullOrEmpty())
-    require(uri.authority?.substringAfterLast('@') != "${context.packageName}.fileprovider")
-    return context.contentResolver
-}
-
-// Don't use a document provider's filename, path or reported size. Pin a bounded
-// encrypted copy so the provider cannot switch files after the merge prompt.
-private fun stageBackup(context: Context, uri: Uri): VaultImport {
-    val resolver = pickerResolver(context, uri)
-    val stage = UniSyncBridge.workspace("backup.prepare")
-    val file = File(stage.getString("path"))
-    val limit = stage.getLong("maxBytes")
-    var created = false
-    try {
-        var bytes = 0L
-        DataInputStream(checkNotNull(resolver.openInputStream(uri))).use { input ->
-            val header = ByteArray(8)
-            input.readFully(header)
-            require(header.contentEquals("UNISYNC1".encodeToByteArray()))
-            Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { output ->
-                created = true
-                output.write(header)
-                bytes = header.size.toLong()
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    require(count > 0)
-                    bytes += count
-                    if (bytes > limit) throw BackupNotice(BACKUP_LIMIT)
-                    output.write(buffer, 0, count)
-                }
-            }
-        }
-        require(bytes >= 64)
-        return VaultImport(stage.getString("id"), file, bytes)
-    } catch (failure: Exception) {
-        if (created) file.delete()
-        throw failure
-    }
-}
 
 private const val NEW_DOCUMENT = "Choose a new, empty file in a writable location."
 

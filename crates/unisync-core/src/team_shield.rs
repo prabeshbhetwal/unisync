@@ -300,6 +300,21 @@ pub fn screen_item(record: &PasteRecord, ctx: &ShieldContext) -> ShieldVerdict {
         }
     }
 
+    // Formatted copies travel along with the plain text and can carry more
+    // than it shows, for example in a link target.
+    for rep in &record.representations {
+        if !matches!(rep.rep_type, PasteType::Html | PasteType::Rtf) {
+            continue;
+        }
+        let Some(markup) = rep.inline_data.as_deref() else { continue };
+        let markup = String::from_utf8_lossy(&markup[..markup.len().min(MAX_SHIELD_INSPECT_BYTES)]);
+        let mut found = Vec::new();
+        scan_jwt_or_bearer(&markup, &mut found);
+        scan_secret_credentials(&markup, &mut found);
+        found.retain(|m| !matches.iter().any(|known| known.label == m.label));
+        matches.extend(found);
+    }
+
     // ── Layer 4 (Part B): Password-Manager Source App Check ─────────────────────
     if let Some(pm_label) = detect_password_manager_source(record) {
         matches.push(ShieldMatch {
@@ -1128,6 +1143,7 @@ mod tests {
             sender_label: Some("GitHub".into()),
             confidence: 95,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         });
         let v1 = screen_item(&otp_rec, &work);
         assert!(v1.excluded_by_default);

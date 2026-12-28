@@ -71,11 +71,7 @@ internal object SendStageManager {
      * collision-safe deduplicated filenames. Tracks any unreadable URIs in [StagedSendResult.failedCount].
      */
     fun stageUris(context: Context, uris: List<Uri>): StagedSendResult {
-        val stageDir = File(rootDir(context), UUID.randomUUID().toString())
-        synchronized(this) {
-            check(stageDir.mkdirs()) { "Couldn't create transfer directory" }
-            pending[stageDir] = null
-        }
+        val stageDir = newStageDir(context)
         val staged = mutableListOf<String>()
         var failed = 0
         try {
@@ -104,6 +100,29 @@ internal object SendStageManager {
             bindOrDiscard(stageDir, emptyMap())
             throw t
         }
+    }
+
+    /** Writes each of [texts] to a text file of its own in a new stage directory. */
+    fun stageTexts(context: Context, texts: List<String>): StagedSendResult {
+        val stageDir = newStageDir(context)
+        try {
+            val staged = texts.map { text ->
+                uniqueTargetFile(stageDir, "Shared text.txt").apply { writeText(text) }.absolutePath
+            }
+            return StagedSendResult(stageDir, staged, failedCount = 0)
+        } catch (t: Throwable) {
+            bindOrDiscard(stageDir, emptyMap())
+            throw t
+        }
+    }
+
+    private fun newStageDir(context: Context): File {
+        val stageDir = File(rootDir(context), UUID.randomUUID().toString())
+        synchronized(this) {
+            check(stageDir.mkdirs()) { "Couldn't create transfer directory" }
+            pending[stageDir] = null
+        }
+        return stageDir
     }
 
     /** Publish all owners atomically. A single failed offer cannot discard another peer's files. */

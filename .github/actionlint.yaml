@@ -1,0 +1,4 @@
+# actionlint configuration: labels of runners that this repository uses.
+self-hosted-runner:
+  labels:
+    - xcode-27

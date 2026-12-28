@@ -421,20 +421,91 @@ private fun PinPairing(status: EngineStatus?, actions: ClipActions, active: Bool
     }
 }
 
+/** The PIN and link are secrets: held by the screen, never in saved instance state. */
+internal class JoinCircleDraft {
+    var pin by mutableStateOf("")
+    var uri by mutableStateOf("")
+}
+
 /** Join a circle: scan QR via CameraX, enter 6-digit PIN + Host:Port / iroh NodeId, or paste link. */
 @Composable
 internal fun JoinCircleCard(
     actions: ClipActions,
+    draft: JoinCircleDraft,
     onOpenScanner: (() -> Unit)? = null
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var pin by remember { mutableStateOf("") }
-    var addr by remember { mutableStateOf("") }
-    var uri by remember { mutableStateOf("") }
+    var pin by draft::pin
+    var addr by rememberSaveable { mutableStateOf("") }
+    var uri by draft::uri
     var busyPin by remember { mutableStateOf(false) }
     var busyUri by remember { mutableStateOf(false) }
+    var review by remember { mutableStateOf<Pair<JoinReview, (JoinReview) -> Unit>?>(null) }
+
+    review?.let { (details, join) ->
+        JoinConfirmationDialog(
+            review = details,
+            onJoin = { review = null; join(details) },
+            onCancel = { review = null }
+        )
+    }
+
+    fun confirm(link: String? = null, address: String? = null, join: (JoinReview) -> Unit) {
+        scope.launch {
+            reviewJoin(link, address).fold(
+                onSuccess = { review = it to join },
+                onFailure = {
+                    actions.rejectFeedback()
+                    actions.message(it.message ?: "Couldn't read that pairing link.")
+                }
+            )
+        }
+    }
+
+    fun joinByPin(target: String, code: String) {
+        confirm(address = target) { agreed -> scope.launch {
+            busyPin = true
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    UniSyncBridge.joinWithPin(target, code, agreed.leavesCircle, agreed.circle)
+                }.getOrNull()
+            }
+            busyPin = false
+            if (res?.optBoolean("ok", false) == true) {
+                pin = ""
+                addr = ""
+                actions.confirmFeedback()
+                actions.message("Paired — device joined your Circle")
+            } else {
+                actions.rejectFeedback()
+                actions.message(res?.errorText("Pairing failed. Check the PIN and address.") ?: "Pairing failed. Check the PIN and address.")
+                // The input stays the same; only the Circle it would change is different.
+                if (circleChanged(res)) joinByPin(target, code)
+            }
+        } }
+    }
+
+    fun joinByLink(link: String) {
+        confirm(link = link) { agreed -> scope.launch {
+            busyUri = true
+            val res = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.joinWithQr(link, agreed.leavesCircle, agreed.circle) }.getOrNull()
+            }
+            busyUri = false
+            if (res?.optBoolean("ok", false) == true) {
+                uri = ""
+                actions.confirmFeedback()
+                actions.message("Joined your Circle")
+            } else {
+                actions.rejectFeedback()
+                actions.message(res?.errorText("Couldn't join with that link.") ?: "Couldn't join with that link.")
+                // The input stays the same; only the Circle it would change is different.
+                if (circleChanged(res)) joinByLink(link)
+            }
+        } }
+    }
 
     UniSyncCard(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -492,22 +563,7 @@ internal fun JoinCircleCard(
             enabled = pin.length == 6 && addr.isNotBlank(),
             busy = busyPin,
             onClick = {
-                scope.launch {
-                    busyPin = true
-                    val res = withContext(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.pairWithPinAuto(addr.trim(), pin.trim()) }.getOrNull()
-                    }
-                    busyPin = false
-                    if (res?.optBoolean("ok", false) == true) {
-                        pin = ""
-                        addr = ""
-                        actions.confirmFeedback()
-                        actions.message("Paired — device joined your Circle")
-                    } else {
-                        actions.rejectFeedback()
-                        actions.message(res?.errorText("Pairing failed. Check the PIN and address.") ?: "Pairing failed. Check the PIN and address.")
-                    }
-                }
+                joinByPin(addr.trim(), pin.trim())
             }
         )
 
@@ -552,21 +608,7 @@ internal fun JoinCircleCard(
             enabled = uri.trim().startsWith("unisync://"),
             busy = busyUri,
             onClick = {
-                scope.launch {
-                    busyUri = true
-                    val res = withContext(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.pairWithQr(uri.trim()) }.getOrNull()
-                    }
-                    busyUri = false
-                    if (res?.optBoolean("ok", false) == true) {
-                        uri = ""
-                        actions.confirmFeedback()
-                        actions.message("Joined your Circle")
-                    } else {
-                        actions.rejectFeedback()
-                        actions.message(res?.errorText("Couldn't join with that link.") ?: "Couldn't join with that link.")
-                    }
-                }
+                joinByLink(uri.trim())
             }
         )
     }

@@ -708,6 +708,7 @@ mod tests {
             sender_label: Some("GitHub".into()),
             confidence: 95,
             consumed_at_ms: None,
+            badge_expires_at_ms: None,
         });
         assert_eq!(classify_smart_lens(&otp_rec), SmartLens::Codes);
 

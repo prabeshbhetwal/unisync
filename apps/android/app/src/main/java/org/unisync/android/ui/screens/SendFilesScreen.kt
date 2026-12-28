@@ -1,6 +1,7 @@
 package org.unisync.android.ui.screens
 
 import android.content.ActivityNotFoundException
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -47,7 +48,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -60,6 +64,7 @@ import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PeerAvatarCircle
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
@@ -68,6 +73,7 @@ import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.components.UniSyncSwitch
+import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.state.ClipActions
@@ -81,6 +87,9 @@ import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.io.File
+
+/** Stopping a transfer can't be resumed, so ask first once this much has moved. */
+private const val CONFIRM_CANCEL_BYTES = 50L * 1024 * 1024
 
 internal fun parseTransferActionOutcome(
     response: JSONObject?,
@@ -145,13 +154,35 @@ fun SendFilesScreen(
         }
     }
 
-    LaunchedEffect(model.sending, stateVersion) {
-        while (true) {
-            withContext(Dispatchers.IO) {
-                SendStageManager.refreshTransfers(context)
-            }?.let { transfers = it }
-            val active = transfers.any { it.status == "transferring" || it.status == "offered" }
-            delay(if (active) 400L else 1_800L)
+    fun cancelTransfer(transferId: String) = runTransferAction(
+        transferId = transferId,
+        successMessage = "Transfer cancelled",
+        failureFallback = "Couldn't cancel transfer"
+    ) { UniSyncBridge.cancelTransfer(transferId, "Cancelled") }
+
+    var confirmCancelId by rememberSaveable { mutableStateOf<String?>(null) }
+    transfers.firstOrNull { it.transferId == confirmCancelId && it.status == "transferring" }?.let { running ->
+        ConfirmDialog(
+            title = "Stop this transfer?",
+            text = "${formatBytes(running.transferredBytes)} of ${formatBytes(running.totalBytes)} has moved. " +
+                "It can’t be resumed later.",
+            confirmLabel = "Stop transfer",
+            dismissLabel = "Keep going",
+            onConfirm = { cancelTransfer(running.transferId) },
+            onDismiss = { confirmCancelId = null }
+        )
+    }
+
+    // Every other change arrives through stateVersion, so only a running transfer needs polling.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(model.sending, stateVersion, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                withContext(Dispatchers.IO) {
+                    SendStageManager.refreshTransfers(context)
+                }?.let { transfers = it }
+                delay(400L)
+            } while (transfers.any { it.status == "transferring" })
         }
     }
 
@@ -330,7 +361,11 @@ fun SendFilesScreen(
             SettingsGroup("Receiving", UniSyncIcons.TypeFolder) {
                 SettingRow(
                     title = "Auto-accept from trusted Circle",
-                    subtitle = "Receives files into UniSync. Use Save as to choose where to keep a copy.",
+                    subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        "Received files go to Downloads/UniSync."
+                    } else {
+                        "Receives files into UniSync. Use Save as to choose where to keep a copy."
+                    },
                     modifier = Modifier.toggleable(
                         value = prefs.autoAcceptTransfers,
                         role = Role.Switch,
@@ -379,7 +414,7 @@ fun SendFilesScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        UniSyncPill(t.status, uppercase = false)
+                        UniSyncPill(t.status, modifier = Modifier.announced(), uppercase = false)
                     }
                     Text(
                         text = "${t.totalFiles} file(s) · ${formatBytes(t.transferredBytes)} / ${formatBytes(t.totalBytes)}" +
@@ -397,19 +432,19 @@ fun SendFilesScreen(
                             )
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 TextButton(
-                                    onClick = { actions.transferFile(path, FileAction.OPEN) },
+                                    onClick = { actions.transferFile(t.transferId, path, FileAction.OPEN) },
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) { Text("Open") }
                                 TextButton(
-                                    onClick = { actions.transferFile(path, FileAction.SAVE) },
+                                    onClick = { actions.transferFile(t.transferId, path, FileAction.SAVE) },
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) { Text("Save as") }
                                 TextButton(
-                                    onClick = { actions.transferFile(path, FileAction.SHARE) },
+                                    onClick = { actions.transferFile(t.transferId, path, FileAction.SHARE) },
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) { Text("Share") }
                                 TextButton(
-                                    onClick = { actions.transferFile(path, FileAction.COPY) },
+                                    onClick = { actions.transferFile(t.transferId, path, FileAction.COPY) },
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) { Text("Copy") }
                             }
@@ -476,11 +511,8 @@ fun SendFilesScreen(
                             TextButton(
                                 enabled = !transferBusy,
                                 onClick = {
-                                    runTransferAction(
-                                        transferId = t.transferId,
-                                        successMessage = "Transfer cancelled",
-                                        failureFallback = "Couldn't cancel transfer"
-                                    ) { UniSyncBridge.cancelTransfer(t.transferId, "Cancelled") }
+                                    val ask = t.status == "transferring" && t.transferredBytes > CONFIRM_CANCEL_BYTES
+                                    if (ask) confirmCancelId = t.transferId else cancelTransfer(t.transferId)
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Cancel", color = c.status.danger.fg) }

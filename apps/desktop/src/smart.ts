@@ -163,6 +163,13 @@ export function formatOtpDisplay(code: string, masked: boolean): string {
   return clean;
 }
 
+/** One-line title for a verification-code clip. Every surface uses this so masking is applied once. */
+export function otpTitle(item: Pick<PasteItemDto, "otp_info">, masked: boolean): string {
+  const otp = item.otp_info;
+  if (!otp) return "";
+  return `${otp.service_name || otp.domain_hint || "Verification code"} · ${formatOtpDisplay(otp.code, masked)}`;
+}
+
 export interface OtpCountdownState {
   remainingSecs: number;
   label: string;
@@ -170,6 +177,14 @@ export interface OtpCountdownState {
   progress: number;
   expired: boolean;
   urgent: boolean;
+}
+
+/**
+ * Whether deleting the code removes the clip. Copied text that holds a code stays in the history and
+ * only its badge expires, so it has no expiry of its own and is removed like any other clip.
+ */
+export function codeCanBeDeleted(item: { otp_info?: unknown; expires_at_ms?: number | null }): boolean {
+  return Boolean(item.otp_info) && item.expires_at_ms != null;
 }
 
 /** Computes live countdown text and progress fraction (`0..1`) for an ephemeral OTP. */
@@ -286,6 +301,30 @@ export function parseJwtEntity(entity: DetectedEntityDto, nowMs = Date.now()): D
   return { alg, typ, sub, iss, exp, expired, header, claims };
 }
 
+/**
+ * Re-indents already validated JSON by moving whitespace only. Going through JSON.parse and
+ * JSON.stringify would round integers above 2^53 and rewrite numbers such as `1.0`.
+ */
+function reformatJson(source: string, indent: number): string {
+  let out = "";
+  let depth = 0;
+  const newline = () => (indent ? "\n" + " ".repeat(depth * indent) : "");
+  const token = /"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s{}[\],:"]+/g;
+  let previous = "";
+  for (const [text] of source.matchAll(token)) {
+    if (text === "}" || text === "]") {
+      depth -= 1;
+      if (previous !== "{" && previous !== "[") out += newline();
+    } else if (previous === "{" || previous === "[" || previous === ",") {
+      out += newline();
+    }
+    out += text === ":" && indent ? ": " : text;
+    if (text === "{" || text === "[") depth += 1;
+    previous = text;
+  }
+  return out;
+}
+
 /** Safely pretty-prints or minifies a JSON snippet for the Dev & Design inspector. */
 export function inspectJsonText(raw: string): {
   formatted: string;
@@ -301,8 +340,8 @@ export function inspectJsonText(raw: string): {
       ? `JSON array · ${parsed.length} ${parsed.length === 1 ? "item" : "items"}`
       : `JSON object · ${Object.keys(parsed).length} ${Object.keys(parsed).length === 1 ? "key" : "keys"}`;
     return {
-      formatted: JSON.stringify(parsed, null, 2),
-      minified: JSON.stringify(parsed),
+      formatted: reformatJson(trimmed, 2),
+      minified: reformatJson(trimmed, 0),
       summary,
     };
   } catch {

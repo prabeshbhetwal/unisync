@@ -334,7 +334,7 @@ struct TeamInboxView: View {
                         Text("\(delivery.count ?? 0) offered · \(size)")
                     }
                     if let receipt = delivery.receipt {
-                        Text("BLAKE3 · \(receipt.prefix(16))").font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text("Fingerprint · \(receipt.prefix(16))").font(.caption.monospaced()).foregroundStyle(.secondary)
                     }
                 }
                 .font(.footnote)
@@ -526,13 +526,26 @@ struct TeamInboxView: View {
         guard snapshot.canPromote == true else { return }
         perform {
             var missing = false
+            var saved = 0
+            var failure: String?
             for entry in entries {
                 try Task.checkCancellation()
                 var args = delivery.arguments(for: entry)
                 args["consent"] = true
                 args["reveal"] = entry.sensitive
-                let result = try await MobileWorkspace.request("inbox.promote", args)
-                if result["attachmentAvailable"] as? Bool == false { missing = true }
+                do {
+                    let result = try await MobileWorkspace.request("inbox.promote", args)
+                    saved += 1
+                    if result["attachmentAvailable"] as? Bool == false { missing = true }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    failure = error.localizedDescription
+                }
+            }
+            if let failure {
+                throw SharedBridgeError(message: entries.count == 1
+                    ? failure : "Saved \(saved) of \(entries.count) items. \(failure)")
             }
             detail = nil
             if missing {
@@ -589,7 +602,7 @@ private struct InboxDeliveryHeader: View {
             HStack {
                 Text(delivery.sender).font(.headline).lineLimit(1)
                 Spacer()
-                Text(delivery.date, style: .relative).font(.caption).foregroundStyle(.secondary)
+                ClipAge(date: delivery.date).font(.caption).foregroundStyle(.secondary)
             }
             Text("\(delivery.team) · \(delivery.device)").font(.subheadline).foregroundStyle(.tint)
             if let note = delivery.note, !note.isEmpty { Text(verbatim: note).font(.subheadline) }

@@ -172,7 +172,7 @@ struct OtpSmartCard: View {
     let onCopy: () -> Void
     let onBurn: () -> Void
     var onAutoFillAndBurn: (() -> Void)? = nil
-    let onDismissNotOtp: () -> Void
+    let onDismissNotOtp: (_ suppressSender: Bool) -> Void
     var onInspectReceipt: (() -> Void)? = nil
     var onOpenDetails: (() -> Void)? = nil
 
@@ -186,7 +186,7 @@ struct OtpSmartCard: View {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let now = context.date
                 let remaining = item.remainingOtpSeconds(at: now)
-                let countdown = item.formattedOtpCountdown(at: now) ?? "5:00"
+                let countdown = item.formattedOtpCountdown(at: now)
                 let isExpiringSoon = (remaining ?? 300) <= 60
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -203,7 +203,7 @@ struct OtpSmartCard: View {
                         }
                         UniSyncPill(text: otp.channel.title, symbol: otp.channel.symbol, variant: .accent)
                         Spacer(minLength: 4)
-                        HStack(spacing: 4) {
+                        if let countdown { HStack(spacing: 4) {
                             Image(systemName: "timer")
                                 .font(.caption2.weight(.semibold))
                                 .accessibilityHidden(true)
@@ -223,7 +223,7 @@ struct OtpSmartCard: View {
                                 : UniSyncTokens.color("e2ee.online.bg", effectiveScheme),
                             in: Capsule()
                         )
-                        .accessibilityIdentifier("otp.countdown")
+                        .accessibilityIdentifier("otp.countdown") }
 
                         if let receiptState {
                             DeliveryReceiptBadge(
@@ -238,6 +238,7 @@ struct OtpSmartCard: View {
 
                     HStack(alignment: .center, spacing: 10) {
                         Text(masked ? otp.maskedDisplayCode : otp.formattedDisplayCode)
+                            .speechSpellsOutCharacters()
                             .font(.system(.title2, design: .monospaced).weight(.bold))
                             .tracking(2)
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
@@ -267,7 +268,7 @@ struct OtpSmartCard: View {
                     HStack(spacing: 8) {
                         Button(action: onAutoFillAndBurn ?? onCopy) {
                             Label(
-                                onAutoFillAndBurn != nil ? "Auto-Fill & Burn" : "Copy",
+                                onAutoFillAndBurn != nil ? "Copy & Burn" : "Copy",
                                 systemImage: onAutoFillAndBurn != nil ? "bolt.fill" : "doc.on.doc.fill"
                             )
                             .font(.footnote.weight(.semibold))
@@ -314,7 +315,7 @@ struct OtpSmartCard: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("otp.burn.\(item.id.uuidString)")
 
-                        Button(action: onDismissNotOtp) {
+                        Menu { NotACodeButtons(dismiss: onDismissNotOtp) } label: {
                             Image(systemName: "hand.raised.slash")
                                 .font(.caption.weight(.semibold))
                                 .accessibilityHidden(true)
@@ -331,7 +332,7 @@ struct OtpSmartCard: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("otp.notAnOtp")
-                        .accessibilityLabel("Not an OTP")
+                        .accessibilityLabel("Not a code")
                     }
 
                     HStack(spacing: 6) {
@@ -345,7 +346,7 @@ struct OtpSmartCard: View {
                             Button("Details", action: onOpenDetails)
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
-                                .buttonStyle(.plain)
+                                .buttonStyle(MinimumTargetButtonStyle())
                         }
                     }
                     .font(.caption)
@@ -380,17 +381,21 @@ struct DeliveryReceiptMark: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var popScale: CGFloat = 1.0
 
     private var tokenSet: USReceiptTokenSet {
         USReceiptTokens.tokens(for: state, scheme: scheme)
     }
 
+    /// Solid, higher-contrast colours for people who asked iOS for them.
+    private var plain: Bool { reduceTransparency || contrast == .increased }
+
     private var fillColor: Color {
         if invertedOnVibrantFill {
             return state.kind == .all ? Color.white.opacity(0.24) : Color.white.opacity(0.10)
         }
-        if reduceTransparency { return UniSyncTokens.color("surface.canvas", scheme) }
+        if plain { return UniSyncTokens.color("surface.canvas", scheme) }
         return tokenSet.bg
     }
 
@@ -398,7 +403,7 @@ struct DeliveryReceiptMark: View {
         if invertedOnVibrantFill {
             return Color.white.opacity(state.kind == .all ? 0.45 : 0.35)
         }
-        if reduceTransparency { return inkColor }
+        if plain { return inkColor }
         return tokenSet.ring
     }
 
@@ -406,7 +411,7 @@ struct DeliveryReceiptMark: View {
         if invertedOnVibrantFill {
             return Color.white.opacity(0.95)
         }
-        if reduceTransparency {
+        if plain {
             switch state.kind {
             case .local: return UniSyncTokens.color("text.secondary", scheme)
             case .online, .all: return UniSyncTokens.color("status.success.fg", scheme)
@@ -518,7 +523,7 @@ struct DeliveryReceiptBadge: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(compactLayout ? -10 : 0)
+            .padding(.vertical, compactLayout ? -10 : 0)
             .accessibilityIdentifier("receipt.badge.\(state.kind.rawValue)")
             .accessibilityLabel(state.accessibilitySummary)
             .accessibilityHint("Double-tap to view per-device delivery status.")
@@ -573,7 +578,7 @@ struct DeliveryReceiptPopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 DeliveryReceiptMark(state: state, scheme: effectiveScheme)
-                Text("Delivery Receipts")
+                Text("Delivered to")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                 Spacer(minLength: 8)
@@ -603,16 +608,7 @@ struct DeliveryReceiptPopoverView: View {
                                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                                     .frame(width: 24, height: 24)
                                     .background(UniSyncTokens.color("surface.overlay", effectiveScheme), in: Circle())
-                                Circle()
-                                    .fill(
-                                        entry.online
-                                            ? UniSyncTokens.color("status.success.solid", effectiveScheme)
-                                            : UniSyncTokens.color("text.disabled", effectiveScheme)
-                                    )
-                                    .frame(width: 6, height: 6)
-                                    .overlay(
-                                        Circle().stroke(UniSyncTokens.color("surface.floating", effectiveScheme), lineWidth: 1)
-                                    )
+                                PresenceDot(online: entry.online, size: 6, scheme: effectiveScheme)
                             }
                             .accessibilityHidden(true)
 
@@ -642,6 +638,7 @@ struct DeliveryReceiptPopoverView: View {
                             .padding(.vertical, 3)
                             .background(statusBackground(for: entry.status), in: Capsule())
                         }
+                        .accessibilityElement(children: .combine)
                     }
                 }
             }
@@ -668,7 +665,7 @@ struct DeliveryReceiptPopoverView: View {
         case .all: "All eligible devices confirmed this revision"
         case .limit: "Tap Download or Keep Offline to pull"
         case .online: "Waiting for delivery confirmation"
-        case .local: "Saved locally · pair devices to sync"
+        case .local: entries.contains { !$0.isSelf } ? state.accessibilitySummary : "Saved on this device · pair devices to sync"
         }
     }
 
@@ -736,7 +733,7 @@ struct DetectedEntityActionsBar: View {
             } label: {
                 UniSyncPill(text: entity.label, symbol: "envelope.fill", variant: .accent)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MinimumTargetButtonStyle())
             .accessibilityLabel("Email \(entity.value)")
 
         case .phone:
@@ -749,7 +746,7 @@ struct DetectedEntityActionsBar: View {
             } label: {
                 UniSyncPill(text: entity.label, symbol: "phone.fill", variant: .accent)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MinimumTargetButtonStyle())
             .accessibilityLabel("Call \(entity.value)")
 
         case .jwt:
@@ -762,7 +759,7 @@ struct DetectedEntityActionsBar: View {
                     variant: .status("syncing")
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MinimumTargetButtonStyle())
             .accessibilityLabel("JWT claims: \(entity.metadata ?? entity.label)")
 
         case .color:
@@ -773,7 +770,7 @@ struct DetectedEntityActionsBar: View {
                 } label: {
                     UniSyncPill(text: parsed?.hex ?? entity.label, symbol: "eyedropper", variant: .neutral)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MinimumTargetButtonStyle())
 
                 if let oklch = entity.metadata ?? parsed?.oklch {
                     Button {
@@ -781,13 +778,31 @@ struct DetectedEntityActionsBar: View {
                     } label: {
                         UniSyncPill(text: "OKLCH", symbol: "paintpalette", variant: .accent)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MinimumTargetButtonStyle())
                 }
             }
 
         default:
             EmptyView()
         }
+    }
+}
+
+/// Filled when a device is online and hollow when it is not, so colour is not the only sign.
+struct PresenceDot: View {
+    let online: Bool
+    let size: CGFloat
+    let scheme: ColorScheme
+
+    var body: some View {
+        Circle()
+            .fill(UniSyncTokens.color(online ? "status.success.solid" : "surface.canvas", scheme))
+            .overlay(
+                Circle().strokeBorder(
+                    UniSyncTokens.color(online ? "status.success.solid" : "text.tertiary", scheme), lineWidth: 1.25)
+            )
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 

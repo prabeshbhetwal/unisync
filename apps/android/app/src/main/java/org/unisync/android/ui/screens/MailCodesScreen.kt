@@ -50,6 +50,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -91,6 +92,8 @@ private fun JSONObject.form() = MailForm(
 private data class MailStatus(
     val saved: MailForm? = null,
     val running: Boolean = false,
+    val connecting: Boolean = false,
+    val lastError: String? = null,
     val otpEnabled: Boolean = false,
     val hasAccount: Boolean = false,
     val pause: String? = null,
@@ -185,6 +188,8 @@ private fun mailStatus(context: Context): MailStatus {
     val state = UniSyncBridge.workspace("mail.state")
     val base = MailStatus(
         running = state.getBoolean("running"),
+        connecting = state.optBoolean("connecting"),
+        lastError = state.optString("last_error").takeUnless { it.isEmpty() || it == "null" },
         otpEnabled = state.getBoolean("otp_enabled"),
         pause = state.pauseReason(),
         hasAccount = MailVault.hasAccount(context)
@@ -237,7 +242,7 @@ private suspend fun verifyMail(context: Context, form: MailForm, password: Strin
             throw MailProblem("Device profile changed. Reopen email codes.")
         }
         if (!result.getBoolean("verified")) throw MailProblem(result.getString("issue"))
-        val mode = if (form.idle && result.getBoolean("supports_idle")) "IMAP IDLE ready" else "Polling"
+        val mode = if (form.idle && result.getBoolean("supports_idle")) "Checks for new mail automatically" else "Checks for new mail every so often"
         if (!save) return@withLock "Connected · ${result.getInt("unseen_count")} unread · $mode"
         if (!latest.getBoolean("otp_enabled")) throw MailProblem("Turn on OTP Sync before saving.")
         currentCoroutineContext().ensureActive()
@@ -249,7 +254,8 @@ private suspend fun verifyMail(context: Context, form: MailForm, password: Strin
         currentCoroutineContext().ensureActive()
         val started = UniSyncBridge.workspace("mail.start", account)
         if (started.getBoolean("running")) "Email codes enabled · $mode"
-        else started.pauseReason() ?: "Account saved. Turn on OTP Sync to start checking mail."
+        else started.pauseReason() ?: started.optString("last_error").takeUnless { it.isEmpty() || it == "null" }
+            ?: "Account saved. Checking the mail connection."
     }
 }
 
@@ -275,6 +281,8 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     val engine by UniSyncForegroundService.engineState.collectAsStateWithLifecycle()
     var status by remember { mutableStateOf<MailStatus?>(null) }
     var form by remember { mutableStateOf(MailForm()) }
+    // Leaving to create an app password must not clear what was typed. Only the password goes.
+    var formEdited by remember { mutableStateOf(false) }
     // Never use rememberSaveable for credentials.
     var password by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<MailAction?>(null) }
@@ -294,7 +302,6 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         if (pending != MailAction.FORGET) job?.cancel()
         job = null
         pending = null
-        form = MailForm()
         password = ""
         status = null
         confirmForget = false
@@ -309,6 +316,7 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             job?.cancel()
             password = ""
             form = MailForm()
+            formEdited = false
         }
         generation++
         val current = generation
@@ -333,8 +341,11 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 val next = withContext(Dispatchers.IO) { mailLock.withLock { mailStatus(context) } }
                 if (current != generation) return@launch
                 status = next
-                if (action != MailAction.TEST || next.pause != null || next.unavailable) {
+                if (action == MailAction.LOAD && formEdited && next.pause == null && !next.unavailable) {
+                    password = ""
+                } else if (action != MailAction.TEST || next.pause != null || next.unavailable) {
                     form = next.saved ?: MailForm()
+                    formEdited = false
                     password = ""
                 }
                 if (next.unavailable) {
@@ -359,6 +370,7 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 if (refreshed.pause != null || refreshed.unavailable || action == MailAction.FORGET) {
                     password = ""
                     form = MailForm()
+                    formEdited = false
                 }
                 error = (e as? MailProblem)?.explanation ?: "Can’t reach UniSync. Check that the sync service is running and retry."
                 if (action != MailAction.LOAD) actions.rejectFeedback()
@@ -397,8 +409,24 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             submit(MailAction.LOAD)
         }
     }
+    LaunchedEffect(active, engineReady, status?.saved, status?.pause) {
+        if (!active || !engineReady || status?.saved == null || status?.pause != null) return@LaunchedEffect
+        while (true) {
+            delay(3_000)
+            val watcher = withContext(Dispatchers.IO) {
+                runCatching { UniSyncBridge.workspace("mail.state") }.getOrNull()
+            } ?: continue
+            status = status?.copy(
+                running = watcher.optBoolean("running"),
+                connecting = watcher.optBoolean("connecting"),
+                lastError = watcher.optString("last_error").takeUnless { it.isEmpty() || it == "null" },
+                pause = watcher.pauseReason(),
+            )
+        }
+    }
     fun edit(next: MailForm) {
         form = next
+        formEdited = true
         error = null
         notice = null
     }
@@ -426,6 +454,8 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                             state.pause != null -> "Paused"
                             state.unavailable -> "Unavailable"
                             state.running -> "On"
+                            state.connecting -> "Connecting"
+                            state.lastError != null -> "Needs attention"
                             state.saved != null -> "Paused"
                             else -> "Off"
                         },
@@ -440,6 +470,7 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             )
         }
         state?.pause?.let { Text(it, color = colors.status.warning.fg) }
+        state?.lastError?.let { Text(it, color = colors.status.warning.fg) }
         if (state != null && !state.unavailable && state.pause == null) {
             SettingsGroup("IMAP account", UniSyncIcons.LocalOnly) {
                 SettingRow(
@@ -473,7 +504,7 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     }
                 }
                 SettingRow(
-                    title = "Use IMAP IDLE",
+                    title = "Check for new mail automatically",
                     subtitle = "Wait for new mail when supported. Otherwise check every 15 seconds.",
                     modifier = Modifier.toggleable(
                         value = form.idle, enabled = ready, role = Role.Switch,

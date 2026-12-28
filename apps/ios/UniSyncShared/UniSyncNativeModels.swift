@@ -146,7 +146,7 @@ struct NativeStatus: Decodable, Sendable {
     let relay_configured: Bool?
 }
 
-struct NativeNearbyDevice: Decodable, Identifiable, Sendable {
+struct NativeNearbyDevice: Decodable, Equatable, Identifiable, Sendable {
     let device_id: String
     let device_name: String
     let platform: String
@@ -158,11 +158,16 @@ struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
     let request_id: String
     let device_name: String
     let platform: String
+    /// Six digits to compare on both screens. Empty when a PIN or QR code was used.
     let verification_code: String
     let incoming: Bool
+    /// This device approved and the other one has not answered yet.
+    let approved: Bool?
     var id: String { request_id }
 }
 
+/// For replies where only success matters. Any payload is accepted.
+struct NativeAcknowledgement: Decodable, Sendable {}
 struct NativeNearbyPairingResult: Decodable, Sendable { let peer_name: String }
 struct NativeNearbyPairingDecision: Decodable, Sendable { let responded: Bool }
 struct NativeCapture: Decodable, Sendable {
@@ -233,8 +238,14 @@ struct NativeEditTextResult: Decodable, Sendable {
     let edited: Bool
 }
 
+/// What joining would change. `circle` identifies the Circle these details describe.
+struct NativePairingJoinDetails: Decodable, Sendable {
+    let circle: String
+}
+
 struct NativeUpdatedResult: Decodable, Sendable {
     let updated: Bool
+    let warning: String?
 }
 
 struct NativeDeviceNameResult: Decodable, Sendable {
@@ -307,6 +318,7 @@ public struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
     public var isActive: Bool { status == "offered" || status == "transferring" }
     public var retainsStagedSources: Bool { direction == "outgoing" && (!isTerminal || needsSources) }
     public var resolvedSavedPaths: [String] { saved_paths ?? [] }
+    public var updatedAt: Date? { updated_at_ms.map { Date(timeIntervalSince1970: Double($0) / 1_000) } }
 
     public var progressFraction: Double {
         if total_bytes > 0 {
@@ -369,7 +381,10 @@ struct NativeUpdateCheck: Decodable, Sendable {
 
 struct NativeOtpConsumeResult: Decodable, Sendable {
     let consumed: Bool
-    let burned: Bool
+    /// Whether the clip was really deleted. Missing from replies that don't report it.
+    let burned: Bool?
+
+    func deleted(_ item: PasteItem, burn: Bool) -> Bool { burned ?? (burn && !item.burningKeepsClip) }
 }
 
 struct NativeOtpDismissResult: Decodable, Sendable {

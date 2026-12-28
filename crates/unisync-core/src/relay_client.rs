@@ -11,6 +11,7 @@ use crate::crypto::{
 };
 use serde::Deserialize;
 use std::fmt;
+use std::net::IpAddr;
 use thiserror::Error;
 use unisync_protocol::{CircleId, RelayEnvelope, WireMessage};
 
@@ -32,6 +33,49 @@ pub enum RelayError {
 pub(crate) struct MailboxEntry {
     pub sequence: u64,
     pub envelope: RelayEnvelope,
+}
+
+/// Why a relay address should not be used, for the person who entered it. Settings refuse a new
+/// address for this reason. One that is already saved keeps working, with a warning.
+pub fn insecure_relay_reason(base_url: &str) -> Option<&'static str> {
+    (!is_acceptable_relay_url(base_url)).then_some(
+        "This relay address is not encrypted, so others on the way could read its token. Use an \
+         https:// address.",
+    )
+}
+
+/// Plain HTTP is acceptable only for this computer, a private network or a VPN address, where no
+/// public network carries the token.
+fn is_acceptable_relay_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        // Requests to it fail with their own error.
+        return true;
+    };
+    if url.scheme() != "http" {
+        return true;
+    }
+    let host = url.host_str().unwrap_or_default();
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => match ip.to_canonical() {
+            IpAddr::V4(v4) => {
+                let [a, b, ..] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || (a == 100 && (64..128).contains(&b))
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+            }
+        },
+        Err(_) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            !host.contains('.')
+                || [".localhost", ".local", ".lan", ".home.arpa", ".internal", ".ts.net"]
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -56,6 +100,9 @@ impl fmt::Debug for RelayClient {
 impl RelayClient {
     pub fn new(base_url: impl Into<String>, bearer_token: Option<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        if let Some(reason) = insecure_relay_reason(&base_url) {
+            tracing::warn!("{reason}");
+        }
         Self {
             base_url,
             bearer_token,
@@ -187,5 +234,38 @@ impl RelayClient {
             }
         }
         Ok(decoded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_is_limited_to_private_addresses() {
+        for url in [
+            "https://relay.example.com",
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+            "http://192.168.1.20:8787",
+            "http://100.101.102.103:8787",
+            "http://[fd7a:115c:a1e0::1]:8787",
+            "http://nas:8787",
+            "http://nas.local:8787",
+            "http://nas.tail1234.ts.net:8787",
+        ] {
+            assert!(is_acceptable_relay_url(url), "{url}");
+        }
+        for url in [
+            "http://relay.example.com",
+            "http://203.0.113.5:8787",
+            "http://100.128.0.1:8787",
+            "http://[2001:db8::1]:8787",
+            "HTTP://relay.example.com",
+        ] {
+            assert!(!is_acceptable_relay_url(url), "{url}");
+            assert!(insecure_relay_reason(url).unwrap().contains("https://"));
+        }
     }
 }

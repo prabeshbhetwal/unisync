@@ -48,7 +48,7 @@ UniSync should feel like a precision instrument that happens to be invisible mos
 | **Lazy file badges** | `Cached` vs `Lazy` pill; lazy files stream on demand only when pasted/opened (§7.7). |
 | **Flexible quick picker** | Default non-activating compact popover plus optional full-width Bottom Strip mode (§9.5). |
 | **Personalization & themes** | `System / Light / Dark` themes + 6 curated, contrast-verified accents switching live with zero reload (§3.6). |
-| **Remote arrival toasts & Capture now** | Instant "From PraBookPro · Image" arrival toast with one-tap Paste (§8.6) and `Capture now` ⚡ on every platform (§8.7). |
+| **Remote arrival toasts & Capture now** | Instant "From Dev-Laptop · Image" arrival toast with one-tap Paste (§8.6) and `Capture now` ⚡ on every platform (§8.7). |
 | **Zero-install Web companion** | `apps/web` syncing encrypted envelopes over the user's own zero-knowledge Tier 4 relay (§12.2). |
 
 Build exclusively from this specification and [`design/tokens.json`](design/tokens.json).
@@ -147,7 +147,7 @@ Status is **never color-only**: always glyph + label (e.g. `● LAN`, `⤓ Lazy`
 | Paired, 0 online, relay configured | `E2EE · via relay` | `syncing` | `cloud-lock` |
 | Capture paused (separate adjacent pill) | `Paused` | `attention` | `pause` |
 
-Tooltip / accessibility label always expands: *"End-to-end encrypted. 2 of 3 devices online: PraBookPro (LAN), Pixel 9 (P2P)."*
+Tooltip / accessibility label always expands: *"End-to-end encrypted. 2 of 3 devices online: Dev-Laptop (LAN), Pixel 9 (P2P)."*
 
 **Transport tier badges** (`color.<mode>.transport.*`, rendered as `micro` text + 6 px dot on `surface.overlay`):
 
@@ -279,7 +279,7 @@ Exact CSS shadow strings are in tokens. Compose: tonal elevation 0/1/3/6/8 dp. i
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│ [▣ app icon 14] Safari · PraBookPro            2m   📌  ⋯   │  meta row (caption, text.tertiary)
+│ [▣ app icon 14] Safari · Dev-Laptop            2m   📌  ⋯   │  meta row (caption, text.tertiary)
 │                                                             │
 │  Content body — type-specific (§7.2–7.8)                    │  body (body / code / media)
 │                                                             │
@@ -303,7 +303,7 @@ Exact CSS shadow strings are in tokens. Compose: tonal elevation 0/1/3/6/8 dp. i
 | Pending removal (undo window) | card removed from list immediately (see §8.4) |
 | Excluded/sensitive (never stored) | n/a — sensitive content never becomes a card |
 
-- **Accessibility label:** "{Type} from {app} on {device}, {relative time}. {summary}. {Pinned}." e.g. "Image from Safari on PraBookPro, 2 minutes ago. 2880 by 1800 PNG."
+- **Accessibility label:** "{Type} from {app} on {device}, {relative time}. {summary}. {Pinned}." e.g. "Image from Safari on Dev-Laptop, 2 minutes ago. 2880 by 1800 PNG."
 
 ### 7.2 `Text`
 - Body: `body`, `text.primary`, up to **3 lines** (desktop) / 4 (mobile), whitespace collapsed, line-clamp with fade.
@@ -391,14 +391,14 @@ Selecting ≥ 2 items shows a sticky **selection bar** (e3, bottom of feed/picke
 Press-and-drag any card (desktop/web; iPadOS) → native drag session carrying all representations (files as promises). Ghost = card at 0.85 opacity, scale 0.96, e4, with a count badge for multi-selection. Lazy files show `Fetching…` in the ghost until the drop target requests data. Picker stays open during drag on the strip; popover hides after a successful drop.
 
 ### 8.6 Remote arrival toasts & notifications
-- In-app toast (window visible): `↓ From PraBookPro` / `Image · 2880 × 1800` / **Paste**. Coalesce bursts: `4 items from Pixel 9`.
+- In-app toast (window visible): `↓ From Dev-Laptop` / `Image · 2880 × 1800` / **Paste**. Coalesce bursts: `4 items from Pixel 9`.
 - OS notification (window hidden) setting: `Off · Files & images only (default) · Everything`. Text content preview truncated to 80 chars and hidden entirely when the OS is locked / "Hide previews" on.
 
 ### 8.7 Lightning Paste — `Capture now` ⚡
 One action that reads the current OS clipboard into history immediately (useful when capture is paused, on iOS, in the web companion, and on Android without accessibility). Placement: desktop feed header (shown as primary when capture is paused) + tray menu; Android Quick Tile + Capture Hub hero button + persistent notification action; iOS toolbar `PasteButton` (no paste-permission banner); extension header; web "Paste here" zone (`⌘V`).
 
 ### 8.8 Circle & pairing (shared flow)
-`Add device` → choose **Show QR** (default on mobile scanners) or **Show 6-digit PIN** → other device scans / enters → both show "Verifying…" → success screen `Pixel 9 joined your Circle` with transport badge → (optional) other members show `Approve Pixel 9 added by PraBookPro?` toast with **Approve / Deny**. Revocation: device row → `Revoke…` → danger dialog "Pixel 9 will be removed and the circle key rotated. It can no longer read new items." → `Revoke device`.
+`Add device` → choose **Show QR** (default on mobile scanners) or **Show 6-digit PIN** → other device scans / enters → both show "Verifying…" → success screen `Pixel 9 joined your Circle` with transport badge → (optional) other members show `Approve Pixel 9 added by Dev-Laptop?` toast with **Approve / Deny**. Revocation: device row → `Revoke…` → danger dialog "Pixel 9 will be removed and the circle key rotated. It can no longer read new items." → `Revoke device`.
 
 ---
 
@@ -487,7 +487,7 @@ Full-width non-activating strip on the active display, height 236, `floating` + 
 | **General** | Device name · Launch at login · Global hotkey · Quick picker layout (`Compact popover` / `Bottom strip`) |
 | **Appearance** | Theme (`System / Light / Dark`) · Accent (6 swatches) · Density (`Comfortable` / `Compact`) |
 | **Capture & Privacy** | Automatic capture · Excluded apps (chips + add from running apps) · Skip sensitive/password-manager items (locked on, explanatory) · Link previews (off) · Remote notifications |
-| **Sync** | Local-only deletes · Metered network threshold · Offline relay URL + token (Tier 4) with "Relay sees ciphertext only" note · Transport diagnostics (read-only) |
+| **Sync** | Local-only deletes · Metered network threshold · Offline relay URL + token (Tier 4) with "Relay sees ciphertext and routing metadata only" note · Transport diagnostics (read-only) |
 | **Storage** | Retention (7 days media) · Storage cap (2 GB) · Clear unpinned… |
 | **Backup** | Encrypted export / import (passphrase strength meter) |
 | **About** | Version, license GPL-3.0, source link, check for updates |
@@ -586,7 +586,7 @@ Share Extension: compact sheet "Send to your Circle" — preview of incoming ite
 - Options page: same Settings IA (subset: Appearance, Capture, Storage, About) rendered at max-width 720.
 
 ### 12.2 Web companion (`apps/web`, new) — zero-knowledge Tier 4 relay client
-Purpose: view and send circle items from any browser (locked-down work PCs) via the user's **self-hosted** relay; the relay only ever sees ciphertext.
+Purpose: view and send circle items from any browser (locked-down work PCs) via the user's **self-hosted** relay; the relay sees only ciphertext plus routing metadata (routing tags, sizes, per-tag sequence numbers and timing).
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐

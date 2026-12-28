@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useSyncedAppearance } from "./appearance";
+import { describeError } from "./errors";
+import { useOtpMasking } from "./otp-mask";
 import { useContentPrivacy } from "./privacy";
 import {
   BoltIcon,
@@ -16,12 +18,12 @@ import {
   ShieldKeyholeIcon,
 } from "./icons";
 import {
+  codeCanBeDeleted,
   computeOtpCountdown,
-  DEFAULT_OTP_CONFIG,
   formatOtpDisplay,
   otpChannelLabel,
 } from "./smart";
-import type { OtpConfigDto, PasteItemDto } from "./types";
+import type { PasteItemDto } from "./types";
 
 export interface OtpPillCardProps {
   item: PasteItemDto;
@@ -33,6 +35,8 @@ export interface OtpPillCardProps {
   total: number;
   busyAction?: "paste" | "copy" | "burn" | "dismiss" | null;
   copiedFeedback?: boolean;
+  /** Why the last action failed. */
+  problem?: string | null;
   onToggleMask: () => void;
   onPaste: () => void;
   onCopy: () => void;
@@ -63,6 +67,7 @@ export function OtpPillCard({
   total,
   busyAction = null,
   copiedFeedback = false,
+  problem = null,
   onToggleMask,
   onPaste,
   onCopy,
@@ -75,7 +80,7 @@ export function OtpPillCard({
   const otp = item.otp_info;
   if (!otp) return null;
 
-  const service = otp.service_name || otp.domain_hint || "Verification Code";
+  const service = otp.service_name || otp.domain_hint || "Verification code";
   const channel = otpChannelLabel(otp.channel);
   const displayCode = formatOtpDisplay(otp.code, masked);
   const flapGroups = masked ? null : renderSplitFlapGroups(otp.code);
@@ -137,7 +142,7 @@ export function OtpPillCard({
             type="button"
             className="btn xs icon-only otp-pill-mini-btn"
             aria-label="Close code pill"
-            title="Dismiss popup"
+            title="Hide this code. It stays in your history until it expires"
             onClick={onClose}
           >
             <CloseIcon size={12} />
@@ -171,7 +176,7 @@ export function OtpPillCard({
           {(autoCopied || copiedFeedback) && (
             <span className="pill otp-copied-pill mono">
               <CheckIcon size={11} aria-hidden="true" />
-              <span>{copiedFeedback ? "Copied" : "Ready"}</span>
+              <span>Copied</span>
             </span>
           )}
           <button
@@ -210,16 +215,18 @@ export function OtpPillCard({
           )}
           <span>{copiedFeedback ? "Copied" : "Copy"}</span>
         </button>
-        <button
-          type="button"
-          className="btn sm rose otp-pill-btn"
-          disabled={busy}
-          title="Burn code across your Personal Circle and clear clipboard"
-          onClick={onBurn}
-        >
-          <BoltIcon size={12} aria-hidden="true" />
-          <span>Burn</span>
-        </button>
+        {codeCanBeDeleted(item) && (
+          <button
+            type="button"
+            className="btn sm rose otp-pill-btn"
+            disabled={busy}
+            title="Delete this code on all your devices"
+            onClick={onBurn}
+          >
+            <BoltIcon size={12} aria-hidden="true" />
+            <span>{busyAction === "burn" ? "Deleting…" : "Delete"}</span>
+          </button>
+        )}
         <button
           type="button"
           className="btn sm otp-pill-btn otp-pill-not-otp"
@@ -228,9 +235,11 @@ export function OtpPillCard({
           onClick={onDismiss}
         >
           <ForbiddenIcon size={12} aria-hidden="true" />
-          <span>Not OTP</span>
+          <span>Not a code</span>
         </button>
       </footer>
+
+      {problem && <p role="alert" className="otp-pill-problem">{problem}</p>}
 
       <div className="otp-pill-progress-track" aria-hidden="true">
         <div
@@ -251,10 +260,10 @@ interface PillEntry {
 /** Root route rendered when `window.location.search` includes `window=otp-pill`. */
 export function OtpPillWindow() {
   const { hidden } = useContentPrivacy();
-  const [config, setConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
+  const masking = useOtpMasking();
+  const [problem, setProblem] = useState<{ itemId: string; text: string } | null>(null);
   const [entries, setEntries] = useState<PillEntry[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
-  const [maskOverride, setMaskOverride] = useState<Record<string, boolean>>({});
   const [busyAction, setBusyAction] = useState<"paste" | "copy" | "burn" | "dismiss" | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -294,14 +303,12 @@ export function OtpPillWindow() {
   }, []);
 
   useEffect(() => {
-    void api.getOtpConfig().then(setConfig, () => {});
     void refreshActive();
   }, [refreshActive]);
 
   useEffect(() => {
     const stops = [
       api.onOtpArrival((arrival) => {
-        setConfig((prev) => ({ ...prev, mask_by_default: arrival.mask_by_default }));
         setEntries((prev) => [
           {
             item: arrival.item,
@@ -317,13 +324,10 @@ export function OtpPillWindow() {
         setEntries((prev) => {
           const next = prev.filter((entry) => entry.item.id !== expired.item_id);
           if (next.length === 0) {
-            void api.hideOtpPill().catch(() => {});
+            void api.hideOtpPill(expired.item_id).catch(() => {});
           }
           return next;
         });
-      }),
-      api.onOtpConfigChanged((nextConfig) => {
-        setConfig(nextConfig);
       }),
       api.onEngineChanged(() => {
         void refreshActive();
@@ -344,8 +348,8 @@ export function OtpPillWindow() {
         const remaining = prev.filter(
           (entry) => !entry.item.expires_at_ms || entry.item.expires_at_ms > stamp,
         );
-        if (remaining.length !== prev.length && remaining.length === 0) {
-          void api.hideOtpPill().catch(() => {});
+        if (remaining.length === 0) {
+          for (const { item } of prev) void api.hideOtpPill(item.id).catch(() => {});
         }
         return remaining;
       });
@@ -368,15 +372,18 @@ export function OtpPillWindow() {
     );
   }
 
-  const masked = maskOverride[current.item.id] ?? config.mask_by_default;
+  const masked = masking.isMasked(current.item.id);
+  const report = (title: string, error: unknown) =>
+    setProblem({ itemId: current.item.id, text: `${title}. ${describeError(error).message}` });
 
   async function handlePaste() {
     if (busyAction || !current) return;
+    setProblem(null);
     setBusyAction("paste");
     try {
       await api.pasteOtpItem(current.item.id);
-    } catch {
-      // Clipboard fallback remains active
+    } catch (error) {
+      report("Couldn't paste", error);
     } finally {
       setBusyAction(null);
     }
@@ -384,14 +391,15 @@ export function OtpPillWindow() {
 
   async function handleCopy() {
     if (busyAction || !current) return;
+    setProblem(null);
     setBusyAction("copy");
     try {
       await api.copyOtpItem(current.item.id);
       setCopiedId(current.item.id);
       window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopiedId(null), 1500);
-    } catch {
-      // Non-fatal
+    } catch (error) {
+      report("Couldn't copy", error);
     } finally {
       setBusyAction(null);
     }
@@ -399,14 +407,20 @@ export function OtpPillWindow() {
 
   async function handleBurn() {
     if (busyAction || !current) return;
+    setProblem(null);
     setBusyAction("burn");
     try {
-      await api.consumeOtp(current.item.id, true);
+      if (await api.consumeOtp(current.item.id, true) === false) {
+        setProblem({ itemId: current.item.id, text: "The code is still in your history" });
+        return;
+      }
       setEntries((prev) => {
         const next = prev.filter((e) => e.item.id !== current.item.id);
-        if (next.length === 0) void api.hideOtpPill().catch(() => {});
+        if (next.length === 0) void api.hideOtpPill(current.item.id).catch(() => {});
         return next;
       });
+    } catch (error) {
+      report("Couldn't delete the code", error);
     } finally {
       setBusyAction(null);
     }
@@ -414,14 +428,17 @@ export function OtpPillWindow() {
 
   async function handleDismiss() {
     if (busyAction || !current) return;
+    setProblem(null);
     setBusyAction("dismiss");
     try {
       await api.dismissOtp(current.item.id, false);
       setEntries((prev) => {
         const next = prev.filter((e) => e.item.id !== current.item.id);
-        if (next.length === 0) void api.hideOtpPill().catch(() => {});
+        if (next.length === 0) void api.hideOtpPill(current.item.id).catch(() => {});
         return next;
       });
+    } catch (error) {
+      report("Couldn't save that", error);
     } finally {
       setBusyAction(null);
     }
@@ -439,12 +456,8 @@ export function OtpPillWindow() {
         total={entries.length}
         busyAction={busyAction}
         copiedFeedback={copiedId === current.item.id}
-        onToggleMask={() =>
-          setMaskOverride((prev) => ({
-            ...prev,
-            [current.item.id]: !masked,
-          }))
-        }
+        problem={problem?.itemId === current.item.id ? problem.text : null}
+        onToggleMask={() => masking.toggle(current.item.id)}
         onPaste={() => void handlePaste()}
         onCopy={() => void handleCopy()}
         onBurn={() => void handleBurn()}

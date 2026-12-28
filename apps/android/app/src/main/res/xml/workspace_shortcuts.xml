@@ -1,18 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
-    <shortcut android:shortcutId="shelf" android:shortcutShortLabel="@string/shortcut_shelf">
+    <shortcut android:shortcutId="sync" android:icon="@drawable/ic_shortcut_sync"
+        android:shortcutShortLabel="@string/shortcut_sync">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="org.unisync.android"
+            android:targetClass="org.unisync.android.ui.ClipboardGrabActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="scan" android:icon="@drawable/ic_shortcut_scan"
+        android:shortcutShortLabel="@string/shortcut_scan">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="org.unisync.android"
+            android:targetClass="org.unisync.android.ui.MainActivity">
+            <extra android:name="org.unisync.android.extra.OPEN_TAB" android:value="scan" />
+        </intent>
+    </shortcut>
+    <shortcut android:shortcutId="shelf" android:icon="@drawable/ic_shortcut_shelf"
+        android:shortcutShortLabel="@string/shortcut_shelf">
         <intent android:action="android.intent.action.VIEW" android:targetPackage="org.unisync.android"
             android:targetClass="org.unisync.android.ui.MainActivity">
             <extra android:name="org.unisync.android.extra.OPEN_TAB" android:value="shelf" />
         </intent>
     </shortcut>
-    <shortcut android:shortcutId="inbox" android:shortcutShortLabel="@string/shortcut_inbox">
+    <shortcut android:shortcutId="inbox" android:icon="@drawable/ic_shortcut_inbox"
+        android:shortcutShortLabel="@string/shortcut_inbox">
         <intent android:action="android.intent.action.VIEW" android:targetPackage="org.unisync.android"
             android:targetClass="org.unisync.android.ui.MainActivity">
             <extra android:name="org.unisync.android.extra.OPEN_TAB" android:value="inbox" />
         </intent>
     </shortcut>
-    <shortcut android:shortcutId="stack" android:shortcutShortLabel="@string/shortcut_stack">
+    <shortcut android:shortcutId="stack" android:icon="@drawable/ic_shortcut_stack"
+        android:shortcutShortLabel="@string/shortcut_stack">
         <intent android:action="android.intent.action.VIEW" android:targetPackage="org.unisync.android"
             android:targetClass="org.unisync.android.ui.MainActivity">
             <extra android:name="org.unisync.android.extra.OPEN_TAB" android:value="stack" />

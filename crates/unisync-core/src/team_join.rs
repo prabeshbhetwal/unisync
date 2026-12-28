@@ -71,6 +71,8 @@ pub enum TeamJoinError {
     RateLimited,
     #[error("Team Circle join policy does not allow this join flow")]
     JoinPolicyRejected,
+    #[error("the host removed this device from the team; ask the host to approve it with a nearby request")]
+    ApprovalRequired,
     #[error("Team Circle invite has expired")]
     Expired,
     #[error("protocol version mismatch: expected {expected}, got {got}")]
@@ -382,6 +384,16 @@ impl TeamJoinRateLimiter {
     /// Clears recorded failures for `peer_key` after a successful handshake.
     pub fn record_success(&mut self, peer_key: &str) {
         self.failures.remove(peer_key);
+    }
+
+    /// Takes back the attempt that was counted before a handshake completed.
+    pub fn forgive_latest(&mut self, peer_key: &str) {
+        if let Some(entries) = self.failures.get_mut(peer_key) {
+            entries.pop();
+            if entries.is_empty() {
+                self.failures.remove(peer_key);
+            }
+        }
     }
 
     /// Returns the number of recent failed attempts for `peer_key` in the active window.
@@ -882,6 +894,10 @@ impl TeamJoinHostSession {
             return Err(TeamJoinError::ModeMismatch);
         }
 
+        if circle.requires_host_approval(None, joiner_device_id) {
+            return Err(TeamJoinError::ApprovalRequired);
+        }
+
         let mut host_nonce = [0u8; 16];
         OsRng.fill_bytes(&mut host_nonce);
 
@@ -986,6 +1002,12 @@ impl TeamJoinHostSession {
                 return Err(err);
             }
         };
+
+        // Knowing a code is not enough after a removal, whichever device the
+        // same person uses.
+        if circle.requires_host_approval(Some(&bundle.user_profile.user_id), &self.joiner_device_id) {
+            return Err(TeamJoinError::ApprovalRequired);
+        }
 
         let assigned_role = circle
             .role_of_user(&bundle.user_profile.user_id)

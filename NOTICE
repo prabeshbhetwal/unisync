@@ -4,8 +4,12 @@ UniSync — Third-Party Notices & Attributions
 UniSync is licensed under the GNU General Public License v3.0 or later
 (GPL-3.0-or-later). See LICENSE for the full license text.
 
-This distribution incorporates the following third-party design assets and
-typefaces under their respective open licenses:
+This distribution incorporates the following third-party components under
+their respective licenses. Each entry names the component, where it is used,
+and where its full license text can be found.
+
+Design assets and typefaces
+---------------------------
 
 1. Solar Icons (@solar-icons/react)
    - Original Artwork: Solar Icons by 480 Design (Figma Community)
@@ -19,12 +23,88 @@ typefaces under their respective open licenses:
      (Linear 1.75px resting register and BoldDuotone active/hero register)
      with UniSync 4-Plane semantic color tokens. See design/icons/manifest.json.
 
-2. Inter v4 Variable (@fontsource-variable/inter)
-   - Author: Rasmus Andersson (https://rsms.me/inter/)
+2. Inter v4 Variable (@fontsource-variable/inter, used by the Web Companion
+   build; the browser extension bundles
+   apps/extension/fonts/inter-latin-wght-normal.woff2)
+   - Author: The Inter Project Authors (https://github.com/rsms/inter)
    - License: SIL Open Font License 1.1 (OFL-1.1)
+   - Full license text: apps/extension/fonts/inter-LICENSE
    - Package: @fontsource-variable/inter
 
 3. Geist Mono Variable (@fontsource-variable/geist-mono)
    - Author: Vercel Inc. (https://vercel.com/font)
    - License: SIL Open Font License 1.1 (OFL-1.1)
    - Package: @fontsource-variable/geist-mono
+
+4. JetBrains Mono Variable (@fontsource-variable/jetbrains-mono; also bundled
+   as apps/extension/fonts/jetbrains-mono-latin-wght-normal.woff2 in the
+   browser extension)
+   - Author: The JetBrains Mono Project Authors
+     (https://github.com/JetBrains/JetBrainsMono)
+   - License: SIL Open Font License 1.1 (OFL-1.1)
+   - Full license text: apps/extension/fonts/jetbrains-mono-LICENSE
+   - Package: @fontsource-variable/jetbrains-mono
+
+Native libraries and data compiled into or shipped with UniSync
+----------------------------------------------------------------
+
+5. SQLCipher 4 and SQLite (crates/unisync-sqlcipher, via the sqlcipher-src
+   crate; compiled into every UniSync binary that stores history)
+   - SQLCipher: BSD-style license, Copyright (c) ZETETIC LLC. Full text
+     ships with the crate as LICENSE-sqlcipher.
+   - SQLite: released to the public domain by its authors (see the SQLite
+     amalgamation shipped in the crate).
+   - sqlcipher-src wrapper crate: MIT License, Copyright (c) Luca Cappelletti.
+
+6. libtomcrypt 1.18.2 (crates/unisync-sqlcipher, compiled into every UniSync
+   binary that stores history)
+   - Author: Tom St Denis
+   - License: dual-licensed; the public-domain option is used. The full text
+     ships with the crate as LICENSE-libtomcrypt.
+
+7. Sparkle 2.7.0 (macOS application updates)
+   - Copyright (c) Andy Matuschak and the Sparkle contributors
+     (https://sparkle-project.org)
+   - Embedded in the macOS application bundle as Sparkle.framework. Its
+     license is an MIT-style license; the upstream archive lists the
+     additional bundled notices (bsdiff, and others) in its LICENSE file.
+   - Source: https://github.com/sparkle-project/Sparkle/releases/tag/2.7.0
+
+8. Tesseract OCR and Tesseract4Android 4.9.0 (Android on-device OCR)
+   - Tesseract OCR: Apache License 2.0. Copyright the Tesseract contributors.
+     https://github.com/tesseract-ocr/tesseract
+   - Tesseract4Android 4.9.0 (Java and JNI wrappers derived from tess-two):
+     Apache License 2.0.
+     https://github.com/adaptech-cz/Tesseract4Android/tree/15c534717b1cb58261b58d4e4c1200c7f81f668c
+   - Full license text: apps/android/app/src/main/assets/ocr/LICENSE.txt
+   - Desktop Linux OCR uses the Tesseract command-line program installed by the
+     user (tesseract-ocr); it is not bundled with UniSync.
+
+9. English recognition model "eng.traineddata" (tessdata_fast)
+   - License: Apache License 2.0 (Copyright the Tesseract contributors).
+   - Source: https://github.com/tesseract-ocr/tessdata_fast/blob/87416418657359cb625c412a48b6e1d6d41c29bd/eng.traineddata
+   - SHA-256: 7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2
+   - Shipped as apps/android/app/src/main/assets/ocr/eng.traineddata.
+
+10. Leptonica (image library used by Tesseract, Android OCR)
+    - Copyright (C) 2001-2020 Leptonica. BSD-style two-clause license.
+    - Full license text: apps/android/app/src/main/assets/ocr/leptonica-license.txt
+
+11. libpng (PNG image library used by Leptonica, Android OCR)
+    - PNG Reference Library License version 2 (libpng license).
+    - Full license text: apps/android/app/src/main/assets/ocr/libpng-license.txt
+
+12. libjpeg (JPEG image library used by Leptonica, Android OCR)
+    - Independent JPEG Group's software. Copyright (C) 1991-2024 Thomas G. Lane,
+      Guido Vollbeding. Distributed under the Independent JPEG Group's license.
+    - Full notices: apps/android/app/src/main/assets/ocr/libjpeg-readme.txt
+
+Other dependencies
+------------------
+
+Rust crates, npm packages and Android/Gradle libraries that UniSync builds
+against are used under their own licenses, which are stated in each package's
+manifest and upstream repository. This file lists the components that UniSync
+bundles directly, as above. A complete, generated inventory of transitive
+dependency licenses for each release is a known gap that is not yet produced
+by the release pipeline.

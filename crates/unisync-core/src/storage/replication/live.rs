@@ -170,7 +170,9 @@ impl Storage {
              WHERE o.peer_id = ?1 AND o.item_id = ?2 AND o.expires_ms > ?3
                AND o.next_attempt_ms <= ?3 AND o.attempts < ?4
                AND s.circle_id = ?5 AND s.scope >= ?6
-               AND p.is_deleted = 0 AND p.local_only_deleted = 0",
+               AND p.is_deleted = 0 AND p.local_only_deleted = 0
+               AND NOT EXISTS (SELECT 1 FROM replica_decline d WHERE d.item_id = s.item_id
+                   AND d.peer_id = o.peer_id AND d.digest = s.digest AND d.retry_ms > ?3)",
                 params![
                     &peer,
                     &item,
@@ -228,6 +230,8 @@ impl Storage {
         let raw: Option<Vec<u8>> = conn.query_row(
             "SELECT s.state_cbor FROM replica_state s JOIN paste_items p ON p.id = s.item_id
              WHERE s.item_id = ?1 AND s.circle_id = ?2 AND s.scope > 0 AND p.local_only_deleted = 0
+             AND (p.is_deleted = 0 OR p.content_hash = zeroblob(32) OR p.origin_device_id = ?3
+                  OR EXISTS (SELECT 1 FROM replica_ack a WHERE a.item_id = s.item_id AND a.peer_id = ?3))
              AND NOT EXISTS (
                  SELECT 1 FROM replica_live_offer o WHERE o.peer_id = ?3 AND o.item_id = s.item_id
                     AND o.expires_ms > ?4 AND (o.attempts < ?5 OR o.next_attempt_ms > ?4)

@@ -12,8 +12,8 @@ android {
         applicationId = "org.unisync.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "0.12.4"
+        versionCode = 27
+        versionName = "0.13.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -55,6 +55,9 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            it.testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        }
     }
 
     buildFeatures {

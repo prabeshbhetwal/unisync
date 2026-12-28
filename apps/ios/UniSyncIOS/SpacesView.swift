@@ -26,7 +26,7 @@ private enum RoutingMatch: String, CaseIterable, Decodable {
         switch self {
         case .app: "App or capture source"
         case .domain: "Domain"
-        case .schedule: "Schedule (UTC)"
+        case .schedule: "Schedule"
         case .profile: "Browser profile"
         case .wifi: "Wi-Fi name"
         case .focus: "Focus mode"
@@ -38,7 +38,7 @@ private enum RoutingMatch: String, CaseIterable, Decodable {
         switch self {
         case .app: "Clipboard and Share Extension captures both use the source name iOS. Use * as a wildcard."
         case .domain: "example.org also matches its subdomains. Applies to copied links and code domain hints."
-        case .schedule: "Use mon-fri 09:00-17:30 or 22:00-06:00. Times are UTC."
+        case .schedule: "Use mon-fri 09:00-17:30 or 22:00-06:00. Times are in this device’s time zone."
         case .profile, .wifi, .focus: "iOS captures don’t include this signal. This rule will stay inactive here."
         case .unknown: "Update UniSync to edit this rule."
         }
@@ -94,6 +94,7 @@ private struct MobileSpacesState: Decodable {
     let activeScope: String
     let workSafe: Bool
     let autoDetectAppSpace: Bool
+    let requireBiometricPersonalUnlock: Bool?
     let devices: [MobileSpaceDevice]
     let routingRules: [MobileSpaceRule]
 
@@ -204,7 +205,19 @@ struct SpacesView: View {
 
     private func switchBinding(_ value: Bool, operation: String) -> Binding<Bool> {
         Binding(get: { value }, set: { next in
-            if next != value { change(operation, ["enabled": next]) }
+            guard next != value else { return }
+            Task {
+                if operation == "work_safe", !next, snapshot?.requireBiometricPersonalUnlock == true {
+                    switch await OwnerCheck.ask() {
+                    case .confirmed: break
+                    case .declined: return
+                    case .unavailable(let explanation):
+                        problem = explanation
+                        return
+                    }
+                }
+                await request(operation, ["enabled": next])
+            }
         })
     }
 

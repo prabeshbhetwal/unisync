@@ -66,7 +66,7 @@ import org.unisync.android.ui.theme.UniSyncTheme
 private enum class MatchKind(val key: String, val title: String, val hint: String) {
     APP("app_id", "App or capture source", "Try Android Share, Quick Tile or UniSync keyboard. Android* matches any source starting with Android."),
     DOMAIN("domain", "Domain", "example.org also matches its subdomains. Applies to copied links and code domain hints."),
-    SCHEDULE("schedule", "Schedule (UTC)", "Use mon-fri 09:00-17:30 or 22:00-06:00. Times are UTC."),
+    SCHEDULE("schedule", "Schedule", "Use mon-fri 09:00-17:30 or 22:00-06:00. Times are in this device’s time zone."),
     PROFILE("browser_profile", "Browser profile", "Android captures don’t include a browser profile. This rule will stay inactive here."),
     WIFI("wifi_ssid", "Wi-Fi name", "Android captures don’t include the network name. This rule will stay inactive here."),
     FOCUS("os_focus", "Focus mode", "Android captures do not include a focus mode. This rule will stay inactive here."),

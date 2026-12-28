@@ -24,7 +24,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,20 +31,29 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.R
+import org.unisync.android.clipboard.CaptureOutcome
 import org.unisync.android.clipboard.CapturePayload
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ShareBatch
+import org.unisync.android.clipboard.attachmentBytes
+import org.unisync.android.clipboard.notEnoughSpace
 import org.unisync.android.clipboard.sharePayload
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.screens.ShareBottomSheet
+import org.unisync.android.ui.screens.ShareDraft
 import org.unisync.android.ui.screens.ShareSheetRepository
+import org.unisync.android.ui.state.PendingShare
 import org.unisync.android.ui.theme.UniSyncTheme
 import org.unisync.android.ui.theme.rememberUniSyncPrefsState
 
@@ -56,8 +64,8 @@ private const val SHARE_PROGRESS_NOTIFICATION_ID = 14135
  * PRO-86 Wave 2 — compact bottom share sheet ingress.
  *
  * The activity is a translucent bottom-sheet host that rises over the source app. Tapping
- * outside or swiping down dismisses cleanly back to the source app. After the capture lands,
- * the same [ShareBottomSheet] component used for in-app sharing offers Clipboard, Circle and
+ * outside or swiping down dismisses cleanly back to the source app without storing anything.
+ * The same [ShareBottomSheet] component used for in-app sharing offers Clipboard, Circle and
  * Teams destinations.
  */
 class ShareActivity : ComponentActivity() {
@@ -74,32 +82,40 @@ class ShareActivity : ComponentActivity() {
             UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
                 val outcome by model.outcome.collectAsState()
                 val status by UniSyncBridge.status.collectAsState()
-                val repository = remember { ShareSheetRepository() }
+                val saved by model.saved.collectAsState()
+                val finished by model.finished.collectAsState()
+
+                LaunchedEffect(finished) {
+                    val message = finished ?: return@LaunchedEffect
+                    Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+                    finish()
+                }
 
                 LaunchedEffect(outcome) {
-                    if (outcome?.result != CaptureResult.CAPTURED) return@LaunchedEffect
-                    withContext(Dispatchers.IO) { runCatching { UniSyncBridge.getStatus() } }
+                    if (outcome?.pending == null) return@LaunchedEffect
+                    withContext(Dispatchers.IO) {
+                        if (UniSyncForegroundService.awaitEngine()) runCatching { UniSyncBridge.getStatus() }
+                    }
                 }
 
                 val current = outcome
                 when {
                     current == null -> ShareProgressSheet(onDismiss = { finish() })
-                    current.result == CaptureResult.CAPTURED && current.details != null -> {
+                    current.pending != null -> {
                         ShareBottomSheet(
-                            title = if (current.details.records.size > 1) "${current.details.records.size} shared items" else current.title,
+                            title = current.title,
                             preview = current.preview,
-                            batch = current.details,
+                            batch = saved,
+                            pending = current.pending,
                             peers = status?.peers.orEmpty(),
-                            repository = repository,
-                            onDone = { message ->
-                                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
-                                finish()
-                            },
-                            onDismiss = { finish() }
+                            repository = model.repository,
+                            onDone = {},
+                            onDismiss = { finish() },
+                            retained = model.draft
                         )
                     }
                     else -> LaunchedEffect(current) {
-                        Toast.makeText(applicationContext, current.result.message, Toast.LENGTH_SHORT).show()
+                        Toast.makeText(applicationContext, current.problem?.message, Toast.LENGTH_SHORT).show()
                         finish()
                     }
                 }
@@ -116,7 +132,11 @@ class ShareActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ShareProgressSheet(onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = UniSyncTheme.colors.surface.base,
+        contentColor = UniSyncTheme.colors.text.primary
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -127,7 +147,7 @@ private fun ShareProgressSheet(onDismiss: () -> Unit) {
         ) {
             CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
             Text(
-                "Adding to UniSync…",
+                "Preparing…",
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -136,16 +156,33 @@ private fun ShareProgressSheet(onDismiss: () -> Unit) {
     }
 }
 
+/** Either content ready to share, or the [problem] that rules it out. */
 internal data class ShareCaptureOutcome(
-    val result: CaptureResult,
-    val details: ShareBatch?,
+    val pending: PendingShare?,
     val title: String,
-    val preview: String
+    val preview: String,
+    val problem: CaptureResult? = null
 )
 
-internal class ShareCaptureModel : ViewModel() {
+internal class ShareCaptureModel(
+    private val start: (Context) -> Boolean = UniSyncForegroundService::start,
+    private val capture: suspend (Context, CapturePayload) -> CaptureOutcome = ClipboardCapture::captureForShare
+) : ViewModel() {
+
     val outcome = MutableStateFlow<ShareCaptureOutcome?>(null)
+
+    /** The stored clips, once the user has chosen to add them. */
+    val saved = MutableStateFlow<ShareBatch?>(null)
+
+    /** What to tell the user once the share is done. */
+    val finished = MutableStateFlow<String?>(null)
+    val repository = ShareSheetRepository()
+
+    /** The choices and any send under way. They outlive a rotation, like the save they depend on. */
+    var draft: ShareDraft? = null
+        private set
     private var started = false
+    private var saving: Deferred<ShareBatch?>? = null
 
     fun submit(context: Context, intent: Intent) {
         if (started) return
@@ -153,42 +190,55 @@ internal class ShareCaptureModel : ViewModel() {
         viewModelScope.launch {
             val payload = runCatching { intent.sharePayload() }.getOrNull()
             if (payload == null) {
-                outcome.value = ShareCaptureOutcome(CaptureResult.FAILED, null, "", "")
+                outcome.value = ShareCaptureOutcome(null, "", "", CaptureResult.FAILED)
                 return@launch
             }
             val (title, preview) = withContext(Dispatchers.IO) { describePayload(context, payload) }
-            if (payload.sensitive) {
-                outcome.value = ShareCaptureOutcome(CaptureResult.SKIPPED, null, title, preview)
-                return@launch
+            val problem = when {
+                payload.sensitive -> CaptureResult.SKIPPED
+                payload.attachments.isEmpty() && payload.text.isEmpty() -> CaptureResult.EMPTY
+                !start(context) -> CaptureResult.UNAVAILABLE
+                else -> null
             }
-            if (payload.attachments.isEmpty() && payload.text.isEmpty()) {
-                outcome.value = ShareCaptureOutcome(CaptureResult.EMPTY, null, title, preview)
-                return@launch
-            }
-            if (!UniSyncForegroundService.start(context)) {
-                outcome.value = ShareCaptureOutcome(CaptureResult.UNAVAILABLE, null, title, preview)
-                return@launch
-            }
-
-            val totalBytes = if (payload.attachments.isNotEmpty()) {
-                withContext(Dispatchers.IO) { estimateAttachmentBytes(context, payload.attachments) }
+            val pending = if (problem == null) {
+                PendingShare(payload.attachments, payload.caption, payload.text.map { it.text }) { save(context, payload) }
             } else {
-                0L
+                null
             }
+            if (pending != null) draft = ShareDraft(viewModelScope, repository, pending.caption) { finished.value = it }
+            outcome.value = ShareCaptureOutcome(pending, title, preview, problem)
+        }
+    }
+
+    /** Adds the content to UniSync once, however often it is asked for. A failed attempt can be repeated. */
+    private suspend fun save(context: Context, payload: CapturePayload): ShareBatch? {
+        val attempt = saving ?: viewModelScope.async(SupervisorJob(viewModelScope.coroutineContext[Job])) {
+            withContext(Dispatchers.IO) { notEnoughSpace(context, payload.attachments) }?.let(::error)
+            val totalBytes = withContext(Dispatchers.IO) { attachmentBytes(context, payload.attachments) }
             if (totalBytes > LARGE_SHARE_THRESHOLD_BYTES) {
                 showShareProgressNotification(context, payload.attachments.size)
             }
             try {
-                val (result, details) = ClipboardCapture.captureForShare(context, payload)
-                outcome.value = ShareCaptureOutcome(result, details, title, preview)
+                val (result, details) = capture(context, payload)
+                check(result == CaptureResult.CAPTURED) { result.message }
+                details.also { saved.value = it }
             } finally {
                 cancelShareProgressNotification(context)
             }
+        }.also { saving = it }
+        return try {
+            attempt.await()
+        } catch (e: Exception) {
+            if (attempt.isCompleted) saving = null
+            throw e
         }
     }
 
     /** Automatic title + preview for the shared content (no manual naming step). */
     private fun describePayload(context: Context, payload: CapturePayload): Pair<String, String> {
+        if (payload.text.size > 1) {
+            return "${payload.text.size} shared items" to payload.text.joinToString("\n") { it.text.take(80) }.take(280)
+        }
         val text = payload.text.firstOrNull()?.text?.takeIf { it.isNotBlank() }
         if (text != null) {
             val title = text.lineSequence().firstOrNull()?.trim()?.take(80)?.ifBlank { null }
@@ -211,18 +261,6 @@ internal class ShareCaptureModel : ViewModel() {
             }
         }.getOrNull() ?: uri.lastPathSegment ?: "Attachment"
 
-    private fun estimateAttachmentBytes(context: Context, uris: List<Uri>): Long {
-        var total = 0L
-        for (uri in uris) {
-            val size = runCatching {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
-                } ?: 0L
-            }.getOrDefault(0L)
-            if (size > 0L) total += size
-        }
-        return total
-    }
 
     private fun showShareProgressNotification(context: Context, count: Int) {
         runCatching {

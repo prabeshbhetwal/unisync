@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { describeError } from "./errors";
 import {
   BellIcon,
   CheckIcon,
@@ -48,7 +49,15 @@ export function OtpSettingsSection({
 }: OtpSettingsSectionProps) {
   const [config, setConfig] = useState<OtpConfigDto>(initialConfig ?? DEFAULT_OTP_CONFIG);
   const [captureStatus, setCaptureStatus] = useState<OtpCaptureStatusDto | null>(initialStatus);
+  // Until the saved settings are read, the values on screen are only defaults and must not be saved.
+  const [configLoaded, setConfigLoaded] = useState(Boolean(initialConfig));
+  const [loadError, setLoadError] = useState("");
+  const [statusFailed, setStatusFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [savingConfig, setSavingConfig] = useState(false);
+  const locked = savingConfig || !configLoaded;
+  const imapEditedRef = useRef(false);
+  const extIdsEditedRef = useRef(false);
   const savingConfigRef = useRef(false);
   const validatingRuleRef = useRef(false);
   const ruleRevisionRef = useRef(0);
@@ -86,19 +95,31 @@ export function OtpSettingsSection({
 
   const syncFromStatus = useCallback((st: OtpCaptureStatusDto) => {
     setCaptureStatus(st);
-    setExtIdsText(st.native_host_extension_ids.join(", "));
+    if (!extIdsEditedRef.current) setExtIdsText(st.native_host_extension_ids.join(", "));
+    setImapEnabled(st.imap_summary.enabled);
+    setImapHasSavedPassword(st.imap_summary.has_password);
+    // Saving another option refreshes this too; it must not undo account details still being typed.
+    if (imapEditedRef.current) return;
     setImapHost(st.imap_summary.host);
     setImapPort(String(st.imap_summary.port || 993));
     setImapUser(st.imap_summary.username);
     setImapMailbox(st.imap_summary.mailbox || "INBOX");
     setImapUseTls(st.imap_summary.use_tls);
     setImapUseIdle(st.imap_summary.use_idle);
-    setImapEnabled(st.imap_summary.enabled);
-    setImapHasSavedPassword(st.imap_summary.has_password);
-    if (st.imap_summary.last_error) {
-      setImapError(st.imap_summary.last_error);
-    }
   }, []);
+
+  // While email is being watched, keep its running state and last problem current.
+  useEffect(() => {
+    if (!imapEnabled) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void api.getOtpCaptureStatus().then(status => { if (active) setCaptureStatus(status); }, () => {});
+    }, 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [imapEnabled]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -115,14 +136,18 @@ export function OtpSettingsSection({
       cfg => {
         if (active && reqGen === configRequestGenRef.current) {
           setConfig(cfg);
+          setConfigLoaded(true);
+          setLoadError("");
         }
       },
-      () => {},
+      error => {
+        if (active && reqGen === configRequestGenRef.current) setLoadError(describeError(error).message);
+      },
     );
     return () => {
       active = false;
     };
-  }, [initialConfig]);
+  }, [initialConfig, loadAttempt]);
 
   useEffect(() => {
     if (initialStatus !== null) return;
@@ -131,15 +156,15 @@ export function OtpSettingsSection({
       st => {
         if (active) syncFromStatus(st);
       },
-      () => {},
+      () => { if (active) setStatusFailed(true); },
     );
     return () => {
       active = false;
     };
-  }, [initialStatus, syncFromStatus]);
+  }, [initialStatus, syncFromStatus, loadAttempt]);
 
   async function saveConfig(next: OtpConfigDto, message?: string) {
-    if (savingConfigRef.current) return false;
+    if (savingConfigRef.current || !configLoaded) return false;
     const previousConfig = config;
     const reqGen = ++configRequestGenRef.current;
     savingConfigRef.current = true;
@@ -162,7 +187,7 @@ export function OtpSettingsSection({
       if (mountedRef.current && reqGen === configRequestGenRef.current) {
         setConfig(previousConfig);
       }
-      notify("Couldn't update OTP settings", String(error));
+      notify("Couldn't save the change", describeError(error).message);
       void api.getOtpConfig().then(
         recovered => {
           if (mountedRef.current && reqGen === configRequestGenRef.current) {
@@ -181,12 +206,12 @@ export function OtpSettingsSection({
   }
 
   async function addCustomRule() {
-    if (savingConfigRef.current || validatingRuleRef.current) return;
+    if (!configLoaded || savingConfigRef.current || validatingRuleRef.current) return;
     const name = ruleName.trim();
     const pattern = rulePattern.trim();
     const hint = ruleServiceHint.trim();
     if (!name || !pattern) {
-      setRuleError("Enter both a rule name and regex pattern.");
+      setRuleError("Enter a name and a pattern.");
       return;
     }
     if (
@@ -206,7 +231,7 @@ export function OtpSettingsSection({
       await api.validateOtpRegex(pattern);
     } catch (error) {
       if (mountedRef.current && revision === ruleRevisionRef.current && configRevision === configRequestGenRef.current) {
-        setRuleError(`Invalid regex pattern: ${String(error)}`);
+        setRuleError(`This pattern doesn't work: ${describeError(error).message}`);
       }
       return;
     } finally {
@@ -250,7 +275,7 @@ export function OtpSettingsSection({
       ...config,
       custom_rules: config.custom_rules.filter(rule => rule.id !== id),
     };
-    void saveConfig(next, "Custom OTP rule removed");
+    void saveConfig(next, "Rule removed");
   }
 
   function removeSuppressedSender(sender: string) {
@@ -259,7 +284,7 @@ export function OtpSettingsSection({
         ...config,
         suppressed_senders: config.suppressed_senders.filter(s => s !== sender),
       },
-      `Removed "${sender}" from suppressed senders`,
+      `Removed "${sender}" from ignored senders`,
     );
   }
 
@@ -269,7 +294,7 @@ export function OtpSettingsSection({
         ...config,
         suppressed_apps: config.suppressed_apps.filter(a => a !== app),
       },
-      `Removed "${app}" from suppressed apps`,
+      `Removed "${app}" from ignored apps`,
     );
   }
 
@@ -282,15 +307,15 @@ export function OtpSettingsSection({
       notify(
         updated.notification_access === "allowed"
           ? isMac
-            ? "macOS Messages OTP access enabled"
-            : "Windows notification access enabled"
+            ? "UniSync can read codes from Messages"
+            : "UniSync can read codes from notifications"
           : isMac
             ? "Opened Full Disk Access settings"
-            : "Notification access status updated",
+            : "Access checked",
         updated.notification_detail,
       );
     } catch (error) {
-      notify("Couldn't request notification access", String(error));
+      notify("Couldn't ask for access", describeError(error).message);
     } finally {
       setRequestingNotif(false);
     }
@@ -305,12 +330,13 @@ export function OtpSettingsSection({
         .map(s => s.trim())
         .filter(Boolean);
       const res = await api.registerBrowserNativeHost(ids);
+      extIdsEditedRef.current = false;
       setNativeHostHint(
         res.warning ||
-          `Registered ${res.host_name} for ${res.registered_browsers.join(", ")}.`,
+          `Connected to ${res.registered_browsers.join(", ")}.`,
       );
       notify(
-        "Browser Native Messaging host registered",
+        "Browser connected",
         res.registered_browsers.join(", "),
       );
       await run(async () => {
@@ -318,9 +344,9 @@ export function OtpSettingsSection({
         syncFromStatus(refreshed);
       });
     } catch (error) {
-      const msg = String(error);
+      const msg = describeError(error).message;
       setNativeHostHint(msg);
-      notify("Couldn't register browser native host", msg);
+      notify("Couldn't connect the browser", msg);
     } finally {
       setRegisteringHost(false);
     }
@@ -350,11 +376,11 @@ export function OtpSettingsSection({
       const result = await api.testImapOtp(buildImapPayload(true));
       setImapTestResult(result);
       notify(
-        "IMAP connection verified",
-        `${result.mailbox} · ${result.unseen_count} unread · IDLE ${result.supports_idle ? "supported" : "polling"}`,
+        "Email connection works",
+        `${result.mailbox} · ${result.unseen_count} unread`,
       );
     } catch (error) {
-      setImapError(String(error));
+      setImapError(describeError(error).message);
     } finally {
       setImapTesting(false);
     }
@@ -368,54 +394,71 @@ export function OtpSettingsSection({
       setImapEnabled(summary.enabled);
       setImapHasSavedPassword(summary.has_password);
       setImapPassword("");
+      imapEditedRef.current = false;
       notify(
-        summary.enabled ? "Local IMAP OTP bridge enabled" : "Local IMAP OTP bridge disabled",
+        summary.enabled ? "Watching your email for codes" : "Stopped watching your email",
         summary.enabled ? `${summary.host}:${summary.port} (${summary.mailbox})` : undefined,
       );
       const refreshed = await api.getOtpCaptureStatus();
       syncFromStatus(refreshed);
     } catch (error) {
-      setImapError(String(error));
-      notify("Couldn't update IMAP OTP bridge", String(error));
+      setImapError(describeError(error).message);
+      notify("Couldn't save the email settings", describeError(error).message);
     } finally {
       setImapSaving(false);
     }
   }
 
-  const notifStatus = captureStatus?.notification_access ?? "unspecified";
-  const notifLabel =
-    notifStatus === "allowed"
-      ? "Active"
+  const unknownStatus = captureStatus ? null : statusFailed ? "Couldn't check" : "Checking…";
+  const notifStatus = captureStatus?.notification_access;
+  const notifLabel = unknownStatus ??
+    (notifStatus === "allowed"
+      ? "On"
       : notifStatus === "denied"
-        ? "Denied"
+        ? "Not allowed"
         : notifStatus === "unspecified"
           ? "Needs access"
-          : "Unavailable";
+          : "Not available");
 
   return (
     <section id="settings-otp" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
           <ShieldKeyholeIcon size={16} active color="var(--sig-amber)" aria-hidden="true" />
-          <h3>OTP &amp; 2FA Verification Codes</h3>
+          <h3>Verification codes</h3>
         </div>
         <span className={`btn xs ${config.enabled ? "em" : ""}`} style={{ cursor: "default" }}>
-          {config.enabled ? "Smart OTP on" : "Disabled"}
+          {!configLoaded ? (loadError ? "Not loaded" : "Loading…") : config.enabled ? "On" : "Off"}
         </span>
       </div>
+
+      {loadError && !configLoaded && (
+        <div className="settings-card" role="alert">
+          <strong style={{ fontSize: 12 }}>Couldn&apos;t load your saved settings</strong>
+          <small>{loadError} The options below can be changed once they load.</small>
+          <button
+            type="button"
+            className="btn sm"
+            style={{ alignSelf: "flex-start" }}
+            onClick={() => { setLoadError(""); setLoadAttempt(attempt => attempt + 1); }}
+          >
+            <RefreshIcon size={12} aria-hidden="true" /> Try again
+          </button>
+        </div>
+      )}
 
       <div className="settings-card">
         <label className="setting-row">
           <span className="setting-label">
-            <strong>Enable smart OTP sync</strong>
-            <small>Detect ephemeral 2FA codes locally and sync only the code across your Personal Circle.</small>
+            <strong>Find verification codes</strong>
+            <small>Finds sign-in codes on this device and sends only the code to your other devices.</small>
           </span>
           <input
             className="switch"
             type="checkbox"
             role="switch"
-            aria-label="Enable smart OTP sync"
-            disabled={savingConfig}
+            aria-label="Find verification codes"
+            disabled={locked}
             checked={config.enabled}
             onChange={e => void saveConfig({ ...config, enabled: e.target.checked })}
           />
@@ -424,14 +467,14 @@ export function OtpSettingsSection({
         <label className="setting-row">
           <span className="setting-label">
             <strong>Auto-copy incoming codes</strong>
-            <small>Writes incoming codes ephemerally (excluded from Windows Win+V history) alongside the Ambient HUD pill.</small>
+            <small>Puts a new code on the clipboard and shows it on screen. It stays out of Windows clipboard history.</small>
           </span>
           <input
             className="switch"
             type="checkbox"
             role="switch"
-            aria-label="Auto-copy incoming codes to clipboard"
-            disabled={savingConfig || !config.enabled}
+            aria-label="Auto-copy incoming codes"
+            disabled={locked || !config.enabled}
             checked={config.auto_copy_incoming}
             onChange={e => void saveConfig({ ...config, auto_copy_incoming: e.target.checked })}
           />
@@ -439,15 +482,15 @@ export function OtpSettingsSection({
 
         <label className="setting-row">
           <span className="setting-label">
-            <strong>Auto-clear clipboard on expiry</strong>
-            <small>Clears the OS clipboard when a code expires or is burned — only if it still holds that exact code.</small>
+            <strong>Clear the clipboard when a code expires</strong>
+            <small>Only if the clipboard still holds that code.</small>
           </span>
           <input
             className="switch"
             type="checkbox"
             role="switch"
-            aria-label="Auto-clear clipboard on expiry"
-            disabled={savingConfig || !config.enabled}
+            aria-label="Clear the clipboard when a code expires"
+            disabled={locked || !config.enabled}
             checked={config.auto_clear_clipboard_on_expiry}
             onChange={e =>
               void saveConfig({ ...config, auto_clear_clipboard_on_expiry: e.target.checked })
@@ -457,15 +500,15 @@ export function OtpSettingsSection({
 
         <label className="setting-row">
           <span className="setting-label">
-            <strong>Burn after paste across Circle</strong>
-            <small>Deletes the verification code from all paired devices right after you paste it.</small>
+            <strong>Delete codes after pasting</strong>
+            <small>Removes the code from all your devices once you paste it.</small>
           </span>
           <input
             className="switch"
             type="checkbox"
             role="switch"
-            aria-label="Burn after paste across Circle"
-            disabled={savingConfig || !config.enabled}
+            aria-label="Delete codes after pasting"
+            disabled={locked || !config.enabled}
             checked={config.burn_after_paste}
             onChange={e => void saveConfig({ ...config, burn_after_paste: e.target.checked })}
           />
@@ -473,15 +516,15 @@ export function OtpSettingsSection({
 
         <label className="setting-row">
           <span className="setting-label">
-            <strong>Mask codes by default (screen-share safe)</strong>
-            <small>Displays codes as ••• ••• until you click the reveal eye toggle.</small>
+            <strong>Hide codes until you show them</strong>
+            <small>Shows ••• ••• until you choose Show. Use it when you share your screen.</small>
           </span>
           <input
             className="switch"
             type="checkbox"
             role="switch"
-            aria-label="Mask codes by default"
-            disabled={savingConfig || !config.enabled}
+            aria-label="Hide codes until you show them"
+            disabled={locked || !config.enabled}
             checked={config.mask_by_default}
             onChange={e => void saveConfig({ ...config, mask_by_default: e.target.checked })}
           />
@@ -489,17 +532,17 @@ export function OtpSettingsSection({
 
         <div className="setting-row">
           <span className="setting-label">
-            <strong>Default expiry window</strong>
-            <small>Codes are automatically purged when they expire.</small>
+            <strong>Keep codes for</strong>
+            <small>Codes are deleted after this time.</small>
           </span>
-          <div className="seg" role="group" aria-label="Default OTP expiry">
+          <div className="seg" role="group" aria-label="Keep codes for">
             {TTL_PRESETS.map(preset => (
               <button
                 key={preset.secs}
                 type="button"
                 className={config.default_ttl_secs === preset.secs ? "on" : ""}
                 aria-pressed={config.default_ttl_secs === preset.secs}
-                disabled={savingConfig || !config.enabled}
+                disabled={locked || !config.enabled}
                 onClick={() => void saveConfig({ ...config, default_ttl_secs: preset.secs })}
               >
                 {preset.label}
@@ -516,22 +559,22 @@ export function OtpSettingsSection({
             <BellIcon size={14} aria-hidden="true" />
             <strong>
               {captureStatus?.platform === "macos"
-                ? "macOS Messages OTP Bridge"
+                ? "Codes from Messages"
                 : captureStatus?.platform === "linux"
-                  ? "Desktop OTP Capture Bridge"
-                  : "Windows Notification OTP Bridge"}
+                  ? "Codes from notifications"
+                  : "Codes from Windows notifications"}
             </strong>
           </div>
           <span
-            className={`btn xs ${notifStatus === "allowed" ? "em" : notifStatus === "denied" ? "rose" : "amb"}`}
+            className={`btn xs ${notifStatus === "allowed" ? "em" : notifStatus === "denied" ? "rose" : captureStatus ? "amb" : ""}`}
             style={{ cursor: "default" }}
           >
             {notifLabel}
           </span>
         </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
           {captureStatus?.notification_detail ||
-            "Watches incoming SMS and email OTP alerts locally without storing raw message bodies."}
+            "Reads codes from incoming alerts on this device. The messages themselves are not saved."}
         </small>
         {(captureStatus?.platform === "windows" ||
           captureStatus?.platform === "macos" ||
@@ -548,8 +591,8 @@ export function OtpSettingsSection({
                 {requestingNotif
                   ? "Checking access…"
                   : captureStatus?.platform === "macos"
-                    ? "Open Full Disk Access Settings"
-                    : "Request Notification Access"}
+                    ? "Open Full Disk Access settings"
+                    : "Allow access to notifications"}
               </button>
             </div>
           )}
@@ -559,27 +602,27 @@ export function OtpSettingsSection({
         <div className="setting-row">
           <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
             <GlobeIcon size={14} aria-hidden="true" />
-            <strong>Browser Extension Native Messaging</strong>
+            <strong>Browser extension</strong>
           </div>
           <span
             className={`btn xs ${captureStatus?.native_host_registered ? "em" : ""}`}
             style={{ cursor: "default" }}
           >
             {captureStatus?.native_host_registered
-              ? `Registered (${captureStatus.native_host_browsers.length})`
-              : "Not set up"}
+              ? `Connected (${captureStatus.native_host_browsers.length})`
+              : unknownStatus ?? "Not set up"}
           </span>
         </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
-          Registers <code className="mono">org.unisync.host</code> so the UniSync Chrome, Edge, Brave, and Firefox extension autofills active OTPs directly from this desktop app.
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
+          Lets the UniSync extension for Chrome, Edge, Brave and Firefox fill in codes from this app.
         </small>
         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <input
             className="mono" style={{ flex: 1, minWidth: 0 }}
             value={extIdsText}
-            onChange={e => setExtIdsText(e.target.value)}
-            placeholder="Optional Chromium Extension IDs (comma-separated)"
-            aria-label="Chromium Extension IDs"
+            onChange={e => { extIdsEditedRef.current = true; setExtIdsText(e.target.value); }}
+            placeholder="Extension IDs, separated by commas (optional)"
+            aria-label="Extension IDs"
           />
           <button
             type="button"
@@ -588,19 +631,19 @@ export function OtpSettingsSection({
             onClick={() => void handleRegisterNativeHost()}
           >
             <ShieldCheckIcon size={13} aria-hidden="true" />
-            {registeringHost ? "Registering…" : "Register Host"}
+            {registeringHost ? "Connecting…" : "Connect browsers"}
           </button>
         </div>
-        {nativeHostHint && <small style={{ color: "var(--ink-3)", fontSize: 10.5 }} role="status">{nativeHostHint}</small>}
+        {nativeHostHint && <small style={{ color: "var(--ink-3)", fontSize: 12 }} role="status">{nativeHostHint}</small>}
       </div>
 
       {/* Custom Regex Rules & Suppressed Senders */}
       <div className="settings-card">
         <div className="setting-row">
-          <strong>Custom OTP extraction rules ({config.custom_rules.length})</strong>
+          <strong>Your own rules ({config.custom_rules.length})</strong>
         </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
-          Add custom regex rules with a capture group for regional banks or enterprise SSO formats.
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
+          For codes UniSync misses. Each rule is a regular expression with one group around the code.
         </small>
         {config.custom_rules.length > 0 && (
           <div className="settings-list">
@@ -611,18 +654,18 @@ export function OtpSettingsSection({
                   type="checkbox"
                   role="switch"
                   aria-label={`Toggle rule ${rule.name}`}
-                  disabled={savingConfig}
+                  disabled={locked}
                   checked={rule.enabled}
                   onChange={() => toggleCustomRule(rule.id)}
                 />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <strong style={{ fontSize: 11.5 }}>{rule.name}</strong>
+                    <strong style={{ fontSize: 12 }}>{rule.name}</strong>
                     {rule.service_hint && (
                       <span className="kbd">{rule.service_hint}</span>
                     )}
                   </div>
-                  <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--ink-3)" }} title={rule.pattern}>
+                  <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }} title={rule.pattern}>
                     {rule.pattern}
                   </div>
                 </div>
@@ -630,7 +673,7 @@ export function OtpSettingsSection({
                   type="button"
                   className="btn xs rose icon-only"
                   aria-label={`Remove rule ${rule.name}`}
-                  disabled={savingConfig}
+                  disabled={locked}
                   onClick={() => removeCustomRule(rule.id)}
                 >
                   <TrashIcon size={12} />
@@ -647,7 +690,7 @@ export function OtpSettingsSection({
           }}
         >
           <div className="ws-field-grid">
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Rule name</span>
               <input
                 style={{ width: "100%" }}
@@ -656,8 +699,8 @@ export function OtpSettingsSection({
                 placeholder="e.g. Regional Bank"
               />
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
-              <span>Service hint (optional)</span>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
+              <span>Service name (optional)</span>
               <input
                 style={{ width: "100%" }}
                 value={ruleServiceHint}
@@ -675,13 +718,13 @@ export function OtpSettingsSection({
                 setRulePattern(e.target.value);
                 if (ruleError) setRuleError("");
               }}
-              placeholder="Regex with capture group, e.g. (?i)netcode[:\s]+(\d{6})"
-              aria-label="Custom OTP regex pattern"
+              placeholder="For example (?i)netcode[:\s]+(\d{6})"
+              aria-label="Rule pattern"
             />
             <button
               type="submit"
               className="btn sm"
-              disabled={savingConfig || validatingRule || !ruleName.trim() || !rulePattern.trim()}
+              disabled={locked || validatingRule || !ruleName.trim() || !rulePattern.trim()}
             >
               <PlusIcon size={13} aria-hidden="true" />
               Add rule
@@ -696,15 +739,15 @@ export function OtpSettingsSection({
 
         {(config.suppressed_senders.length > 0 || config.suppressed_apps.length > 0) && (
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}>
-            <strong style={{ fontSize: 11 }}>Suppressed senders &amp; apps</strong>
+            <strong style={{ fontSize: 12 }}>Ignored senders and apps</strong>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
               {config.suppressed_senders.map(sender => (
                 <button
                   type="button"
                   key={`sender:${sender}`}
                   className="btn xs"
-                  aria-label={`Unsuppress sender ${sender}`}
-                  disabled={savingConfig}
+                  aria-label={`Stop ignoring ${sender}`}
+                  disabled={locked}
                   onClick={() => removeSuppressedSender(sender)}
                 >
                   <span>{sender}</span>
@@ -716,8 +759,8 @@ export function OtpSettingsSection({
                   type="button"
                   key={`app:${app}`}
                   className="btn xs"
-                  aria-label={`Unsuppress app ${app}`}
-                  disabled={savingConfig}
+                  aria-label={`Stop ignoring the app ${app}`}
+                  disabled={locked}
                   onClick={() => removeSuppressedApp(app)}
                 >
                   <span>App: {app}</span>
@@ -734,17 +777,17 @@ export function OtpSettingsSection({
         <div className="setting-row">
           <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
             <MailIcon size={14} aria-hidden="true" />
-            <strong>Local IMAP Email OTP Bridge (opt-in)</strong>
+            <strong>Codes from email (IMAP)</strong>
           </div>
           <span
             className={`btn xs ${captureStatus?.imap_running ? "em" : ""}`}
             style={{ cursor: "default" }}
           >
-            {captureStatus?.imap_running ? "Watching" : imapEnabled ? "Configured" : "Off"}
+            {captureStatus?.imap_running ? "Watching" : unknownStatus ?? (imapEnabled ? "Set up, not watching" : "Off")}
           </span>
         </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 10.5 }}>
-          Connects directly over TLS using read-only <code className="mono">BODY.PEEK</code> — unread flags are never touched, zero email bodies are stored or synced, and credentials stay sealed in your OS credential vault.
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
+          Connects straight to your mail server to look for codes. Emails stay unread and are not saved or synced. Your password is kept in this computer&apos;s password store.
         </small>
 
         <form
@@ -755,16 +798,16 @@ export function OtpSettingsSection({
           }}
         >
           <div className="ws-field-grid">
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
-              <span>IMAP Host</span>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
+              <span>Mail server</span>
               <input
                 style={{ width: "100%" }}
                 value={imapHost}
-                onChange={e => setImapHost(e.target.value)}
+                onChange={e => { imapEditedRef.current = true; setImapHost(e.target.value); }}
                 placeholder="imap.gmail.com"
               />
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Port</span>
               <input
                 className="mono" style={{ flex: 1, minWidth: 0 }}
@@ -772,27 +815,27 @@ export function OtpSettingsSection({
                 min={1}
                 max={65535}
                 value={imapPort}
-                onChange={e => setImapPort(e.target.value)}
+                onChange={e => { imapEditedRef.current = true; setImapPort(e.target.value); }}
               />
             </label>
           </div>
           <div className="ws-field-grid">
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
-              <span>Email / Username</span>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
+              <span>Email or username</span>
               <input
                 style={{ width: "100%" }}
                 value={imapUser}
-                onChange={e => setImapUser(e.target.value)}
+                onChange={e => { imapEditedRef.current = true; setImapUser(e.target.value); }}
                 placeholder="you@example.com"
               />
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                App Password
+                App password
                 {imapHasSavedPassword && (
                   <span className="btn xs em" style={{ height: 17, cursor: "default" }}>
                     <LockIcon size={10} aria-hidden="true" />
-                    In OS vault
+                    Saved
                   </span>
                 )}
               </span>
@@ -801,22 +844,22 @@ export function OtpSettingsSection({
                 type="password"
                 autoComplete="off"
                 value={imapPassword}
-                onChange={e => setImapPassword(e.target.value)}
+                onChange={e => { imapEditedRef.current = true; setImapPassword(e.target.value); }}
                 placeholder={
                   imapHasSavedPassword
-                    ? "Leave blank to keep vaulted password"
+                    ? "Leave blank to keep the saved password"
                     : "App-specific password"
                 }
               />
             </label>
           </div>
           <div className="ws-field-grid">
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--ink-2)" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-2)" }}>
               <span>Mailbox</span>
               <input
                 style={{ width: "100%" }}
                 value={imapMailbox}
-                onChange={e => setImapMailbox(e.target.value)}
+                onChange={e => { imapEditedRef.current = true; setImapMailbox(e.target.value); }}
                 placeholder="INBOX"
               />
             </label>
@@ -825,7 +868,7 @@ export function OtpSettingsSection({
                 <input
                   type="checkbox"
                   checked={imapUseTls}
-                  onChange={e => setImapUseTls(e.target.checked)}
+                  onChange={e => { imapEditedRef.current = true; setImapUseTls(e.target.checked); }}
                 />
                 <span>TLS</span>
               </label>
@@ -833,9 +876,9 @@ export function OtpSettingsSection({
                 <input
                   type="checkbox"
                   checked={imapUseIdle}
-                  onChange={e => setImapUseIdle(e.target.checked)}
+                  onChange={e => { imapEditedRef.current = true; setImapUseIdle(e.target.checked); }}
                 />
-                <span>IMAP IDLE</span>
+                <span>Instant updates (IDLE)</span>
               </label>
             </div>
           </div>
@@ -848,7 +891,7 @@ export function OtpSettingsSection({
               onClick={() => void handleTestImap()}
             >
               <RefreshIcon size={13} className={imapTesting ? "aether-spin" : undefined} aria-hidden="true" />
-              {imapTesting ? "Testing…" : "Test Connection"}
+              {imapTesting ? "Testing…" : "Test connection"}
             </button>
             <button
               type="submit"
@@ -859,8 +902,8 @@ export function OtpSettingsSection({
               {imapSaving
                 ? "Saving…"
                 : imapEnabled
-                  ? "Save & Restart Bridge"
-                  : "Enable IMAP Bridge"}
+                  ? "Save"
+                  : "Start watching"}
             </button>
             {imapEnabled && (
               <button
@@ -869,7 +912,7 @@ export function OtpSettingsSection({
                 disabled={imapSaving}
                 onClick={() => void handleSaveImap(false)}
               >
-                Disable Bridge
+                Stop watching
               </button>
             )}
           </div>
@@ -878,12 +921,12 @@ export function OtpSettingsSection({
             <small style={{ color: "var(--sig-em)", display: "inline-flex", alignItems: "center", gap: 5 }} role="status">
               <CheckIcon size={12} aria-hidden="true" />
               Connected to {imapTestResult.mailbox} ({imapTestResult.unseen_count} unread ·{" "}
-              {imapTestResult.supports_idle ? "IDLE ready" : "Polling"})
+              {imapTestResult.supports_idle ? "instant updates" : "checks regularly"})
             </small>
           )}
-          {imapError && (
+          {(imapError || captureStatus?.imap_summary.last_error) && (
             <small role="alert" style={{ color: "var(--sig-rose)" }}>
-              {imapError}
+              {imapError || describeError(captureStatus?.imap_summary.last_error).message}
             </small>
           )}
         </form>

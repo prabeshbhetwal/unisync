@@ -3,7 +3,7 @@ use crate::crypto::{
     compute_relay_routing_tag, hkdf_sha256_32, open_relay_envelope, seal_relay_envelope_with_id,
 };
 use tokio::task::JoinSet;
-use unisync_protocol::{BridgedItemEnvelope, PasteMutation, ReplicaState, SharingScope, SpaceId};
+use unisync_protocol::{BridgedItemEnvelope, PasteMutation, ReplicaDeclineReason, ReplicaState, SharingScope, SpaceId};
 use zeroize::Zeroizing;
 
 fn replica_state_digest(state: &ReplicaState) -> Option<[u8; 32]> {
@@ -21,6 +21,25 @@ fn replica_state_space(state: &ReplicaState) -> SpaceId {
             _ => None,
         })
         .unwrap_or(SpaceId::Personal)
+}
+
+fn legacy_base_only(state: &ReplicaState) -> bool {
+    state.mutations.iter().all(|mutation| {
+        matches!(mutation, PasteMutation::Restore { hlc, .. } if *hlc == state.base.updated_hlc)
+    })
+}
+
+fn project_legacy_replica(state: &mut ReplicaState) {
+    if let Some(otp) = state.base.otp_info.as_mut() {
+        // Old receivers re-encode the revision for their ACK. Omitting fields
+        // they cannot decode keeps that ACK's digest stable.
+        otp.badge_expires_at_ms = None;
+    }
+    if state.base.is_deleted && state.base.representations.is_empty()
+        && state.base.content_hash == [0; 32]
+    {
+        state.base.updated_hlc = state.base.created_hlc;
+    }
 }
 
 /// Applies a single-item cross-Space bridge grant (`CD-19`) onto an outbound copy of
@@ -48,6 +67,12 @@ impl UniSyncEngine {
         let (circle, _) = self.circle_id_and_epoch()?;
         Ok(self.storage.clipboard_delivery_acks(circle, item)?
             .into_iter().filter(|peer| self.replica_peer(*peer).is_some()).collect())
+    }
+
+    pub fn clipboard_delivery_declines(&self, item: Uuid) -> Result<Vec<(DeviceId, ReplicaDeclineReason)>, EngineError> {
+        let (circle, _) = self.circle_id_and_epoch()?;
+        Ok(self.storage.clipboard_delivery_declines(circle, item)?
+            .into_iter().filter(|(peer, _)| self.replica_peer(*peer).is_some()).collect())
     }
 
     /// Delivery eligibility is independent of presence. Peers with an older
@@ -123,15 +148,7 @@ impl UniSyncEngine {
             .as_ref()
             .map(|l| l.supports_spaces)
             .unwrap_or_else(|| self.last_known_spaces_support(&peer));
-        if state.base.is_deleted
-            || state
-                .base
-                .expires_at_ms
-                .is_some_and(|at| at <= now_unix_ms())
-            || state
-                .mutations
-                .iter()
-                .any(|m| matches!(m, PasteMutation::Delete { .. }))
+        if !self.storage.is_clipboard_item_visible(item)?
             || self
                 .prepare_replica(&mut state, &peer, supports_spaces)
                 .is_err()
@@ -165,7 +182,7 @@ impl UniSyncEngine {
                 };
                 if self.prepare_replica(&mut original, &peer, false).is_err()
                     || original.scope != SharingScope::Circle
-                    || !original.mutations.is_empty()
+                    || !legacy_base_only(&original)
                     || original.base.is_deleted
                     || original
                         .base
@@ -204,6 +221,9 @@ impl UniSyncEngine {
         if !allowed || !state.scope.allows(peer.platform) {
             return Err(());
         }
+        if !self.revision_capable_peers.lock().expect("revision peers lock").contains(&peer.device_id) {
+            project_legacy_replica(state);
+        }
         if !supports_spaces {
             if replica_state_space(state) != SpaceId::Personal {
                 return Err(());
@@ -220,6 +240,7 @@ impl UniSyncEngine {
 
     /// Transport calls this on both sides after authenticating and registering the link.
     pub(super) async fn on_peer_ready(self: &Arc<Self>, peer_id: DeviceId) {
+        self.revision_capable_peers.lock().expect("revision peers lock").remove(&peer_id);
         self.resume_peer_transfers(peer_id);
         if let Err(error) = self.storage.wake_clipboard_downloads() {
             warn!("could not wake clipboard downloads: {error}");
@@ -254,7 +275,14 @@ impl UniSyncEngine {
                 return true;
             }
         }
-        let negotiated = matches!(
+        let revisions = matches!(
+            Self::replica_exchange(link, self, &WireMessage::ReplicaRevisionHello).await,
+            Some(WireMessage::ReplicaRevisionHello)
+        );
+        if revisions {
+            self.revision_capable_peers.lock().expect("revision peers lock").insert(link.device_id);
+        }
+        let negotiated = revisions || matches!(
             Self::replica_exchange(link, self, &WireMessage::ReplicaHello).await,
             Some(WireMessage::ReplicaHello)
         );
@@ -348,11 +376,17 @@ impl UniSyncEngine {
         let message = WireMessage::ReplicaPush {
             bridge_source,
             state: Box::new(state),
+            revision_digest: Some(wire_digest),
             live: false,
         };
-        if let Some(WireMessage::ReplicaAck { item_id, digest }) =
-            Self::replica_exchange(link, self, &message).await
-        {
+        let reply = Self::replica_exchange(link, self, &message).await;
+        if let Some(WireMessage::ReplicaDeclined { item_id, digest, reason }) = reply {
+            if item_id == id && digest == wire_digest {
+                self.record_replica_decline(peer.device_id, id, local_digest, reason);
+            }
+            return false;
+        }
+        if let Some(WireMessage::ReplicaAck { item_id, digest }) = reply {
             if item_id == id
                 && digest == wire_digest
                 && self
@@ -400,7 +434,7 @@ impl UniSyncEngine {
         if legacy {
             // Legacy peers may relay a PushPaste without an audience or a live ACK.
             // Do NOT clear `browser_relay_offer` here so Web Companion stays reachable.
-            if offer.state.scope == SharingScope::Circle && offer.state.mutations.is_empty() {
+            if offer.state.scope == SharingScope::Circle && legacy_base_only(&offer.state) {
                 let msg = WireMessage::PushPaste(offer.state.base);
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
@@ -416,11 +450,17 @@ impl UniSyncEngine {
         let msg = WireMessage::ReplicaPush {
             bridge_source,
             state: Box::new(offer.state),
+            revision_digest: Some(expected_ack_digest),
             live: true,
         };
-        if let Some(WireMessage::ReplicaAck { item_id, digest }) =
-            Self::replica_exchange(link, self, &msg).await
-        {
+        let reply = Self::replica_exchange(link, self, &msg).await;
+        if let Some(WireMessage::ReplicaDeclined { item_id, digest, reason }) = reply {
+            if item_id == id && digest == expected_ack_digest {
+                self.record_replica_decline(peer.device_id, id, offer.digest, reason);
+            }
+            return false;
+        }
+        if let Some(WireMessage::ReplicaAck { item_id, digest }) = reply {
             if item_id == id
                 && digest == expected_ack_digest
                 && self
@@ -433,6 +473,15 @@ impl UniSyncEngine {
             }
         }
         false
+    }
+
+    fn record_replica_decline(&self, peer: DeviceId, item: Uuid, digest: [u8; 32], reason: ReplicaDeclineReason) {
+        if let Err(error) = self.storage.decline_replica(peer, item, digest, reason) {
+            tracing::warn!(%error, "could not record clipboard delivery decline");
+        } else {
+            debug!(?reason, "peer declined clipboard revision");
+            let _ = self.events.send(EngineEvent::ClipboardDeliveryChanged(item));
+        }
     }
 
     pub(super) async fn live_replica_recipients_for_space(
@@ -578,6 +627,14 @@ impl UniSyncEngine {
                 }
             }
         }
+        let scan_revision = self.storage.replica_scan_revision().ok();
+        if after.is_empty() && scan_revision.is_some_and(|revision| {
+            self.idle_replica_scans.lock().expect("clipboard replica scans").get(&peer_id)
+                .is_some_and(|scan| revision == scan.revision
+                    && scan.checked_at.elapsed() < std::time::Duration::from_secs(10))
+        }) {
+            return;
+        }
         let mut slice_capped = false;
         loop {
             let Ok(page) =
@@ -587,6 +644,13 @@ impl UniSyncEngine {
                 return;
             };
             if page.is_empty() {
+                if after.is_empty() {
+                    if let Some(revision) = scan_revision {
+                        let mut idle = self.idle_replica_scans.lock().expect("clipboard replica scans");
+                        idle.retain(|_, scan| scan.checked_at.elapsed() < std::time::Duration::from_secs(10));
+                        idle.insert(peer_id, super::IdleReplicaScan { revision, checked_at: Instant::now() });
+                    }
+                }
                 after.clear();
                 break;
             }
@@ -627,41 +691,55 @@ impl UniSyncEngine {
         }
     }
 
-    pub(super) fn receive_replica(
-        &self,
-        from_peer: DeviceId,
-        state: ReplicaState,
-        live: bool,
-        bridge_source: Option<SpaceId>,
+    pub(super) fn receive_replica_revision(
+        &self, from_peer: DeviceId, state: ReplicaState, live: bool,
+        bridge_source: Option<SpaceId>, revision_digest: Option<[u8; 32]>,
     ) -> Result<Option<WireMessage>, StorageError> {
-        if self.replica_peer(from_peer).is_none()
-            || !state.scope.allows(self.local_profile().platform)
-        {
-            return Ok(None);
-        }
-        // Strict Space boundary check (`CD-18`): never store a Space forbidden by this device's role.
-        let incoming_space = replica_state_space(&state);
-        if let Some(source) = bridge_source {
-            if source == incoming_space
-                || state.base.expires_at_ms.is_none_or(|t| t <= now_unix_ms())
-            {
-                return Ok(None);
-            }
-        }
-        if !crate::spaces::can_sync_space_to_peer(incoming_space, self.local_allowed_spaces()) {
-            debug!(
-                peer = %from_peer,
-                space = ?incoming_space,
-                "rejected replica outside local device allowed_spaces"
-            );
+        if self.replica_peer(from_peer).is_none() {
             return Ok(None);
         }
         let id = state.base.id;
-        let (changed, digest) = self
-            .storage
-            .accept_replica_with_bridge(&state, live.then_some(from_peer), bridge_source.is_some())?;
+        let digest = revision_digest.or_else(|| replica_state_digest(&state))
+            .ok_or_else(|| StorageError::Replication("could not identify clipboard revision".into()))?;
+        let decline = |reason| Ok(Some(WireMessage::ReplicaDeclined {
+            item_id: id, digest, reason,
+        }));
+        let incoming_space = replica_state_space(&state);
+        if !state.scope.allows(self.local_profile().platform)
+            || !crate::spaces::can_sync_space_to_peer(incoming_space, self.local_allowed_spaces())
+        {
+            return decline(ReplicaDeclineReason::Scope);
+        }
+        if bridge_source.is_some_and(|source| {
+            source == incoming_space || state.base.expires_at_ms.is_none_or(|t| t <= now_unix_ms())
+        }) {
+            return decline(ReplicaDeclineReason::Invalid);
+        }
+        if revision_digest.is_some() {
+            self.revision_capable_peers.lock().expect("revision peers lock").insert(from_peer);
+        }
+        let (changed, local_digest) = match self.storage.accept_replica_with_bridge(
+            &state, live.then_some(from_peer), bridge_source.is_some(), Some(self.device_id()),
+        ) {
+            Ok(result) => result,
+            Err(StorageError::ReplicaEvicted) if revision_digest.is_none() => {
+                return Ok(Some(WireMessage::ReplicaAck { item_id: id, digest }));
+            }
+            Err(StorageError::ReplicaEvicted) => return decline(ReplicaDeclineReason::Evicted),
+            Err(
+                StorageError::Replication(_)
+                | StorageError::MutationTooLarge { .. }
+                | StorageError::UnsafePath(_),
+            ) => {
+                return decline(ReplicaDeclineReason::Invalid);
+            }
+            Err(error) => return Err(error),
+        };
         if let Some((record, applied_live)) = changed {
             self.clock.observe(record.updated_hlc);
+            if record.is_deleted {
+                self.remove_clipboard_bridge(record.id);
+            }
             self.maybe_emit_remote_otp_event(&record);
             let event = if applied_live {
                 EngineEvent::RemotePasteReceived(record)
@@ -671,7 +749,7 @@ impl UniSyncEngine {
             let _ = self.events.send(event);
         }
         // The sender already has this revision. This also avoids echo on relays.
-        self.storage.acknowledge_replica(from_peer, id, digest)?;
+        self.storage.acknowledge_replica(from_peer, id, local_digest)?;
         Ok(Some(WireMessage::ReplicaAck {
             item_id: id,
             digest,
@@ -724,9 +802,10 @@ impl UniSyncEngine {
                                 Ok(WireMessage::ReplicaPush {
                                     state,
                                     bridge_source,
+                                    revision_digest,
                                     ..
                                 }) => {
-                                    match self.receive_replica(id, *state, false, bridge_source) {
+                                    match self.receive_replica_revision(id, *state, false, bridge_source, revision_digest) {
                                         Ok(Some(ack)) => {
                                             if relay
                                                 .upload_message(
@@ -737,13 +816,14 @@ impl UniSyncEngine {
                                                     86_400,
                                                 )
                                                 .await
-                                                .is_err()
-                                            {
+                                                .is_err() {
+                                                tracing::warn!("could not publish a clipboard mailbox response");
                                                 break;
                                             }
                                         }
                                         Err(StorageError::Sqlite(_)) => break,
-                                        _ => {}
+                                        Err(error) => tracing::warn!(%error, "could not apply a clipboard mailbox revision"),
+                                        Ok(None) => {}
                                     }
                                 }
                                 Ok(WireMessage::ReplicaAck { item_id, digest }) => {
@@ -773,6 +853,18 @@ impl UniSyncEngine {
                                     let _ = self
                                         .events
                                         .send(EngineEvent::ClipboardDeliveryChanged(item_id));
+                                }
+                                Ok(WireMessage::ReplicaDeclined { item_id, digest, reason }) => {
+                                    if let Ok(Some(mut current)) = self.storage.replica_for_delivery(circle, item_id) {
+                                        let local = replica_state_digest(&current);
+                                        if self.prepare_replica(&mut current, &peer, self.last_known_spaces_support(&peer)).is_ok()
+                                            && replica_state_digest(&current) == Some(digest)
+                                        {
+                                            if let Some(local) = local {
+                                                self.record_replica_decline(id, item_id, local, reason);
+                                            }
+                                        }
+                                    }
                                 }
                                 Ok(WireMessage::ClipboardDownloadPolicyExchange {
                                     circle_id,
@@ -951,7 +1043,7 @@ impl UniSyncEngine {
                 if !same_relay_context() {
                     return;
                 }
-                let Ok(Some(state)) = self.storage.replica_for_delivery(circle, state.base.id)
+                let Ok(Some(state)) = self.storage.replica_for_recipient(circle, state.base.id, Some(peer.device_id))
                 else {
                     continue;
                 };
@@ -964,6 +1056,7 @@ impl UniSyncEngine {
                 };
                 let msg = WireMessage::ReplicaPush {
                     bridge_source,
+                    revision_digest: replica_state_digest(&outbound_state),
                     state: Box::new(outbound_state),
                     live: false,
                 };
@@ -974,9 +1067,10 @@ impl UniSyncEngine {
                 {
                     break;
                 }
-                let _ = self
-                    .storage
-                    .mark_mailbox_uploaded(&route, &original_state);
+                if let Err(error) = self.storage.mark_mailbox_uploaded(&route, &original_state) {
+                    tracing::warn!(%error, "could not save clipboard mailbox upload status");
+                    break;
+                }
             }
         }
     }
@@ -1092,6 +1186,44 @@ mod offline_test;
 mod tests {
     use super::*;
     use crate::crypto::seal_relay_envelope;
+
+    #[tokio::test]
+    async fn replica_omits_badge_deadline_until_peer_supports_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = super::super::transfer_recovery_tests::config(dir.path(), "badge-projection");
+        let engine = UniSyncEngine::start(config).await.unwrap();
+        let peer = DeviceIdentity::generate();
+        let profile = DeviceProfile {
+            device_id: peer.device_id(),
+            app_version: "0.12.3".into(),
+            platform: PlatformKind::Windows,
+            ed25519_pub: peer.ed25519_public_bytes(),
+            x25519_pub: peer.x25519_public_bytes(),
+            allowed_spaces: unisync_protocol::SPACE_MASK_DUAL,
+            ..engine.local_profile()
+        };
+        engine.circle.write().unwrap().as_mut().unwrap()
+            .add_member(&engine.identity, profile.clone()).unwrap();
+        let record = engine.capture_local_text(
+            "Your verification code is 482910.".into(), None, None, &ClipboardProbe::default(),
+        ).await.unwrap().unwrap();
+        let expiry = record.otp_info.as_ref().unwrap().badge_expires_at_ms.unwrap();
+        let circle = engine.circle_id_and_epoch().unwrap().0;
+        let state = engine.storage.replica_for_delivery(circle, record.id).unwrap().unwrap();
+
+        let mut legacy = state.clone();
+        engine.prepare_replica(&mut legacy, &profile, false).unwrap();
+        assert_eq!(legacy.base.otp_info.as_ref().unwrap().badge_expires_at_ms, None);
+        assert_eq!(legacy.base.plain_text_preview(), state.base.plain_text_preview());
+        assert_eq!(legacy.base.expires_at_ms, state.base.expires_at_ms);
+        assert_ne!(replica_state_digest(&legacy), replica_state_digest(&state));
+
+        engine.revision_capable_peers.lock().unwrap().insert(profile.device_id);
+        let mut current = state;
+        engine.prepare_replica(&mut current, &profile, true).unwrap();
+        assert_eq!(current.base.otp_info.unwrap().badge_expires_at_ms, Some(expiry));
+        engine.shutdown();
+    }
 
     #[test]
     fn replication_mailbox_is_directional_and_private_to_recipient() {

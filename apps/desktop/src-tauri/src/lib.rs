@@ -332,7 +332,7 @@ impl Default for DesktopPrefs {
             device_name: None,
             url_previews_enabled: false,
             incoming_sync_toasts: true,
-            auto_accept_files: true,
+            auto_accept_files: false,
             download_dir: None,
             media_ttl_days: default_media_ttl_days(),
             max_storage_mb: default_max_storage_mb(),
@@ -2159,8 +2159,10 @@ fn build_otp_capture_status(state: &Arc<AppState>) -> OtpCaptureStatusDto {
         "Desktop notification OTP capture is available on Windows; Clipboard OTP sync, Browser Extension, and IMAP Email bridge are active.".to_string(),
     );
 
-    let imap_running = state.imap_running.load(Ordering::Relaxed);
-    let imap_last_error = lock_unpoisoned(&state.imap_last_error).clone();
+    let watcher = state.engine.imap_watcher_status();
+    let imap_running = watcher.running;
+    let imap_last_error = watcher.last_error.map(str::to_owned)
+        .or_else(|| lock_unpoisoned(&state.imap_last_error).clone());
     let imap_summary = match otp_bridge::load_sealed_imap_config(&state.data_dir) {
         Ok(Some(cfg)) => {
             otp_bridge::ImapOtpSummaryDto::from_config(&cfg, imap_running, imap_last_error)
@@ -3841,8 +3843,19 @@ async fn consume_otp(
         .await
         .map_err(|e| e.to_string())?;
 
+    // Copied text can be kept although burning was asked for, so report what happened.
+    let burned = will_burn
+        && !state
+            .engine
+            .storage()
+            .get_item(id)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|record| !record.is_deleted);
+
     if will_burn {
         clear_tracked_otp_clipboard(state.inner(), id, fallback_codes).await;
+    }
+    if burned {
         let _ = app.emit(
             "otp-expired",
             OtpExpiredEventDto {
@@ -3854,7 +3867,7 @@ async fn consume_otp(
     sync_otp_pill_visibility(&app, state.inner());
     state.request_tray_refresh();
     let _ = app.emit("unisync://changed", ());
-    Ok(changed)
+    Ok(if burn_flag { burned } else { changed })
 }
 
 #[tauri::command]
@@ -4039,7 +4052,8 @@ async fn test_imap_otp(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
     test_imap_connection(&merged)
         .await
         .map_err(|e| e.to_string())
@@ -4060,7 +4074,8 @@ async fn configure_imap_otp(
     .await
     .map_err(|e| e.to_string())?;
     let clear_password = config.clear_password;
-    let merged = otp_bridge::merge_imap_input(config, existing.as_ref());
+    let existing = existing.map(zeroize::Zeroizing::new);
+    let merged = zeroize::Zeroizing::new(otp_bridge::merge_imap_input(config, existing.as_deref()));
 
     if merged.enabled {
         merged.validate().map_err(|e| e.to_string())?;
@@ -4072,7 +4087,7 @@ async fn configure_imap_otp(
         if state.engine.otp_config().enabled {
             state
                 .engine
-                .start_imap_watcher(merged.clone())
+                .start_imap_watcher((*merged).clone())
                 .map_err(|e| e.to_string())?;
             state.imap_running.store(true, Ordering::Relaxed);
             *lock_unpoisoned(&state.imap_last_error) = None;
@@ -4099,10 +4114,12 @@ async fn configure_imap_otp(
         .map_err(|e| e.to_string())??;
     }
 
+    let watcher = state.engine.imap_watcher_status();
     let summary = otp_bridge::ImapOtpSummaryDto::from_config(
         &merged,
-        state.imap_running.load(Ordering::Relaxed),
-        lock_unpoisoned(&state.imap_last_error).clone(),
+        watcher.running,
+        watcher.last_error.map(str::to_owned)
+            .or_else(|| lock_unpoisoned(&state.imap_last_error).clone()),
     );
     let _ = app.emit("unisync://changed", ());
     Ok(summary)
@@ -4590,7 +4607,7 @@ async fn start_pairing_acceptor(
     };
     let offer = state
         .engine
-        .start_pairing_acceptor(pm, ttl_secs)
+        .offer_pairing(pm, ttl_secs)
         .map_err(|e| e.to_string())?;
     let prof = state.engine.local_profile();
     let best_addr = prof
@@ -4631,6 +4648,8 @@ async fn pair_with_pin(
     state: State<'_, Arc<AppState>>,
     addr: String,
     pin: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
 ) -> Result<String, String> {
     let trimmed = addr.trim();
     let fallback_iroh = state
@@ -4646,20 +4665,51 @@ async fn pair_with_pin(
         .and_then(|peer| peer.iroh_node_id);
     let peer = state
         .engine
-        .pair_with_pin_auto(trimmed, pin.trim(), fallback_iroh.as_deref())
+        .join_with_pin(
+            trimmed,
+            pin.trim(),
+            fallback_iroh.as_deref(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
 }
 
 #[tauri::command]
-async fn pair_with_qr_uri(state: State<'_, Arc<AppState>>, uri: String) -> Result<String, String> {
+async fn pair_with_qr_uri(
+    state: State<'_, Arc<AppState>>,
+    uri: String,
+    replace_circle: Option<bool>,
+    circle: Option<String>,
+) -> Result<String, String> {
     let peer = state
         .engine
-        .pair_with_qr_uri(&uri)
+        .join_with_qr_uri(
+            uri.trim(),
+            unisync_core::JoinConsent {
+                replace_circle: replace_circle.unwrap_or_default(),
+                circle,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     Ok(peer.device_name)
+}
+
+/// What joining would do, for the confirmation shown before it. `uri` is absent for a PIN.
+#[tauri::command]
+fn pairing_join_details(
+    state: State<'_, Arc<AppState>>,
+    uri: Option<String>,
+) -> Result<unisync_core::PairingJoinDetails, String> {
+    state
+        .engine
+        .pairing_join_details(uri.as_deref().map(str::trim))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -5286,9 +5336,7 @@ async fn apply_plugin_text_replacement(
     match engine.edit_text(id, text.clone(), html.clone()).await {
         Ok(true) => Ok("Plugin updated clipboard item".into()),
         Ok(false) => Err("The plugin did not change the clipboard item.".into()),
-        Err(unisync_core::EngineError::Storage(unisync_core::StorageError::Replication(reason)))
-            if reason == "clipboard mutation exceeds limit" =>
-        {
+        Err(unisync_core::EngineError::Storage(unisync_core::StorageError::MutationTooLarge { .. })) => {
             let probe = ClipboardProbe {
                 source_app_name: Some(format!("Plugin: {plugin_id}")),
                 ..Default::default()
@@ -6742,6 +6790,15 @@ async fn configure_relay(
     tokio::task::spawn_blocking(move || {
         let _writer = lock_unpoisoned(&state.prefs_writer);
         let mut candidate = read_unpoisoned(&state.prefs).clone();
+        if let Some(reason) = clean_url
+            .as_deref()
+            .and_then(unisync_core::insecure_relay_reason)
+        {
+            // An address saved before this rule keeps working until it is changed.
+            if candidate.relay_url != clean_url {
+                return Err(reason.to_string());
+            }
+        }
         let next_token =
             resolve_relay_token_update(candidate.relay_token.clone(), token, clear_token);
         if clear_token == Some(true) {
@@ -6773,20 +6830,24 @@ async fn export_backup(
     state: State<'_, Arc<AppState>>,
     path: String,
     passphrase: String,
-) -> Result<(), String> {
+) -> Result<Vec<unisync_core::backup::BackupSkippedItem>, String> {
     let selected_path = chosen_local_path(&window, &path)?;
     let destination = selected_path.clone();
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || {
-        let bytes = engine
-            .export_backup(&passphrase)
+    let skipped = tokio::task::spawn_blocking(move || {
+        let report = engine
+            .export_backup_with_report(
+                &passphrase,
+                unisync_core::backup::DEFAULT_BACKUP_PAYLOAD_LIMIT,
+            )
             .map_err(|e| e.to_string())?;
-        write_prefs_file(&destination, &bytes)
+        write_prefs_file(&destination, &report.value)?;
+        Ok::<_, String>(report.skipped)
     })
     .await
     .map_err(|e| e.to_string())??;
     forget_local_selections(&state, &[selected_path]);
-    Ok(())
+    Ok(skipped)
 }
 
 #[tauri::command]
@@ -6795,15 +6856,18 @@ async fn import_backup(
     state: State<'_, Arc<AppState>>,
     path: String,
     passphrase: String,
-) -> Result<usize, String> {
+) -> Result<serde_json::Value, String> {
     let selected_path = chosen_local_path(&window, &path)?;
     let source = selected_path.clone();
     let engine = state.engine.clone();
     let imported = tokio::task::spawn_blocking(move || {
         let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-        engine
-            .import_backup(&bytes, &passphrase)
-            .map_err(|e| e.to_string())
+        let report = engine
+            .import_backup_with_report(&bytes, &passphrase)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(
+            serde_json::json!({ "imported": report.value, "skipped": report.skipped }),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -8440,6 +8504,7 @@ pub fn run() {
             reset_pairing_lockout,
             pair_with_pin,
             pair_with_qr_uri,
+            pairing_join_details,
             get_discovered_peers,
             request_nearby_pairing,
             respond_to_nearby_pairing,

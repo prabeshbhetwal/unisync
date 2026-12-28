@@ -14,7 +14,10 @@ import {
   writeCachedAppearance,
 } from "./appearance";
 import { Brand } from "./brand";
+import { useChipRoom } from "./chip-room";
+import { createCoalescer } from "./coalesce";
 import { ClipContextMenu } from "./ClipContextMenu";
+import { clipDisplayTitle, clipTypeLabel, contentAccentColor, ClipRow, type ClipRowHandlers } from "./ClipRow";
 import {
   anchorFromElementRect,
   anchorFromPointer,
@@ -38,15 +41,14 @@ import {
   copyValue,
   fileName,
   formatSize,
-  imageDetails,
   kindOf,
-  linkDetails,
   OtpCountdownBadge,
   RichPreview,
   textStats,
   timeAgo,
 } from "./clips";
 import {
+  isExpiredClip,
   reconcileFocusMainItem,
   resolveClipSpace,
   useHistory,
@@ -69,43 +71,33 @@ import {
 } from "./history-paging";
 import {
   AlertTriangleIcon,
-  ArrowRightIcon,
-  BoltIcon,
-  CheckDoubleIcon,
   CheckIcon,
   ChevronDownIcon,
   ClipboardIcon,
   ClockIcon,
   CloseIcon,
-  CodeIcon,
   CopyIcon,
-  DocumentTextIcon,
   DownloadIcon,
   EditIcon,
   ExternalLinkIcon,
   EyeIcon,
   EyeOffIcon,
-  FileIcon,
   FolderIcon,
   ForbiddenIcon,
   HardDriveIcon,
-  ImageIcon,
   LayersIcon,
-  LinkIcon,
   LockIcon,
   PaletteIcon,
   PinIcon,
   PlatformIcon,
   PlugIcon,
   PlusIcon,
-  RadarIcon,
   RefreshIcon,
   ScannerIcon,
   SearchIcon,
   SendIcon,
   SettingsIcon,
   ShieldCheckIcon,
-  ShieldKeyholeIcon,
   ShieldWarningIcon,
   SpaceGlyph,
   SwapIcon,
@@ -114,12 +106,18 @@ import {
   TrashIcon,
   UploadIcon,
 } from "./icons";
+import { DeliveryDialog } from "./DeliveryDialog";
+import { describeError, isFailureTitle } from "./errors";
+import { opensAsProgram } from "./file-safety";
 import { InlineImagePreview } from "./InlineImagePreview";
-import { VerificationMotif } from "./motif";
+import { useOtpMasking } from "./otp-mask";
+import { describeOtherDevices } from "./presence";
+import { clampPreview } from "./preview-text";
 import { useContentPrivacy } from "./privacy";
 import { isPrivacyShortcut, PrivacyToggle } from "./PrivacyToggle";
+import { OnboardingFlow } from "./Onboarding";
 import { useUpgradeGuide } from "./UpgradeGuide";
-import { computeBlake3DisplayHash, computeDeliveryReceipt } from "./receipts";
+import { computeDeliveryReceipt, receiptMark } from "./receipts";
 import {
   ConfirmModal,
   PairDeviceModal,
@@ -127,12 +125,11 @@ import {
   peerPresenceSummary,
   SettingsModal,
   sortCirclePeers,
-  sortNearbyPeers,
   type SettingsTabId,
 } from "./SettingsModal";
 import {
+  codeCanBeDeleted,
   computeOtpCountdown,
-  DEFAULT_OTP_CONFIG,
   formatOtpDisplay,
   hasRichFormatting,
   inspectJsonText,
@@ -140,6 +137,11 @@ import {
   parseJwtEntity,
 } from "./smart";
 import { formatColorModes, stripTrackingParams } from "./smart-actions";
+import { detectOs, formatShortcut, isFocusedControl, isHeldAction, isPrimaryModifier, isTextField } from "./shortcuts";
+import { moveClips } from "./space-moves";
+import { ToastHost, useToasts, type Notify, type Toast } from "./toasts";
+import { useVirtualRows, type VirtualEntry } from "./useVirtualRows";
+import { queuePasteNotice } from "./paste-queue";
 import { TeamDispatchStudio } from "./TeamDispatchStudio";
 import { TeamInbox } from "./TeamInbox";
 import { listen } from "@tauri-apps/api/event";
@@ -147,13 +149,11 @@ import { TeamCircleModal, TeamsArea } from "./TeamPopover";
 import { TeamRequestDialog, emptyActivity, getTeamActivity } from "./TeamRequests";
 import type {
   Appearance,
-  Arrival,
   ClipKind,
   DiscoveredPeerDto,
   PeerDto,
   FileTransferDto,
   HotkeyPrefsDto,
-  OtpConfigDto,
   PasteItemDto,
   PasteStackStateDto,
   PluginDto,
@@ -169,18 +169,6 @@ import type {
   UpdateProgressDto,
 } from "./types";
 
-type Notify = (title: string, detail?: string) => void;
-type Run = (task: () => Promise<unknown>, success?: string) => Promise<boolean>;
-type ToastTone = "info" | "em" | "cyan" | "amb" | "error";
-interface Toast {
-  id: number;
-  title: string;
-  detail?: string;
-  arrival?: Arrival;
-  tone: ToastTone;
-  actionLabel?: string;
-  onAction?: () => void;
-}
 interface Confirmation {
   title: string;
   description: string;
@@ -197,14 +185,15 @@ interface MainClipContextMenuState {
 }
 type ContentFilterId = "all" | "otp" | "image" | "link" | "code" | "file" | "color" | "text" | "pinned";
 
-const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
-const IS_LINUX = typeof navigator !== "undefined" && /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
-const SEARCH_KBD = IS_MAC ? "⌘K" : "Ctrl+K";
-const STACK_KBD = IS_MAC ? "⌥⇧V" : "Alt+Shift+V";
-const SHELF_KBD = IS_MAC ? "⌘⇧V" : IS_LINUX ? "Super+Shift+V" : "Ctrl+Shift+V";
-const TEAM_KBD = IS_MAC ? "⌘⇧S" : "Ctrl+Shift+S";
-const LOAD_STACK_KBD = IS_MAC ? "⌘⇧E" : "Ctrl+Shift+E";
-const SPACE_KBD = IS_MAC ? "⌘`" : "Ctrl+`";
+const OS = detectOs();
+const IS_MAC = OS === "mac";
+const IS_LINUX = OS === "linux";
+const SEARCH_KBD = formatShortcut("Mod+K", OS);
+const TEAM_KBD = formatShortcut("Mod+Shift+S", OS);
+const TEAMS_VIEW_KBD = formatShortcut("Mod+Shift+I", OS);
+const LOAD_STACK_KBD = formatShortcut("Mod+Shift+E", OS);
+// Command+` switches windows on macOS, so Spaces use number keys there.
+const SPACE_KBD = IS_MAC ? { personal: "⌘1", work: "⌘2", both: "⌘3" } : { personal: "Ctrl+`", work: "Ctrl+`", both: "Ctrl+`" };
 const DISMISSED_UPDATE_KEY = "unisync.dismissed_update";
 const WHISPER_KEY = "unisync.v5.day1_whisper_dismissed";
 
@@ -220,27 +209,6 @@ export function shouldOpenSettingsShortcut(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "key" | "isComposing">,
 ): boolean {
   return !event.isComposing && !event.altKey && (event.metaKey || event.ctrlKey) && event.key === ",";
-}
-
-/** Redacts content-bearing toast details and action buttons whenever Privacy Veil is active. */
-export function redactToastForPrivacyVeil<
-  T extends { title: string; detail?: string; actionLabel?: string; arrival?: unknown },
->(
-  toast: T,
-  privacyVeil: boolean,
-): { title: string; detail?: string; showAction: boolean } {
-  if (!privacyVeil) {
-    return {
-      title: toast.title,
-      detail: toast.detail,
-      showAction: Boolean(toast.actionLabel),
-    };
-  }
-  return {
-    title: toast.arrival ? "Clip synced (hidden by Privacy Veil)" : toast.title,
-    detail: undefined,
-    showAction: false,
-  };
 }
 
 function formatSecCountdown(seconds: number) {
@@ -273,11 +241,33 @@ function RemovalChip({ batch, onUndo }: { batch: PendingRemoval; onUndo: () => v
       type="button"
       className="btn xs amb"
       onClick={onUndo}
-      title={IS_MAC ? "Restore removed clips (⌘Z)" : "Restore removed clips (Ctrl+Z)"}
+      title={`Restore deleted clips (${formatShortcut("Mod+Z", OS)})`}
     >
       <ClockIcon size={11} aria-hidden="true" />
       <span>Undo ({batch.ids.length}) · {formatSecCountdown(seconds)}</span>
     </button>
+  );
+}
+
+/** Whether a clip deserves the shield mark. Screening reads the whole clip, so each one is read once. */
+const sensitiveClips = new WeakMap<PasteItemDto, boolean>();
+function isSensitiveClip(item: PasteItemDto): boolean {
+  let sensitive = sensitiveClips.get(item);
+  if (sensitive === undefined) {
+    sensitive = Boolean(item.otp_info) || screenItemLocally(item, { spacesEnabled: false }).some(found => found.severity === "block");
+    sensitiveClips.set(item, sensitive);
+  }
+  return sensitive;
+}
+
+/** Clip text, cut to an amount the window can draw at once. Copy still uses all of it. */
+function PreviewText({ text, className }: { text: string; className: string }) {
+  const preview = clampPreview(text);
+  return (
+    <>
+      <div className={className} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{preview.text}</div>
+      {preview.note && <p className="preview-note">{preview.note}</p>}
+    </>
   );
 }
 
@@ -338,113 +328,6 @@ export function HistoryStreamFooter({
   );
 }
 
-function contentAccentColor(item: PasteItemDto): string {
-  if (item.otp_info) return "var(--sig-amber)";
-  if (item.primary_type === "Color" && item.color_info) return item.color_info.hex;
-  if (item.primary_type === "Image") return "var(--sig-iris)";
-  if (item.is_code_snippet) return "var(--sig-violet)";
-  if (item.primary_type === "Url") return "var(--sig-em)";
-  if (item.primary_type === "File") return "var(--sig-rose)";
-  return "var(--ink-2)";
-}
-
-function clipTypeLabel(item: PasteItemDto): string {
-  if (item.otp_info) return "2FA OTP";
-  const k = kindOf(item);
-  if (k === "Image") return "Screenshot";
-  if (k === "File") {
-    const ext = fileName(item).split(".").pop()?.toUpperCase();
-    return ext && ext.length <= 5 ? `${ext} File` : "File";
-  }
-  if (k === "Code") return item.code_language ? item.code_language.toUpperCase() : "Code";
-  if (k === "Url") return "Clean Link";
-  if (k === "Color") return "Color Swatch";
-  if (k === "Rich") return "Rich Text";
-  return "Plain Text";
-}
-
-function clipDisplayTitle(item: PasteItemDto): string {
-  if (item.otp_info) {
-    return `${item.otp_info.service_name || item.otp_info.domain_hint || "Verification Code"} · ${formatOtpDisplay(item.otp_info.code, false)}`;
-  }
-  if (item.primary_type === "File") return fileName(item);
-  if (item.primary_type === "Image") return item.file_name || `Image (${imageDetails(item) || "PNG"})`;
-  if (item.primary_type === "Color" && item.color_info) return item.color_info.hex.toUpperCase();
-  if (item.primary_type === "Url") return item.url_title || linkDetails(item.preview_text)?.hostname || item.preview_text.slice(0, 60);
-  const single = item.preview_text.replace(/\s+/g, " ").trim();
-  return single.slice(0, 72) || item.primary_type;
-}
-
-function renderKindBadge(item: PasteItemDto) {
-  if (item.otp_info) {
-    return (
-      <span className="kind-badge k-otp">
-        <ShieldKeyholeIcon size={14} active />
-      </span>
-    );
-  }
-  if (item.primary_type === "Color" && item.color_info) {
-    return (
-      <span
-        className="kind-badge"
-        style={{ background: item.color_info.hex, borderColor: "rgba(255,255,255,0.28)" }}
-      >
-        <span style={{ width: 8, height: 8, borderRadius: 99, background: "rgba(255,255,255,0.34)" }} />
-      </span>
-    );
-  }
-  if (item.primary_type === "Image") {
-    return (
-      <span className="kind-badge k-image" style={item.thumbnail_data_url ? { padding: 0 } : undefined}>
-        {item.thumbnail_data_url ? (
-          <img
-            src={item.thumbnail_data_url}
-            alt=""
-            style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-          />
-        ) : (
-          <ImageIcon size={14} />
-        )}
-      </span>
-    );
-  }
-  if (item.primary_type === "File") {
-    const ext = fileName(item).split(".").pop()?.toUpperCase().slice(0, 4);
-    return (
-      <span className="kind-badge k-pdf">
-        {ext ? <span className="mono" style={{ fontSize: 8.5 }}>{ext}</span> : <FileIcon size={14} />}
-      </span>
-    );
-  }
-  if (item.is_code_snippet) {
-    const shortLang = item.code_language?.slice(0, 3).toUpperCase();
-    return (
-      <span className="kind-badge k-code">
-        {shortLang ? <span className="mono" style={{ fontSize: 8.5 }}>{shortLang}</span> : <CodeIcon size={14} />}
-      </span>
-    );
-  }
-  if (item.primary_type === "Url") {
-    return (
-      <span className="kind-badge k-link">
-        <LinkIcon size={14} />
-      </span>
-    );
-  }
-  if (hasRichFormatting(item)) {
-    return (
-      <span className="kind-badge">
-        <span style={{ fontSize: 10.5, fontWeight: 700 }}>Aa</span>
-      </span>
-    );
-  }
-  return (
-    <span className="kind-badge">
-      <DocumentTextIcon size={13} />
-    </span>
-  );
-}
-
 // =============================================================================
 // Split-Flap 2FA Hero Component (Isolated 1Hz Timer)
 // =============================================================================
@@ -457,6 +340,7 @@ function SplitFlapOtpHero({
   onPasteOtp,
   onCopyOtp,
   onBurnOtp,
+  onRemove,
   onDismissOtp,
 }: {
   item: PasteItemDto;
@@ -466,6 +350,7 @@ function SplitFlapOtpHero({
   onPasteOtp: () => void;
   onCopyOtp: () => void;
   onBurnOtp: () => void;
+  onRemove: () => void;
   onDismissOtp: (suppress: boolean) => void;
 }) {
   const [tickNow, setTickNow] = useState(() => Date.now());
@@ -485,21 +370,21 @@ function SplitFlapOtpHero({
     <div style={{ display: "flex", flexDirection: "column", gap: 9, alignItems: "center", padding: "4px 0" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", justifyContent: "center" }}>
         <span style={{ fontSize: 12, color: "var(--ink-2)", fontWeight: 590 }}>
-          {otp.service_name || otp.domain_hint || "Verification Code"}
+          {otp.service_name || otp.domain_hint || "Verification code"}
         </span>
         <span className="kbd">{otpChannelLabel(otp.channel)}</span>
         <OtpCountdownBadge expiresAtMs={item.expires_at_ms} createdAtMs={item.created_ms} />
         <button
           type="button"
           className="btn xs icon-only"
-          aria-label={masked ? "Reveal code" : "Mask code"}
+          aria-label={masked ? "Show code for 10 seconds" : "Hide code"}
           onClick={onToggleMask}
         >
           {masked ? <EyeIcon size={12} /> : <EyeOffIcon size={12} />}
         </button>
       </div>
 
-      <div className="split-flap-row" dir="ltr" aria-label={masked ? "Masked verification code" : otp.code}>
+      <div className="split-flap-row" dir="ltr" role="img" aria-label={masked ? "Hidden verification code" : otp.code}>
         <div className="flap-grp">
           {rawChars.slice(0, mid).map((ch, idx) => (
             <div className="flap-digit" key={`a-${idx}`}>{ch}</div>
@@ -526,293 +411,38 @@ function SplitFlapOtpHero({
         />
       </div>
 
-      <div className="mono" style={{ fontSize: 10, color: "var(--sig-amber)" }}>
-        {countdown.label} · Auto-excluded from Team Circles by Sensitive Item Shield
+      <div className="mono" style={{ fontSize: 12, color: "var(--sig-amber)" }}>
+        {countdown.label} · Left out of team sends
       </div>
 
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "center" }}>
         {nativeClipboard && (
           <button type="button" className="btn sm pri" onClick={onPasteOtp}>
-            <ClipboardIcon size={12} /> Auto-Paste &amp; Fill
+            <ClipboardIcon size={12} /> Paste code
           </button>
         )}
         <button type="button" className="btn sm" onClick={onCopyOtp}>
-          <CopyIcon size={12} /> Copy Only
+          <CopyIcon size={12} /> Copy
         </button>
-        <button type="button" className="btn sm rose" onClick={onBurnOtp}>
-          <BoltIcon size={12} /> Burn Everywhere
-        </button>
-        <button type="button" className="btn sm" onClick={() => onDismissOtp(false)}>
-          <ForbiddenIcon size={12} /> Not OTP
-        </button>
-      </div>
-    </div>
-  );
-}
-
-// =============================================================================
-// Welcome Prism & Pair Nearby Radar Onboarding (Stage 0 & Stage 1)
-// =============================================================================
-
-function OnboardingFlow({
-  status,
-  nearby,
-  onRefreshNearby,
-  onComplete,
-  onOpenTeamJoin,
-  teamReady,
-  run,
-  notify,
-}: {
-  status: StatusDto;
-  nearby: DiscoveredPeerDto[];
-  onRefreshNearby: () => Promise<void>;
-  onComplete: (name: string, enableCapture: boolean, autostart: boolean, enableSpaces: boolean) => Promise<void>;
-  onOpenTeamJoin: () => void;
-  teamReady: boolean;
-  run: Run;
-  notify: Notify;
-}) {
-  const [step, setStep] = useState<"welcome" | "pair">("welcome");
-  const [pairError, setPairError] = useState(false);
-  const [deviceName, setDeviceName] = useState(status.device_name);
-  const [enableCapture, setEnableCapture] = useState(true);
-  const [autostart, setAutostart] = useState(false);
-  const [enableSpaces, setEnableSpaces] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [requestingId, setRequestingId] = useState<string | null>(null);
-  const [showManualPin, setShowManualPin] = useState(false);
-  const [pinAddr, setPinAddr] = useState("");
-  const [pinCode, setPinCode] = useState("");
-
-  const pairedIds = useMemo(() => new Set(status.peers.map(p => p.device_id)), [status.peers]);
-  const unpaired = useMemo(() => sortNearbyPeers(nearby, pairedIds), [nearby, pairedIds]);
-
-  async function finishSetup() {
-    setBusy(true);
-    await onComplete(deviceName.trim() || status.device_name, enableCapture, autostart, enableSpaces);
-    setBusy(false);
-  }
-
-  return (
-    <div className="aether-app">
-      <div className="aether-shell" style={{ maxWidth: "100%", height: "100vh", borderRadius: 0, border: "none" }}>
-        <header className="top-bar">
-          <div className="top-left">
-            <div className="brand">
-              <Brand size={20} />
-              <span>UniSync</span>
-            </div>
-          </div>
-          <div className="top-right">
-            <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
-              Private by default
-            </span>
-          </div>
-        </header>
-
-        {step === "welcome" ? (
-          <main className="welcome-stage">
-            <div className="prism-monolith" aria-hidden="true">
-              <Brand size={52} />
-            </div>
-            <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--sig-em)" }}>
-              UniSync
-            </span>
-            <h1 className="prism-title">
-              Copy on one device.
-              <br />
-              Paste on any other.
-            </h1>
-            <p className="prism-subtitle" style={{ fontSize: 12.5, color: "var(--ink-2)", maxWidth: 440, lineHeight: 1.55 }}>
-              Sync clipboard history across your own devices. With other people, use Teams to share only items you choose.
-            </p>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 4 }}>
-              <button
-                type="button"
-                className="btn pill pri"
-                style={{ height: 36, padding: "0 18px", fontSize: 12 }}
-                onClick={() => {
-                  setStep("pair");
-                  void onRefreshNearby();
-                }}
-              >
-                <span>Sync my devices</span>
-                <ArrowRightIcon size={13} />
-              </button>
-              <button type="button" className="btn pill cyan" onClick={onOpenTeamJoin}>
-                <TeamDiamondMark size={10} /> Join or create a team
-              </button>
-              <button
-                type="button"
-                className="btn pill"
-                style={{ height: 36, padding: "0 15px", fontSize: 11.5 }}
-                disabled={busy}
-                onClick={() => void finishSetup()}
-              >
-                <LockIcon size={12} />
-                <span>{busy ? "Opening…" : teamReady ? "Open Teams" : "Use this device only"}</span>
-              </button>
-            </div>
-          </main>
+        {codeCanBeDeleted(item) ? (
+          <button type="button" className="btn sm rose" onClick={onBurnOtp}>
+            <TrashIcon size={12} /> Delete on all devices
+          </button>
         ) : (
-          <main className="welcome-stage">
-            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
-              <span className="mono" style={{ fontSize: 10, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--sig-em)" }}>
-                Only pair devices you own
-              </span>
-              <h1 className="prism-title" style={{ fontSize: 24 }}>
-                These devices will share clipboard history
-              </h1>
-            </div>
-
-            <div className="radar-card">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <RadarIcon size={15} active color="var(--sig-em)" />
-                  <strong style={{ fontSize: 12 }}>Nearby Devices ({unpaired.length})</strong>
-                </div>
-                <div style={{ display: "flex", gap: 5 }}>
-                  <button type="button" className="btn xs" onClick={() => setShowManualPin(v => !v)}>
-                    {showManualPin ? "Hide PIN" : "Manual PIN"}
-                  </button>
-                  <button type="button" className="btn xs" onClick={() => void onRefreshNearby()}>
-                    <RefreshIcon size={11} /> Scan
-                  </button>
-                </div>
-              </div>
-
-              {unpaired.length === 0 ? (
-                <div className="radar-peer" style={{ justifyContent: "flex-start" }}>
-                  <span className="dot" />
-                  <div style={{ fontSize: 11.5, color: "var(--ink-2)" }}>
-                    Listening on local Wi-Fi… Open UniSync on another device or continue solo and pair anytime from <strong>Devices ▾</strong>.
-                  </div>
-                </div>
-              ) : (
-                unpaired.map(peer => (
-                  <div className="radar-peer" key={peer.device_id}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                      <VerificationMotif seed={peer.device_id} compact />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 620 }} className="trunc">
-                          {peer.device_name}{" "}
-                          <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{peer.platform}</span>
-                        </div>
-                        <div className="mono trunc" style={{ fontSize: 9.5, color: "var(--sig-em)" }}>
-                          Personal sync · includes past clips
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn sm pri"
-                      disabled={Boolean(requestingId)}
-                      onClick={async () => {
-                        setRequestingId(peer.device_id);
-                        const paired = await run(() => api.requestNearbyPairing(peer.device_id));
-                        setPairError(!paired);
-                        if (paired) await finishSetup();
-                        setRequestingId(null);
-                      }}
-                    >
-                      {requestingId === peer.device_id ? "Waiting…" : "Sync history"}
-                    </button>
-                  </div>
-                ))
-              )}
-
-              {status.nearby_pairing && !status.nearby_pairing.incoming &&
-                <p role="status">Check this code on your other device · {status.nearby_pairing.verification_code}</p>}
-              {pairError && <p role="alert">Pairing didn’t finish. Check both screens and try again.</p>}
-              {showManualPin && (
-                <form
-                  style={{ display: "flex", gap: 6, flexWrap: "wrap" }}
-                  onSubmit={async e => {
-                    e.preventDefault();
-                    if (!pinAddr.trim() || pinCode.length !== 6) return;
-                    await run(async () => {
-                      const pairedName = await api.pairWithPin(pinAddr.trim(), pinCode);
-                      notify("Device paired", pairedName);
-                      setPinAddr("");
-                      setPinCode("");
-                    });
-                  }}
-                >
-                  <input
-                    className="focusable-input"
-                    style={{ flex: 1, minWidth: 140, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", fontSize: 11 }}
-                    value={pinAddr}
-                    onChange={e => setPinAddr(e.target.value)}
-                    placeholder="Device IP:port or node ID"
-                  />
-                  <input
-                    className="mono focusable-input"
-                    style={{ width: 92, height: 28, padding: "0 8px", borderRadius: 8, background: "var(--surface-well)", fontSize: 11 }}
-                    value={pinCode}
-                    maxLength={6}
-                    onChange={e => setPinCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                    placeholder="6-digit PIN"
-                  />
-                  <button type="submit" className="btn sm pri" disabled={!pinAddr.trim() || pinCode.length !== 6}>
-                    Pair
-                  </button>
-                </form>
-              )}
-
-              <div className="ws-settings-divider" />
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label className="setting-row">
-                  <span className="setting-label"><span>This device name</span></span>
-                  <input
-                    className="focusable-input"
-                    style={{ width: 185, height: 26, padding: "0 8px", borderRadius: 7, background: "var(--surface-well)", fontSize: 11 }}
-                    value={deviceName}
-                    maxLength={64}
-                    onChange={e => setDeviceName(e.target.value)}
-                  />
-                </label>
-                <label className="setting-row">
-                  <span className="setting-label">
-                    <span>Enable Personal &amp; Work Spaces</span>
-                    <small>Keep personal clips separate from work clips.</small>
-                  </span>
-                  <input className="switch" type="checkbox" role="switch" checked={enableSpaces} onChange={e => setEnableSpaces(e.target.checked)} />
-                </label>
-                <label className="setting-row">
-                  <span className="setting-label"><span>Automatically save clipboard history</span></span>
-                  <input className="switch" type="checkbox" role="switch" checked={enableCapture} onChange={e => setEnableCapture(e.target.checked)} />
-                </label>
-                {status.native_clipboard && (
-                  <label className="setting-row">
-                    <span className="setting-label"><span>Launch at login</span></span>
-                    <input className="switch" type="checkbox" role="switch" checked={autostart} onChange={e => setAutostart(e.target.checked)} />
-                  </label>
-                )}
-              </div>
-
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 4, gap: 8, flexWrap: "wrap" }}>
-                <button type="button" className="btn xs cyan" onClick={onOpenTeamJoin}>
-                  <TeamDiamondMark size={9} /> Sharing with someone else? Use Teams
-                </button>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button type="button" className="btn sm" onClick={() => setStep("welcome")}>Back</button>
-                  <button type="button" className="btn sm pri" disabled={busy} onClick={() => void finishSetup()}>
-                    {busy ? "Starting…" : teamReady ? "Open Teams" : "Open UniSync"} <ArrowRightIcon size={12} />
-                  </button>
-                </div>
-              </div>
-            </div>
-          </main>
+          <button type="button" className="btn sm rose" onClick={onRemove}>
+            <TrashIcon size={12} /> Remove
+          </button>
         )}
+        <button type="button" className="btn sm" onClick={() => onDismissOtp(false)}>
+          <ForbiddenIcon size={12} /> Not a code
+        </button>
       </div>
     </div>
   );
 }
 
 // =============================================================================
-// Main Split App (`main`) — Strict 2-Row Chrome (46px + 46px = 92px, CD-09)
+// Main window
 // =============================================================================
 
 export default function App() {
@@ -820,7 +450,6 @@ export default function App() {
   const [nearby, setNearby] = useState<DiscoveredPeerDto[]>([]);
   const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
-  const [otpConfig, setOtpConfig] = useState<OtpConfigDto>(DEFAULT_OTP_CONFIG);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
   const [dismissedUpdate, setDismissedUpdate] = useState(() => {
     try { return window.localStorage.getItem(DISMISSED_UPDATE_KEY); } catch { return null; }
@@ -862,7 +491,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [pairModalOpen, setPairModalOpen] = useState(false);
-  const [proofModalOpen, setProofModalOpen] = useState(false);
+  const [deliveryItemId, setDeliveryItemId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [pasteStack, setPasteStack] = useState<PasteStackStateDto | null>(null);
   const [clipCtxMenu, setClipCtxMenu] = useState<MainClipContextMenuState | null>(null);
@@ -875,6 +504,7 @@ export default function App() {
   const [teamInbox, setTeamInbox] = useState<TeamInboxBundleDto[]>([]);
   const [dispatchStudioOpen, setDispatchStudioOpen] = useState(false);
   const [dispatchStagedIds, setDispatchStagedIds] = useState<string[]>([]);
+  const [dispatchRecipientId, setDispatchRecipientId] = useState<string | null>(null);
   const [minimizedBeam, setMinimizedBeam] = useState<{
     batchId: string;
     activeDevices: number;
@@ -999,16 +629,13 @@ export default function App() {
   const [jsonPrettyView, setJsonPrettyView] = useState(true);
   const [richPlainView, setRichPlainView] = useState(false);
   const [codeWrap, setCodeWrap] = useState(false);
-  const [otpMaskOverride, setOtpMaskOverride] = useState<boolean | null>(null);
-  const [editDraft, setEditDraft] = useState<{ itemId: string; text: string; html: string } | null>(null);
+  // One draft per clip, so looking at another clip never throws typing away.
+  const [editDrafts, setEditDrafts] = useState<Record<string, { text: string; html: string }>>({});
   const [editSaving, setEditSaving] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
   const [runningPluginId, setRunningPluginId] = useState<string | null>(null);
 
-  // Responsive Breakpoint Measurement (CD-09: 728 / 960 / 1120px)
-  const [windowWidth, setWindowWidth] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth : 1120,
-  );
+  const chipRoom = useChipRoom();
   const [whisperDismissed, setWhisperDismissed] = useState(() => {
     try {
       return window.localStorage.getItem(WHISPER_KEY) === "1";
@@ -1017,8 +644,6 @@ export default function App() {
     }
   });
 
-  // Toasts & Drag state
-  const [toasts, setToasts] = useState<Toast[]>([]);
   const [historyDragActive, setHistoryDragActive] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
@@ -1039,8 +664,6 @@ export default function App() {
   const appearanceDirtyRef = useRef(false);
   const pendingAppearanceWrites = useRef(0);
   const appearanceWriteSeq = useRef(0);
-  const toastId = useRef(0);
-  const toastTimers = useRef(new Map<number, number>());
   const ctxOcrByIdRef = useRef<Record<string, string>>({});
   const ctxOcrReqRef = useRef(0);
   const activeClipIdRef = useRef<string | null>(null);
@@ -1066,6 +689,8 @@ export default function App() {
   remoteArrivalsRef.current = Boolean(status?.remote_arrivals);
   ctxOcrByIdRef.current = ctxOcrById;
   useAppearance(appearance);
+  const { toasts, notify, dismiss: dismissToast, clear: clearToasts } = useToasts(() => privacyVeilRef.current);
+  const otpMasking = useOtpMasking(status?.setup_completed === true);
 
   // Fast authoritative appearance hydration + live cross-window sync
   useEffect(() => {
@@ -1119,9 +744,7 @@ export default function App() {
       // Focus the message, never a reveal button that Space or Enter could activate.
       hiddenHeading.current?.focus();
       restoreFocus.current = true;
-      for (const timer of toastTimers.current.values()) window.clearTimeout(timer);
-      toastTimers.current.clear();
-      setToasts([]);
+      clearToasts();
       setDevicesOpen(false);
       setMoreFiltersOpen(false);
       setHistoryDragActive(false);
@@ -1132,7 +755,7 @@ export default function App() {
       setOpenImageId(null);
       setOcrLensOpen(false);
       setOcrLiveText(null);
-      setProofModalOpen(false);
+      setDeliveryItemId(null);
       pendingTeamSelection.current = null;
       setDispatchStudioOpen(false);
       setConfirm(null);
@@ -1140,65 +763,33 @@ export default function App() {
       restoreFocus.current = false;
       hideButton.current?.focus();
     }
-  }, [privacyVeil, privacy.loading, status?.setup_completed]);
+  }, [privacyVeil, privacy.loading, status?.setup_completed, clearToasts]);
 
+  // Reading these also clears them in the program, so they stay here until each one is dismissed.
+  const [startupNotices, setStartupNotices] = useState<Toast[]>([]);
+  const startupNoticesRead = useRef(false);
+  const nextStartupNoticeId = useRef(-1);
+  const windowReady = !privacyVeil && !privacy.loading && status !== null;
   useEffect(() => {
-    const onResize = () => setWindowWidth(window.innerWidth);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-
-  useEffect(() => () => {
-    for (const timer of toastTimers.current.values()) window.clearTimeout(timer);
-    toastTimers.current.clear();
-  }, []);
-
-  const dismissToast = useCallback((id: number) => {
-    window.clearTimeout(toastTimers.current.get(id));
-    toastTimers.current.delete(id);
-    setToasts(prev => prev.filter(t => t.id !== id));
-  }, []);
-
-  const notify = useCallback(
-    (
-      title: string,
-      detail?: string,
-      opts?: { arrival?: Arrival; tone?: ToastTone; actionLabel?: string; onAction?: () => void },
-    ) => {
-      if (privacyVeilRef.current) return;
-      const id = ++toastId.current;
-      const tone: ToastTone = opts?.tone ?? "em";
-      const veiled = privacyVeilRef.current;
-      const safeTitle = veiled && opts?.arrival ? "Clip synced (hidden by Privacy Veil)" : title;
-      const safeDetail = veiled ? undefined : detail;
-      const safeActionLabel = veiled ? undefined : opts?.actionLabel;
-      const safeOnAction = veiled ? undefined : opts?.onAction;
-      setToasts(prev => {
-        const next: Toast[] = [
-          ...prev,
-          {
-            id,
-            title: safeTitle,
-            detail: safeDetail,
-            arrival: veiled ? undefined : opts?.arrival,
-            tone,
-            actionLabel: safeActionLabel,
-            onAction: safeOnAction,
-          },
-        ];
-        if (next.length > 3) {
-          for (const dropped of next.slice(0, next.length - 3)) {
-            window.clearTimeout(toastTimers.current.get(dropped.id));
-            toastTimers.current.delete(dropped.id);
-          }
-          return next.slice(-3);
-        }
-        return next;
-      });
-      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), safeOnAction ? 6500 : 3400));
-    },
-    [dismissToast],
-  );
+    if (!windowReady || startupNoticesRead.current) return;
+    let retry = 0;
+    let stopped = false;
+    const read = (triesLeft: number) => void api.takeStartupNotices().then(
+      notices => {
+        startupNoticesRead.current = true;
+        const added = (notices ?? []).map((detail): Toast => (
+          { id: nextStartupNoticeId.current--, title: "While UniSync was starting", detail, tone: "error" }
+        ));
+        if (added.length) setStartupNotices(shown => [...shown, ...added]);
+      },
+      () => { if (triesLeft > 0 && !stopped) retry = window.setTimeout(() => read(triesLeft - 1), 3_000); },
+    );
+    read(3);
+    return () => {
+      stopped = true;
+      window.clearTimeout(retry);
+    };
+  }, [windowReady]);
 
   const refresh = useCallback(() => setVersion(c => c + 1), []);
 
@@ -1242,13 +833,37 @@ export default function App() {
     activeSpace: effectiveSpaceScope,
     originDeviceId: deviceFilterId,
     refresh,
-    notify: (title, detail) => notify(title, detail),
+    notify,
     confirm: setConfirm,
+    pasteNextHint: formatShortcut(hotkeyPrefs.paste_next, OS),
     onBeforeLiveUpdate: captureLiveScrollAnchor,
     onScopeReset: resetMasterScroll,
   });
 
   historyLoadMoreAutoRef.current = history.loadMoreAuto;
+
+  // One flat list of headers and rows, of which only the visible part is in the page.
+  const listEntries = useMemo<VirtualEntry[]>(
+    () => history.groups.flatMap(group => [
+      { key: `group:${group.label}`, kind: "header" as const },
+      ...group.items.map(item => ({ key: item.id, kind: "row" as const })),
+    ]),
+    [history.groups],
+  );
+  const listContent = useMemo(() => {
+    let position = 0;
+    return history.groups.flatMap<{ group: (typeof history.groups)[number] } | { item: PasteItemDto; position: number }>(group => [
+      { group },
+      ...group.items.map(item => ({ item, position: position += 1 })),
+    ]);
+  }, [history.groups]);
+  const virtualRows = useVirtualRows({
+    scrollRef: masterScrollRef,
+    entries: listEntries,
+    estimate: { header: 28, row: 48 },
+    keep: [history.activeItem?.id, clipCtxMenu?.primaryId],
+    active: status?.setup_completed === true && !privacyVeil && splitScope === "clips",
+  });
 
   // WebKit/WebView-safe scroll position restoration on live arrivals/edits while scrolled down
   useLayoutEffect(() => {
@@ -1263,8 +878,9 @@ export default function App() {
       currentScrollTop: scrollEl.scrollTop,
       containerTop,
       resolveRowTop: itemId => {
-        const el = document.getElementById(`clip-${itemId}`);
-        return el && scrollEl.contains(el) ? el.getBoundingClientRect().top : null;
+        const offset = virtualRows.offsetOf(itemId);
+        const list = virtualRows.listRef.current;
+        return offset === null || !list ? null : list.getBoundingClientRect().top + offset;
       },
     });
     if (restored !== null) {
@@ -1500,7 +1116,6 @@ export default function App() {
   useEffect(() => {
     if (!status?.setup_completed) return;
     void refreshPlugins();
-    void api.getOtpConfig().then(setOtpConfig, () => {});
   }, [status?.setup_completed, status?.device_id, refreshPlugins]);
 
   const checkUpdates = useCallback(async (interactiveNative = false) => {
@@ -1595,8 +1210,8 @@ export default function App() {
       if (plan.blockedByWorkSafe) {
         setPendingFocusItemId(null);
         notify(
-          plan.reason ?? "Clip is in Personal Space (Work Safe active)",
-          "Disable Work Safe to view Personal clips",
+          "This clip is Personal and Work Safe is on",
+          "Turn off Work Safe to see it",
           { tone: "amb" },
         );
         return;
@@ -1640,17 +1255,11 @@ export default function App() {
   // Event listeners (Existing + Aether v5.1) — stable deps, zero IPC listener churn
   useEffect(() => {
     let disposed = false;
-    let refreshTimer = 0;
-    const scheduleRefresh = () => {
-      window.clearTimeout(refreshTimer);
-      refreshTimer = window.setTimeout(refresh, 80);
-    };
+    const refreshes = createCoalescer(refresh, { waitMs: 80, maxWaitMs: 500 });
+    const scheduleRefresh = refreshes.schedule;
     const stop = [
       api.onEngineChanged(scheduleRefresh),
-      api.onPresenceLag(() => {
-        window.clearTimeout(refreshTimer);
-        refresh();
-      }),
+      api.onPresenceLag(refreshes.flush),
       api.onArrival(arrival => {
         if (!privacyVeilRef.current && remoteArrivalsRef.current && !document.hidden) {
           notify(
@@ -1706,7 +1315,6 @@ export default function App() {
       }),
       api.onOtpArrival(() => refresh()),
       api.onOtpExpired(() => refresh()),
-      api.onOtpConfigChanged(cfg => setOtpConfig(cfg)),
       api.onTeamDispatchOpen(({ itemIds }) => {
         if (privacyVeilRef.current) return;
         setDispatchStagedIds(itemIds);
@@ -1722,8 +1330,11 @@ export default function App() {
         setSpacesState(st);
         if (st.work_safe) setActiveSpace("work");
       }),
-      api.onRemoteSettingsChanged(() => {
+      api.onRemoteSettingsChanged(change => {
         if (disposed) return;
+        if (change?.controller_name) {
+          notify("Setting changed from a phone", `${change.controller_name} updated ${change.change}.`);
+        }
         scheduleRefresh();
         void refreshHotkeyPrefs(() => disposed);
         const spacesSeq = ++spacesReadSeqRef.current;
@@ -1736,6 +1347,10 @@ export default function App() {
       }),
       api.onPasteStackChanged(nextStack => {
         setPasteStack(nextStack);
+      }),
+      api.onPasteStackResult(result => {
+        const notice = queuePasteNotice(result);
+        if (notice) notify(notice.title, notice.detail, isFailureTitle(notice.title) ? undefined : { tone: "amb" });
       }),
       api.onTeamOfferArrival(offer => {
         if (privacyVeilRef.current) {
@@ -1754,7 +1369,7 @@ export default function App() {
     for (const l of stop) void l.catch(() => {});
     return () => {
       disposed = true;
-      window.clearTimeout(refreshTimer);
+      refreshes.cancel();
       for (const l of stop) void l.then(un => un(), () => {});
     };
   }, [refresh, checkUpdates, notify, refreshTeams, refreshHotkeyPrefs]);
@@ -1787,14 +1402,14 @@ export default function App() {
     return () => { disposed = true; unlisten?.(); };
   }, [notify, refresh]);
 
-  const run = useCallback(async (task: () => Promise<unknown>, success?: string) => {
+  const run = useCallback(async (task: () => Promise<unknown>, success?: string, failure = "Couldn't finish that") => {
     try {
       await task();
       if (success) notify(success);
       refresh();
       return true;
     } catch (error) {
-      notify("Couldn't complete action", String(error), { tone: "error" });
+      notify(failure, String(error), { tone: "error" });
       return false;
     }
   }, [notify, refresh]);
@@ -1856,6 +1471,46 @@ export default function App() {
   }, [history.allItems, history.summary?.active_otps]);
 
   const inboxItemCount = activity.offers.length;
+  const editDraft = history.activeItem ? editDrafts[history.activeItem.id] ?? null : null;
+  const updateDraft = useCallback((itemId: string, draft: { text: string; html: string } | null) => {
+    setEditDrafts(current => {
+      const { [itemId]: _closed, ...others } = current;
+      return draft ? { ...others, [itemId]: draft } : others;
+    });
+  }, []);
+  /** Opens the editor, returning to unfinished typing if there is some. */
+  const startEdit = useCallback((item: PasteItemDto) => {
+    setEditDrafts(current => current[item.id] ? current : { ...current, [item.id]: { text: item.preview_text, html: item.html_content ?? "" } });
+  }, []);
+  const closeEdit = useCallback((item: PasteItemDto) => {
+    const draft = editDrafts[item.id];
+    if (!draft) return;
+    if (draft.text === item.preview_text && draft.html === (item.html_content ?? "")) {
+      updateDraft(item.id, null);
+      return;
+    }
+    setConfirm({
+      title: "Discard your changes?",
+      description: "Your edits to this clip haven't been saved.",
+      action: "Discard changes",
+      confirm: () => updateDraft(item.id, null),
+    });
+  }, [editDrafts, updateDraft]);
+
+  /** What Enter, double-click and the main button all do: links are copied without their trackers. */
+  const copyingLink = useRef(false);
+  const copyClip = useCallback((item: PasteItemDto, plain = false) => {
+    const clean = item.primary_type === "Url" && !plain ? stripTrackingParams(item.preview_text) : null;
+    if (!clean?.changed || isExpiredClip(item)) {
+      history.actions.copy(item, plain, false);
+      return;
+    }
+    if (copyingLink.current) return;
+    copyingLink.current = true;
+    void copyValue(clean.cleanUrl, notify, "Clean link copied", {
+      itemId: item.id, onPromoted: history.actions.promoteItem, refresh,
+    }).finally(() => { copyingLink.current = false; });
+  }, [history.actions, notify, refresh]);
 
   // Reset detail-stage local state when active item changes
   const selectedItem = history.activeItem ?? null;
@@ -1866,13 +1521,13 @@ export default function App() {
     try {
       const confirmed = await api.syncClipToPeer(itemId, peer.device_id);
       notify(
-        confirmed ? `Confirmed by ${peer.device_name}` : `Waiting for ${peer.device_name}`,
-        confirmed ? "Clip revision acknowledged" : "UniSync retries unconfirmed clips automatically",
+        confirmed ? `Delivered to ${peer.device_name}` : `Waiting for ${peer.device_name}`,
+        confirmed ? undefined : "UniSync keeps trying until it arrives",
         { tone: confirmed ? "em" : "amb" },
       );
       refresh();
     } catch (error) {
-      notify("Could not sync clip", String(error), { tone: "error" });
+      notify(`Couldn't send to ${peer.device_name}`, String(error), { tone: "error" });
     }
   };
   useEffect(() => {
@@ -1880,8 +1535,6 @@ export default function App() {
     setOcrLiveText(null);
     setJwtDecodedView(false);
     setRichPlainView(false);
-    setEditDraft(prev => (prev && prev.itemId === selectedItem?.id ? prev : null));
-    setOtpMaskOverride(null);
   }, [selectedItem?.id]);
 
   activeClipIdRef.current = selectedItem?.id ?? null;
@@ -1911,17 +1564,18 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [pendingFocusItemId]);
 
-  // Open Team Dispatch Studio with explicit staged IDs (CD-01, CD-11)
+  // Open the team sender with these clips
   const openDispatchWithIds = useCallback(
-    (ids: string[]) => {
+    (ids: string[], recipientId: string | null = null) => {
       if (privacyVeilRef.current) return;
       if (circles.length === 0) {
         pendingTeamSelection.current = ids.length ? [...ids] : selectedItem ? [selectedItem.id] : [];
         setTeamCircleModal({ open: true, tab: "create" });
-        notify("Create or join a circle first", "Your selection is preserved once connected", { tone: "cyan" });
+        notify("Create or join a team first", "Your selection will be ready to send after that", { tone: "cyan" });
         return;
       }
       setDispatchStagedIds(ids.length > 0 ? ids : selectedItem ? [selectedItem.id] : []);
+      setDispatchRecipientId(recipientId);
       setDispatchStudioOpen(true);
     },
     [circles.length, notify, selectedItem],
@@ -1933,63 +1587,60 @@ export default function App() {
     if (!selection) return;
     pendingTeamSelection.current = null;
     setDispatchStagedIds(selection);
+    setDispatchRecipientId(null);
     setDispatchStudioOpen(true);
   }, [teamCircleModal.open, circles, privacyVeil, status?.setup_completed]);
 
-  // Move single or multiple clips across Spaces + learning toast (CD-17)
-  const moveClipSpace = useCallback(
-    async (item: PasteItemDto, target: SpaceId) => {
-      await api.setClipSpace(item.id, target);
-      history.actions.patchItem?.({ ...item, space_id: target });
-      const appName = item.source_app_name;
+  /** Moves clips one by one and says exactly how many moved, even when some fail. */
+  const moveClipsToSpace = useCallback(async (items: readonly PasteItemDto[], target: SpaceId) => {
+    const name = target === "work" ? "Work" : "Personal";
+    const { moved, error } = await moveClips(items, target, item => history.actions.patchItem?.({ ...item, space_id: target }));
+    refresh();
+    if (error) {
       notify(
-        `Moved to ${target === "work" ? "Work" : "Personal"} Space`,
-        appName ? `Always route ${appName} to ${target === "work" ? "Work" : "Personal"}?` : undefined,
-        {
-          tone: target === "work" ? "info" : "em",
-          actionLabel: appName ? `Always route ${appName}` : undefined,
-          onAction: appName
-            ? () => {
-                void api
-                  .upsertSpaceRoutingRule({
-                    rule_id: `learned-${appName.toLowerCase().replace(/[^a-z0-9]/g, "-")}`,
-                    match_kind: "app_id",
-                    pattern: appName,
-                    target_space: target,
-                    priority: 5,
-                    enabled: true,
-                  })
-                  .then(next => {
-                    setSpacesState(next);
-                    notify(`Learned Auto-Route: ${appName} → ${target === "work" ? "Work" : "Personal"}`);
-                  });
-              }
-            : undefined,
-        },
+        moved.length ? `Couldn't move ${items.length - moved.length} of ${items.length} clips to ${name}` : `Couldn't move to ${name}`,
+        String(error),
+        { tone: "error" },
       );
-      refresh();
-    },
-    [history.actions, notify, refresh],
-  );
+      return false;
+    }
+    const appName = items.length === 1 ? items[0].source_app_name : null;
+    notify(items.length === 1 ? `Moved to ${name}` : `Moved ${moved.length} clips to ${name}`, undefined, {
+      tone: target === "work" ? "info" : "em",
+      actionLabel: appName ? `Always put ${appName} in ${name}` : undefined,
+      onAction: appName
+        ? () => {
+            void api.upsertSpaceRoutingRule({
+              rule_id: `learned-${appName.toLowerCase().replace(/[^a-z0-9]/g, "-")}`,
+              match_kind: "app_id",
+              pattern: appName,
+              target_space: target,
+              priority: 5,
+              enabled: true,
+            }).then(
+              next => {
+                setSpacesState(next);
+                notify(`Clips from ${appName} will go to ${name}`);
+              },
+              error => notify("Couldn't save the rule", String(error), { tone: "error" }),
+            );
+          }
+        : undefined,
+    });
+    return true;
+  }, [history.actions, notify, refresh]);
 
-  const bridgeClipOnce = useCallback(
-    async (item: PasteItemDto) => {
-      const currentSp = item.space_id ?? resolveClipSpace(item);
-      const target: SpaceId = currentSp === "work" ? "personal" : "work";
-      const res = await api.bridgeClipOnce(item.id, target, 900);
-      history.actions.patchItem?.({
-        ...item,
-        is_bridged: true,
-        bridged_expires_at_ms: res.expires_at_ms,
-      });
-      notify(
-        `Bridged once to ${target === "work" ? "Work" : "Personal"} Space`,
-        "15m ephemeral auto-burn · zero permanent cross-space residue",
-        { tone: "amb" },
-      );
-    },
-    [history.actions, notify],
-  );
+  const bridgeClipOnce = useCallback(async (item: PasteItemDto) => {
+    const target: SpaceId = resolveClipSpace(item) === "work" ? "personal" : "work";
+    const name = target === "work" ? "Work" : "Personal";
+    try {
+      const result = await api.bridgeClipOnce(item.id, target, 900);
+      history.actions.patchItem?.({ ...item, is_bridged: true, bridged_expires_at_ms: result.expires_at_ms });
+      notify(`Shared with ${name} for 15 minutes`, "It leaves there by itself after that", { tone: "amb" });
+    } catch (error) {
+      notify(`Couldn't share with ${name}`, String(error), { tone: "error" });
+    }
+  }, [history.actions, notify]);
 
   const toggleWorkSafe = useCallback(async () => {
     if (!spacesState.enabled) return;
@@ -1999,23 +1650,23 @@ export default function App() {
       setSpacesState(next);
       if (next.work_safe) {
         setActiveSpace("work");
-        notify("Work Safe engaged", "Personal Space locked behind shield");
+        notify("Work Safe is on", "Personal clips are hidden");
       } else {
-        notify("Work Safe released", "Personal Space unlocked");
+        notify("Work Safe is off", "Personal clips are visible again");
       }
     } catch (error) {
       notify("Couldn't update Work Safe", String(error), { tone: "error" });
     }
   }, [spacesState.enabled, spacesState.work_safe, notify]);
 
-  const cycleSpaceShortcut = useCallback(() => {
+  const cycleSpaceShortcut = useCallback((picked?: SpaceScope) => {
     if (!spacesState.enabled) return;
-    if (spacesState.work_safe) {
-      notify("Personal Space locked by Work Safe", "Disable Work Safe to view Personal clips", { tone: "amb" });
+    if (spacesState.work_safe && picked !== "work") {
+      notify("Personal clips are hidden", "Turn off Work Safe to see them", { tone: "amb" });
       return;
     }
     setSplitScope("clips");
-    setActiveSpace(prev => (prev === "personal" ? "work" : prev === "work" ? "both" : "personal"));
+    setActiveSpace(prev => picked ?? (prev === "personal" ? "work" : prev === "work" ? "both" : "personal"));
   }, [spacesState.enabled, spacesState.work_safe, notify]);
 
   function hideContent() {
@@ -2031,16 +1682,15 @@ export default function App() {
     }
   }, [privacyVeil, veiledTeamOffers.length, refreshTeams]);
 
-  // Global keyboard shortcuts inside Main Split (100% CD-01–CD-19 compliant, quit chord reserved by OS)
   // The keyed preview owns the download. Consume the menu request in this
   // render cycle so revisiting the same item cannot reopen its viewer.
   useEffect(() => {
     if (openImageId) setOpenImageId(null);
   }, [openImageId]);
 
-  const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || proofModalOpen || !!confirm;
+  const modalOpen = settingsOpen || pairModalOpen || teamCircleModal.open || dispatchStudioOpen || deliveryItemId !== null || !!confirm;
   const upgradeGuide = useUpgradeGuide(status, modalOpen || privacyVeil);
-  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing?.incoming || activity.requests.length);
+  const hasBlockingModal = !!(upgradeGuide || modalOpen || status?.nearby_pairing || activity.requests.length);
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (!status?.setup_completed || privacyVeilRef.current || event.isComposing) return;
@@ -2055,13 +1705,20 @@ export default function App() {
       return;
     }
     const target = event.target instanceof HTMLElement ? event.target : null;
-    const inInput = Boolean(target?.isContentEditable || target?.closest("input, textarea, select, [contenteditable]"));
+    const inInput = isTextField(target);
     const inSearch = target === searchRef.current;
-    const mod = event.metaKey || event.ctrlKey;
+    const mod = isPrimaryModifier(event, OS);
+    const bare = !event.metaKey && !event.ctrlKey && !event.altKey;
     const key = event.key.toLowerCase();
 
+    // A shortcut runs once for each press. Text boxes still repeat their own editing keys.
+    if ((mod || event.altKey) && isHeldAction(event, inInput)) {
+      event.preventDefault();
+      return;
+    }
+
     // ⌘K / Ctrl+K or / focuses Search
-    if ((mod && (key === "k" || key === "f")) || (!inInput && key === "/")) {
+    if ((mod && !event.shiftKey && !event.altKey && (key === "k" || key === "f")) || (!inInput && bare && key === "/")) {
       event.preventDefault();
       setSplitScope("clips");
       window.requestAnimationFrame(() => {
@@ -2079,7 +1736,7 @@ export default function App() {
     }
 
     // ⌘D / Ctrl+D toggles Blip-style Devices Popover
-    if (mod && !event.shiftKey && key === "d") {
+    if (mod && !event.shiftKey && !event.altKey && key === "d") {
       event.preventDefault();
       setDevicesOpen(v => !v);
       return;
@@ -2092,11 +1749,14 @@ export default function App() {
       return;
     }
 
-    // ⌘` / Ctrl+` switches Space (CD-18)
-    if (mod && key === "`" && spacesState.enabled) {
-      event.preventDefault();
-      cycleSpaceShortcut();
-      return;
+    // Ctrl+` steps through Spaces. On macOS ⌘` belongs to the system, so ⌘1, ⌘2 and ⌘3 pick one.
+    if (mod && !event.altKey && !event.shiftKey && spacesState.enabled) {
+      const picked = IS_MAC ? ({ "1": "personal", "2": "work", "3": "both" } as const)[key] : undefined;
+      if (picked || (!IS_MAC && key === "`")) {
+        event.preventDefault();
+        cycleSpaceShortcut(picked);
+        return;
+      }
     }
 
     // ⌘⇧S / Ctrl+Shift+S opens Split-Route Team Dispatch Studio when ≥1 item selected (CD-01)
@@ -2122,7 +1782,7 @@ export default function App() {
       event.preventDefault();
       if (devicesOpen) setDevicesOpen(false);
       else if (moreFiltersOpen) setMoreFiltersOpen(false);
-      else if (editDraft) setEditDraft(null);
+      else if (editDraft && selectedItem) closeEdit(selectedItem);
       else if (history.multi.length > 0) history.clearSelection();
       else if (history.query) history.filters({ query: "" });
       else searchRef.current?.blur();
@@ -2197,6 +1857,12 @@ export default function App() {
       return;
     }
 
+    if (inSearch && key === "enter" && selectedItem && !mod && !event.altKey) {
+      event.preventDefault();
+      if (!event.repeat) copyClip(selectedItem, event.shiftKey);
+      return;
+    }
+
     if (inInput) return;
 
     // ⌘A / Ctrl+A Select All visible
@@ -2215,24 +1881,28 @@ export default function App() {
 
     if (!selectedItem) return;
 
+    // Holding a key must not go on to the next clip. Only moving through the list repeats.
+    if (event.repeat) {
+      if (key === "enter" || isHeldAction(event, false)) event.preventDefault();
+      return;
+    }
+
     // Bare X (ONLY when list focused in Main Split per CD-03) or Shift+Space toggles multi-select
-    if (
-      (key === "x" && !mod && !event.altKey) ||
-      (event.shiftKey && key === " ")
-    ) {
+    if ((key === "x" && bare) || (event.shiftKey && key === " " && bare)) {
       event.preventDefault();
       history.toggle(selectedItem.id);
       return;
     }
 
-    if (key === "enter") {
-      if (target?.closest('button, a[href], [role="button"], [role="menuitem"]')) return;
+    // A focused button, tab or link answers these keys itself. Clip rows are not controls.
+    const onControl = isFocusedControl(target);
+    if (key === "enter" && !onControl && !mod && !event.altKey) {
       event.preventDefault();
-      history.actions.copy(selectedItem, event.shiftKey, false);
-    } else if ((mod && key === "p") || (!mod && key === "p")) {
+      copyClip(selectedItem, event.shiftKey);
+    } else if (key === "p" && !event.shiftKey && !event.altKey && (mod || bare)) {
       event.preventDefault();
       history.actions.pin(selectedItem);
-    } else if (key === "delete" || (mod && key === "backspace")) {
+    } else if (!onControl && ((key === "delete" && bare) || (mod && key === "backspace"))) {
       event.preventDefault();
       const targets =
         history.multi.length > 0
@@ -2248,42 +1918,22 @@ export default function App() {
     return () => window.removeEventListener("keydown", handler);
   }, []);
 
-  // Responsive Row-2 Chip Calculation (CD-09: 728–959px -> 3 + Type▾, 960–1119px -> 5 + More▾, 1120px+ -> 6 + More▾)
-  const { primaryChips, overflowChips, overflowButtonLabel } = useMemo(() => {
-    const allOrdered: { id: ContentFilterId; label: string }[] = [
+  // The same filters in the same order at every width. What does not fit moves under "More".
+  const { primaryChips, overflowChips } = useMemo(() => {
+    const chips: { id: ContentFilterId; label: string }[] = [
       { id: "all", label: "All" },
-      ...(activeOtpCount > 0 ? [{ id: "otp" as const, label: `2FA (${activeOtpCount})` }] : []),
-      { id: "image", label: "Images" },
-      { id: "link", label: "Links" },
-      { id: "code", label: "Code" },
-      { id: "file", label: "Files" },
-      { id: "color", label: "Colors" },
+      // Stays while it is the active filter, so it can always be turned off.
+      ...(activeOtpCount > 0 || contentFilter === "otp" ? [{ id: "otp" as const, label: `Codes (${activeOtpCount})` }] : []),
       { id: "text", label: "Text" },
+      { id: "link", label: "Links" },
+      { id: "image", label: "Images" },
+      { id: "file", label: "Files" },
+      { id: "code", label: "Code" },
+      { id: "color", label: "Colors" },
       { id: "pinned", label: "Pinned" },
     ];
-    if (windowWidth < 960) {
-      const prim: { id: ContentFilterId; label: string }[] = [
-        { id: "all", label: "All" },
-        { id: "image", label: "Images" },
-        { id: "file", label: "Files" },
-      ];
-      const primSet = new Set(prim.map(p => p.id));
-      return {
-        primaryChips: prim,
-        overflowChips: allOrdered.filter(c => !primSet.has(c.id)),
-        overflowButtonLabel: "Type",
-      };
-    }
-    const maxPrimary = windowWidth < 1120 ? 5 : 6;
-    return {
-      primaryChips: allOrdered.slice(0, maxPrimary),
-      overflowChips: allOrdered.slice(maxPrimary),
-      overflowButtonLabel: "More",
-    };
-  }, [windowWidth, activeOtpCount]);
-
-  // Group clips chronologically for Master Stream with truthful truncated-tail counts
-  const groupedItems = history.groups;
+    return { primaryChips: chips.slice(0, chipRoom), overflowChips: chips.slice(chipRoom) };
+  }, [chipRoom, activeOtpCount, contentFilter]);
 
   const selectedIdSet = useMemo(() => new Set(history.multi), [history.multi]);
 
@@ -2312,10 +1962,7 @@ export default function App() {
   // Device fleet for Blip-style Devices ▾ popover
   const sortedPeers = useMemo(() => sortCirclePeers(status?.peers ?? []), [status?.peers]);
   const remotePeers = useMemo(() => sortedPeers.filter(p => !p.is_self), [sortedPeers]);
-  const onlinePeerCount = useMemo(
-    () => sortedPeers.filter(p => p.is_self || p.connected).length,
-    [sortedPeers],
-  );
+  const others = useMemo(() => describeOtherDevices(sortedPeers), [sortedPeers]);
   const filteredPopoverPeers = useMemo(() => {
     const q = deviceSearch.trim().toLowerCase();
     return sortedPeers.filter(p => {
@@ -2332,6 +1979,15 @@ export default function App() {
     () => (selectedItem && status ? computeDeliveryReceipt(selectedItem, status.peers, status.clipboard_download_policy) : null),
     [selectedItem, status],
   );
+  // The delivery dialog keeps the clip it was opened for, and closes if that clip goes away.
+  const deliveryItem = deliveryItemId === null ? null : history.items.find(it => it.id === deliveryItemId) ?? null;
+  const deliveryReceipt = useMemo(
+    () => (deliveryItem && status ? computeDeliveryReceipt(deliveryItem, status.peers, status.clipboard_download_policy) : null),
+    [deliveryItem, status],
+  );
+  useEffect(() => {
+    if (deliveryItemId !== null && !deliveryItem) setDeliveryItemId(null);
+  }, [deliveryItemId, deliveryItem]);
   const selectedShieldFindings = useMemo(
     () =>
       selectedItem
@@ -2446,9 +2102,7 @@ export default function App() {
         nativeClipboard: Boolean(status?.native_clipboard),
         canAutoPaste: Boolean(status?.native_clipboard),
         canToggleOtpMask: true,
-        otpMasked: isPrimarySelected
-          ? (otpMaskOverride ?? otpConfig.mask_by_default)
-          : otpConfig.mask_by_default,
+        otpMasked: otpMasking.isMasked(primary.id),
         canImageViewer: true,
         canOcr: true,
         canKeepOffline: true,
@@ -2480,8 +2134,7 @@ export default function App() {
     ctxOcrById,
     selectedItem?.id,
     status?.native_clipboard,
-    otpMaskOverride,
-    otpConfig.mask_by_default,
+    otpMasking,
     jwtDecodedView,
     richPlainView,
     pasteStack,
@@ -2493,6 +2146,35 @@ export default function App() {
   const closeClipCtxMenu = useCallback(() => {
     setClipCtxMenu(null);
   }, []);
+
+  const downloadFile = useCallback(async (item: PasteItemDto) => {
+    try {
+      const savedPath = await api.fileItemAction(item.id, "download");
+      notify("Saved to Downloads", savedPath || undefined, savedPath
+        ? {
+            actionLabel: IS_MAC ? "Show in Finder" : "Show in folder",
+            onAction: () => {
+              void api.revealPath(savedPath).catch(error => notify("Couldn't show the file", String(error), { tone: "error" }));
+            },
+          }
+        : undefined);
+      refresh();
+    } catch (error) {
+      notify("Couldn't save the file", String(error), { tone: "error" });
+    }
+  }, [notify, refresh]);
+
+  /** Programs and scripts are saved and shown in their folder. Everything else opens. */
+  const openFile = useCallback(async (item: PasteItemDto) => {
+    if (!opensAsProgram(item)) {
+      await run(() => api.fileItemAction(item.id, "open"), undefined, "Couldn't open the file");
+      return;
+    }
+    await run(async () => {
+      const savedPath = await api.fileItemAction(item.id, "download");
+      if (savedPath) await api.revealPath(savedPath);
+    }, "Saved to Downloads", "Couldn't show the file");
+  }, [run]);
 
   const handleMainContextMenuSelect = useCallback((entry: ContextMenuEntry<ClipContextActionId>) => {
     if (!resolvedCtxTarget) return;
@@ -2509,7 +2191,7 @@ export default function App() {
         break;
       case "toggle-otp-mask":
         if (selectedItem?.id !== item.id) history.select(item.id);
-        setOtpMaskOverride(prev => !(prev ?? otpConfig.mask_by_default));
+        otpMasking.toggle(item.id);
         break;
       case "burn-otp":
         history.actions.burnOtp?.(item);
@@ -2521,7 +2203,7 @@ export default function App() {
         history.actions.dismissOtp?.(item, true);
         break;
 
-      // Single non-OTP Copy / Paste
+      // Single non-OTP Copy / Paste. The menu offers the original and the clean link separately.
       case "copy":
         history.actions.copy(item, false, false);
         break;
@@ -2543,12 +2225,12 @@ export default function App() {
         break;
       case "copy-clean-url": {
         const clean = entry.meta?.copyValue ?? stripTrackingParams(item.preview_text).cleanUrl;
-        copyValue(clean, (t, d) => notify(t, d), "Clean link copied");
+        copyValue(clean, notify, "Clean link copied");
         break;
       }
       case "copy-markdown-link":
         if (entry.meta?.copyValue) {
-          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Markdown link copied");
+          copyValue(entry.meta.copyValue, notify, "Markdown link copied");
         }
         break;
       case "view-image":
@@ -2571,14 +2253,14 @@ export default function App() {
               setCtxOcrById(prev => ({ ...prev, [targetId]: text }));
             }
             if (ctxOcrReqRef.current === reqSeq && activeClipIdRef.current === targetId && visibleImageId.current === targetId) {
-              setOcrLiveText(text || "No text detected.");
+              setOcrLiveText(text || "No text found in this image.");
               setOcrLensOpen(true);
             }
             notify(text ? "Text extracted (OCR)" : "No text detected");
             refresh();
           } catch (err) {
             if (ctxOcrReqRef.current === reqSeq) {
-              notify("OCR failed", privacyVeilRef.current ? undefined : String(err), { tone: "error" });
+              notify("Couldn't read the text", privacyVeilRef.current ? undefined : String(err), { tone: "error" });
             }
           } finally {
             if (ctxOcrReqRef.current === reqSeq) {
@@ -2591,7 +2273,7 @@ export default function App() {
       case "copy-ocr": {
         const ocrText = ctxOcrByIdRef.current[item.id] ?? ctxOcrById[item.id] ?? item.ocr_text;
         if (ocrText) {
-          copyValue(ocrText, (t, d) => notify(t, d), "Extracted text copied");
+          copyValue(ocrText, notify, "Extracted text copied");
         }
         break;
       }
@@ -2602,56 +2284,34 @@ export default function App() {
         }, "Kept offline");
         break;
       case "open-file":
-        void run(() => api.fileItemAction(item.id, "open"));
+        void openFile(item);
         break;
       case "download-file":
-        void (async () => {
-          try {
-            const savedPath = await api.fileItemAction(item.id, "download");
-            const veiled = privacyVeilRef.current;
-            notify(
-              "Saved to Downloads",
-              veiled ? undefined : savedPath || undefined,
-              !veiled && savedPath
-                ? {
-                    actionLabel: IS_MAC ? "Reveal in Finder" : "Show file",
-                    onAction: () => {
-                      void api.revealPath(savedPath).catch(err =>
-                        notify("Couldn't reveal file", privacyVeilRef.current ? undefined : String(err), { tone: "error" }),
-                      );
-                    },
-                  }
-                : undefined,
-            );
-            refresh();
-          } catch (err) {
-            notify("Couldn't download file", privacyVeilRef.current ? undefined : String(err), { tone: "error" });
-          }
-        })();
+        void downloadFile(item);
         break;
       case "copy-color-hex":
         if (entry.meta?.copyValue) {
-          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied HEX");
+          copyValue(entry.meta.copyValue, notify, "Copied HEX");
         }
         break;
       case "copy-color-rgb":
         if (entry.meta?.copyValue) {
-          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied RGB");
+          copyValue(entry.meta.copyValue, notify, "Copied RGB");
         }
         break;
       case "copy-color-oklch":
         if (entry.meta?.copyValue) {
-          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Copied OKLCH");
+          copyValue(entry.meta.copyValue, notify, "Copied OKLCH");
         }
         break;
       case "copy-json-pretty":
         if (entry.meta?.copyValue) {
-          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Formatted JSON copied");
+          copyValue(entry.meta.copyValue, notify, "Formatted JSON copied");
         }
         break;
       case "copy-json-minify":
         if (entry.meta?.copyValue) {
-          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Minified JSON copied");
+          copyValue(entry.meta.copyValue, notify, "Minified JSON copied");
         }
         break;
       case "toggle-jwt-decode":
@@ -2660,12 +2320,12 @@ export default function App() {
         break;
       case "copy-jwt-claims":
         if (entry.meta?.copyValue) {
-          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "JWT claims copied");
+          copyValue(entry.meta.copyValue, notify, "JWT claims copied");
         }
         break;
       case "copy-code-fence":
         if (entry.meta?.copyValue) {
-          copyValue(entry.meta.copyValue, (t, d) => notify(t, d), "Markdown fence copied");
+          copyValue(entry.meta.copyValue, notify, "Markdown fence copied");
         }
         break;
       case "open-entity-action":
@@ -2680,11 +2340,7 @@ export default function App() {
       case "edit-text":
         if (selectedItem?.id !== item.id) history.select(item.id);
         else history.setActive(item.id);
-        setEditDraft({
-          itemId: item.id,
-          text: item.preview_text,
-          html: item.html_content ?? "",
-        });
+        startEdit(item);
         break;
 
       // Single organize & workflow
@@ -2706,18 +2362,18 @@ export default function App() {
                   expires_at_ms: item.expires_at_ms ?? null,
                 });
             setPasteStack(next);
-            notify(inStack ? "Removed from Paste Stack" : "Added to Paste Stack");
+            notify(inStack ? "Removed from the paste queue" : "Added to the paste queue");
           } catch (err) {
-            notify("Couldn't update Paste Stack", String(err), { tone: "error" });
+            notify("Couldn't update the paste queue", String(err), { tone: "error" });
           }
         })();
         break;
       case "move-space-work":
-        void moveClipSpace(item, "work");
+        void moveClipsToSpace([item], "work");
         break;
       case "move-space-personal":
         if (!spacesState.work_safe) {
-          void moveClipSpace(item, "personal");
+          void moveClipsToSpace([item], "personal");
         }
         break;
       case "bridge-space-once":
@@ -2730,7 +2386,7 @@ export default function App() {
         break;
       case "delivery-proof":
         if (selectedItem?.id !== item.id) history.select(item.id);
-        setProofModalOpen(true);
+        setDeliveryItemId(item.id);
         break;
       case "toggle-select":
         history.toggle(item.id, true);
@@ -2752,9 +2408,10 @@ export default function App() {
         void (async () => {
           try {
             await api.pasteSequential(targetItems.map(it => it.id), false);
-            notify(`Pasting ${targetItems.length} clips sequentially`);
+            const next = formatShortcut(hotkeyPrefs.paste_next, OS);
+            notify(`Pasted 1 of ${targetItems.length}`, next ? `Press ${next} for the next one` : "The rest are in the paste queue");
           } catch (err) {
-            notify("Couldn't paste sequentially", String(err), { tone: "error" });
+            notify("Couldn't paste the first clip", String(err), { tone: "error" });
           }
         })();
         break;
@@ -2765,38 +2422,14 @@ export default function App() {
         void history.setPinnedBatch(targetItems, false);
         break;
       case "batch-move-work":
-        void (async () => {
-          try {
-            const toMove = targetItems.filter(it => (it.space_id ?? resolveClipSpace(it)) !== "work");
-            for (const it of toMove) {
-              await api.setClipSpace(it.id, "work");
-              history.actions.patchItem?.({ ...it, space_id: "work" });
-            }
-            notify(`Moved ${toMove.length || targetItems.length} clips to Work Space`, undefined, { tone: "info" });
-            history.clearSelection();
-            refresh();
-          } catch (err) {
-            notify("Couldn't move clips to Work Space", String(err), { tone: "error" });
-          }
-        })();
+      case "batch-move-personal": {
+        const target: SpaceId = entry.id === "batch-move-work" ? "work" : "personal";
+        if (target === "personal" && spacesState.work_safe) break;
+        const elsewhere = targetItems.filter(it => resolveClipSpace(it) !== target);
+        if (!elsewhere.length) break;
+        void moveClipsToSpace(elsewhere, target).then(done => { if (done) history.clearSelection(); });
         break;
-      case "batch-move-personal":
-        if (spacesState.work_safe) break;
-        void (async () => {
-          try {
-            const toMove = targetItems.filter(it => (it.space_id ?? resolveClipSpace(it)) !== "personal");
-            for (const it of toMove) {
-              await api.setClipSpace(it.id, "personal");
-              history.actions.patchItem?.({ ...it, space_id: "personal" });
-            }
-            notify(`Moved ${toMove.length || targetItems.length} clips to Personal Space`, undefined, { tone: "em" });
-            history.clearSelection();
-            refresh();
-          } catch (err) {
-            notify("Couldn't move clips to Personal Space", String(err), { tone: "error" });
-          }
-        })();
-        break;
+      }
       case "batch-team-dispatch":
         openDispatchWithIds(targetItems.map(it => it.id));
         break;
@@ -2815,19 +2448,74 @@ export default function App() {
     resolvedCtxTarget,
     history,
     selectedItem?.id,
-    otpConfig.mask_by_default,
+    otpMasking,
+    copyClip,
+    startEdit,
+    hotkeyPrefs.paste_next,
     notify,
-    ocrBusy,
-    ocrLiveText,
     ctxOcrById,
     refresh,
     run,
     pasteStack,
-    moveClipSpace,
+    openFile,
+    downloadFile,
+    moveClipsToSpace,
     spacesState.work_safe,
     bridgeClipOnce,
     openDispatchWithIds,
   ]);
+
+  const rowActions = useRef<ClipRowHandlers>(null!);
+  rowActions.current = {
+    open: (item, event) => {
+      if (isMacCtrlContextClick(event)) return;
+      if (isMultiSelectModifier(event)) history.select(item.id, "toggle");
+      else history.select(item.id, event.shiftKey ? "range" : undefined);
+    },
+    copy: (item, event) => {
+      if (!isMacCtrlContextClick(event)) copyClip(item);
+    },
+    toggle: (item, event) => {
+      if (isMacCtrlContextClick(event)) return;
+      event.stopPropagation();
+      history.toggle(item.id);
+    },
+    menu: (item, event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const target = resolveContextMenuTarget({
+        clickedId: item.id,
+        activeId: selectedItem?.id ?? null,
+        selectedIds: history.multi,
+        visibleItems: history.items,
+        trigger: "pointer",
+      });
+      if (!target) return;
+      setDevicesOpen(false);
+      setMoreFiltersOpen(false);
+      setClipCtxMenu({
+        mode: target.mode,
+        targetIds: target.items.map(it => it.id),
+        primaryId: target.primaryItem.id,
+        anchor: anchorFromPointer(event.clientX, event.clientY),
+        trigger: "pointer",
+        restoreFocusEl: event.currentTarget,
+      });
+    },
+  };
+  const rowHandlers = useMemo<ClipRowHandlers>(() => ({
+    open: (item, event) => rowActions.current.open(item, event),
+    copy: (item, event) => rowActions.current.copy(item, event),
+    menu: (item, event) => rowActions.current.menu(item, event),
+    toggle: (item, event) => rowActions.current.toggle(item, event),
+  }), []);
+
+  const toastHost = (
+    <ToastHost toasts={[...startupNotices, ...toasts]} onDismiss={id => {
+      if (id < 0) setStartupNotices(current => current.filter(notice => notice.id !== id));
+      else dismissToast(id);
+    }} />
+  );
 
   // Startup / Failure Splash
   if (!status) {
@@ -2838,11 +2526,11 @@ export default function App() {
             <div className="prism-monolith" aria-hidden="true"><Brand size={48} /></div>
             <h1 className="prism-title" style={{ fontSize: 22 }}>UniSync</h1>
             <p style={{ fontSize: 12, color: "var(--ink-2)" }} role="status">
-              {failure ? "Couldn't connect to local UniSync engine" : "Opening encrypted vault…"}
+              {failure ? "UniSync couldn't start" : "Opening your clips…"}
             </p>
             {failure && (
               <>
-                <small className="mono" style={{ color: "var(--sig-rose)", maxWidth: 420, wordBreak: "break-word" }}>{failure}</small>
+                <p role="alert" style={{ color: "var(--sig-rose)", maxWidth: 420, wordBreak: "break-word" }}>{describeError(failure).message}</p>
                 <button type="button" className="btn pri" onClick={() => void loadStatus()}>Try again</button>
               </>
             )}
@@ -2852,6 +2540,8 @@ export default function App() {
     );
   }
 
+  const notifyTeams: Notify = (title, detail, options) =>
+    notify(title, detail, isFailureTitle(title) ? options : { tone: "cyan", ...options });
   const request = activity.requests[0];
   const waiting = activity.waiting[0];
   async function cancelTeamRequest(id: string) {
@@ -2865,7 +2555,7 @@ export default function App() {
     }
     await refreshTeams();
   }
-  const teamRequests = request && !status.nearby_pairing?.incoming ? (
+  const teamRequests = request && !status.nearby_pairing ? (
     <TeamRequestDialog key={request.request_id} request={request} circles={circles} onFailure={message => {
       // The native prompt disappears before the guest confirms installation.
       setTeamNotice(message);
@@ -2907,27 +2597,25 @@ export default function App() {
       <>
         {teamStatus}
         {teamRequests}
-        {status.nearby_pairing?.incoming && (
+        {status.nearby_pairing && (
           <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run}
             onTeam={() => setTeamCircleModal({ open: true, tab: "create" })} />
         )}
         <OnboardingFlow
           teamReady={circles.length > 0}
+          spacesEnabled={spacesState.enabled}
           status={status}
           nearby={nearby}
           onRefreshNearby={refreshNearby}
           onOpenTeamJoin={() => setTeamCircleModal({ open: true, tab: "join" })}
-          onComplete={async (name, capture, auto, enableSp) => {
-            await run(async () => {
-              await api.completeSetup(name, capture, auto);
-              if (enableSp) {
-                const sp = await api.setSpacesEnabled(true);
-                setSpacesState(sp);
-              }
-            });
-          }}
-          run={run}
-          notify={(t, d) => notify(t, d)}
+          onPaired={refresh}
+          onComplete={(name, capture, auto, spaces) => run(async () => {
+            // Before anything is saved, so the first clips already land in the right Space.
+            // Off is saved too: a failed try may already have turned them on. A switch left alone
+            // changes nothing, as it may only be showing that the saved setting isn't known yet.
+            if (spaces !== null) setSpacesState(await api.setSpacesEnabled(spaces));
+            await api.completeSetup(name, capture, auto);
+          }, undefined, "Couldn't finish setup")}
         />
         <TeamCircleModal
           open={teamCircleModal.open}
@@ -2938,8 +2626,9 @@ export default function App() {
           activeCircleId={activeCircleId}
           onClose={closeCircleModal}
           onCircleCreatedOrJoined={acceptedCircle}
-          notify={(t, d) => notify(t, d, { tone: "cyan" })}
+          notify={notifyTeams}
         />
+        {toastHost}
       </>
     );
   }
@@ -2986,7 +2675,15 @@ export default function App() {
 
   const pendingIncomingTransfers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
   const overflowFilterActive = overflowChips.some(c => c.id === contentFilter);
-  const selectedSpaceId: SpaceId = selectedItem ? selectedItem.space_id ?? resolveClipSpace(selectedItem) : "personal";
+  const selectedSpaceId: SpaceId = selectedItem ? resolveClipSpace(selectedItem) : "personal";
+  const stackShortcut = formatShortcut(hotkeyPrefs.copied_stack, OS);
+  const shelfShortcut = formatShortcut(hotkeyPrefs.quick_shelf, OS);
+  const reachablePeers = sortedPeers.filter(p => p.is_self || p.connected).length;
+  const lightTheme = document.documentElement.dataset.theme === "light";
+  const openOverlay = (mode: "stack" | "shelf") =>
+    api.openQuickOverlay({ mode, initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })
+      .catch(error => notify(mode === "stack" ? "Couldn't open recent clips" : "Couldn't open Quick Shelf", String(error), { tone: "error" }));
+  const resumeCapture = () => void run(() => api.setCaptureEnabled(true), "UniSync is saving what you copy again", "Couldn't resume capture");
   const selectedEditable = Boolean(
     selectedItem &&
       !selectedItem.otp_info &&
@@ -3012,12 +2709,11 @@ export default function App() {
               <span className="brand-wordmark">UniSync</span>
             </div>
 
-              <div className="seg" role="tablist" aria-label="Clipboard scope">
+              <div className="seg" role="group" aria-label="Clips and teams">
                 {spacesState.enabled ? (
                   <>
                     <button
                       type="button"
-                      role="tab"
                       className={
                         splitScope === "clips" && effectiveSpaceScope === "personal"
                           ? "on-em"
@@ -3025,14 +2721,15 @@ export default function App() {
                             ? "locked-tab"
                             : ""
                       }
+                      aria-pressed={splitScope === "clips" && effectiveSpaceScope === "personal"}
                       title={
                         spacesState.work_safe
-                          ? "Locked by Work Safe (disable Work Safe to view Personal)"
-                          : `Personal Space (${SPACE_KBD})`
+                          ? "Hidden while Work Safe is on"
+                          : `Personal clips (${SPACE_KBD.personal})`
                       }
                       onClick={() => {
                         if (spacesState.work_safe) {
-                          notify("Personal Space is locked by Work Safe", "Disable Work Safe to unlock", { tone: "amb" });
+                          notify("Personal clips are hidden", "Turn off Work Safe to see them", { tone: "amb" });
                           return;
                         }
                         setSplitScope("clips");
@@ -3044,9 +2741,9 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      role="tab"
                       className={splitScope === "clips" && effectiveSpaceScope === "work" ? "on-work" : ""}
-                      title={`Work Space (${SPACE_KBD})`}
+                      aria-pressed={splitScope === "clips" && effectiveSpaceScope === "work"}
+                      title={`Work clips (${SPACE_KBD.work})`}
                       onClick={() => {
                         setSplitScope("clips");
                         setActiveSpace("work");
@@ -3057,7 +2754,6 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      role="tab"
                       className={
                         splitScope === "clips" && effectiveSpaceScope === "both"
                           ? "on"
@@ -3065,7 +2761,8 @@ export default function App() {
                             ? "locked-tab"
                             : ""
                       }
-                      title={spacesState.work_safe ? "Locked by Work Safe" : "Combined Personal + Work"}
+                      aria-pressed={splitScope === "clips" && effectiveSpaceScope === "both"}
+                      title={spacesState.work_safe ? "Hidden while Work Safe is on" : `Personal and Work clips (${SPACE_KBD.both})`}
                       onClick={() => {
                         if (spacesState.work_safe) return;
                         setSplitScope("clips");
@@ -3073,14 +2770,14 @@ export default function App() {
                       }}
                     >
                       <SpaceGlyph space="both" size={9} />
-                      <span className="hide-md">Both</span>
+                      <span>Both</span>
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
-                    role="tab"
                     className={splitScope === "clips" ? "on" : ""}
+                    aria-pressed={splitScope === "clips"}
                     onClick={() => setSplitScope("clips")}
                   >
                     <span>My Clips</span>
@@ -3089,13 +2786,14 @@ export default function App() {
 
                   <button
                     type="button"
-                    role="tab"
                     className={splitScope === "team-inbox" ? "on-cyan" : ""}
-                    title="Teams (⌘⇧I)" aria-label="Teams"
+                    aria-pressed={splitScope === "team-inbox"}
+                    aria-label={inboxItemCount > 0 ? `Teams, ${inboxItemCount} waiting` : "Teams"}
+                    title={`Teams (${TEAMS_VIEW_KBD})`}
                     onClick={() => setSplitScope("team-inbox")}
                   >
                     <TeamDiamondMark size={9} color="var(--sig-cyan)" />
-                    <span className="hide-md">Teams</span>
+                    <span>Teams</span>
                     {inboxItemCount > 0 && <span className="badge-cnt">{inboxItemCount}</span>}
                   </button>
               </div>
@@ -3106,27 +2804,26 @@ export default function App() {
               <button
                 type="button"
                 className={`btn pill ${spacesState.work_safe ? "work" : ""}`}
-                title="Work Safe locks Personal Space during screen sharing"
+                aria-pressed={spacesState.work_safe}
+                title="Hides Personal clips, for example while you share your screen"
                 onClick={() => void toggleWorkSafe()}
               >
                 <LockIcon size={11} active={spacesState.work_safe} />
-                <span className="hide-md">{spacesState.work_safe ? "Work Safe ON" : "Work Safe"}</span>
+                <span>{spacesState.work_safe ? "Work Safe on" : "Work Safe"}</span>
               </button>
             )}
 
             <button
               type="button"
               className={`btn pill ${devicesOpen ? "pri" : ""}`}
-              title={`Personal Circle Devices (${IS_MAC ? "⌘D" : "Ctrl+D"})`}
+              title={`${others.label} (${formatShortcut("Mod+D", OS)})`}
+              aria-expanded={devicesOpen}
               onClick={() => {
                 setDevicesOpen(v => !v);
               }}
             >
-              <span className="dot" />
-              <span className="hide-md">Devices</span>
-              <span className="mono" style={{ opacity: 0.85 }}>
-                {onlinePeerCount}/{sortedPeers.length || 1}
-              </span>
+              <span className={`dot ${others.online ? "" : "off"}`} aria-hidden="true" />
+              <span>Devices</span>
               <ChevronDownIcon size={11} />
             </button>
 
@@ -3134,7 +2831,7 @@ export default function App() {
               type="button"
               className="btn pill icon-only"
               aria-label="Settings"
-              title={`Settings (${IS_MAC ? "⌘," : "Ctrl+,"})`}
+              title={`Settings (${formatShortcut("Mod+,", OS)})`}
               onClick={() => {
                 setDevicesOpen(false);
                 setSettingsTab("general");
@@ -3156,7 +2853,7 @@ export default function App() {
             onOpenCircleModal={tab => setTeamCircleModal({ open: true, tab })}
             onRefresh={refreshTeams}
             onSend={() => openDispatchWithIds(history.multi)}
-            notify={(t, d) => notify(t, d, { tone: "cyan" })}
+            notify={notifyTeams}
           >
           <TeamInbox
             key={activeCircleId}
@@ -3167,7 +2864,7 @@ export default function App() {
             onRefreshInbox={refreshTeams}
             onRefreshHistory={refresh}
             onBackToMyClips={() => setSplitScope("clips")}
-            notify={(t, d) => notify(t, d, { tone: "cyan" })}
+            notify={notifyTeams}
           />
           </TeamsArea>
         ) : (
@@ -3198,7 +2895,7 @@ export default function App() {
                   type="text"
                   value={history.query}
                   onChange={e => history.filters({ query: e.target.value })}
-                  placeholder="Search clips, OCR, @device…"
+                  placeholder="Search clips and text in images"
                   aria-label="Search clipboard history"
                 />
                 {history.query && (
@@ -3217,7 +2914,7 @@ export default function App() {
 
               <div
                 className="filter-strip"
-                role="tablist"
+                role="group"
                 aria-label="Filter by content type"
                 onClick={e => e.stopPropagation()}
               >
@@ -3225,9 +2922,8 @@ export default function App() {
                   <button
                     key={chip.id}
                     type="button"
-                    role="tab"
                     className={`fchip ${contentFilter === chip.id ? "on" : ""}`}
-                    aria-selected={contentFilter === chip.id}
+                    aria-pressed={contentFilter === chip.id}
                     onClick={() => applyContentFilter(chip.id)}
                   >
                     {chip.label}
@@ -3237,9 +2933,11 @@ export default function App() {
                   <button
                     type="button"
                     className={`fchip ${overflowFilterActive || moreFiltersOpen ? "on" : ""}`}
+                    aria-expanded={moreFiltersOpen}
+                    aria-haspopup="menu"
                     onClick={() => setMoreFiltersOpen(v => !v)}
                   >
-                    <span>{overflowButtonLabel}</span>
+                    <span>{overflowChips.find(chip => chip.id === contentFilter)?.label ?? "More"}</span>
                     <ChevronDownIcon size={11} />
                   </button>
                 )}
@@ -3282,7 +2980,7 @@ export default function App() {
                       background: "var(--us-accent-subtle)",
                       border: "1px dashed var(--us-accent-border)",
                       color: "var(--us-accent-fg)",
-                      fontSize: 11,
+                      fontSize: 12,
                       fontWeight: 600,
                       display: "flex",
                       alignItems: "center",
@@ -3293,10 +2991,23 @@ export default function App() {
                   </div>
                 )}
 
+                {!status.capture_enabled && (
+                  <div className="list-notice amb" role="status">
+                    <span>Capture is paused. New copies aren&apos;t saved.</span>
+                    <button type="button" className="btn xs" onClick={resumeCapture}>Resume</button>
+                  </div>
+                )}
+                {history.stale && !history.listError && (
+                  <div className="list-notice amb" role="status">
+                    <span>Couldn&apos;t refresh. This list may be out of date.</span>
+                    <button type="button" className="btn xs" onClick={history.retry}>Retry</button>
+                  </div>
+                )}
+
                 <div ref={masterScrollRef} className="master-scroll">
                   {history.loading ? (
                     <div style={{ padding: "28px 12px", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
-                      Loading encrypted clips…
+                      Loading your clips…
                     </div>
                   ) : history.listError ? (
                     <div className="history-initial-error" role="alert" data-paging-state="initial-error">
@@ -3313,8 +3024,14 @@ export default function App() {
                     <div style={{ padding: "32px 14px", textAlign: "center", color: "var(--ink-3)", fontSize: 12, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
                       <span>
                         {history.query
-                          ? `No clips match "${history.query}"`
-                          : "Copy text, images, colors, links, or files to see them here."}
+                          ? `No clips match “${history.query}”`
+                          : deviceFilterId
+                            ? "No clips from this device"
+                            : contentFilter !== "all"
+                              ? `No ${([...primaryChips, ...overflowChips].find(chip => chip.id === contentFilter)?.label ?? "matching").toLowerCase()} clips yet`
+                              : effectiveSpaceScope !== "both" && spacesState.enabled
+                                ? `No clips in ${effectiveSpaceScope === "work" ? "Work" : "Personal"} yet`
+                                : "Copy something and it will show up here."}
                       </span>
                       {(history.query || contentFilter !== "all" || deviceFilterId) && (
                         <button
@@ -3326,145 +3043,56 @@ export default function App() {
                             history.filters({ query: "" });
                           }}
                         >
-                          Reset Filters
+                          Show all clips
                         </button>
                       )}
                     </div>
                   ) : (
-                    groupedItems.map((group, gIdx) => (
-                      <div key={group.label}>
-                        <div className="group-lbl">
-                          <span title={group.mayHaveMore ? "More older clips load automatically as you scroll" : undefined}>
-                            {group.label} · <span className="mono">{group.countLabel}</span>
-                          </span>
-                          {gIdx === 0 && history.items.length > 0 && (
-                            <button
-                              type="button"
-                              className="btn xs accent"
-                              onClick={() => history.selectAllVisible(history.items)}
-                            >
-                              {formatSelectToggleLabel({
-                                visibleCount: history.items.length,
-                                allVisibleSelected: history.allVisibleSelected,
-                                hasMore: history.hasMore,
-                                variant: "header",
-                              })}
-                            </button>
-                          )}
-                        </div>
-                        {group.items.map(item => {
-                          const isActive = selectedItem?.id === item.id;
-                          const isChecked = selectedIdSet.has(item.id);
-                          const itemSpace: SpaceId = item.space_id ?? resolveClipSpace(item);
-                          const isWork = spacesState.enabled && itemSpace === "work";
-                          const isSensitive =
-                            Boolean(item.otp_info) ||
-                            screenItemLocally(item, { spacesEnabled: false }).some(f => f.severity === "block");
-                          const receipt = status
-                            ? computeDeliveryReceipt(item, status.peers, status.clipboard_download_policy)
-                            : null;
-                          const isCtxTarget = clipCtxMenu?.primaryId === item.id;
+                    <div
+                      ref={virtualRows.listRef}
+                      className="virtual-list"
+                      role="listbox"
+                      aria-label="Clips"
+                      aria-multiselectable="true"
+                      style={{ height: virtualRows.height }}
+                    >
+                      {virtualRows.indexes.map(index => {
+                        const entry = listContent[index];
+                        if (!entry) return null;
+                        const top = virtualRows.offsets[index];
+                        if ("group" in entry) {
                           return (
-                            <div
-                              key={item.id}
-                              id={`clip-${item.id}`}
-                              data-clip-id={item.id}
-                              tabIndex={isActive ? 0 : -1}
-                              className={[
-                                "list-row",
-                                isActive ? (isWork ? "on work-on" : "on") : "",
-                                isChecked ? "checked" : "",
-                                isCtxTarget ? "ctx-target" : "",
-                              ]
-                                .filter(Boolean)
-                                .join(" ")}
-                              onClick={e => {
-                                if (isMacCtrlContextClick(e)) return;
-                                if (isMultiSelectModifier(e)) {
-                                  history.select(item.id, "toggle");
-                                } else if (e.shiftKey) {
-                                  history.select(item.id, "range");
-                                } else {
-                                  history.select(item.id);
-                                }
-                              }}
-                              onDoubleClick={e => {
-                                if (isMacCtrlContextClick(e)) return;
-                                history.actions.copy(item, false, false);
-                              }}
-                              onContextMenu={e => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                if (privacyVeil) return;
-                                const target = resolveContextMenuTarget({
-                                  clickedId: item.id,
-                                  activeId: selectedItem?.id ?? null,
-                                  selectedIds: history.multi,
-                                  visibleItems: history.items,
-                                  trigger: "pointer",
-                                });
-                                if (!target) return;
-                                setDevicesOpen(false);
-                                setMoreFiltersOpen(false);
-                                setClipCtxMenu({
-                                  mode: target.mode,
-                                  targetIds: target.items.map(it => it.id),
-                                  primaryId: target.primaryItem.id,
-                                  anchor: anchorFromPointer(e.clientX, e.clientY),
-                                  trigger: "pointer",
-                                  restoreFocusEl: e.currentTarget,
-                                });
-                              }}
-                            >
-                              <button
-                                type="button"
-                                className={`row-chk ${isChecked ? "on" : ""}`}
-                                aria-label={`Select ${clipDisplayTitle(item)}`}
-                                onClick={e => {
-                                  if (isMacCtrlContextClick(e)) return;
-                                  e.stopPropagation();
-                                  history.toggle(item.id);
-                                }}
-                              >
-                                {isChecked && <CheckIcon size={10} />}
-                              </button>
-                              {renderKindBadge(item)}
-                              <div style={{ flex: 1, minWidth: 0 }}>
-                                <div style={{ fontSize: 12, fontWeight: 580, color: "var(--ink-1)", display: "flex", alignItems: "center", gap: 4 }}>
-                                  <span className="trunc">{clipDisplayTitle(item)}</span>
-                                  {isSensitive && (
-                                    <ShieldWarningIcon size={11} color="var(--sig-amber)" aria-label="Sensitive Shield protected" />
-                                  )}
-                                  {item.is_pinned && <PinIcon size={10} active color="var(--ink-3)" />}
-                                </div>
-                                <div className="mono trunc" style={{ fontSize: 9.5, color: isActive || isChecked ? "var(--ink-2)" : "var(--ink-3)", marginTop: 1, display: "flex", alignItems: "center", gap: 4 }}>
-                                  {spacesState.enabled && effectiveSpaceScope === "both" && (
-                                    <span className={`dot ${itemSpace === "work" ? "work" : ""}`} style={{ width: 5, height: 5, boxShadow: "none" }} />
-                                  )}
-                                  <span className="trunc">
-                                    {item.origin_device_name} · {timeAgo(item.updated_ms, history.now)}
-                                  </span>
-                                  {item.is_bridged && (
-                                    <span style={{ color: "var(--sig-amber)" }}>· Bridged</span>
-                                  )}
-                                </div>
-                              </div>
-                              <span
-                                className="mono"
-                                style={{
-                                  fontSize: 9.5,
-                                  color: receipt?.state === "limit" ? "var(--sig-amber)" : "var(--sig-em)",
-                                  flexShrink: 0,
-                                }}
-                                title={receipt?.tooltip}
-                              >
-                                {receipt?.state === "all" || receipt?.state === "online" ? "✓✓" : receipt?.state === "limit" ? "↓" : "✓"}
-                              </span>
+                            <div key={listEntries[index].key} className="virtual-entry group-lbl" role="presentation" data-virtual-kind="header" style={{ top }}>
+                              <span>{entry.group.label} · {entry.group.countLabel}</span>
                             </div>
                           );
-                        })}
-                      </div>
-                    ))
+                        }
+                        const { item, position } = entry;
+                        const mark = receiptMark(computeDeliveryReceipt(item, status.peers, status.clipboard_download_policy));
+                        return (
+                          <div key={item.id} className="virtual-entry" role="presentation" data-virtual-kind="row" style={{ top }}>
+                            <ClipRow
+                              item={item}
+                              title={clipDisplayTitle(item, otpMasking.isMasked(item.id))}
+                              detail={`${item.origin_device_name} · ${timeAgo(item.updated_ms, history.now)}`}
+                              active={selectedItem?.id === item.id}
+                              checked={selectedIdSet.has(item.id)}
+                              selecting={history.multi.length > 0}
+                              menuTarget={clipCtxMenu?.primaryId === item.id}
+                              work={spacesState.enabled && resolveClipSpace(item) === "work"}
+                              showSpace={spacesState.enabled && effectiveSpaceScope === "both"}
+                              sensitive={isSensitiveClip(item)}
+                              markKind={mark?.kind ?? null}
+                              markGlyph={mark?.glyph ?? ""}
+                              markLabel={mark?.label ?? ""}
+                              position={position}
+                              total={history.items.length}
+                              handlers={rowHandlers}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
 
                   {!history.loading && !history.listError && (
@@ -3479,14 +3107,15 @@ export default function App() {
               </aside>
 
               {/* RIGHT: REFRACTIVE DETAIL STAGE (Flex 1) */}
-              <section className="detail-pane" aria-label="Refractive clip studio">
+              <section className="detail-pane" aria-label="Clip details">
                 {!selectedItem ? (
                   <div style={{ margin: "auto", textAlign: "center", color: "var(--ink-3)", fontSize: 12 }}>
-                    Select a clip from the stream to inspect, edit, verify BLAKE3 proofs, or beam.
+                    Select a clip to see it here.
                   </div>
                 ) : (
                   <>
-                    {/* Detail Top Header + BLAKE3 Proof Button */}
+                    <div className="detail-scroll">
+                    {/* Detail header */}
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                         <span
@@ -3500,24 +3129,15 @@ export default function App() {
                         />
                         <span className="caps" style={{ color: "var(--ink-2)" }}>{clipTypeLabel(selectedItem)}</span>
                         <span style={{ opacity: 0.3 }}>·</span>
-                        <span className="mono trunc" style={{ fontSize: 10, color: "var(--ink-3)" }}>
-                          {selectedItem.origin_device_name} · {selectedItem.source_app_name || "Clipboard"} · {timeAgo(selectedItem.updated_ms, history.now)}
+                        <span className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+                          {[selectedItem.origin_device_name, selectedItem.source_app_name, timeAgo(selectedItem.updated_ms, history.now)].filter(Boolean).join(" · ")}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        className="btn sm em"
-                        title="Inspect per-device BLAKE3-256 cryptographic delivery proof"
-                        onClick={() => setProofModalOpen(true)}
-                      >
-                        <CheckDoubleIcon size={12} />
-                        <span className="mono">{selectedReceipt?.countLabel || "1/1"}</span>
-                      </button>
                     </div>
 
                     {/* Detail Hero Card */}
                     <div className="detail-hero-card">
-                      {editDraft && editDraft.itemId === selectedItem.id ? (
+                      {editDraft ? (
                         <form
                           style={{ display: "flex", flexDirection: "column", gap: 8 }}
                           onSubmit={async e => {
@@ -3529,11 +3149,11 @@ export default function App() {
                                 editDraft.text,
                                 selectedItem.primary_type === "Html" ? editDraft.html : undefined,
                               );
-                              setEditDraft(null);
+                              updateDraft(selectedItem.id, null);
                               notify("Clip updated");
                               refresh();
                             } catch (err) {
-                              notify("Couldn't save edit", String(err), { tone: "error" });
+                              notify("Couldn't save your edit", String(err), { tone: "error" });
                             } finally {
                               setEditSaving(false);
                             }
@@ -3544,21 +3164,23 @@ export default function App() {
                             autoFocus
                             rows={6}
                             value={editDraft.text}
-                            onChange={e => setEditDraft({ ...editDraft, text: e.target.value })}
+                            aria-label="Clip text"
+                            onChange={e => updateDraft(selectedItem.id, { ...editDraft, text: e.target.value })}
                           />
                           {selectedItem.primary_type === "Html" && (
                             <textarea
                               className="inline-edit-textarea mono"
                               rows={4}
                               value={editDraft.html}
-                              onChange={e => setEditDraft({ ...editDraft, html: e.target.value })}
+                              aria-label="Formatted source (HTML)"
+                              onChange={e => updateDraft(selectedItem.id, { ...editDraft, html: e.target.value })}
                             />
                           )}
                           <div style={{ display: "flex", gap: 6 }}>
                             <button type="submit" className="btn sm pri" disabled={editSaving}>
-                              <CheckIcon size={12} /> {editSaving ? "Saving…" : "Save Changes"}
+                              <CheckIcon size={12} /> {editSaving ? "Saving…" : "Save changes"}
                             </button>
-                            <button type="button" className="btn sm" onClick={() => setEditDraft(null)}>
+                            <button type="button" className="btn sm" onClick={() => closeEdit(selectedItem)}>
                               Cancel
                             </button>
                           </div>
@@ -3566,12 +3188,13 @@ export default function App() {
                       ) : selectedItem.otp_info ? (
                         <SplitFlapOtpHero
                           item={selectedItem}
-                          masked={otpMaskOverride ?? otpConfig.mask_by_default}
-                          onToggleMask={() => setOtpMaskOverride(!(otpMaskOverride ?? otpConfig.mask_by_default))}
+                          masked={otpMasking.isMasked(selectedItem.id)}
+                          onToggleMask={() => otpMasking.toggle(selectedItem.id)}
                           nativeClipboard={status.native_clipboard}
                           onPasteOtp={() => history.actions.pasteOtp?.(selectedItem)}
                           onCopyOtp={() => history.actions.copyOtp?.(selectedItem)}
                           onBurnOtp={() => history.actions.burnOtp?.(selectedItem)}
+                          onRemove={() => history.actions.remove([selectedItem])}
                           onDismissOtp={sup => history.actions.dismissOtp?.(selectedItem, sup)}
                         />
                       ) : kindOf(selectedItem) === "Image" ? (
@@ -3590,7 +3213,7 @@ export default function App() {
                         >
                           {ocrLensOpen && (ocrLiveText ?? selectedItem.ocr_text) && (
                             <div className="ocr-lens-box">
-                              <span className="caps" style={{ color: "var(--sig-em)" }}>Interactive OCR Lens</span>
+                              <span className="caps" style={{ color: "var(--sig-em)" }}>Text in image</span>
                               <span className="mono ocr-lens-text" tabIndex={0}>
                                 {ocrLiveText ?? selectedItem.ocr_text}
                               </span>
@@ -3598,12 +3221,12 @@ export default function App() {
                                 <button
                                   type="button"
                                   className="btn xs em"
-                                  onClick={() => copyValue((ocrLiveText ?? selectedItem.ocr_text)!, (t, d) => notify(t, d), "OCR text copied")}
+                                  onClick={() => copyValue((ocrLiveText ?? selectedItem.ocr_text)!, notify, "Text copied")}
                                 >
-                                  <CopyIcon size={11} /> Copy OCR
+                                  <CopyIcon size={11} /> Copy text
                                 </button>
                                 <button type="button" className="btn xs" onClick={() => setOcrLensOpen(false)}>
-                                  Close Lens
+                                  Close
                                 </button>
                               </div>
                             </div>
@@ -3615,7 +3238,7 @@ export default function App() {
                                 position: "absolute",
                                 right: 8,
                                 bottom: 7,
-                                fontSize: 9.5,
+                                fontSize: 12,
                                 padding: "2px 7px",
                                 borderRadius: 6,
                                 background: "rgba(7,9,12,0.82)",
@@ -3623,7 +3246,7 @@ export default function App() {
                                 color: "var(--sig-iris)",
                               }}
                             >
-                              OCR Indexed
+                              Has text
                             </span>
                           )}
                         </InlineImagePreview>
@@ -3637,12 +3260,12 @@ export default function App() {
                             }}
                           >
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                              <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", opacity: 0.85, display: "inline-flex", alignItems: "center", gap: 5 }}>
-                                <PaletteIcon size={12} /> Swatch Token
+                              <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", opacity: 0.85, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                                <PaletteIcon size={12} /> Color
                               </span>
                               {selectedColorContrast && (
-                                <span className="mono" style={{ fontSize: 9.5, fontWeight: 700, padding: "2px 7px", borderRadius: 99, background: "rgba(255,255,255,0.34)" }}>
-                                  White {selectedColorContrast.whiteGrade} · Dark {selectedColorContrast.blackGrade}
+                                <span className="mono" style={{ fontSize: 12, fontWeight: 700, padding: "2px 7px", borderRadius: 99, background: "rgba(255,255,255,0.34)" }}>
+                                  White text {selectedColorContrast.whiteGrade} · Black text {selectedColorContrast.blackGrade}
                                 </span>
                               )}
                             </div>
@@ -3664,7 +3287,7 @@ export default function App() {
                                 key={lbl}
                                 type="button"
                                 className="btn sm mono"
-                                onClick={() => copyValue(val, (t, d) => notify(t, d), `Copied ${lbl}`)}
+                                onClick={() => copyValue(val, notify, `Copied ${lbl}`)}
                               >
                                 {val}
                               </button>
@@ -3685,7 +3308,7 @@ export default function App() {
                                 alignItems: "center",
                                 justifyContent: "center",
                                 fontFamily: "var(--font-mono)",
-                                fontSize: 11,
+                                fontSize: 12,
                                 fontWeight: 700,
                                 color: "var(--sig-rose)",
                                 flexShrink: 0,
@@ -3695,21 +3318,21 @@ export default function App() {
                             </div>
                             <div style={{ minWidth: 0, flex: 1 }}>
                               <div style={{ fontSize: 13.5, fontWeight: 620 }} className="trunc">{fileName(selectedItem)}</div>
-                              <div className="mono" style={{ fontSize: 10.5, color: "var(--ink-2)", marginTop: 2 }}>
+                              <div className="mono" style={{ fontSize: 12, color: "var(--ink-2)", marginTop: 2 }}>
                                 {formatSize(selectedItem.total_size_bytes)}
-                                {selectedItem.file_entries.length > 1 ? ` · ${selectedItem.file_entries.length} entries` : ""}
+                                {selectedItem.file_entries.length > 1 ? ` · ${selectedItem.file_entries.length} items` : ""}
                               </div>
                               <div
                                 className="mono"
                                 style={{
-                                  fontSize: 9.5,
+                                  fontSize: 12,
                                   color: selectedItem.blob_cached_locally ? "var(--sig-em)" : "var(--sig-amber)",
                                   marginTop: 3,
                                 }}
                               >
                                 {selectedItem.blob_cached_locally
-                                  ? "Local BLAKE3 cache ready · Instant open & beam"
-                                  : `Metadata-first (>limit) · Lazy fetch from ${selectedItem.origin_device_name}`}
+                                  ? "Saved on this device"
+                                  : `Not downloaded yet. Opening it gets it from ${selectedItem.origin_device_name}.`}
                               </div>
                             </div>
                           </div>
@@ -3717,14 +3340,14 @@ export default function App() {
                             <button
                               type="button"
                               className="btn sm"
-                              onClick={() => void run(() => api.fileItemAction(selectedItem.id, "open"))}
+                              onClick={() => void openFile(selectedItem)}
                             >
-                              <FolderIcon size={12} /> Open
+                              <FolderIcon size={12} /> {opensAsProgram(selectedItem) ? "Show in folder" : "Open"}
                             </button>
                             <button
                               type="button"
                               className="btn sm"
-                              onClick={() => void run(() => api.fileItemAction(selectedItem.id, "download"), "Saved to Downloads")}
+                              onClick={() => void downloadFile(selectedItem)}
                             >
                               <DownloadIcon size={12} /> Download
                             </button>
@@ -3739,18 +3362,18 @@ export default function App() {
                                   }, "Kept offline")
                                 }
                               >
-                                <HardDriveIcon size={12} /> Keep Offline
+                                <HardDriveIcon size={12} /> Keep offline
                               </button>
                             )}
                           </div>
                           {selectedItem.file_entries.length > 1 && (
-                            <details style={{ fontSize: 11, color: "var(--ink-2)" }}>
-                              <summary style={{ cursor: "pointer" }}>Bundle manifest ({selectedItem.file_entries.length} entries)</summary>
+                            <details style={{ fontSize: 12, color: "var(--ink-2)" }}>
+                              <summary style={{ cursor: "pointer" }}>{selectedItem.file_entries.length} items</summary>
                               <div style={{ display: "flex", flexDirection: "column", gap: 3, marginTop: 6, maxHeight: 110, overflowY: "auto" }}>
                                 {selectedItem.file_entries.map((fe, idx) => (
-                                  <div key={idx} style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5 }} className="mono">
+                                  <div key={idx} style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }} className="mono">
                                     <span className="trunc">{fe.relative_path}</span>
-                                    <span style={{ color: "var(--ink-3)" }}>{fe.is_dir ? "Dir" : formatSize(fe.size_bytes)}</span>
+                                    <span style={{ color: "var(--ink-3)" }}>{fe.is_dir ? "Folder" : formatSize(fe.size_bytes)}</span>
                                   </div>
                                 ))}
                               </div>
@@ -3761,7 +3384,7 @@ export default function App() {
                         <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                             <span style={{ fontSize: 12, fontWeight: 600 }} className="trunc">
-                              {selectedJwt ? `JWT (${selectedJwt.alg || "Signed"})` : selectedJson ? selectedJson.summary : selectedItem.code_language || "Code Snippet"}
+                              {selectedJwt ? `Sign-in token (JWT${selectedJwt.alg ? `, ${selectedJwt.alg}` : ""})` : selectedJson ? selectedJson.summary : selectedItem.code_language || "Code"}
                             </span>
                             <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
                               {selectedJson && (
@@ -3770,39 +3393,37 @@ export default function App() {
                                   <button type="button" className={!jsonPrettyView ? "on" : ""} onClick={() => setJsonPrettyView(false)}>Minify</button>
                                 </div>
                               )}
-                              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, color: "var(--ink-3)" }}>
+                              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--ink-3)" }}>
                                 <input type="checkbox" checked={codeWrap} onChange={e => setCodeWrap(e.target.checked)} />
                                 Wrap
                               </label>
                             </div>
                           </div>
                           {jwtDecodedView && selectedJwt ? (
-                            <pre className="detail-code-pre mono">
+                            <pre className="detail-code-pre mono" tabIndex={0}>
                               {JSON.stringify({ header: selectedJwt.header, claims: selectedJwt.claims }, null, 2)}
                             </pre>
                           ) : selectedJson ? (
-                            <pre className="detail-code-pre mono">
-                              {jsonPrettyView ? selectedJson.formatted : selectedJson.minified}
-                            </pre>
+                            <PreviewText className="detail-code-pre mono" text={jsonPrettyView ? selectedJson.formatted : selectedJson.minified} />
                           ) : (
                             <div className="detail-code-pre">
                               <CodePreview item={selectedItem} full wrap={codeWrap} />
                             </div>
                           )}
                           {selectedShieldFindings.length > 0 && (
-                            <div className="mono" style={{ fontSize: 10, color: "var(--sig-amber)", display: "flex", alignItems: "center", gap: 5 }}>
+                            <div className="mono" style={{ fontSize: 12, color: "var(--sig-amber)", display: "flex", alignItems: "center", gap: 5 }}>
                               <ShieldWarningIcon size={12} />
-                              Flagged by Sensitive Item Shield ({selectedShieldFindings[0].label})
+                              May be sensitive: {selectedShieldFindings[0].label}
                             </div>
                           )}
                         </div>
                       ) : kindOf(selectedItem) === "Url" && selectedCleanUrl ? (
                         <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)", display: "flex", flexDirection: "column", gap: 6 }}>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                            <span className="mono" style={{ fontSize: 10, color: selectedCleanUrl.changed ? "var(--sig-em)" : "var(--ink-3)" }}>
+                            <span className="mono" style={{ fontSize: 12, color: selectedCleanUrl.changed ? "var(--sig-em)" : "var(--ink-3)" }}>
                               {selectedCleanUrl.changed
-                                ? `-${selectedCleanUrl.removedParams.length} tracking params stripped (${selectedCleanUrl.removedParams.slice(0, 3).join(", ")})`
-                                : "Clean URL · Zero tracking parameters"}
+                                ? `Copy leaves out ${selectedCleanUrl.removedParams.length} tracking ${selectedCleanUrl.removedParams.length === 1 ? "tag" : "tags"} (${selectedCleanUrl.removedParams.slice(0, 3).join(", ")})`
+                                : "No tracking tags found"}
                             </span>
                             <button
                               type="button"
@@ -3815,21 +3436,19 @@ export default function App() {
                           {selectedItem.url_title && (
                             <div style={{ fontSize: 13.5, fontWeight: 620, lineHeight: 1.3 }}>{selectedItem.url_title}</div>
                           )}
-                          <div className="mono" style={{ fontSize: 11, color: "var(--sig-em)", wordBreak: "break-all" }}>
+                          <div className="mono" style={{ fontSize: 12, color: "var(--sig-em)", wordBreak: "break-all" }}>
                             {selectedCleanUrl.cleanUrl}
                           </div>
                           {selectedCleanUrl.changed && (
-                            <div className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)", textDecoration: "line-through", wordBreak: "break-all" }}>
+                            <div className="mono" style={{ fontSize: 12, color: "var(--ink-3)", textDecoration: "line-through", wordBreak: "break-all" }}>
                               {selectedItem.preview_text}
                             </div>
                           )}
                         </div>
                       ) : hasRichFormatting(selectedItem) ? (
-                        <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)", maxHeight: 190, overflowY: "auto" }}>
+                        <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)" }}>
                           {richPlainView ? (
-                            <div className="mono" style={{ fontSize: 11, color: "var(--ink-2)", lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
-                              {selectedItem.preview_text}
-                            </div>
+                            <PreviewText className="mono" text={selectedItem.preview_text} />
                           ) : (
                             <div style={{ fontSize: 12.5, lineHeight: 1.52 }}>
                               <RichPreview htmlContent={selectedItem.html_content} previewText={selectedItem.preview_text} />
@@ -3837,64 +3456,56 @@ export default function App() {
                           )}
                         </div>
                       ) : (
-                        <div style={{ padding: "11px 12px", borderRadius: 12, background: "var(--surface-well)", border: "1px solid var(--rim-lo)", fontSize: 12.5, lineHeight: 1.55, whiteSpace: "pre-wrap", maxHeight: 200, overflowY: "auto" }}>
-                          {selectedItem.preview_text}
-                        </div>
+                        <PreviewText className="detail-text" text={selectedItem.preview_text} />
                       )}
                     </div>
 
-                    {/* Metadata Table (with v5.1 Space Reclassify + Bridge Once + BLAKE3 Digest) */}
+                    {/* Details */}
                     <div className="meta-table">
                       {spacesState.enabled && (
                         <div className="meta-row">
                           <span className="meta-k">Space</span>
                           <span className="meta-v" style={{ display: "flex", alignItems: "center", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
                             <span className={`space-pip ${selectedSpaceId}`}>
-                              {selectedSpaceId === "work" ? "■ Work Space" : "● Personal Space"}
+                              {selectedSpaceId === "work" ? "■ Work" : "● Personal"}
                             </span>
                             <button
                               type="button"
                               className="btn xs"
-                              title="Reclassify item & optionally teach Auto-Route rule"
-                              onClick={() => void moveClipSpace(selectedItem, selectedSpaceId === "work" ? "personal" : "work")}
+                              onClick={() => void moveClipsToSpace([selectedItem], selectedSpaceId === "work" ? "personal" : "work")}
                             >
                               <SwapIcon size={11} /> Move to {selectedSpaceId === "work" ? "Personal" : "Work"}
                             </button>
                             <button
                               type="button"
                               className={`btn xs ${selectedSpaceId === "work" ? "em" : "work"}`}
-                              title="Bridge strictly this 1 item across Spaces with 15m Auto-Burn"
+                              title={`Shows a copy of this clip in ${selectedSpaceId === "work" ? "Personal" : "Work"} for 15 minutes`}
                               onClick={() => void bridgeClipOnce(selectedItem)}
                             >
-                              Bridge Once (15m)
+                              Share once for 15 min
                             </button>
                           </span>
                         </div>
                       )}
                       <div className="meta-row">
-                        <span className="meta-k">Origin</span>
-                        <span className="meta-v mono" style={{ fontSize: 10.5 }}>
-                          {selectedItem.origin_device_name} ({selectedItem.source_app_name || "Clipboard"}) · {new Date(selectedItem.updated_ms).toLocaleTimeString()}
+                        <span className="meta-k">Copied</span>
+                        <span className="meta-v mono" style={{ fontSize: 12 }}>
+                          {new Date(selectedItem.updated_ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
                         </span>
                       </div>
                       <div className="meta-row">
                         <span className="meta-k">Format</span>
-                        <span className="meta-v" style={{ fontSize: 11 }}>
+                        <span className="meta-v" style={{ fontSize: 12 }}>
                           {selectedItem.primary_type === "Text"
                             ? `${textStats(selectedItem.preview_text, true)} · ${formatSize(selectedItem.total_size_bytes)}`
                             : `${clipTypeLabel(selectedItem)} · ${formatSize(selectedItem.total_size_bytes)}`}
                         </span>
                       </div>
                       <div className="meta-row">
-                        <span className="meta-k">Integrity</span>
+                        <span className="meta-k">Delivery</span>
                         <span className="meta-v">
-                          <button
-                            type="button"
-                            className="mono"
-                            style={{ fontSize: 10.5, color: "var(--sig-em)", textDecoration: "underline", textUnderlineOffset: 3 }}
-                            onClick={() => setProofModalOpen(true)}
-                          >
-                            {computeBlake3DisplayHash(selectedItem)} · {selectedReceipt?.summaryText || "Verified"} ▸
+                          <button type="button" className="meta-link" onClick={() => setDeliveryItemId(selectedItem.id)}>
+                            {selectedReceipt?.summaryText}
                           </button>
                         </span>
                       </div>
@@ -3906,7 +3517,8 @@ export default function App() {
                               key={t}
                               type="button"
                               className="btn xs"
-                              onClick={() => void run(() => api.setTags(selectedItem.id, selectedItem.tags.filter(x => x !== t)))}
+                              aria-label={`Remove tag ${t}`}
+                              onClick={() => void run(() => api.setTags(selectedItem.id, selectedItem.tags.filter(x => x !== t)), undefined, "Couldn't remove the tag")}
                             >
                               <TagIcon size={10} /> {t} ×
                             </button>
@@ -3917,14 +3529,14 @@ export default function App() {
                               e.preventDefault();
                               const clean = tagDraft.trim();
                               if (!clean || selectedItem.tags.includes(clean)) return;
-                              void run(() => api.setTags(selectedItem.id, [...selectedItem.tags, clean])).then(ok => {
+                              void run(() => api.setTags(selectedItem.id, [...selectedItem.tags, clean]), undefined, "Couldn't add the tag").then(ok => {
                                 if (ok) setTagDraft("");
                               });
                             }}
                           >
                             <input
                               className="focusable-input"
-                              style={{ width: 84, height: 21, padding: "0 6px", borderRadius: 6, background: "var(--surface-well)", fontSize: 10 }}
+                              style={{ width: 92, height: 24, padding: "0 6px", borderRadius: 6, background: "var(--surface-well)", fontSize: 12 }}
                               value={tagDraft}
                               onChange={e => setTagDraft(e.target.value)}
                               placeholder="+ Tag"
@@ -3948,10 +3560,10 @@ export default function App() {
                               setRunningPluginId(p.id);
                               try {
                                 const out = await api.runPluginOnItem(p.id, selectedItem.id);
-                                notify(p.name, out || "Plugin completed");
+                                notify(p.name, out || "Done");
                                 refresh();
                               } catch (err) {
-                                notify(`Plugin ${p.name} failed`, String(err), { tone: "error" });
+                                notify(`${p.name} failed`, String(err), { tone: "error" });
                               } finally {
                                 setRunningPluginId(null);
                               }
@@ -3963,14 +3575,11 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Quick Beam Strip: My Devices | ◆ Team */}
+                    {/* Send to a device or teammate */}
                     <div className="quick-beam-strip">
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <span className="caps">Quick Beam · Personal &amp; Team</span>
-                        <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>
-                          {onlinePeerCount}/{sortedPeers.length || 1} online · Personal
-                          {activeCircle ? ` · ${activeCircle.online_member_count} team` : ""}
-                        </span>
+                        <span className="caps">Send to</span>
+                        <span style={{ fontSize: 12, color: "var(--ink-3)" }}>{others.label}</span>
                       </div>
                       <div className="qb-pills">
                         {remotePeers.slice(0, 3).map(peer => (
@@ -3980,13 +3589,13 @@ export default function App() {
                             className="qb-pill"
                             onClick={() => void syncToDevice(selectedItem.id, peer)}
                           >
-                            <span className={`dot ${peer.connected ? "" : "off"}`} />
+                            <span className={`dot ${peer.connected ? "" : "off"}`} role="img" aria-label={peer.connected ? "Online" : "Offline"} />
                             <span>{peer.device_name}</span>
                           </button>
                         ))}
                         {remotePeers.length === 0 && (
                           <button type="button" className="qb-pill" onClick={() => setPairModalOpen(true)}>
-                            <PlusIcon size={11} /> Pair Device
+                            <PlusIcon size={11} /> Pair a device
                           </button>
                         )}
                         <span className="qb-divider" />
@@ -3995,8 +3604,8 @@ export default function App() {
                             key={m.user_id}
                             type="button"
                             className="qb-pill team-qb"
-                            title={`Dispatch to ${m.display_name}`}
-                            onClick={() => openDispatchWithIds([selectedItem.id])}
+                            title={`Send to ${m.display_name}`}
+                            onClick={() => openDispatchWithIds([selectedItem.id], m.user_id)}
                           >
                             <TeamDiamondMark size={8} />
                             <span>{m.display_name.split(" ")[0]}</span>
@@ -4013,33 +3622,21 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Detail Bottom Action Bar */}
+                    </div>
+
+                    {/* Always visible, whatever the clip's length */}
                     <div className="detail-actions">
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {selectedCleanUrl?.changed ? (
-                          <button
-                            type="button"
-                            className="btn pri"
-                            onClick={() => copyValue(selectedCleanUrl.cleanUrl, (t, d) => notify(t, d), "Clean URL copied")}
-                          >
-                            <CopyIcon size={12} /> Copy Clean URL <span className="mono" style={{ opacity: 0.65 }}>↵</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn pri"
-                            onClick={() => history.actions.copy(selectedItem, false, false)}
-                          >
-                            <CopyIcon size={12} /> Copy <span className="mono" style={{ opacity: 0.65 }}>↵</span>
-                          </button>
-                        )}
+                        <button type="button" className="btn pri" onClick={() => copyClip(selectedItem)}>
+                          <CopyIcon size={12} /> {selectedCleanUrl?.changed ? "Copy clean link" : "Copy"} <span className="mono" style={{ opacity: 0.65 }}>↵</span>
+                        </button>
                         {(hasRichFormatting(selectedItem) || selectedItem.is_code_snippet) && (
                           <button
                             type="button"
                             className="btn"
                             onClick={() => history.actions.copy(selectedItem, true, false)}
                           >
-                            Plain Text <span className="mono" style={{ opacity: 0.65 }}>⇧↵</span>
+                            Plain text <span className="mono" style={{ opacity: 0.65 }}>⇧↵</span>
                           </button>
                         )}
                         {selectedEditable && !editDraft && (
@@ -4048,11 +3645,7 @@ export default function App() {
                             className="btn"
                             onClick={() => {
                               history.setActive(selectedItem.id);
-                              setEditDraft({
-                                itemId: selectedItem.id,
-                                text: selectedItem.preview_text,
-                                html: selectedItem.html_content ?? "",
-                              });
+                              startEdit(selectedItem);
                             }}
                           >
                             <EditIcon size={12} /> Edit
@@ -4075,28 +3668,28 @@ export default function App() {
                               try {
                                 const text = await api.runOcr(selectedItem.id, false);
                                 if (visibleImageId.current !== selectedItem.id) return;
-                                setOcrLiveText(text || "No text detected.");
+                                setOcrLiveText(text || "No text found in this image.");
                                 setOcrLensOpen(true);
                                 refresh();
                               } catch (err) {
-                                notify("OCR failed", String(err), { tone: "error" });
+                                notify("Couldn't read the text", String(err), { tone: "error" });
                               } finally {
                                 setOcrBusy(false);
                               }
                             }}
                           >
                             <ScannerIcon size={12} />
-                            {ocrBusy ? "Scanning…" : ocrLensOpen ? "Hide OCR" : "OCR Lens"}
+                            {ocrBusy ? "Reading…" : ocrLensOpen ? "Hide text" : "Text in image"}
                           </button>
                         )}
                         {selectedJwt && (
                           <button type="button" className="btn sm" onClick={() => setJwtDecodedView(v => !v)}>
-                            {jwtDecodedView ? "Raw Token" : "Decode JWT"}
+                            {jwtDecodedView ? "Show token" : "Decode token"}
                           </button>
                         )}
                         {hasRichFormatting(selectedItem) && (
                           <button type="button" className="btn sm" onClick={() => setRichPlainView(v => !v)}>
-                            {richPlainView ? "View Styled" : "Plain Diff"}
+                            {richPlainView ? "Show formatting" : "Show plain text"}
                           </button>
                         )}
                         <button
@@ -4125,9 +3718,9 @@ export default function App() {
 
               {/* FLOATING SELECTION DOCK (42px · ONLY when selectedCount >= 1) */}
               {history.multi.length > 0 && (
-                <div className="selection-dock" role="region" aria-label="Multi-select action dock">
+                <div className="selection-dock" role="region" aria-label="Selected clips">
                   <span className="dot accent" />
-                  <span className="mono" style={{ fontSize: 11, fontWeight: 660, color: "var(--ink-1)" }}>
+                  <span className="mono" style={{ fontSize: 12, fontWeight: 660, color: "var(--ink-1)" }}>
                     {history.multi.length} selected
                     {history.hasMore && history.allVisibleSelected ? " (loaded)" : ""}
                   </span>
@@ -4152,25 +3745,20 @@ export default function App() {
                       className="btn sm accent"
                       onClick={() => void history.loadSelectedToStack(history.multi)}
                     >
-                      <LayersIcon size={12} /> Load Stack <span className="mono hide-sm" style={{ opacity: 0.7 }}>{LOAD_STACK_KBD}</span>
+                      <LayersIcon size={12} /> Add to paste queue <span className="mono hide-sm" style={{ opacity: 0.7 }}>{LOAD_STACK_KBD}</span>
                     </button>
                   )}
                   {spacesState.enabled && (
                     <button
                       type="button"
                       className="btn sm"
-                      onClick={async () => {
+                      onClick={() => {
                         const target: SpaceId = effectiveSpaceScope === "work" ? "personal" : "work";
-                        const chosen = history.items.filter(i => history.multi.includes(i.id));
-                        for (const it of chosen) {
-                          await api.setClipSpace(it.id, target);
-                        }
-                        notify(`Moved ${chosen.length} clips to ${target === "work" ? "Work" : "Personal"} Space`);
-                        history.clearSelection();
-                        refresh();
+                        const chosen = history.items.filter(i => history.multi.includes(i.id) && resolveClipSpace(i) !== target);
+                        void moveClipsToSpace(chosen, target).then(done => { if (done) history.clearSelection(); });
                       }}
                     >
-                      <SwapIcon size={12} /> Move Space
+                      <SwapIcon size={12} /> Move to {effectiveSpaceScope === "work" ? "Personal" : "Work"}
                     </button>
                   )}
                   <button
@@ -4182,7 +3770,7 @@ export default function App() {
                       void history.setPinnedBatch(chosen, !allPinned);
                     }}
                   >
-                    <PinIcon size={12} /> Pin
+                    <PinIcon size={12} /> {history.items.filter(i => history.multi.includes(i.id)).every(i => i.is_pinned) ? "Unpin" : "Pin"}
                   </button>
                   <button
                     type="button"
@@ -4192,7 +3780,7 @@ export default function App() {
                       history.actions.remove(chosen);
                     }}
                   >
-                    <TrashIcon size={12} /> Del
+                    <TrashIcon size={12} /> Delete
                   </button>
                   <button
                     type="button"
@@ -4209,13 +3797,13 @@ export default function App() {
         )}
 
         {/* =================================================================
-            BLIP-STYLE SEARCHABLE DEVICES ▾ POPOVER (3 -> 12 -> 50+ Devices)
+            DEVICES
             ================================================================= */}
         {devicesOpen && (
-          <div className="device-popover" role="dialog" aria-label="Personal Circle Devices" onClick={e => e.stopPropagation()}>
+          <div className="device-popover" role="dialog" aria-label="Your devices" onClick={e => e.stopPropagation()}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
               <span className="caps">
-                Personal Circle · {onlinePeerCount}/{sortedPeers.length || 1} Online
+                Your devices
               </span>
               <button type="button" className="btn xs icon-only" aria-label="Close devices" onClick={() => setDevicesOpen(false)}>
                 <CloseIcon size={12} />
@@ -4228,21 +3816,23 @@ export default function App() {
                 autoFocus
                 value={deviceSearch}
                 onChange={e => setDeviceSearch(e.target.value)}
-                placeholder={`Search ${sortedPeers.length} devices…`}
+                placeholder="Search your devices"
+                aria-label="Search your devices"
               />
             </label>
             <div style={{ display: "flex", gap: 4 }}>
               {(
                 [
                   ["all", `All (${sortedPeers.length})`],
-                  ["online", `Online (${onlinePeerCount})`],
-                  ["offline", `Offline (${Math.max(0, sortedPeers.length - onlinePeerCount)})`],
+                  ["online", `Online (${reachablePeers})`],
+                  ["offline", `Offline (${sortedPeers.length - reachablePeers})`],
                 ] as const
               ).map(([k, lbl]) => (
                 <button
                   key={k}
                   type="button"
                   className={`btn xs ${deviceStatusTab === k ? "pri" : ""}`}
+                  aria-pressed={deviceStatusTab === k}
                   onClick={() => setDeviceStatusTab(k)}
                 >
                   {lbl}
@@ -4258,8 +3848,11 @@ export default function App() {
                 const isFiltered = deviceFilterId === peer.device_id;
                 return (
                   <div className={`dev-row${isFiltered ? " is-active" : ""}`} key={peer.device_id}>
-                    <div
-                      style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, cursor: "pointer", flex: 1 }}
+                    <button
+                      type="button"
+                      aria-pressed={isFiltered}
+                      title={isFiltered ? "Show clips from every device" : `Show only clips from ${peer.device_name}`}
+                      style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, cursor: "pointer", flex: 1, textAlign: "left" }}
                       onClick={() => {
                         setDeviceFilterId(prev => (prev === peer.device_id ? null : peer.device_id));
                         setSplitScope("clips");
@@ -4269,32 +3862,32 @@ export default function App() {
                       <PlatformIcon
                         platform={peer.platform}
                         size={14}
-                        color={tint.dark}
+                        color={lightTheme ? tint.light : tint.dark}
                         style={{ opacity: summary.online ? 1 : 0.5 }}
                         active={isFiltered}
                       />
                       <span className={`dot ${summary.online ? "" : "off"}`} />
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 11.5, fontWeight: 580, display: "flex", alignItems: "center", gap: 5 }}>
+                        <div style={{ fontSize: 12, fontWeight: 580, display: "flex", alignItems: "center", gap: 5 }}>
                           <span className="trunc">{peer.device_name}</span>
                           {spacesState.enabled && (
                             <span className={`space-pip ${role}`}>
-                              {role === "work" ? "Work" : role === "personal" ? "Pers" : "Dual"}
+                              {role === "work" ? "Work" : role === "personal" ? "Personal" : "Both"}
                             </span>
                           )}
                         </div>
-                        <div className="mono trunc" style={{ fontSize: 9, color: "var(--ink-3)" }}>
+                        <div className="mono trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                           {summary.detail}
                         </div>
                       </div>
-                    </div>
+                    </button>
                     {!peer.is_self && selectedItem && (
                       <button
                         type="button"
                         className={`btn xs ${summary.online ? "em" : "amb"}`}
                         onClick={() => void syncToDevice(selectedItem.id, peer)}
                       >
-                        {summary.online ? "Beam" : "Queue"}
+                        {summary.online ? "Send" : "Send later"}
                       </button>
                     )}
                   </div>
@@ -4312,7 +3905,7 @@ export default function App() {
                   setPairModalOpen(true);
                 }}
               >
-                <PlusIcon size={12} /> Pair Device
+                <PlusIcon size={12} /> Pair a device
               </button>
               <button
                 type="button"
@@ -4334,15 +3927,17 @@ export default function App() {
             ================================================================= */}
         <footer className="bottom-bar">
           <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-            <span className="dot" />
-            <span className="mono trunc" style={{ color: "var(--ink-2)" }}>
-              {remotePeers.length > 0
-                ? `${onlinePeerCount}/${sortedPeers.length} online · E2EE`
-                : "Local Vault · E2EE"}
-            </span>
-            {!whisperDismissed && remotePeers.length === 0 && (
+            {status.capture_enabled ? (
+              <>
+                <span className={`dot ${others.online ? "" : "off"}`} aria-hidden="true" />
+                <span className="trunc" style={{ color: "var(--ink-2)" }}>{others.label}</span>
+              </>
+            ) : (
+              <button type="button" className="btn xs amb" onClick={resumeCapture}>Capture paused · Resume</button>
+            )}
+            {!whisperDismissed && remotePeers.length === 0 && stackShortcut && (
               <span className="hide-md" style={{ color: "var(--ink-3)", display: "inline-flex", alignItems: "center", gap: 5 }}>
-                <span>· Tip: Press {STACK_KBD} anywhere to paste at cursor</span>
+                <span>· Tip: press {stackShortcut} in any app to paste from your recent clips</span>
                 <button
                   type="button"
                   style={{ color: "var(--ink-3)" }}
@@ -4386,21 +3981,21 @@ export default function App() {
               <button
                 type="button"
                 className="mono"
-                style={{ fontSize: 10, color: "var(--ink-3)" }}
-                title="Open Quick Copied Stack"
-                onClick={() => void api.openQuickOverlay({ mode: "stack", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })}
+                style={{ fontSize: 12, color: "var(--ink-3)" }}
+                title="Open recent clips over any app"
+                onClick={() => void openOverlay("stack")}
               >
-                {STACK_KBD} Stack
+                {[stackShortcut, "Recent clips"].filter(Boolean).join(" ")}
               </button>
               <span>·</span>
               <button
                 type="button"
                 className="mono"
-                style={{ fontSize: 10, color: "var(--ink-3)" }}
-                title="Open Quick Shelf"
-                onClick={() => void api.openQuickOverlay({ mode: "shelf", initial_space: effectiveSpaceScope, work_safe: spacesState.work_safe })}
+                style={{ fontSize: 12, color: "var(--ink-3)" }}
+                title="Open Quick Shelf over any app"
+                onClick={() => void openOverlay("shelf")}
               >
-                {SHELF_KBD} Shelf
+                {[shelfShortcut, "Shelf"].filter(Boolean).join(" ")}
               </button>
             </div>
           )}
@@ -4429,8 +4024,10 @@ export default function App() {
                 }}
               >
                 <TeamDiamondMark size={8} />
-                <span className="mono">
-                  Beaming {minimizedBeam.activeDevices}/{minimizedBeam.totalDevices} · {minimizedBeam.percent}%
+                <span>
+                  {minimizedBeam.activeDevices > 0
+                    ? `Sending to ${minimizedBeam.activeDevices} of ${minimizedBeam.totalDevices} devices · ${minimizedBeam.percent}%`
+                    : minimizedBeam.percent >= 100 ? "Sent to team" : "Waiting for team devices"}
                 </span>
               </button>
             )}
@@ -4438,61 +4035,12 @@ export default function App() {
           </div>
         </footer>
 
-        {/* =================================================================
-            BLAKE3-256 DELIVERY PROOF MODAL
-            ================================================================= */}
-        {proofModalOpen && selectedItem && selectedReceipt && (
-          <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="BLAKE3-256 Delivery Proof" onClick={() => setProofModalOpen(false)}>
-            <div className="modal-glass" onClick={e => e.stopPropagation()}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 14, fontWeight: 620 }} className="trunc">
-                    BLAKE3-256 Proof · {clipDisplayTitle(selectedItem)}
-                  </div>
-                  <div className="mono" style={{ fontSize: 10, color: "var(--sig-em)", marginTop: 2 }}>
-                    {selectedReceipt.summaryText}
-                  </div>
-                </div>
-                <button type="button" className="btn xs icon-only" aria-label="Close proof modal" onClick={() => setProofModalOpen(false)}>
-                  <CloseIcon size={12} />
-                </button>
-              </div>
-              <div className="dev-list" style={{ maxHeight: 260 }}>
-                {selectedReceipt.rows.map(row => (
-                  <div className="dev-row" key={row.deviceId}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      <span className={`dot ${row.connected ? "" : "off"}`} />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 11.5, fontWeight: 580 }} className="trunc">
-                          {row.deviceName}{" "}
-                          <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-3)" }}>{row.platform}</span>
-                        </div>
-                      </div>
-                    </div>
-                    <span
-                      className="mono"
-                      style={{
-                        fontSize: 9.5,
-                        fontWeight: 620,
-                        color: row.tone === "limit" ? "var(--sig-amber)" : "var(--sig-em)",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {row.statusLabel}
-                    </span>
-                  </div>
-                ))}
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <span className="mono" style={{ fontSize: 10, color: "var(--ink-3)" }}>
-                  Digest {computeBlake3DisplayHash(selectedItem)} · TLS 1.3 QUIC
-                </span>
-                <button type="button" className="btn sm" onClick={() => setProofModalOpen(false)}>
-                  Close
-                </button>
-              </div>
-            </div>
-          </div>
+        {deliveryItem && deliveryReceipt && (
+          <DeliveryDialog
+            title={clipDisplayTitle(deliveryItem, otpMasking.isMasked(deliveryItem.id))}
+            receipt={deliveryReceipt}
+            onClose={() => setDeliveryItemId(null)}
+          />
         )}
 
         {/* =================================================================
@@ -4502,6 +4050,7 @@ export default function App() {
           open={dispatchStudioOpen}
           onClose={() => setDispatchStudioOpen(false)}
           stagedItemIds={dispatchStagedIds}
+          initialRecipientId={dispatchRecipientId}
           items={history.allItems}
           circles={circles}
           activeCircleId={activeCircleId}
@@ -4529,7 +4078,7 @@ export default function App() {
           activeCircleId={activeCircleId}
           onClose={closeCircleModal}
           onCircleCreatedOrJoined={acceptedCircle}
-          notify={(t, d) => notify(t, d, { tone: "cyan" })}
+          notify={notifyTeams}
         />
 
         <PairDeviceModal
@@ -4540,7 +4089,7 @@ export default function App() {
           onRefreshNearby={refreshNearby}
           onOpenTeamJoin={() => setTeamCircleModal({ open: true, tab: "join" })}
           run={run}
-          notify={(t, d) => notify(t, d)}
+          notify={notify}
         />
 
         <SettingsModal
@@ -4579,13 +4128,13 @@ export default function App() {
             setPairModalOpen(true);
           }}
           run={run}
-          notify={(t, d) => notify(t, d)}
+          notify={notify}
           removeUnpinned={history.clearUnpinned}
         />
 
         {upgradeGuide}
         {teamRequests}
-        {status.nearby_pairing?.incoming && (
+        {status.nearby_pairing && (
           <PairingRequestDialog key={status.nearby_pairing.request_id} prompt={status.nearby_pairing} run={run}
             onTeam={() => setTeamCircleModal({ open: true, tab: "create" })} />
         )}
@@ -4623,56 +4172,7 @@ export default function App() {
           onClose={closeClipCtxMenu}
         />
 
-        {/* TOAST HOST */}
-        {toasts.length > 0 && (
-          <div className="toast-host" aria-live="polite" style={{ pointerEvents: "auto" }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "center" }}>
-              {toasts.map(toast => {
-                const displayToast = redactToastForPrivacyVeil(toast, privacyVeil);
-                return (
-                  <div
-                    key={toast.id}
-                    className={`toast-pill ${toast.tone === "amb" || toast.tone === "error" ? "amb" : toast.tone === "cyan" ? "cyan" : ""}`}
-                  >
-                    {toast.tone === "error" ? (
-                      <AlertTriangleIcon size={13} color="var(--sig-rose)" />
-                    ) : toast.tone === "cyan" ? (
-                      <TeamDiamondMark size={9} />
-                    ) : toast.tone === "amb" ? (
-                      <ClockIcon size={12} color="var(--sig-amber)" />
-                    ) : (
-                      <CheckDoubleIcon size={12} color="var(--sig-em)" />
-                    )}
-                    <span>
-                      <strong>{displayToast.title}</strong>
-                      {displayToast.detail ? ` · ${displayToast.detail}` : ""}
-                    </span>
-                    {displayToast.showAction && toast.actionLabel && toast.onAction && (
-                      <button
-                        type="button"
-                        className="btn xs em"
-                        onClick={() => {
-                          toast.onAction?.();
-                          dismissToast(toast.id);
-                        }}
-                      >
-                        {toast.actionLabel}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      style={{ color: "var(--ink-3)", display: "inline-flex" }}
-                      aria-label="Dismiss"
-                      onClick={() => dismissToast(toast.id)}
-                    >
-                      <CloseIcon size={11} />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+        {toastHost}
       </div>
     </div>
   );

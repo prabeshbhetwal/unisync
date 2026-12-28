@@ -13,7 +13,7 @@ use unisync_core::{
     EngineEvent, PrivacyPolicyConfig, SearchFilter, SecretVault, StoredSecrets, TransferStatus,
     UniSyncEngine, SPILLED_MANIFEST_MIME,
 };
-use unisync_protocol::{PairingMode, PlatformKind};
+use unisync_protocol::{OtpChannel, OtpInfo, PairingMode, PlatformKind};
 
 fn test_config(dir: &Path, name: &str, platform: PlatformKind) -> EngineConfig {
     let mut cfg = EngineConfig::default_for(dir.to_path_buf(), name.to_string(), platform);
@@ -429,8 +429,9 @@ async fn backup_exports_over_500_items_with_multi_file_folders_and_rejects_unkno
     let restored_folder = page1
         .into_iter()
         .chain(page2)
-        .find(|r| r.id == folder_rec.id)
+        .find(|r| r.content_hash == folder_rec.content_hash)
         .expect("folder item restored from backup");
+    assert_ne!(restored_folder.id, folder_rec.id);
     let stage_dir = dst_dir.path().join("restored-stage");
     let staged = dst
         .stage_file_bundle(&restored_folder, &stage_dir)
@@ -442,7 +443,8 @@ async fn backup_exports_over_500_items_with_multi_file_folders_and_rejects_unkno
 
     // Sanity check BackupArchive directly constructed with wrong version.
     let empty_bad = BackupArchive {
-        schema_version: 2,
+        routes: Default::default(),
+        schema_version: 99,
         exported_at_ms: 1,
         items: vec![],
         blobs: vec![],
@@ -455,6 +457,79 @@ async fn backup_exports_over_500_items_with_multi_file_folders_and_rejects_unkno
 
     dst.shutdown();
     src.shutdown();
+}
+
+#[tokio::test]
+async fn backup_reports_missing_attachments_and_restores_available_legacy_clips() {
+    let source = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    let src = UniSyncEngine::start(test_config(source.path(), "Src", PlatformKind::Linux))
+        .await.unwrap();
+    let text = src.capture_local_text(
+        "available clipboard text".into(), None, None, &ClipboardProbe::default(),
+    ).await.unwrap().unwrap();
+    let path = source.path().join("sample.bin");
+    std::fs::write(&path, vec![42; 8_192]).unwrap();
+    let file = src.capture_local_files(vec![path.clone()], &ClipboardProbe::default())
+        .await.unwrap().unwrap();
+    let pass = "synthetic-backup-passphrase";
+    let complete = src.export_backup(pass).unwrap();
+    let mut legacy = import_encrypted_backup(&complete, pass).unwrap();
+    assert_eq!(legacy.items.len(), 2);
+    legacy.schema_version = 1;
+    legacy.routes.clear();
+    legacy.blobs.clear();
+    let original_badge_deadline = unisync_core::now_unix_ms() + 300_000;
+    let legacy_text = legacy.items.iter_mut().find(|record| record.id == text.id).unwrap();
+    legacy_text.expires_at_ms = Some(original_badge_deadline);
+    legacy_text.otp_info = Some(OtpInfo {
+        code: "482910".into(),
+        normalized_code: "482910".into(),
+        service_name: None,
+        domain_hint: None,
+        channel: OtpChannel::Sms,
+        sender_label: None,
+        confidence: 95,
+        consumed_at_ms: None,
+        badge_expires_at_ms: None,
+    });
+    let sealed = export_encrypted_backup(&legacy, pass).unwrap();
+
+    let limited_dir = tempdir().unwrap();
+    let limited = UniSyncEngine::start(test_config(limited_dir.path(), "Limited", PlatformKind::Linux))
+        .await.unwrap();
+    let existing = limited_dir.path().join("existing.bin");
+    std::fs::write(&existing, vec![24; 4_096]).unwrap();
+    limited.capture_local_files(vec![existing], &ClipboardProbe::default()).await.unwrap().unwrap();
+    limited.set_retention_policy(u64::MAX, 5_120);
+    let near_full = limited.import_backup_with_report(&complete, pass).unwrap();
+    assert_eq!(near_full.value, 1);
+    assert_eq!(near_full.skipped[0].item_id, file.id);
+    assert_eq!(near_full.skipped[0].reason, "storageLimit");
+
+    let dst = UniSyncEngine::start(test_config(target.path(), "Dst", PlatformKind::Linux))
+        .await.unwrap();
+    let restored = dst.import_backup_with_report(&sealed, pass).unwrap();
+    assert_eq!(restored.value, 1);
+    assert_eq!(restored.skipped[0].item_id, file.id);
+    assert_eq!(restored.skipped[0].file_name.as_deref(), Some("sample.bin"));
+    let restored_text = dst.search(&SearchFilter::default()).unwrap().pop().unwrap();
+    assert_eq!(restored_text.expires_at_ms, None);
+    assert_eq!(restored_text.otp_info.unwrap().badge_expires_at_ms, Some(original_badge_deadline));
+    assert_eq!(dst.import_backup_with_report(&sealed, pass).unwrap().value, 0);
+    assert_eq!(src.import_backup_with_report(&sealed, pass).unwrap().value, 0);
+
+    let capped = src.export_backup_with_report(pass, 4_096).unwrap();
+    assert_eq!(capped.skipped[0].reason, "sizeLimit");
+    let blob = file.representations.iter().find_map(|rep| rep.blob_ref.as_ref()).unwrap();
+    let hash = blob.file_manifest.iter().find(|entry| !entry.is_dir)
+        .map_or(blob.blob_hash, |entry| entry.blake3);
+    src.blob_store().delete_blob(&hash).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let report = src.export_backup_with_report(pass, 2 * 1024 * 1024).unwrap();
+    assert_eq!(report.skipped[0].item_id, file.id);
+    let exported = import_encrypted_backup(&report.value, pass).unwrap();
+    assert_eq!(exported.items.iter().map(|record| record.id).collect::<Vec<_>>(), vec![text.id]);
 }
 
 #[tokio::test]

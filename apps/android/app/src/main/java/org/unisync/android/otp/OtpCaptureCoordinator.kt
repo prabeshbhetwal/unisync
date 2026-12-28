@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.nativebridge.OtpCaptureRequest
 import org.unisync.android.nativebridge.OtpChannel
 import org.unisync.android.nativebridge.OtpConfig
@@ -26,6 +27,7 @@ import java.security.SecureRandom
  */
 object OtpCaptureCoordinator {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private const val BROADCAST_LIMIT_MS = 9_000L
     private val random = SecureRandom()
 
     private val _redactionDetected = MutableStateFlow(false)
@@ -65,12 +67,42 @@ object OtpCaptureCoordinator {
             return
         }
 
-        scope.launch {
-            if (!UniSyncForegroundService.hasProfile(appContext)) return@launch
-            if (!UniSyncForegroundService.start(appContext)) return@launch
-            if (!UniSyncForegroundService.awaitEngine()) return@launch
-            runCatching { UniSyncBridge.captureOtp(request) }
+        scope.launch { capture(appContext, request) }
+    }
+
+    /** Android allows a broadcast about ten seconds. Work still running after that carries on. */
+    internal fun submitFromBroadcast(context: Context, requests: List<OtpCaptureRequest>, finish: () -> Unit) {
+        val appContext = context.applicationContext
+        captureDispatcherForTesting?.let { sink ->
+            requests.forEach(sink)
+            finish()
+            return
         }
+        scope.launch {
+            val work = scope.launch {
+                requests.forEach { capture(appContext, it, announceBlockedStart = true) }
+            }
+            try {
+                withTimeoutOrNull(BROADCAST_LIMIT_MS) { work.join() }
+            } finally {
+                finish()
+            }
+        }
+    }
+
+    /**
+     * Resumes sync when needed, unless the user stopped it, then hands the text to the engine.
+     * [announceBlockedStart] tells the user when Android refuses to start sync from the background.
+     */
+    internal suspend fun capture(
+        context: Context,
+        request: OtpCaptureRequest,
+        announceBlockedStart: Boolean = false
+    ) {
+        if (!UniSyncForegroundService.hasProfile(context)) return
+        if (!UniSyncForegroundService.resumeIfAllowed(context, announceBlockedStart)) return
+        if (!UniSyncForegroundService.awaitEngine()) return
+        withContext(Dispatchers.IO) { runCatching { UniSyncBridge.captureOtp(request) } }
     }
 
     /**
@@ -82,8 +114,8 @@ object OtpCaptureCoordinator {
         if (!UniSyncForegroundService.hasProfile(appContext)) {
             return@withContext Result.failure(IllegalStateException("UniSync profile is not initialized yet."))
         }
-        if (!UniSyncForegroundService.start(appContext) || !UniSyncForegroundService.awaitEngine()) {
-            return@withContext Result.failure(IllegalStateException("UniSync sync engine is not running."))
+        if (!UniSyncForegroundService.resumeIfAllowed(appContext) || !UniSyncForegroundService.awaitEngine()) {
+            return@withContext Result.failure(IllegalStateException("Sync is off. Start it, then try again."))
         }
         val code = (100_000 + random.nextInt(900_000)).toString()
         val request = OtpCaptureRequest(

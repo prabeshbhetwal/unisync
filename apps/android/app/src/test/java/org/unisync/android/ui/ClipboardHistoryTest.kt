@@ -114,4 +114,21 @@ class ClipboardHistoryTest {
         assertFalse(history.failed)
         assertEquals("image-1", history.visibleItems(0).single().id)
     }
+
+    @Test
+    fun failedRefreshKeepsClipsButNotForAnotherSearch() = runBlocking {
+        var available = true
+        val history = ClipboardHistory("", ClipFilter.ALL, null) { _, _ ->
+            check(available) { "Vault is busy" }
+            page(listOf(image(1)))
+        }
+        history.load()
+        available = false
+        history.load()
+        assertTrue(history.failed)
+        assertEquals("image-1", history.visibleItems(0).single().id)
+        history.search("receipt")
+        assertTrue(history.failed)
+        assertTrue(history.visibleItems(0).isEmpty())
+    }
 }

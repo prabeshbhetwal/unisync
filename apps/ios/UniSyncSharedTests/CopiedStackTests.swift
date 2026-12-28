@@ -156,7 +156,7 @@ final class CopiedStackTests: XCTestCase {
         XCTAssertTrue(decodedState.canUndo)
         XCTAssertFalse(decodedState.canRedo)
         XCTAssertEqual(decodedState.undoLabel, "paste_next")
-        XCTAssertEqual(decodedState.formattedUndoAction, "Undo Pop")
+        XCTAssertEqual(decodedState.formattedUndoAction, "Undo Copy")
 
         let pastePayload: [String: Any] = [
             "state": stateDict,
@@ -222,6 +222,26 @@ final class CopiedStackTests: XCTestCase {
         XCTAssertTrue(lockedController.state.locked)
         XCTAssertEqual(lockedController.state.count, 0)
         XCTAssertEqual(lockedBackend.recordedOps, ["stack.state"])
+    }
+
+    @MainActor
+    func testFailedRefreshKeepsTheLastState() async {
+        @MainActor final class Connection { var fails = false }
+        let connection = Connection()
+        let clip = SyntheticClip.make(text: "Synthetic item")
+        let backend = SyntheticStackBackend(clips: [clip])
+        let transport = backend.makeTransport()
+        let controller = CopiedStackController { operation, args in
+            if connection.fails { throw CocoaError(.fileReadUnknown) }
+            return try await transport(operation, args)
+        }
+        await controller.bootstrap(initialIDs: [clip.id])
+        XCTAssertEqual(controller.state.count, 1)
+
+        connection.fails = true
+        await controller.refresh()
+        XCTAssertEqual(controller.state.items.map(\.clipId), [clip.id])
+        XCTAssertNotNil(controller.errorMessage)
     }
 
     // MARK: - Paste Next Across Modes (FIFO, LIFO, Keep/Loop)
@@ -353,7 +373,8 @@ final class CopiedStackTests: XCTestCase {
 
         // Undo back to [A, B], then test Join All
         _ = await controller.undo()
-        let joined = await controller.joinAll(separator: ", ", clear: true) { text, _ in
+        let joined = await controller.joinAll(separator: ", ", clear: true) { text, _, validate in
+            try await validate()
             XCTAssertEqual(text, "Line One, Line Two")
             XCTAssertEqual(controller.state.count, 2)
         }
@@ -495,6 +516,35 @@ final class CopiedStackTests: XCTestCase {
     }
 
     @MainActor
+    func testACopyIsNotReportedAsFailedWhenTheStackCannotBeReadBack() async {
+        let clips = ["First", "Second", "Third"].map { SyntheticClip.make(text: $0) }
+        let backend = SyntheticStackBackend(clips: clips)
+        let controller = CopiedStackController(transport: backend.makeTransport())
+        await controller.bootstrap(initialIDs: clips.map(\.id))
+        XCTAssertEqual(controller.state.count, 3)
+        var written: [String] = []
+        func copyNext() async -> CopiedStackPasteNextResponse? {
+            await controller.pasteNext { record, validate in
+                try await validate()
+                written.append(try XCTUnwrap(record["id"] as? String))
+            }
+        }
+
+        backend.ackLosesState = true
+        let first = await copyNext()
+        XCTAssertNotNil(first)
+        XCTAssertNil(controller.lastError)
+        XCTAssertEqual(controller.notice, "Copied, but the stack could not be reloaded.")
+        XCTAssertFalse(backend.ackLosesState, "The refresh after the copy must have been tried and failed.")
+
+        let second = await copyNext()
+        XCTAssertEqual(second?.state.count, 1)
+        XCTAssertEqual(written.count, 2)
+        XCTAssertEqual(written.map { $0.lowercased() }, clips.prefix(2).map { $0.id.lowercased() },
+                       "The copies must follow the stack in order, without repeating a clip.")
+    }
+
+    @MainActor
     func testFailedClipboardWritesAndSuspensionDoNotCommitTheQueue() async {
         let clip = SyntheticClip.make(text: "Synthetic item")
         let backend = SyntheticStackBackend(clips: [clip])
@@ -507,7 +557,7 @@ final class CopiedStackTests: XCTestCase {
         }
         XCTAssertNil(failed)
         XCTAssertEqual(controller.state.count, 1)
-        let failedJoin = await controller.joinAll { _, _ in
+        let failedJoin = await controller.joinAll { _, _, _ in
             throw CopiedStackError.transport("Synthetic failure")
         }
         XCTAssertNil(failedJoin)
@@ -615,6 +665,8 @@ private struct SyntheticClip {
 
 @MainActor
 private final class SyntheticStackBackend {
+    /// The next acknowledgement commits, but its reply has no state and the following read fails once.
+    var ackLosesState = false
     private struct Entry {
         let entryId: String
         let clipId: String
@@ -682,6 +734,10 @@ private final class SyntheticStackBackend {
 
         switch operation {
         case "stack.state":
+            if ackLosesState {
+                ackLosesState = false
+                throw WireError(message: "storage_error: the stack could not be read")
+            }
             return ["state": stateDict()]
 
         case "stack.load":
@@ -833,6 +889,9 @@ private final class SyntheticStackBackend {
             if pending.undo { pushUndo(label: pending.snapshot.label) }
             restore(pending.snapshot)
             lastStagedAtMs = pending.stagedAt
+            if ackLosesState {
+                return ["committed": true, "warning": "Copied, but the stack could not be reloaded."]
+            }
             return ["state": stateDict()]
 
         case "stack.paste_next":

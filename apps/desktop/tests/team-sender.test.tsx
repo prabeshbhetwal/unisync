@@ -188,6 +188,16 @@ test("native rejection on an offline target preserves staged UUIDs and recipient
   expect(text()).not.toContain("Cancelled");
 });
 
+test("sending to a chosen person starts with that person selected", async () => {
+  await render({ initialRecipientId: "alex" });
+  await click("Send to 1 device");
+  await expire();
+  expect(plans[0].routes).toMatchObject([{ recipient_user_id: "alex", recipient_device_ids: ["pc"], item_ids: [clip.id] }]);
+  // Someone who isn't in this team is not selected, and nobody else is chosen instead.
+  await render({ initialRecipientId: "stranger" });
+  expect(text()).not.toContain("Send to 1 device");
+});
+
 test("failed or invalid file staging does not create a sendable placeholder", async () => {
   await render({ items: [], stagedItemIds: [] });
   for (const result of [() => { throw new Error("offline"); }, () => [{ ...file, id: "staged-file-0" }]]) {

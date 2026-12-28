@@ -14,7 +14,7 @@ struct RootTabView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("onboarding.complete") private var onboardingComplete = false
-    @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
+    @AppStorage("workspace.contentHidden") private var contentHidden = false
     @State private var upgradeGuide: UpgradeGuide?
     @State private var checkedUpgradeGuide = false
     @AppStorage("updates.dismissedVersion") private var dismissedVersion = ""
@@ -35,7 +35,7 @@ struct RootTabView: View {
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
-        let canShowGuide = pendingPanel == nil && navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true
+        let canShowGuide = pendingPanel == nil && navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true && store.pairingRequest == nil
             && store.message == nil && alertMessage == nil
 
         ZStack {
@@ -45,7 +45,8 @@ struct RootTabView: View {
                         .environment(\.dockTabIsActive, navigation.tab == tab)
                         .opacity(navigation.tab == tab ? 1 : 0)
                         .allowsHitTesting(navigation.tab == tab)
-                        .accessibilityHidden(navigation.tab != tab)
+                        // Decided here only: an outer `accessibilityHidden(false)` would expose every tab again.
+                        .accessibilityHidden(navigation.tab != tab || contentHidden)
                 }
             }
         }
@@ -57,7 +58,7 @@ struct RootTabView: View {
             if !keyboardVisible {
                 dock
                     // Keep the dock out of the accessibility tree until we know which surface is active.
-                    .accessibilityHidden(!checkedUpgradeGuide || upgradeGuide != nil)
+                    .accessibilityHidden(!checkedUpgradeGuide || upgradeGuide != nil || contentHidden)
                     .transition(.identity)
             }
         }
@@ -84,13 +85,18 @@ struct RootTabView: View {
                         .presentationDragIndicator(.visible)
                 }
             }
+            .modifier(ToastOverlay())
             .tint(appearance.accent.fg(for: effectiveScheme))
             .modifier(pairingAlert(inPanel: true))
+            .modifier(pairingConfirmation(inPanel: true))
             .alert("UniSync", isPresented: Binding(
                 get: { store.message != nil && incomingPairing == nil },
                 set: { if !$0 { store.message = nil } }
             )) { Button("OK") { store.message = nil } }
             message: { Text(store.message ?? "") }
+        }
+        .onChange(of: store.movingFiles, initial: true) { _, moving in
+            UIApplication.shared.isIdleTimerDisabled = moving
         }
         .onChange(of: store.showCircle, initial: true) { _, show in
             if show {
@@ -101,7 +107,9 @@ struct RootTabView: View {
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .tint(appearance.accent.fg(for: effectiveScheme))
         .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active, initial: true) { _, ready in
+            #if !UNISYNC_APP_STORE
             if ready { store.checkForUpdates(automatic: true) }
+            #endif
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             if navigation.tab != .settings, let update = store.updateInfo, update.update_available,
@@ -118,6 +126,14 @@ struct RootTabView: View {
                 .background(.thinMaterial)
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if navigation.panel == nil, let prompt = store.nearbyPairing, prompt.incoming, prompt.isWaitingForOtherDevice {
+                NearbyApprovalNotice(prompt: prompt)
+                    .padding(.horizontal)
+                    .frame(minHeight: 44)
+                    .background(.thinMaterial)
+            }
+        }
         .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active ? shortcuts.request : nil, initial: true) { _, tool in
             guard let tool else { return }
             navigation.open(.shelf)
@@ -130,51 +146,16 @@ struct RootTabView: View {
             store.requestedTab = nil
         }
         .onChange(of: store.nearbyPairing, initial: true) { _, prompt in
-            incomingPairing = prompt?.incoming == true ? prompt : nil
+            incomingPairing = prompt?.incoming == true && prompt?.approved != true ? prompt : nil
         }
-        .overlay(alignment: .top) {
-            VStack(spacing: 8) {
-                if remoteArrivals, let arrival = store.arrival {
-                    ToastBanner(
-                        text: "From \(arrival.item.sourceDevice) · \(arrival.item.type.title)",
-                        symbol: "arrow.down.circle.fill",
-                        kind: .info,
-                        actionTitle: "Copy",
-                        action: {
-                            store.copy(arrival.item)
-                            store.dismissArrival()
-                        },
-                        onDismiss: { store.dismissArrival() }
-                    )
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                }
-                if let deletion = store.visibleDeleteToast {
-                    ToastBanner(
-                        text: "Item removed · Undo available",
-                        symbol: "trash.slash",
-                        kind: .warning,
-                        actionTitle: "Undo",
-                        action: { store.undo(deletion) },
-                        onDismiss: { store.dismissDeleteToast() }
-                    )
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                }
-                if let toast = store.statusToast {
-                    ToastBanner(
-                        text: toast.text,
-                        symbol: toast.symbol,
-                        kind: toast.kind,
-                        actionTitle: nil,
-                        action: nil,
-                        onDismiss: { store.dismissStatusToast() }
-                    )
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                }
+        .modifier(ToastOverlay())
+        .overlay {
+            if store.movingProfile {
+                ProgressView("Moving your clips to shared storage…")
+                    .controlSize(.large)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             }
-            .padding(.top, 8)
-            .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.arrival?.id)
-            .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.visibleDeleteToast?.id)
-            .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15), value: store.statusToast?.id)
         }
         .fullScreenCover(isPresented: Binding(
             get: { !onboardingComplete }, set: { if !$0 { onboardingComplete = true } }
@@ -228,6 +209,7 @@ struct RootTabView: View {
             Text(alertMessage ?? "")
         }
         .modifier(pairingAlert(inPanel: false))
+        .modifier(pairingConfirmation(inPanel: false))
         .sensoryFeedback(.success, trigger: store.hapticSuccessCount)
         .sensoryFeedback(.selection, trigger: store.hapticSelectionCount)
         .sensoryFeedback(.warning, trigger: store.hapticWarningCount)
@@ -246,6 +228,12 @@ struct RootTabView: View {
                                 symbol: "person.3", kind: .info, duration: .seconds(7))
             }
         }
+    }
+
+    private func pairingConfirmation(inPanel: Bool) -> PairingConfirmation {
+        let ownsRequest = inPanel == (navigation.panel != nil)
+        return PairingConfirmation(
+            request: ownsRequest && onboardingComplete && upgradeGuide == nil ? store.pairingRequest : nil)
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -320,6 +308,7 @@ struct RootTabView: View {
                     .foregroundStyle(active ? AnyShapeStyle(pill.foreground) : AnyShapeStyle(.secondary))
                     .contentShape(Capsule())
                 }
+                .keyboardShortcut(KeyEquivalent(Character("\((DockTab.allCases.firstIndex(of: tab) ?? 0) + 1)")), modifiers: .command)
                 .accessibilityIdentifier("dock.\(tab.rawValue)")
                 .accessibilityLabel(tab.rawValue)
                 .accessibilityValue(badge > 0 ? "\(badge) pending" : "")
@@ -377,7 +366,7 @@ private struct VerificationCodesView: View {
                         onToggleMask: { store.toggleRevealOtp(item) },
                         onCopy: { store.copyOtp(item) }, onBurn: { store.burnOtp(item) },
                         onAutoFillAndBurn: { store.copyAndBurnOtp(item) },
-                        onDismissNotOtp: { store.dismissOtp(item, suppressSender: true) },
+                        onDismissNotOtp: { store.dismissOtp(item, suppressSender: $0) },
                         onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) },
                         onOpenDetails: { detail = item })
                         .listRowBackground(Color.clear).listRowSeparator(.hidden)
@@ -396,7 +385,11 @@ private struct VerificationCodesView: View {
             .navigationTitle("Codes")
             .sheet(item: $detail) { PasteDetailSheet(item: $0) }
             .onChange(of: store.activeOtps.map(\.id)) { _, ids in
-                if let detail, !ids.contains(detail.id) { self.detail = nil }
+                guard let open = detail, !ids.contains(open.id) else { return }
+                Task {
+                    let gone = await store.isRemoved(open.id)
+                    if gone, detail?.id == open.id { detail = nil }
+                }
             }
         }
     }
@@ -415,7 +408,11 @@ private struct NearbyPairingAlert: ViewModifier {
             Button("Use Teams instead") { respond(prompt, .teams) }
             Button("Deny", role: .cancel) { respond(prompt, .deny) }
         } message: { prompt in
-            Text("\(prompt.platform) · Only pair a device you own. Check both screens for code \(prompt.verification_code).")
+            if prompt.verification_code.isEmpty {
+                Text("\(prompt.platform) · Only pair a device you own. It used your PIN or QR code and wants to join.")
+            } else {
+                Text("\(prompt.platform) · Only pair a device you own. Check both screens for code \(prompt.verification_code).")
+            }
         }
     }
 }

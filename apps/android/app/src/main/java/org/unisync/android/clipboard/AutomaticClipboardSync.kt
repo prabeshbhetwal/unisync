@@ -13,7 +13,7 @@ import org.unisync.android.ui.theme.UniSyncPrefs
 internal fun canAutoCaptureOnFocus(automaticSync: Boolean, autoCaptureOnOpen: Boolean): Boolean =
     automaticSync && autoCaptureOnOpen
 
-// A foreground service keeps sync alive but grants no clipboard access. On Android 10+
+// A foreground service keeps sync alive but cannot read the clipboard. On Android 10+
 // only the selected default keyboard can observe copies while another app has focus.
 internal fun canAutoCaptureInService(context: Context): Boolean =
     UniSyncPrefs.automaticClipboardSync(context) &&
@@ -26,7 +26,8 @@ internal fun canAutoCaptureFromDefaultIme(automaticSync: Boolean, explicit: Bool
 internal data class PendingRemotePaste(
     val item: PasteItem,
     val revision: Long,
-    val accessAtArrival: Long?
+    val accessAtArrival: Long?,
+    val arrivedMs: Long = revision
 )
 
 /**
@@ -55,7 +56,7 @@ internal class IncomingPasteQueue {
             if (revision < newest.revision) return null
             if (item.id == newest.item.id && revision <= newest.revision) return null
         }
-        val entry = PendingRemotePaste(item, revision, accessVersion)
+        val entry = PendingRemotePaste(item, revision, accessVersion, arrivedMs = nowMs)
         newestRemote = entry
         mutablePending.value = entry
         return entry
@@ -75,6 +76,8 @@ internal class IncomingPasteQueue {
         automaticSyncEnabled: () -> Boolean,
         allowsTextPaste: suspend () -> Boolean,
         canInspectClipboard: () -> Boolean,
+        // Returns true once the entry is settled, or false to keep it for a later attempt.
+        applyWithoutReading: (PendingRemotePaste) -> Boolean = { false },
         apply: (PasteItem, Long, Boolean) -> Unit
     ): Boolean {
         if (!automaticSyncEnabled()) {
@@ -88,8 +91,15 @@ internal class IncomingPasteQueue {
             return false
         }
         if (allowsText) {
-            if (!canInspectClipboard()) return false
-            apply(entry.item, entry.revision, entry.accessAtArrival == currentAccessVersion)
+            if (canInspectClipboard()) {
+                // A clip that could not be written stays queued for the next attempt.
+                val applied = runCatching {
+                    apply(entry.item, entry.revision, entry.accessAtArrival == currentAccessVersion)
+                }
+                if (applied.isFailure) return false
+            } else if (!applyWithoutReading(entry)) {
+                return false
+            }
         }
         clearIfCurrent(entry)
         return allowsText

@@ -243,6 +243,8 @@ public enum UniSyncSharedContainer {
             do {
                 try copyLegacyProfileToSharedGroup(from: legacyDir, to: groupDir)
                 hardenProfileDirectory(groupDir)
+                // The old copy stays until the shared one has proved itself. Keep it out of backups meanwhile.
+                applyStorageProtection(to: legacyDir)
                 return ProfileResolution(
                     directory: groupDir,
                     isSharedAppGroup: true,
