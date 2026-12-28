@@ -12,7 +12,7 @@ struct UpgradeGuideView: View {
                     ForEach(guide.tips) { tip in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(tip.title).font(.headline)
-                            Text(tip.instruction).foregroundStyle(.secondary)
+                            Text(tip.instruction).foregroundStyle(.secondaryText)
                         }
                         .accessibilityElement(children: .combine)
                     }
@@ -21,12 +21,13 @@ struct UpgradeGuideView: View {
                             dismiss()
                             openSettings()
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(UniSyncSecondaryButtonStyle())
                     }
                 }
                 .frame(maxWidth: 560, alignment: .leading)
                 .padding(24)
             }
+            .themedForm()
             .navigationTitle("What’s new in UniSync")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

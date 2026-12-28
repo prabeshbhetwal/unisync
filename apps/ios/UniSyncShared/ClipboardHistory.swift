@@ -4,16 +4,16 @@ import Foundation
 /// native search with an opaque keyset cursor and Space checks on every page.
 struct ClipboardHistoryQuery: Equatable, Sendable {
     var text = ""
-    var filter: FeedFilter = .all
+    var filter: ShelfTypeFilter = .all
+    var pinnedOnly = false
     var deviceID: String?
 
     func arguments(cursor: String?) throws -> String {
         var args = ShelfCodec.queryArgs(
-            tab: deviceID ?? "all", query: text, typeFilter: .all, spaceScope: nil,
-            pinnedOnly: filter == .pinned, limit: 200, cursor: cursor, includeHits: false
+            tab: deviceID ?? "all", query: text, typeFilter: filter, spaceScope: nil,
+            pinnedOnly: pinnedOnly, limit: 200, cursor: cursor, includeHits: false
         )
         args["sort_order"] = "pinned_first"
-        args["smart_lens"] = filter.smartLens?.rawValue
         return String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
     }
 }

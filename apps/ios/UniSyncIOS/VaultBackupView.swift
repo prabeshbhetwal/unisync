@@ -38,7 +38,7 @@ struct VaultBackupView: View {
     var body: some View {
         List {
             if workSafe {
-                Label("Work Safe is on. Turn it off in Spaces to use a full vault backup.",
+                Label("Work Safe is on. Turn it off in Spaces to back up everything.",
                       systemImage: "lock.shield")
                     .listRowBackground(UniSyncTokens.color("surface.raised", colors))
             }
@@ -54,10 +54,10 @@ struct VaultBackupView: View {
             Section {
                 Label {
                     Text(restoring
-                        ? "Choose a .unisync backup from desktop or mobile. New clips go into Personal, even if they came from Work."
-                        : "Save history from all Spaces and cached attachments in a .unisync file. Space assignments, pairings and device keys aren’t included.")
+                        ? "Choose a .unisync backup from desktop or mobile. \(BackupReport.restoreDestination)"
+                        : "Save history from all Spaces and cached attachments in a .unisync file. Pairings and device keys aren’t included.")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondaryText)
                 } icon: {
                     Image(systemName: "lock.shield")
                         .foregroundStyle(appearance.accent.fg(for: colors))
@@ -72,9 +72,9 @@ struct VaultBackupView: View {
                 }
                 if !restoring || selected != nil { secretFields }
             } header: {
-                Text(restoring ? "Restore history" : "Encrypted archive")
+                Text(restoring ? "Restore history" : "Encrypted archive").foregroundStyle(.secondaryText)
             } footer: {
-                Text("For archives larger than 64 MiB, use UniSync desktop.")
+                Text("For a backup over 64 MB, use UniSync on a computer.").foregroundStyle(.secondaryText)
             }
             .disabled(busy || !accessible)
             .listRowBackground(UniSyncTokens.color("surface.raised", colors))
@@ -84,8 +84,8 @@ struct VaultBackupView: View {
                     .frame(maxWidth: .infinity)
                     .listRowBackground(Color.clear)
             } else if !store.nativeReady {
-                Text("Wait for the vault to open before backing up or restoring.")
-                    .foregroundStyle(.secondary)
+                Text("Wait for UniSync to finish opening before you back up or restore.")
+                    .foregroundStyle(.secondaryText)
             } else if let failure {
                 Label(failure, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(UniSyncTokens.color("status.danger.fg", colors))
@@ -100,6 +100,7 @@ struct VaultBackupView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .readableWidth()
         .background(UniSyncTokens.color("surface.canvas", colors))
         .scrollDismissesKeyboard(.interactively)
         .onChange(of: restoring) { _, _ in
@@ -132,7 +133,9 @@ struct VaultBackupView: View {
         }
         .onDisappear {
             clearSecret()
-            operation?.cancel()
+            confirming = false
+            // Changing tabs also ends up here. Only leaving the page stops a backup or restore that is running.
+            if active { operation?.cancel() }
         }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
             switch result {
@@ -151,11 +154,11 @@ struct VaultBackupView: View {
                 exporting = nil
             }
         }
-        .alert("Merge backup into this vault?", isPresented: $confirming) {
+        .alert("Merge this backup into your history?", isPresented: $confirming) {
             Button("Cancel", role: .cancel) {}
             Button("Merge clips") { restore() }
         } message: {
-            Text("Newer versions of matching clips may update your history. Other clips and paired devices stay in place. Only restore a backup you trust.")
+            Text("\(BackupReport.restoreDestination) Newer versions of matching clips may update your history. Other clips and paired devices stay in place. Only restore a backup you trust.")
         }
     }
 
@@ -179,7 +182,7 @@ struct VaultBackupView: View {
         } else if !restoring {
             Text("Use several unrelated words or a password manager. UniSync can’t recover a lost passphrase.")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.secondaryText)
         }
         Button {
             focused = nil
@@ -217,9 +220,9 @@ struct VaultBackupView: View {
                 guard !Task.isCancelled else { return }
                 // Do not display URLs, provider errors, or any user-supplied values.
                 if error as? VaultFileError == .tooLarge || error.localizedDescription.contains("64 MiB") {
-                    failure = "This backup exceeds the 64 MiB mobile limit. Use UniSync desktop."
+                    failure = "This backup is over the 64 MB limit on phones and tablets. Use UniSync on a computer."
                 } else if error.localizedDescription.contains("Work Safe") {
-                    failure = "Work Safe is on. Turn it off in Spaces to use a full vault backup."
+                    failure = "Work Safe is on. Turn it off in Spaces to back up everything."
                 } else if error.localizedDescription.contains("Another backup") {
                     failure = "Another backup is in progress."
                 } else {
@@ -249,7 +252,7 @@ struct VaultBackupView: View {
     private func stage(_ source: URL) {
         clearSecret()
         selected = nil
-        perform("Reading backup…", fallback: "Couldn’t open this file. Choose a UniSync vault backup.") {
+        perform("Reading backup…", fallback: "Couldn’t open this file. Choose a UniSync backup.") {
             let slot = try await MobileWorkspace.request("backup.prepare")
             guard let id = slot["id"] as? String, let path = slot["path"] as? String,
                   let limit = slot["maxBytes"] as? Int else { throw VaultFileError.invalid }

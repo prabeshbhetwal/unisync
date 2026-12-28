@@ -5,6 +5,7 @@ struct OnboardingView: View {
     let complete: (Destination) -> Void
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
@@ -17,9 +18,9 @@ struct OnboardingView: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Your clipboard, everywhere. Encrypted.")
-                            .font(.largeTitle.bold())
+                            .font(.largeTitle.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                        Text("Sync clipboard history with devices you own. In Teams, other people only receive items you choose to send.")
+                        Text("Sync clipboard history with devices you own. In a team, other people only get what you choose to send.")
                             .font(.body)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
@@ -37,41 +38,40 @@ struct OnboardingView: View {
                         }
                     }
 
-                    SectionCard {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("Make it yours")
-                                .font(.headline)
-                            Picker("Appearance", selection: $appearance.mode) {
-                                ForEach(ThemeMode.allCases) { Text($0.displayName).tag($0) }
-                            }
-                            .pickerStyle(.segmented)
-                            AccentPicker()
-                        }
-                    }
+                    // At the largest sizes three buttons fill the screen, so they scroll with the page.
+                    if typeSize.isAccessibilitySize { choices }
                 }
                 .frame(maxWidth: 560, alignment: .leading)
                 .padding(24)
             }
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 10) {
-                    Button("Start Local") { complete(.local) }
-                        .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-                    Button("Join or create a team") { complete(.teams) }
-                        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
-                    Button("Sync my own devices") { complete(.personal) }
-                        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
-                }
-                .frame(maxWidth: 560)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 12)
-                .background(UniSyncTokens.color("surface.base", effectiveScheme))
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(UniSyncTokens.color("border.subtle", effectiveScheme))
-                        .frame(height: 1)
+                if !typeSize.isAccessibilitySize {
+                    choices
+                        .frame(maxWidth: 560)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity)
+                        .background(UniSyncTokens.color("surface.base", effectiveScheme))
+                        .overlay(alignment: .top) {
+                            Rectangle()
+                                .fill(UniSyncTokens.color("border.subtle", effectiveScheme))
+                                .frame(height: 1)
+                        }
                 }
             }
+        }
+    }
+
+    private var choices: some View {
+        VStack(spacing: 10) {
+            Button("Sync my own devices") { complete(.personal) }
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+            Button("Create or join a team") { complete(.teams) }
+                .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
+            Button("Use on this \(UIDevice.current.localizedModel) only") { complete(.local) }
+                .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
+                .accessibilityIdentifier("onboarding.local")
         }
     }
 }

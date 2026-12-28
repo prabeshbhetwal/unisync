@@ -40,7 +40,7 @@
 		<string>_unisync-team._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan pairing QR codes shown on your other UniSync devices to connect them to your Circle.</string>
+	<string>Scan pairing QR codes shown on your other UniSync devices to pair them with this one.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Check it is you before showing Personal clips again.</string>
 	<key>NSLocalNetworkUsageDescription</key>

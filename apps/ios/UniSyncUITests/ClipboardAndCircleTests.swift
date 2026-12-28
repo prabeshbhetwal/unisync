@@ -27,29 +27,30 @@ final class ClipboardAndCircleTests: XCTestCase {
         }
         XCTAssertFalse(app.tabBars.buttons["Teams"].exists)
         app.buttons["dock.shelf"].tap()
-        for title in ["Pinned clips", "Copied Stack", "Team Inbox", "Spaces", "Browse all clips",
-                      "Personal Circle", "Teams & members", "Send to Team"] {
+        XCTAssertTrue(app.navigationBars["More"].waitForExistence(timeout: 5))
+        for title in ["Quick Shelf", "Copied Stack", "Pinned clips", "Devices", "Team", "Team inbox",
+                      "Send to team", "Spaces"] {
             let button = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
             scrollToHittable(button, in: app)
         }
-        app.buttons["Personal Circle"].firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["Circle"].waitForExistence(timeout: 5))
+        app.buttons["Devices"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 5))
     }
 
     @MainActor
     private func openCircle(in app: XCUIApplication) {
         app.buttons["dock.shelf"].tap()
-        let circle = app.buttons["Personal Circle"].firstMatch
+        let circle = app.buttons["Devices"].firstMatch
         scrollToHittable(circle, in: app)
         circle.tap()
-        XCTAssertTrue(app.navigationBars["Circle"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 5))
     }
 
     @MainActor
     func testJoinOffersNearbyDevicesWithoutAnAdvertisedRoom() {
         let app = launchApp()
         app.buttons["dock.shelf"].tap()
-        let members = app.buttons["Teams & members"].firstMatch
+        let members = app.buttons["Team"].firstMatch
         scrollToHittable(members, in: app)
         members.tap()
         let join = app.buttons["teams.toggleJoin"].firstMatch
@@ -63,7 +64,7 @@ final class ClipboardAndCircleTests: XCTestCase {
     func testTeamInboxRefreshesAfterResuming() throws {
         let app = launchApp()
         app.buttons["dock.shelf"].tap()
-        let inbox = app.buttons["Team Inbox"].firstMatch
+        let inbox = app.buttons["Team inbox"].firstMatch
         scrollToHittable(inbox, in: app)
         inbox.tap()
         let refresh = app.buttons["inbox.refresh"].firstMatch
@@ -108,7 +109,7 @@ final class ClipboardAndCircleTests: XCTestCase {
     func testCreatesTeamsWithEachDurationAndJoinPolicy() {
         let app = launchApp(skipAnimations: false)
         app.buttons["dock.shelf"].tap()
-        let members = app.buttons["Teams & members"].firstMatch
+        let members = app.buttons["Team"].firstMatch
         scrollToHittable(members, in: app)
         members.tap()
 
@@ -186,6 +187,17 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
+    func testFilterUnderMoreShowsAsActive() {
+        let app = launchApp()
+        selectLibraryFilter("Colors", in: app)
+        let more = app.buttons["smartView.more"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5), "A phone has no room for every filter")
+        XCTAssertEqual(more.value as? String, "Colors")
+        selectLibraryFilter("All", in: app)
+        XCTAssertTrue(app.buttons["smartView.All"].firstMatch.isSelected)
+    }
+
+    @MainActor
     func testSmartViewsAndOtpCaptureMaskAndBurnFlow() {
         verifyMaskAndBurn(maskByDefault: false)
     }
@@ -227,7 +239,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         let recordID = String(identifier.dropFirst("otp.codeText.".count))
         let otpCode = codesList.staticTexts[identifier].firstMatch
         let hidden = NSPredicate(format: "label == %@", "Hidden verification code")
-        let revealed = NSPredicate(format: "label MATCHES %@", "Verification code [0-9]{6}")
+        let revealed = NSPredicate(format: "label MATCHES %@", "Verification code [0-9]( [0-9]){5}")
         let initial = maskByDefault ? hidden : revealed
         expectation(for: initial, evaluatedWith: otpCode)
         waitForExpectations(timeout: 10)
@@ -256,13 +268,13 @@ final class ClipboardAndCircleTests: XCTestCase {
     }
 
     @MainActor
-    func testEncryptionHelpAndWorkspaceControlsAreReachable() {
+    func testStatusChipOpensDevicesAndWorkspaceControlsAreReachable() {
         let app = launchApp()
-        let help = app.buttons["app.encryptionHelp"].firstMatch
-        XCTAssertTrue(help.waitForExistence(timeout: 10))
-        help.tap()
-        XCTAssertTrue(app.staticTexts["End-to-end encryption"].waitForExistence(timeout: 5))
-        app.buttons["Done"].firstMatch.tap()
+        let devices = app.buttons["app.devices"].firstMatch
+        XCTAssertTrue(devices.waitForExistence(timeout: 10))
+        devices.tap()
+        XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 5))
+        app.buttons["circle.done"].tap()
         XCTAssertTrue(app.navigationBars["Clips"].waitForExistence(timeout: 5))
 
         openCircle(in: app)
@@ -270,7 +282,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(nearby.firstMatch.waitForExistence(timeout: 5))
         app.buttons["circle.done"].tap()
         app.buttons["dock.Transfers"].tap()
-        XCTAssertTrue(app.navigationBars["File Transfers"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Transfers"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["send.chooseFiles"].firstMatch.waitForExistence(timeout: 5))
         app.buttons["dock.Settings"].tap()
         let appearance = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Appearance"))
@@ -355,13 +367,13 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(paste.waitForExistence(timeout: 10))
         waitForEnabled(paste, timeout: 10)
         let images = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "clipboard.row.image."))
-        selectLibraryFilter("Media", in: app)
+        selectLibraryFilter("Images", in: app)
         let previousImages = images.allElementsBoundByIndex.map(\.identifier)
         selectLibraryFilter("All", in: app)
 
         waitForEnabled(paste, timeout: 10)
         tapPaste(paste)
-        selectLibraryFilter("Media", in: app)
+        selectLibraryFilter("Images", in: app)
         let clip = images.matching(NSPredicate(format: "NOT (identifier IN %@)", previousImages)).firstMatch
         XCTAssertTrue(clip.waitForExistence(timeout: 10))
         clip.tap()
@@ -370,16 +382,16 @@ final class ClipboardAndCircleTests: XCTestCase {
             openDetails.tap()
         }
 
-        let view = app.buttons["View Full Screen"].firstMatch
+        let view = app.buttons["View full screen"].firstMatch
         scrollToHittable(view, in: app)
         view.tap()
-        XCTAssertTrue(app.buttons["Fit to Screen"].waitForExistence(timeout: 5))
-        app.buttons["Fit to Screen"].tap()
-        app.buttons["Actual Size"].tap()
+        XCTAssertTrue(app.buttons["Fit to screen"].waitForExistence(timeout: 5))
+        app.buttons["Fit to screen"].tap()
+        app.buttons["Actual size"].tap()
         app.buttons["imageViewer.done"].tap()
 
         XCTAssertTrue(app.navigationBars["Image details"].waitForExistence(timeout: 10))
-        let extract = app.buttons["Extract Text"].firstMatch
+        let extract = app.buttons["detail.extractText"].firstMatch
         scrollToHittable(extract, in: app)
         extract.tap()
         let extracted = app.staticTexts[sampleText].firstMatch
@@ -427,7 +439,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         let direct = try XCTUnwrap(environment["UNISYNC_QA_DIRECT_FILE_NAME"])
         let app = launchApp(clipboardText: outbound, skipAnimations: false)
         app.buttons["dock.Transfers"].tap()
-        XCTAssertTrue(app.navigationBars["File Transfers"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars["Transfers"].waitForExistence(timeout: 10))
         let transferSettings = app.buttons["transfers.settings"].firstMatch
         XCTAssertTrue(transferSettings.waitForExistence(timeout: 5))
         transferSettings.tap()
@@ -438,7 +450,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         app.buttons["dock.Clips"].tap()
 
         openCircle(in: app)
-        let joinCircle = app.buttons["Join a Circle"].firstMatch
+        let joinCircle = app.buttons["Scan a code or enter a PIN"].firstMatch
         for _ in 0..<3 where !joinCircle.isHittable { app.swipeUp() }
         XCTAssertTrue(joinCircle.isHittable)
         joinCircle.tap()
@@ -469,7 +481,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertFalse(failure.exists)
 
         if !app.buttons["circle.done"].isHittable {
-            app.navigationBars["Join a Circle"].buttons.firstMatch.tap()
+            app.navigationBars["Join a device"].buttons.firstMatch.tap()
         }
         app.buttons["circle.done"].tap()
         XCTAssertTrue(app.navigationBars["Clips"].waitForExistence(timeout: 5))
@@ -506,7 +518,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         let applyCircle = app.buttons["settings.policy.applyCircle"].firstMatch
         scrollToHittable(applyCircle, in: app)
         applyCircle.tap()
-        let confirmApply = app.buttons["Apply to All"].firstMatch
+        let confirmApply = app.buttons["Apply to all"].firstMatch
         XCTAssertTrue(confirmApply.waitForExistence(timeout: 10))
         confirmApply.tap()
         XCTAssertTrue(app.staticTexts["Applied rule to all paired devices."].firstMatch.waitForExistence(timeout: 10))
@@ -544,22 +556,13 @@ final class ClipboardAndCircleTests: XCTestCase {
 
     @MainActor
     private func selectLibraryFilter(_ title: String, in app: XCUIApplication) {
+        XCTAssertTrue(app.descendants(matching: .any)["clipboard.smartViews"].firstMatch.waitForExistence(timeout: 10))
+        let pinned = app.buttons["smartView.Pinned"].firstMatch
+        if pinned.isSelected != (title == "Pinned") { pinned.tap() }
+        guard title != "Pinned" else { return }
         let chip = app.buttons["smartView.\(title)"].firstMatch
-        XCTAssertTrue(chip.waitForExistence(timeout: 10))
-        let strip = app.scrollViews["clipboard.smartViews"]
-        XCTAssertTrue(strip.waitForExistence(timeout: 5))
-        for _ in 0..<8 {
-            let viewport = strip.frame
-            let frame = chip.frame
-            if frame.width > 0, viewport.contains(frame), chip.isHittable { break }
-            if frame.midX < viewport.midX {
-                strip.swipeRight()
-            } else {
-                strip.swipeLeft()
-            }
-        }
-        XCTAssertTrue(strip.frame.contains(chip.frame))
-        XCTAssertTrue(chip.isHittable)
+        if !chip.exists { app.buttons["smartView.more"].firstMatch.tap() }
+        XCTAssertTrue(chip.waitForExistence(timeout: 5))
         chip.tap()
     }
 
@@ -574,8 +577,22 @@ final class ClipboardAndCircleTests: XCTestCase {
         if !element.exists {
             _ = element.waitForExistence(timeout: 5)
         }
-        for _ in 0..<maxSwipes where !element.isHittable {
+        // A sheet that is still sliding in is not hittable yet. Swiping then would scroll past the element.
+        let settled = Date().addingTimeInterval(2)
+        while element.exists, !element.isHittable, Date() < settled { usleep(200_000) }
+        // The clip details keep their main actions at the bottom, over the rows that scroll.
+        let bar = app.descendants(matching: .any)["detail.actions"].firstMatch
+        let limit = bar.exists ? bar.frame.minY : .infinity
+        for _ in 0..<maxSwipes where !element.isHittable || element.frame.maxY > limit {
             app.swipeUp()
+        }
+        // A long swipe can leave the element under the title bar, where a tap misses it. Only the clip details
+        // need this. In a short sheet the same drag would close it.
+        let title = app.navigationBars.allElementsBoundByIndex.map(\.frame.maxY).max() ?? 0
+        for _ in 0..<3 where bar.exists && element.exists && element.frame.minY < title {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 160)),
+                        withVelocity: .slow, thenHoldForDuration: 0.2)
         }
         XCTAssertTrue(element.waitForExistence(timeout: 5), file: file, line: line)
         XCTAssertTrue(element.isHittable, file: file, line: line)
@@ -726,7 +743,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         if skipAnimations { app.launchEnvironment["UNISYNC_UI_TEST_SKIP_ANIMATIONS"] = "1" }
         Self.launchedApps.append(app)
         app.launch()
-        let startLocal = app.buttons["Start Local"]
+        let startLocal = app.buttons["onboarding.local"]
         if startLocal.waitForExistence(timeout: 5) { startLocal.tap() }
         waitForWorkspace(in: app)
         return app

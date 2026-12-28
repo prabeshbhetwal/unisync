@@ -48,7 +48,7 @@ struct SpaceChangeCover: ViewModifier {
             switch answer {
             case .visible: return
             case .hidden:
-                store.showToast("Clip unavailable in this Space", symbol: "lock.fill", kind: .warning)
+                store.showToast("Clip unavailable in this space", symbol: "lock.fill", kind: .warning)
                 close()
                 return
             case .unknown:

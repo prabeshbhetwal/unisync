@@ -25,6 +25,8 @@ enum BackupReport {
         return "\(count) \(count == 1 ? "clip was" : "clips were") left out: \(parts.joined(separator: ", "))."
     }
 
+    static let restoreDestination = "Clips go back to the space they came from. Older backups don’t record it, so those clips go into Personal."
+
     static func restored(_ imported: Int, leftOut: String?) -> String {
         let outcome = switch imported {
         case 0: leftOut == nil ? "No clips needed to be added or updated." : "No clips were added or updated."

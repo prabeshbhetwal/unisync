@@ -34,8 +34,11 @@ struct ClipboardFeedView: View {
     @Environment(\.openURL) private var openURL
 
     @AppStorage("clipboard.viewMode") private var viewModeRaw = ClipboardViewMode.inlineStream.rawValue
+    @State private var width: CGFloat = 0
     @State private var expandedItemID: UUID?
-    @State private var detail: PasteItem?
+    @State private var detail: ClipDraft?
+    /// The clip to open once the person agrees to drop the edits in the open one.
+    @State private var nextDetail: PasteItem?
     @State private var shareItem: PasteItem?
     @State private var selecting = false
     @State private var workspaceSelection: WorkspaceSelection?
@@ -44,6 +47,7 @@ struct ClipboardFeedView: View {
     @State private var timeline = EdgeTimelineState()
     @State private var timelineVisible = false
     @Environment(\.dockTabIsActive) private var active
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var scrubDate: Date?
@@ -61,6 +65,7 @@ struct ClipboardFeedView: View {
     }
 
     @State private var importing = false
+    @State private var pinnedDeletion: PasteItem?
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
@@ -77,6 +82,8 @@ struct ClipboardFeedView: View {
     }
 
     private var masonryColumns: [GridItem] {
+        // Half the width breaks words in the middle at these sizes.
+        if dynamicTypeSize.isAccessibilitySize { return [GridItem(.flexible(), alignment: .top)] }
         if horizontalSizeClass == .regular {
             return [GridItem(.adaptive(minimum: 196, maximum: 260), spacing: 10, alignment: .top)]
         }
@@ -88,7 +95,57 @@ struct ClipboardFeedView: View {
 
     private var timelineEnabled: Bool { active && !selecting && drag == nil && store.filtered.count > 1 }
 
+    /// Room for the list and the open clip side by side. Split View and Slide Over fall back to the sheet.
+    /// Accessibility text sizes need the full width, or the list breaks words in half.
+    private var showsDetailPane: Bool { horizontalSizeClass == .regular && width >= Self.paneMinimumWidth && !dynamicTypeSize.isAccessibilitySize }
+
+    private static let paneMinimumWidth: CGFloat = {
+        #if DEBUG && targetEnvironment(simulator)
+        // UI tests cannot resize the window, so they raise this and turn the iPad instead.
+        if let width = ProcessInfo.processInfo.environment["UNISYNC_UI_TEST_PANE_WIDTH"].flatMap(Double.init) { return width }
+        #endif
+        return 760
+    }()
+
+    /// Every way to open a clip comes through here, so edits in the open one are never dropped without asking.
+    private func open(_ item: PasteItem) {
+        guard let detail else {
+            self.detail = ClipDraft(item)
+            return
+        }
+        guard detail.id != item.id else { return }
+        let stored = store.items.first { $0.id == detail.id } ?? detail.item
+        if detail.hasUnsavedChanges(from: stored, nativeMode: store.nativeMode) { nextDetail = item } else { self.detail = ClipDraft(item) }
+    }
+
     var body: some View {
+        HStack(spacing: 0) {
+            feed.frame(maxWidth: showsDetailPane ? min(460, width * 0.45) : .infinity)
+            if showsDetailPane {
+                Divider().ignoresSafeArea()
+                detailPane.frame(maxWidth: .infinity)
+                    .confirmsDiscard(isPresented: Binding(get: { nextDetail != nil }, set: { if !$0 { nextDetail = nil } })) {
+                        if let nextDetail { detail = ClipDraft(nextDetail) }
+                    }
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onChange(of: showsDetailPane) { nextDetail = nil }
+        .deletesPinnedClip($pinnedDeletion)
+    }
+
+    @ViewBuilder private var detailPane: some View {
+        if let detail {
+            PasteDetailSheet(draft: detail, onClose: { self.detail = nil }).id(detail.id)
+        } else {
+            NavigationStack {
+                ContentUnavailableView("No clip open", systemImage: "doc.text", description: Text("Choose a clip to see it here.").foregroundStyle(.secondaryText))
+                    .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
+            }
+        }
+    }
+
+    private var feed: some View {
         NavigationStack {
             ScrollViewReader { proxy in
                 Group {
@@ -144,17 +201,15 @@ struct ClipboardFeedView: View {
             }
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .safeAreaInset(edge: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    peerTargetFilterStrip
-                    smartViewsBar
-                }
+                ClipboardFilterBar()
             }
             .navigationTitle(store.workspaceSummary?.spaceTitle ?? "Clips")
+            .navigationBarTitleDisplayMode(.inline)
             .sheet(item: $workspaceSelection) { selection in
                 NavigationStack {
                     selection.destination.toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            if selection.stack { Button("Done") { workspaceSelection = nil } }
+                            Button(selection.stack ? "Done" : "Close") { workspaceSelection = nil }
                         }
                     }
                 }
@@ -162,14 +217,16 @@ struct ClipboardFeedView: View {
                 .presentationDetents([.medium, .large])
             }
             .searchable(text: $store.query, placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "Search \(store.filter.title.lowercased())")
-            .onChange(of: store.filter) { _, _ in
+                        prompt: store.filter == .all ? "Search clips" : "Search \(store.filter.title.lowercased())")
+            .onChange(of: "\(store.filter)\(store.pinnedOnly)") { _, _ in
                 store.selected = []
                 selecting = false
                 expandedItemID = nil
             }
             .toolbar {
-                e2eeToolbarItem(placement: .topBarLeading, status: store.circle)
+                // “Both spaces” does not fit beside the words at the largest sizes. Holding the icon still shows them.
+                e2eeToolbarItem(placement: .topBarLeading, status: store.circle,
+                                iconOnly: dynamicTypeSize.isAccessibilitySize && store.workspaceSummary?.spaceTitle != nil)
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if selecting {
                         Menu {
@@ -187,7 +244,7 @@ struct ClipboardFeedView: View {
                         }
                         .disabled(store.selected.isEmpty)
                         if selectedHasOfflineCandidate {
-                            Button("Keep Offline") {
+                            Button("Keep offline") {
                                 store.keepSelectedOffline()
                                 selecting = false
                             }
@@ -202,6 +259,7 @@ struct ClipboardFeedView: View {
                             PasteButton(supportedContentTypes: [.item]) { store.captureFromPasteboard($0) }
                                 .disabled((store.nativeMode && !store.nativeReady) || store.capturing)
                                 .labelStyle(.iconOnly)
+                                .buttonBorderShape(.capsule)
                                 .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
                                 .accessibilityIdentifier("clipboard.paste")
                         }
@@ -210,7 +268,7 @@ struct ClipboardFeedView: View {
                                 Button("Undo delete", systemImage: "arrow.uturn.backward") { store.undo(deletion) }
                             }
                             Button(
-                                viewMode == .inlineStream ? "Show as Grid" : "Show as List",
+                                viewMode == .inlineStream ? "Show as grid" : "Show as list",
                                 systemImage: viewMode == .inlineStream ? "square.grid.2x2" : "list.bullet.below.rectangle"
                             ) {
                                 withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
@@ -218,16 +276,16 @@ struct ClipboardFeedView: View {
                                 }
                             }
                             Divider()
-                            Button("Import Files", systemImage: "folder") { importing = true }
+                            Button("Import files", systemImage: "folder") { importing = true }
                             Button("Hide content", systemImage: "eye.slash") { contentHidden = true }
                                 .keyboardShortcut("h", modifiers: [.command, .shift])
-                            Button("Select Items", systemImage: "checkmark.circle") {
+                            Button("Select items", systemImage: "checkmark.circle") {
                                 expandedItemID = nil
                                 selecting = true
                             }
                             .disabled(store.filtered.isEmpty)
                         } label: {
-                            Label("Clipboard Actions", systemImage: "ellipsis.circle")
+                            Label("Clipboard actions", systemImage: "ellipsis.circle")
                                 .frame(minWidth: 44, minHeight: 44)
                         }
                         .accessibilityIdentifier("clipboard.actions")
@@ -239,7 +297,7 @@ struct ClipboardFeedView: View {
                 case .success(let urls): store.importFiles(urls)
                 case .failure(let error):
                     if (error as NSError).code != NSUserCancelledError {
-                        store.message = error.localizedDescription
+                        store.message = "Couldn’t open that file. Choose it again."
                     }
                 }
             }
@@ -261,11 +319,10 @@ struct ClipboardFeedView: View {
                     }
                 }
             }
-            .sheet(item: $detail) { item in
-                PasteDetailSheet(item: item)
-                    .presentationDetents(item.type == .file || item.type == .image ? [.large] : [.medium, .large])
+            .sheet(item: Binding(get: { showsDetailPane ? nil : detail }, set: { if !showsDetailPane { detail = $0 } })) { draft in
+                PasteDetailSheet(draft: draft)
+                    .presentationDetents(draft.item.type == .file || draft.item.type == .image ? [.large] : [.medium, .large])
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
             }
         }
     }
@@ -275,7 +332,7 @@ struct ClipboardFeedView: View {
     private var inlineStreamContent: some View {
         List {
             if !store.clipboardQueueEntries.isEmpty {
-                Section("Queued from Share") {
+                TitledSection("Queued from share") {
                     ForEach(store.clipboardQueueEntries) { entry in
                         SharedQueueEntryRow(entry: entry)
                             .listRowBackground(cardRowBackground)
@@ -301,30 +358,30 @@ struct ClipboardFeedView: View {
                             onAutoFillAndBurn: { store.copyAndBurnOtp(item) },
                             onDismissNotOtp: { store.dismissOtp(item, suppressSender: $0) },
                             onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) },
-                            onOpenDetails: { detail = item }
+                            onOpenDetails: { open(item) }
                         )
                         .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .swipeActions {
-                            Button("Burn", systemImage: "flame.fill", role: .destructive) {
+                            Button("Delete", systemImage: "trash", role: .destructive) {
                                 store.burnOtp(item)
                             }
                         }
                         .contextMenu {
-                            Button("Copy & Burn", systemImage: "bolt.fill") { store.copyAndBurnOtp(item) }
-                            Button("Copy Code", systemImage: "doc.on.doc") { store.copyOtp(item) }
+                            Button("Copy and delete", systemImage: "doc.on.doc.fill") { store.copyAndBurnOtp(item) }
+                            Button("Copy code", systemImage: "doc.on.doc") { store.copyOtp(item) }
                             Button(
-                                store.isOtpMasked(item) ? "Reveal Code" : "Mask Code",
+                                store.isOtpMasked(item) ? "Show code" : "Hide code",
                                 systemImage: store.isOtpMasked(item) ? "eye" : "eye.slash"
                             ) {
                                 store.toggleRevealOtp(item)
                             }
-                            Button("Burn Code", systemImage: "flame", role: .destructive) { store.burnOtp(item) }
-                            Menu("Not a Code", systemImage: "hand.raised.slash") {
+                            Button("Delete code", systemImage: "trash", role: .destructive) { store.burnOtp(item) }
+                            Menu("Not a code", systemImage: "hand.raised.slash") {
                                 NotACodeButtons { store.dismissOtp(item, suppressSender: $0) }
                             }
-                            Button("Show Details", systemImage: "info.circle") { detail = item }
+                            Button("Show details", systemImage: "info.circle") { open(item) }
                         }
                     } else {
                         InlineStreamRow(
@@ -347,6 +404,7 @@ struct ClipboardFeedView: View {
                                         expandedItemID = (expandedItemID == item.id) ? nil : item.id
                                     }
                                     if expandedItemID == item.id {
+                                        if showsDetailPane { open(item) }
                                         store.refreshDeliveryStatus(for: item.id)
                                     }
                                 }
@@ -364,7 +422,7 @@ struct ClipboardFeedView: View {
                             onOpenURL: { url in store.whenVisible(item.id) { openURL(url) } },
                             onTogglePin: { store.togglePin(item) },
                             onShare: { shareItem = item },
-                            onOpenDetails: { detail = item },
+                            onOpenDetails: { open(item) },
                             onInspectReceipt: { store.refreshDeliveryStatus(for: item.id) }
                         )
                         .padding(.trailing, showsHandle(item.id) ? 48 : 0)
@@ -381,10 +439,10 @@ struct ClipboardFeedView: View {
                         }
                         .swipeActions {
                             if !selecting {
-                                Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+                                Button("Delete", systemImage: "trash", role: item.pinned ? nil : .destructive) { delete(item) }
                                     .disabled(store.nativeMode && !store.nativeReady)
                                 Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
-                                    .tint(appearance.accent.solid(for: effectiveScheme))
+                                    .tint(appearance.accent.whiteTextFill(for: effectiveScheme))
                             }
                         }
                         .contextMenu {
@@ -408,7 +466,7 @@ struct ClipboardFeedView: View {
             VStack(alignment: .leading, spacing: 12) {
                 if !store.clipboardQueueEntries.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Queued from Share")
+                        Text("Queued from share")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                             .padding(.horizontal, 4)
@@ -447,7 +505,7 @@ struct ClipboardFeedView: View {
                                     if selecting {
                                         store.toggleSelection(item.id)
                                     } else {
-                                        detail = item
+                                        open(item)
                                     }
                                 },
                                 onSmartAction: { performQuickSmartAction(for: item) },
@@ -476,227 +534,15 @@ struct ClipboardFeedView: View {
             ProgressView("Loading clips…")
                 .frame(maxWidth: .infinity, minHeight: 44)
         } else if store.refreshFailed {
-            Button("Couldn't Refresh. Retry") { store.refresh() }
+            Button("Couldn’t refresh. Try again") { store.refresh() }
                 .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
                 .accessibilityIdentifier("clipboard.retryRefresh")
         } else if store.historyError || store.historyCursor != nil {
-            Button(store.historyError ? "Retry Loading Clips" : "Load More Clips") {
+            Button(store.historyError ? "Couldn’t load more. Try again" : "Load more clips") {
                 store.loadHistory()
             }
             .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme, fullWidth: true))
             .accessibilityIdentifier("clipboard.loadMore")
-        }
-    }
-
-    // MARK: - Blip-Inspired Peer Target Avatar Filter Strip
-
-    private var peerTargetFilterStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                peerAvatarButton(
-                    id: nil,
-                    name: "All",
-                    symbol: "circle.circle",
-                    isOnline: store.circle.onlineCount > 0,
-                    showOnlineDot: false
-                )
-
-                if store.circle.peers.isEmpty {
-                    peerAvatarButton(
-                        id: "local-self",
-                        name: store.deviceName,
-                        symbol: "iphone",
-                        isOnline: true,
-                        showOnlineDot: true
-                    )
-
-                    Button {
-                        store.showCircle = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "plus")
-                                .font(.caption2.weight(.bold))
-                                .accessibilityHidden(true)
-                            Text("Pair")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 32)
-                        .background(appearance.accent.color("subtle", for: effectiveScheme), in: Capsule())
-                        .overlay(Capsule().stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1))
-                        .frame(minHeight: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("clipboard.pairShortcut")
-                    .accessibilityLabel("Pair a device in Circle")
-                } else {
-                    ForEach(store.circle.peers) { peer in
-                        peerAvatarButton(
-                            id: peer.deviceId,
-                            name: peer.name,
-                            symbol: peer.platformSymbol,
-                            isOnline: peer.online,
-                            showOnlineDot: true
-                        )
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 2)
-        }
-        .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-    }
-
-    private func peerAvatarButton(
-        id: String?,
-        name: String,
-        symbol: String,
-        isOnline: Bool,
-        showOnlineDot: Bool
-    ) -> some View {
-        let isSelected = store.selectedPeerFilterID == id
-        return Button {
-            withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
-                if id != nil && store.selectedPeerFilterID == id {
-                    store.selectedPeerFilterID = nil
-                } else {
-                    store.selectedPeerFilterID = id
-                }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                ZStack(alignment: .bottomTrailing) {
-                    Image(systemName: symbol)
-                        .font(.caption.weight(.semibold))
-                        .accessibilityHidden(true)
-                        .foregroundStyle(
-                            isSelected
-                                ? appearance.accent.fg(for: effectiveScheme)
-                                : UniSyncTokens.color("text.secondary", effectiveScheme)
-                        )
-                        .frame(width: 30, height: 30)
-                        .background(
-                            isSelected
-                                ? appearance.accent.color("subtle", for: effectiveScheme)
-                                : UniSyncTokens.color("surface.raised", effectiveScheme),
-                            in: Circle()
-                        )
-                        .overlay(
-                            Circle().stroke(
-                                isSelected
-                                    ? appearance.accent.color("border", for: effectiveScheme)
-                                    : UniSyncTokens.color("border.subtle", effectiveScheme),
-                                lineWidth: isSelected ? 1.5 : 1
-                            )
-                        )
-
-                    if showOnlineDot {
-                        PresenceDot(online: isOnline, size: 7, scheme: effectiveScheme)
-                            .offset(x: -1, y: -1)
-                    }
-                }
-
-                if isSelected || id == nil {
-                    Text(name)
-                        .font(.caption.weight(isSelected ? .semibold : .medium))
-                        .foregroundStyle(
-                            isSelected
-                                ? appearance.accent.fg(for: effectiveScheme)
-                                : UniSyncTokens.color("text.secondary", effectiveScheme)
-                        )
-                        .lineLimit(1)
-                }
-            }
-            .padding(.trailing, (isSelected || id == nil) ? 8 : 0)
-            .padding(.leading, 2)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("peerFilter.\(id ?? "all")")
-        .accessibilityLabel(id == nil ? "All devices" : "\(name), \(isOnline ? "online" : "offline")")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-
-    // MARK: - Smart Views Bar
-
-    private var smartViewsBar: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(FeedFilter.allCases) { destination in
-                        let isSelected = store.filter == destination
-                        let count = store.smartLensCount(for: destination)
-                        Button {
-                            store.filter = destination
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: destination.symbol)
-                                    .font(.caption.weight(.semibold))
-                                    .accessibilityHidden(true)
-                                Text(destination.rawValue)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                if destination != .all && count > 0 {
-                                    Text("\(count)")
-                                        .font(.caption2.weight(.bold).monospacedDigit())
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(
-                                            isSelected
-                                                ? appearance.accent.onSolid(for: effectiveScheme).opacity(0.22)
-                                                : UniSyncTokens.color("surface.overlay", effectiveScheme),
-                                            in: Capsule()
-                                        )
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 34)
-                            .foregroundStyle(
-                                isSelected
-                                    ? appearance.accent.onSolid(for: effectiveScheme)
-                                    : UniSyncTokens.color("text.primary", effectiveScheme)
-                            )
-                            .background(
-                                isSelected
-                                    ? appearance.accent.solid(for: effectiveScheme)
-                                    : UniSyncTokens.color("surface.raised", effectiveScheme),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().stroke(
-                                    isSelected
-                                        ? appearance.accent.solid(for: effectiveScheme)
-                                        : UniSyncTokens.color("border.subtle", effectiveScheme),
-                                    lineWidth: 1
-                                )
-                            )
-                            .frame(minHeight: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .id(destination)
-                        .accessibilityIdentifier("smartView.\(destination.id)")
-                        .accessibilityLabel(destination.rawValue)
-                        .accessibilityValue(destination == .all || count == 0 ? "" : "\(count) \(count == 1 ? "clip" : "clips")")
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 2)
-            }
-            .accessibilityIdentifier("clipboard.smartViews")
-            .onChange(of: store.filter) { _, newValue in
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: USMotion.normalDuration)) {
-                    proxy.scrollTo(newValue, anchor: .center)
-                }
-            }
-        }
-        .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(UniSyncTokens.color("border.subtle", effectiveScheme))
-                .frame(height: 0.5)
         }
     }
 
@@ -743,7 +589,7 @@ struct ClipboardFeedView: View {
                     if let scrubDate {
                         Text(scrubDate, format: .dateTime.month().day().hour().minute())
                             .font(.caption.monospacedDigit()).fixedSize().padding(8)
-                            .background(.regularMaterial, in: Capsule())
+                            .floatingSurface(Capsule(), scheme: effectiveScheme)
                             .offset(x: side == .right ? -26 : 26)
                     }
                 }
@@ -794,10 +640,10 @@ struct ClipboardFeedView: View {
         if showsHandle(id) {
             Image(systemName: "line.3.horizontal")
                 .frame(width: 44, height: 44)
-                .background(.regularMaterial, in: Circle())
+                .floatingSurface(Circle(), scheme: effectiveScheme)
                 .contentShape(Rectangle())
                 .accessibilityLabel("Drag selected clips")
-                .accessibilityAction(named: "Add to Paste Queue") {
+                .accessibilityAction(named: "Add to paste queue") {
                     workspaceSelection = WorkspaceSelection(stack: true, items: store.selected)
                 }
                 .accessibilityActions {
@@ -826,13 +672,13 @@ struct ClipboardFeedView: View {
 
     private func dropTargets(_ payload: ClipDrag) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 92))]) {
-            dropCell(.queue, "Paste Queue", "square.stack", payload)
+            dropCell(.queue, "Paste queue", "square.stack", payload)
             ForEach(store.circle.peers) { peer in
                 dropCell(.device(peer.id), peer.name, peer.platformSymbol, payload)
             }
         }
         .padding(10)
-        .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .floatingSurface(RoundedRectangle(cornerRadius: 16, style: .continuous), scheme: effectiveScheme)
         .padding(.horizontal, 10)
         .allowsHitTesting(false)
     }
@@ -844,7 +690,7 @@ struct ClipboardFeedView: View {
         }
         .frame(maxWidth: .infinity, minHeight: 64)
         .background(payload.target(in: targets) == target ? appearance.accent.solid(for: effectiveScheme).opacity(0.2) : .clear,
-                    in: RoundedRectangle(cornerRadius: 14))
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .background(GeometryReader { proxy in
             Color.clear.preference(key: DropFrames.self, value: [target: proxy.frame(in: .global)])
         })
@@ -870,7 +716,7 @@ struct ClipboardFeedView: View {
                 store.showToast("\(confirmed) of \(drop.ids.count) confirmed by \(drop.peer.name)",
                                 kind: confirmed == drop.ids.count ? .success : .info)
             } catch {
-                store.message = "\(confirmed) confirmed. \(error.localizedDescription)"
+                store.message = "\(confirmed) of \(drop.ids.count) reached \(drop.peer.name). Check that it’s on, then try again."
             }
         }
     }
@@ -879,7 +725,7 @@ struct ClipboardFeedView: View {
 
     @ViewBuilder
     private func workspaceActions(_ ids: [UUID]) -> some View {
-        Button("Send to Team", systemImage: "paperplane") {
+        Button("Send to team", systemImage: "paperplane") {
             workspaceSelection = WorkspaceSelection(stack: false, items: ids)
         }
         Button("Copied Stack", systemImage: "square.stack") {
@@ -890,21 +736,21 @@ struct ClipboardFeedView: View {
     @ViewBuilder
     private func itemContextMenu(for item: PasteItem) -> some View {
         if item.isOtp {
-            Button("Copy & Burn", systemImage: "bolt.fill") { store.copyAndBurnOtp(item) }
-            Button("Copy Code", systemImage: "doc.on.doc") { store.copyOtp(item) }
-            Button("Burn Code", systemImage: "flame", role: .destructive) { store.burnOtp(item) }
+            Button("Copy and delete", systemImage: "doc.on.doc.fill") { store.copyAndBurnOtp(item) }
+            Button("Copy code", systemImage: "doc.on.doc") { store.copyOtp(item) }
+            Button("Delete code", systemImage: "trash", role: .destructive) { store.burnOtp(item) }
         } else {
             Button("Copy \(item.type.title)", systemImage: "doc.on.doc") { store.copy(item) }
             if item.type == .richHtml || item.type == .url {
-                Button("Copy Plain Text", systemImage: "text.alignleft") { store.copyPlainText(item) }
+                Button("Copy plain text", systemImage: "text.alignleft") { store.copyPlainText(item) }
             }
             Button("Share", systemImage: "square.and.arrow.up") { shareItem = item }
             pinButton(item)
-            Button("Show Details", systemImage: "info.circle") { detail = item }
+            Button("Show details", systemImage: "info.circle") { open(item) }
             Divider()
             if item.type == .url, let clean = item.cleanURLString, item.hasCleanableTrackingURL {
-                Button("Copy Clean URL", systemImage: "sparkles") {
-                    store.copyDerivedText(clean, from: item, toast: "Copied Clean URL")
+                Button("Copy clean URL", systemImage: "sparkles") {
+                    store.copyDerivedText(clean, from: item, toast: "Copied clean URL")
                 }
             }
             if item.type == .color, let parsed = ParsedColor(item.text) {
@@ -913,12 +759,12 @@ struct ClipboardFeedView: View {
                 }
             }
             if item.type == .image {
-                Button("Extract Text (OCR)", systemImage: "text.viewfinder") {
+                Button("Extract text", systemImage: "text.viewfinder") {
                     store.extractImageOcrInBackground(item)
                 }
             }
             if (item.type == .file || item.type == .image) && !item.keptOffline {
-                Button("Keep Offline", systemImage: "arrow.down.to.line.circle") {
+                Button("Keep offline", systemImage: "arrow.down.to.line.circle") {
                     store.keepItemOfflineInBackground(item)
                 }
                 .disabled(store.keepingOfflineIDs.contains(item.id))
@@ -927,7 +773,7 @@ struct ClipboardFeedView: View {
         workspaceActions([item.id])
         if !item.isOtp {
             Divider()
-            Button("Remove", systemImage: "trash", role: .destructive) { store.delete(item) }
+            Button("Delete", systemImage: "trash", role: item.pinned ? nil : .destructive) { delete(item) }
                 .disabled(store.nativeMode && !store.nativeReady)
         }
     }
@@ -954,13 +800,13 @@ struct ClipboardFeedView: View {
             }
         case .image:
             if let ocr = item.ocrText, !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                store.copyDerivedText(ocr, from: item, toast: "Copied OCR text")
+                store.copyDerivedText(ocr, from: item, toast: "Copied text from image")
             } else {
                 store.extractImageOcrInBackground(item)
             }
         case .url:
             if let clean = item.cleanURLString, item.hasCleanableTrackingURL {
-                store.copyDerivedText(clean, from: item, toast: "Copied Clean URL")
+                store.copyDerivedText(clean, from: item, toast: "Copied clean URL")
             } else {
                 store.copy(item)
             }
@@ -970,29 +816,41 @@ struct ClipboardFeedView: View {
             store.copy(item)
         case .plainText:
             if ClipJSON.parsed(item) != nil {
-                store.copyDerived(from: item, toast: "Copied Pretty JSON") { $0.prettyPrintedJSON() }
+                store.copyDerived(from: item, toast: "Copied pretty JSON") { $0.prettyPrintedJSON() }
             } else if item.decodedJWT() != nil {
-                store.copyDerived(from: item, toast: "Copied JWT Claims") { $0.decodedJWT()?.payloadJSON }
+                store.copyDerived(from: item, toast: "Copied token contents") { $0.decodedJWT()?.payloadJSON }
             } else {
                 store.copy(item)
             }
         }
     }
 
-    @ViewBuilder
+    private var filtering: Bool {
+        store.selectedPeerFilterID != nil || !store.query.isEmpty || store.pinnedOnly || store.filter != .all
+    }
+
     private var emptyStateView: some View {
         ContentUnavailableView {
-            Label(emptyTitle, systemImage: store.filter.symbol)
+            Label(emptyTitle, systemImage: store.pinnedOnly ? "pin" : store.filter == .all ? "doc.on.clipboard" : store.filter.symbol)
         } description: {
-            Text(emptyDescription)
+            Text(emptyDescription).foregroundStyle(.secondaryText)
         } actions: {
-            if store.selectedPeerFilterID != nil {
-                Button("Show All Devices") {
-                    withAnimation(USMotion.spring(reduceMotion: reduceMotion)) {
-                        store.selectedPeerFilterID = nil
-                    }
+            if filtering {
+                Button("Show all clips") {
+                    store.query = ""
+                    store.selectedPeerFilterID = nil
+                    store.pinnedOnly = false
+                    store.filter = .all
                 }
-                .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
+            } else {
+                Button("Import a file") { importing = true }
+                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
+                if store.circle.peers.isEmpty {
+                    Button("Pair a device") { store.showCircle = true }
+                        .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+                        .accessibilityIdentifier("clipboard.empty.pair")
+                }
             }
         }
     }
@@ -1033,31 +891,23 @@ struct ClipboardFeedView: View {
     }
 
     private var emptyTitle: String {
-        if store.selectedPeerFilterID != nil { return "No items from this device" }
         if !store.query.isEmpty { return "No matches" }
-        switch store.filter {
-        case .all: return "No clipboard items"
-        case .pinned: return "No pinned items"
-        case .codes: return "No active verification codes"
-        case .notes: return "No notes or documents"
-        case .webContacts: return "No links or contacts"
-        case .devDesign: return "No developer or design items"
-        case .media: return "No media items"
-        case .files: return "No files"
-        }
+        if store.selectedPeerFilterID != nil { return "No clips from this device" }
+        if store.pinnedOnly { return "No pinned clips" }
+        return store.filter == .all ? "No clips yet" : "No \(store.filter.title.lowercased())"
     }
 
     private var emptyDescription: String {
-        if store.selectedPeerFilterID != nil { return "Switch back to All devices to see your full Circle stream." }
-        if !store.query.isEmpty { return "Try another word in this Smart View." }
-        switch store.filter {
-        case .pinned:
-            return "Pin a clipboard item to find it here."
-        case .codes:
-            return "Set up the Apple Shortcuts automation in Settings to sync incoming SMS and email verification codes automatically."
-        default:
-            return "Paste from the clipboard, share from another app, or import a file using Clipboard Actions."
-        }
+        if !store.query.isEmpty { return "Try another word, or show all clips." }
+        if store.pinnedOnly { return "Pin a clip to find it here." }
+        if filtering { return "Nothing here matches what you chose." }
+        return "Tap the Paste button above, share from another app, or import a file."
+    }
+
+    private func delete(_ item: PasteItem) {
+        // The row can be older than the store when the clip was pinned a moment ago.
+        let current = store.items.first { $0.id == item.id } ?? item
+        if current.pinned { pinnedDeletion = current } else { store.delete(current) }
     }
 }
 
@@ -1132,6 +982,13 @@ struct InlineStreamRow: View {
         return parts.joined(separator: " · ")
     }
 
+    private var age: some View {
+        ClipAge(date: item.updatedAt)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+            .lineLimit(1)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Collapsed / Header Row (Zero Eye-Travel)
@@ -1152,7 +1009,7 @@ struct InlineStreamRow: View {
 
                                 if item.pinned {
                                     Image(systemName: "pin.fill")
-                                        .font(.caption2)
+                                        .font(.caption)
                                         .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                                         .accessibilityHidden(true)
                                 }
@@ -1167,16 +1024,19 @@ struct InlineStreamRow: View {
                                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                                     .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
 
+                                // Beside the name it would leave too little width and break words in half.
+                                if typeSize.isAccessibilitySize { age }
+
                                 if isOverLimit {
                                     Text("Too large to download")
-                                        .font(.caption2.weight(.semibold))
+                                        .font(.caption.weight(.semibold))
                                         .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
                                         .background(UniSyncTokens.color("e2ee.attention.bg", effectiveScheme), in: Capsule())
                                 } else if item.hasCleanableTrackingURL {
                                     Text("Tracking link")
-                                        .font(.caption2.weight(.semibold))
+                                        .font(.caption.weight(.semibold))
                                         .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
@@ -1186,11 +1046,7 @@ struct InlineStreamRow: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        ClipAge(date: item.updatedAt)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
-                            .lineLimit(1)
-                            .layoutPriority(1)
+                        if !typeSize.isAccessibilitySize { age.layoutPriority(1) }
                     }
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
@@ -1209,7 +1065,7 @@ struct InlineStreamRow: View {
 
                 Button(action: onTapRow) {
                     Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(
                             isExpanded
                                 ? UniSyncTokens.color("text.primary", effectiveScheme)
@@ -1254,14 +1110,14 @@ struct InlineStreamRow: View {
         }
         .background(isSelected ? appearance.accent.color("subtle", for: effectiveScheme) :
                     (isExpanded ? UniSyncTokens.color("surface.recess", effectiveScheme) : .clear),
-                    in: RoundedRectangle(cornerRadius: 12))
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     @ViewBuilder
     private var leadingGlyph: some View {
         if let selection {
             Text("\(selection)")
-                .font(.caption2.weight(.bold).monospacedDigit())
+                .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
                 .frame(width: 26, height: 26)
                 .background(appearance.accent.solid(for: effectiveScheme), in: Circle())
@@ -1270,16 +1126,16 @@ struct InlineStreamRow: View {
                 .fill(parsed.color)
                 .frame(width: 24, height: 24)
                 .overlay(Circle().stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1))
-                .accessibilityLabel(item.resolvedSmartLens.title)
+                .accessibilityLabel(item.type.title)
         } else if item.type == .image, let data = item.data {
             ClipThumbnail(id: item.id, data: data, maxPixelSize: 120) { Image(systemName: item.type.symbol) }
                 .frame(width: 30, height: 30)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
                 )
-                .accessibilityLabel(item.resolvedSmartLens.title)
+                .accessibilityLabel(item.type.title)
         } else {
             Image(systemName: item.type.symbol)
                 .font(.caption.weight(.semibold))
@@ -1289,7 +1145,7 @@ struct InlineStreamRow: View {
                     UniSyncTokens.color("surface.overlay", effectiveScheme),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
-                .accessibilityLabel(item.resolvedSmartLens.title)
+                .accessibilityLabel(item.type.title)
         }
     }
 
@@ -1301,11 +1157,11 @@ struct InlineStreamRow: View {
                 let onWhite = parsed.contrastRatio(againstWhite: true)
                 let onBlack = parsed.contrastRatio(againstWhite: false)
                 HStack(spacing: 12) {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(parsed.color)
                         .frame(width: 44, height: 44)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
                         )
                     VStack(alignment: .leading, spacing: 3) {
@@ -1313,13 +1169,13 @@ struct InlineStreamRow: View {
                             .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                         Text(parsed.oklch)
-                            .font(.system(.caption2, design: .monospaced))
+                            .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             .lineLimit(1)
                         Text(String(format: "White %.1f:1%@ · Black %.1f:1%@",
                                     onWhite, onWhite >= 4.5 ? " AA" : "",
                                     onBlack, onBlack >= 4.5 ? " AA" : ""))
-                            .font(.caption2.monospacedDigit())
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     }
                 }
@@ -1332,9 +1188,9 @@ struct InlineStreamRow: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 152)
                         .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
                         )
                 }
@@ -1361,9 +1217,9 @@ struct InlineStreamRow: View {
                             .lineLimit(3)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Button("Copy") {
-                            onCopyValue(ocr, "Copied OCR text")
+                            onCopyValue(ocr, "Copied text from image")
                         }
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                         .buttonStyle(MinimumTargetButtonStyle())
                     }
@@ -1431,11 +1287,11 @@ struct InlineStreamRow: View {
                 if item.hasCleanableTrackingURL, let cleaned = item.cleanURLString {
                     HStack(spacing: 4) {
                         Image(systemName: "sparkles")
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                             .accessibilityHidden(true)
                         Text("Clean: \(cleaned)")
-                            .font(.system(.caption2, design: .monospaced))
+                            .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1503,16 +1359,16 @@ struct InlineStreamRow: View {
                         )
                         .disabled(isDownloading)
                         if !item.keptOffline {
-                            inlineChip("Keep Offline", symbol: "arrow.down.to.line.circle", action: onKeepOffline)
+                            inlineChip("Keep offline", symbol: "arrow.down.to.line.circle", action: onKeepOffline)
                         }
                         if isOverLimit {
                             let suggested = ClipboardDownloadPolicy.formatLimit(item.nextSuggestedSizeLimitBytes)
                             inlineChip("Raise to \(suggested)", symbol: "arrow.up.circle", action: onRaiseLimit)
                         }
                     } else {
-                        inlineChip("Copy File", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
+                        inlineChip("Copy file", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
                         if !item.keptOffline {
-                            inlineChip("Keep Offline", symbol: "arrow.down.to.line.circle", action: onKeepOffline)
+                            inlineChip("Keep offline", symbol: "arrow.down.to.line.circle", action: onKeepOffline)
                         }
                         inlineChip("Share", symbol: "square.and.arrow.up", action: onShare)
                     }
@@ -1528,34 +1384,34 @@ struct InlineStreamRow: View {
                         inlineChip("RGB", symbol: "slider.horizontal.3") {
                             onCopyValue(parsed.rgb, "Copied RGB")
                         }
-                        inlineChip("CSS Var", symbol: "chevron.left.forwardslash.chevron.right") {
-                            onCopyValue("--color-token: \(parsed.hex);", "Copied CSS Variable")
+                        inlineChip("CSS variable", symbol: "chevron.left.forwardslash.chevron.right") {
+                            onCopyValue("--color-token: \(parsed.hex);", "Copied CSS variable")
                         }
                     } else {
-                        inlineChip("Copy Color", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
+                        inlineChip("Copy color", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
                     }
 
                 case .image:
                     inlineChip(
-                        isExtractingOCR ? "Extracting…" : "Extract Text (OCR)",
+                        isExtractingOCR ? "Extracting…" : "Extract text",
                         symbol: "text.viewfinder",
                         prominent: true,
                         action: onExtractOCR
                     )
                     .disabled(isExtractingOCR)
-                    inlineChip("Copy Image", symbol: "doc.on.doc", action: onCopyPrimary)
+                    inlineChip("Copy image", symbol: "doc.on.doc", action: onCopyPrimary)
                     if !item.keptOffline {
-                        inlineChip("Keep Offline", symbol: "arrow.down.to.line.circle", action: onKeepOffline)
+                        inlineChip("Keep offline", symbol: "arrow.down.to.line.circle", action: onKeepOffline)
                     }
 
                 case .url:
                     if item.hasCleanableTrackingURL, let clean = item.cleanURLString {
-                        inlineChip("Copy Clean URL", symbol: "sparkles", prominent: true) {
-                            onCopyValue(clean, "Copied Clean URL")
+                        inlineChip("Copy clean URL", symbol: "sparkles", prominent: true) {
+                            onCopyValue(clean, "Copied clean URL")
                         }
                         inlineChip("Original", symbol: "doc.on.doc", action: onCopyPrimary)
                     } else {
-                        inlineChip("Copy Link", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
+                        inlineChip("Copy link", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
                     }
                     if let clean = item.cleanURLString, let url = URL(string: clean) {
                         inlineChip("Open", symbol: "safari") { onOpenURL(url) }
@@ -1569,28 +1425,28 @@ struct InlineStreamRow: View {
                         action: onCopyPrimary
                     )
                     inlineChip("Markdown", symbol: "text.badge.checkmark") {
-                        onCopyDerived("Copied Markdown Fence") { $0.markdownCodeFence }
+                        onCopyDerived("Copied Markdown fence") { $0.markdownCodeFence }
                     }
                     inlineChip("Plain", symbol: "text.alignleft", action: onCopyPlainText)
 
                 case .richHtml:
-                    inlineChip("Copy Formatted", symbol: "textformat", prominent: true, action: onCopyPrimary)
-                    inlineChip("Copy Plain", symbol: "text.alignleft", action: onCopyPlainText)
+                    inlineChip("Copy formatted", symbol: "textformat", prominent: true, action: onCopyPrimary)
+                    inlineChip("Copy plain", symbol: "text.alignleft", action: onCopyPlainText)
 
                 case .plainText:
                     if item.decodedJWT() != nil {
-                        inlineChip(showDecodedStructuredPayload ? "Hide Payload" : "Decode JWT", symbol: "key.viewfinder", prominent: true) {
+                        inlineChip(showDecodedStructuredPayload ? "Hide contents" : "Decode JWT", symbol: "key.viewfinder", prominent: true) {
                             withAnimation(USMotion.accordion(reduceMotion: reduceMotion)) {
                                 showDecodedStructuredPayload.toggle()
                             }
                         }
-                        inlineChip("Copy Claims", symbol: "doc.on.doc") {
-                            onCopyDerived("Copied JWT Payload") { $0.decodedJWT()?.payloadJSON }
+                        inlineChip("Copy claims", symbol: "doc.on.doc") {
+                            onCopyDerived("Copied token contents") { $0.decodedJWT()?.payloadJSON }
                         }
-                        inlineChip("Copy Raw", symbol: "text.alignleft", action: onCopyPrimary)
+                        inlineChip("Copy raw", symbol: "text.alignleft", action: onCopyPrimary)
                     } else if ClipJSON.parsed(item) != nil {
-                        inlineChip("Copy Pretty JSON", symbol: "curlybraces", prominent: true) {
-                            onCopyDerived("Copied Pretty JSON") { $0.prettyPrintedJSON() }
+                        inlineChip("Copy pretty JSON", symbol: "curlybraces", prominent: true) {
+                            onCopyDerived("Copied pretty JSON") { $0.prettyPrintedJSON() }
                         }
                         inlineChip(showDecodedStructuredPayload ? "Compact" : "Inspect", symbol: "eye") {
                             withAnimation(USMotion.accordion(reduceMotion: reduceMotion)) {
@@ -1598,7 +1454,7 @@ struct InlineStreamRow: View {
                             }
                         }
                     } else {
-                        inlineChip("Copy Text", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
+                        inlineChip("Copy text", symbol: "doc.on.doc", prominent: true, action: onCopyPrimary)
                         inlineChip(item.pinned ? "Unpin" : "Pin", symbol: item.pinned ? "pin.slash" : "pin", action: onTogglePin)
                     }
                 }
@@ -1618,7 +1474,7 @@ struct InlineStreamRow: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: symbol)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.caption.weight(.semibold))
@@ -1657,7 +1513,7 @@ struct InlineStreamRow: View {
             HStack(spacing: 5) {
                 DeliveryReceiptMark(state: receiptState, scheme: effectiveScheme)
                 Text(receiptState.shortCountLabel)
-                    .font(.system(.caption2, design: .monospaced).weight(.medium))
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
                     .monospacedDigit()
             }
             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
@@ -1666,7 +1522,7 @@ struct InlineStreamRow: View {
                 Text("·")
                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                 Text(item.tags.prefix(2).joined(separator: ", "))
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     .lineLimit(1)
             }
@@ -1674,7 +1530,7 @@ struct InlineStreamRow: View {
             Spacer(minLength: 4)
 
             Text(item.sourceDevice)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                 .lineLimit(1)
         }
@@ -1735,6 +1591,7 @@ struct MasonryClipTile: View {
 
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
     private var isSelected: Bool { selection != nil }
@@ -1754,7 +1611,7 @@ struct MasonryClipTile: View {
         .overlay(alignment: .topTrailing) {
             if let selection {
                 Text("\(selection)")
-                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
                     .frame(width: 24, height: 24)
                     .background(appearance.accent.solid(for: effectiveScheme), in: Circle())
@@ -1774,12 +1631,12 @@ struct MasonryClipTile: View {
             Button(action: onTapTile) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("\(item.sourceApp ?? item.sourceDevice) · \(wcagText)")
-                        .font(.caption2.weight(.medium))
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(fg.opacity(0.84))
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text(parsed.hex)
-                        .font(.system(.headline, design: .monospaced).weight(.bold))
+                        .font(.system(.headline, design: .monospaced).weight(.semibold))
                         .foregroundStyle(fg)
                         .lineLimit(1)
                 }
@@ -1791,7 +1648,7 @@ struct MasonryClipTile: View {
             HStack(spacing: 4) {
                 Button(action: onSmartAction) {
                     Text("Copy OKLCH")
-                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
                         .foregroundStyle(fg)
                         .minimumTouchTarget()
                 }
@@ -1809,9 +1666,9 @@ struct MasonryClipTile: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: 118, alignment: .leading)
-        .background(parsed.color, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(parsed.color, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
                     isSelected ? appearance.accent.solid(for: effectiveScheme) : Color.white.opacity(0.16),
                     lineWidth: isSelected ? 2 : 1
@@ -1830,7 +1687,7 @@ struct MasonryClipTile: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("clipboard.row.\(item.type.rawValue).\(item.id.uuidString)")
-            .accessibilityLabel("Media, \(item.fileName ?? "Image")")
+            .accessibilityLabel("Image, \(item.fileName ?? "no name")")
 
             LinearGradient(
                 colors: [.clear, Color.black.opacity(0.72)],
@@ -1843,13 +1700,15 @@ struct MasonryClipTile: View {
             HStack(spacing: 6) {
                 Button(action: onSmartAction) {
                     HStack(spacing: 4) {
-                        Image(systemName: "text.viewfinder")
-                            .font(.caption2.weight(.semibold))
-                            .accessibilityHidden(true)
-                        Text(isExtractingOCR ? "OCR…" : (item.ocrText?.isEmpty == false ? "Copy OCR" : "Extract OCR"))
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
+                        // Two columns at the larger sizes leave no room for the icon beside the words.
+                        if typeSize < .xLarge || typeSize.isAccessibilitySize {
+                            Image(systemName: "text.viewfinder")
+                                .accessibilityHidden(true)
+                        }
+                        Text(isExtractingOCR ? "Extracting…" : (item.ocrText?.isEmpty == false ? "Copy text" : "Extract text"))
+                            .multilineTextAlignment(.leading)
                     }
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -1858,6 +1717,7 @@ struct MasonryClipTile: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isExtractingOCR)
+                .layoutPriority(1)
 
                 Spacer(minLength: 2)
 
@@ -1873,9 +1733,9 @@ struct MasonryClipTile: View {
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
                     isSelected
                         ? appearance.accent.solid(for: effectiveScheme)
@@ -1893,19 +1753,18 @@ struct MasonryClipTile: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 4) {
                             Text(otp.displayServiceName)
-                                .font(.caption2.weight(.semibold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                                 .lineLimit(1)
                             Spacer(minLength: 2)
                             if let countdown {
                                 Text(countdown)
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .font(.caption.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
                             }
                         }
-                        Text(maskedOtp ? otp.maskedDisplayCode : otp.formattedDisplayCode)
-                            .speechSpellsOutCharacters()
-                            .font(.system(.title3, design: .monospaced).weight(.bold))
+                        OtpCodeText(otp: otp, masked: maskedOtp)
+                            .font(.system(.title3, design: .monospaced).weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
@@ -1917,8 +1776,8 @@ struct MasonryClipTile: View {
 
                 HStack(spacing: 4) {
                     Button(action: onSmartAction) {
-                        Text("Copy & Burn")
-                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        Text("Copy and delete")
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("status.success.fg", effectiveScheme))
                             .minimumTouchTarget()
                     }
@@ -1937,10 +1796,10 @@ struct MasonryClipTile: View {
             .frame(maxWidth: .infinity, minHeight: 118, alignment: .leading)
             .background(
                 UniSyncTokens.color("surface.raised", effectiveScheme),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1.25)
             )
         }
@@ -1952,8 +1811,8 @@ struct MasonryClipTile: View {
             if isDownloading { return "Pulling…" }
             if item.type == .file && (overLimit || !item.cached) { return "Download" }
             if item.type == .url && item.hasCleanableTrackingURL { return "Clean URL" }
-            if item.type == .code { return "Copy Code" }
-            if item.decodedJWT() != nil { return "JWT Claims" }
+            if item.type == .code { return "Copy code" }
+            if item.decodedJWT() != nil { return "Token contents" }
             if ClipJSON.parsed(item) != nil { return "Pretty JSON" }
             return "Copy"
         }()
@@ -1963,17 +1822,17 @@ struct MasonryClipTile: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 4) {
                         Image(systemName: item.type.symbol)
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             .accessibilityHidden(true)
-                        Text(item.type == .code ? (item.codeLanguage?.capitalized ?? "Code") : (item.sourceApp ?? item.resolvedSmartLens.title))
-                            .font(.caption2.weight(.medium))
+                        Text(item.type == .code ? (item.codeLanguage?.capitalized ?? "Code") : (item.sourceApp ?? item.type.title))
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                             .lineLimit(1)
                         Spacer(minLength: 2)
                         if item.pinned {
                             Image(systemName: "pin.fill")
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                                 .accessibilityLabel("Pinned")
                         }
@@ -1981,14 +1840,14 @@ struct MasonryClipTile: View {
 
                     if item.type == .code {
                         Text(item.text)
-                            .font(.system(.caption2, design: .monospaced))
+                            .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(UniSyncTokens.color("code.fg", effectiveScheme))
                             .lineLimit(3)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(6)
                             .background(
                                 UniSyncTokens.color("code.bg", effectiveScheme),
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                             )
                     } else if item.type == .file {
                         Text(item.fileName ?? item.text)
@@ -1998,7 +1857,7 @@ struct MasonryClipTile: View {
                         if let bytes = item.byteSize, bytes > 0 {
                             let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
                             Text(overLimit ? "\(sizeStr) · Too large to download" : sizeStr)
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(
                                     overLimit
                                         ? UniSyncTokens.color("status.warning.fg", effectiveScheme)
@@ -2023,7 +1882,7 @@ struct MasonryClipTile: View {
             HStack(spacing: 4) {
                 Button(action: onSmartAction) {
                     Text(actionLabel)
-                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
                         .foregroundStyle(
                             overLimit
                                 ? UniSyncTokens.color("status.warning.fg", effectiveScheme)
@@ -2052,10 +1911,10 @@ struct MasonryClipTile: View {
             isSelected
                 ? appearance.accent.color("subtle", for: effectiveScheme)
                 : UniSyncTokens.color("surface.raised", effectiveScheme),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
                     isSelected
                         ? appearance.accent.color("border", for: effectiveScheme)
@@ -2115,34 +1974,18 @@ struct SharedQueueEntryRow: View {
         switch entry.status {
         case .queued:
             Text("Queued")
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
         case .importing:
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini)
                 Text("Importing")
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
             }
         case .failed:
             Text("Needs attention")
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
-        }
-    }
-}
-
-private extension FeedFilter {
-    var title: String { self == .all ? "All" : rawValue }
-    var symbol: String {
-        switch self {
-        case .all: "square.grid.2x2"
-        case .pinned: "pin"
-        case .codes: "key.fill"
-        case .notes: "doc.richtext"
-        case .webContacts: "globe"
-        case .devDesign: "chevron.left.forwardslash.chevron.right"
-        case .media: "photo"
-        case .files: "doc"
         }
     }
 }

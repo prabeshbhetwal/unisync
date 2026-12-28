@@ -123,7 +123,7 @@ private struct MailState: Sendable {
         guard let device = data["device_id"] as? String, let workOnly = data["work_only"] as? Bool,
               let workSafe = data["work_safe"] as? Bool, let enabled = data["otp_enabled"] as? Bool,
               let running = data["running"] as? Bool else {
-            throw MailProblem("Can’t verify access to Personal Space. Try again.")
+            throw MailProblem("Can’t verify access to Personal. Try again.")
         }
         self.device = device
         self.running = running
@@ -131,7 +131,7 @@ private struct MailState: Sendable {
         lastError = data["last_error"] as? String
         self.otpEnabled = enabled
         if workOnly {
-            pause = "Email codes are unavailable on Work-only devices."
+            pause = "Email codes are unavailable on work-only devices."
         } else if workSafe {
             pause = "Paused while Work Safe is active."
         } else {
@@ -232,7 +232,7 @@ enum MailCodes {
             if let pause = latest.pause { throw MailProblem(pause) }
             guard latest.device == account.device else { throw MailProblem("Device profile changed. Reopen email codes.") }
             if !save { return "Connected · \(unread) unread · \(mode)" }
-            guard latest.otpEnabled else { throw MailProblem("Turn on OTP Sync before saving.") }
+            guard latest.otpEnabled else { throw MailProblem("Turn on verification code sync before saving.") }
             try Task.checkCancellation()
             try await MailVault.save(account)
             try Task.checkCancellation()
@@ -319,14 +319,14 @@ struct MailCodesView: View {
                 } label: {
                     Label("Check unread mail", systemImage: "envelope.badge")
                 }
-                Text("UniSync scans unread messages on this device without marking them as read. Codes sync to Personal Space only. Checks pause in Work Safe and on Work-only devices.")
+                Text("UniSync scans unread messages on this device without marking them as read. Codes sync to Personal only. Checks pause while Work Safe is on and on work-only devices.")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondaryText)
                 if let error = status?.state.lastError {
                     Text(error).font(.subheadline)
                 }
             } footer: {
-                Text("iOS can suspend mail checks in the background. Open UniSync to resume checking.")
+                Text("iOS can suspend mail checks in the background. Open UniSync to resume checking.").foregroundStyle(.secondaryText)
             }
             .listRowBackground(raised)
 
@@ -374,6 +374,7 @@ struct MailCodesView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .readableWidth()
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .scrollDismissesKeyboard(.interactively)
         .redacted(reason: scenePhase == .active ? [] : .privacy)
@@ -405,7 +406,8 @@ struct MailCodesView: View {
                 password = ""
             }
         }
-        .onDisappear { reset() }
+        // Changing tabs also ends up here. Only leaving the page forgets what was typed.
+        .onDisappear { if active { reset() } else { stop() } }
         .onChange(of: issue ?? notice) { _, message in
             #if canImport(UIKit)
             if let message { UIAccessibility.post(notification: .announcement, argument: message) }
@@ -439,12 +441,12 @@ struct MailCodesView: View {
                 .focused($editing, equals: .password)
                 .accessibilityIdentifier("mail.password")
             if canReuse {
-                Text("Leave blank to keep your saved app password.").font(.footnote).foregroundStyle(.secondary)
+                Text("Leave blank to keep your saved app password.").font(.footnote).foregroundStyle(.secondaryText)
             }
         } header: {
-            Label("Mail account", systemImage: "lock.fill")
+            Label("Mail account", systemImage: "lock.fill").foregroundStyle(.secondaryText)
         } footer: {
-            Text("Create an app password with your mail provider and use it here. The connection needs direct TLS, usually on port 993. The account stays in Keychain on this device.")
+            Text("Create an app password with your mail provider and use it here. The connection needs direct TLS, usually on port 993. The account stays in Keychain on this device.").foregroundStyle(.secondaryText)
         }
         .privacySensitive()
         .textInputAutocapitalization(.never)
@@ -483,13 +485,13 @@ struct MailCodesView: View {
                     Text("Check for codes continuously")
                     Text("Waits for new mail when the provider supports it. Otherwise UniSync checks every 15 seconds.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.secondaryText)
                 }
             }
             .tint(appearance.accent.solid(for: effectiveScheme))
         } footer: {
             if status?.state.otpEnabled == false {
-                Text("Turn on OTP Sync in Settings to enable mail checks.")
+                Text("Turn on verification code sync in Settings to check email.")
                     .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
             }
         }

@@ -18,7 +18,7 @@ struct ShareDestinationFields: View {
         VStack(alignment: .leading, spacing: 12) {
             Picker("Destination", selection: $draft.destination) {
                 ForEach(MultiTeamShareState.Destination.allCases, id: \.self) {
-                    Text($0 == .clipboard ? clipboardTitle : $0.rawValue).tag($0)
+                    Text(title($0)).tag($0)
                 }
             }
             .pickerStyle(.segmented)
@@ -33,10 +33,10 @@ struct ShareDestinationFields: View {
                 }
             case .circle:
                 if peers.isEmpty {
-                    Text("Pair a personal device in UniSync first.").foregroundStyle(.secondary)
+                    Text("Pair a device in UniSync first.").foregroundStyle(.secondaryText)
                 } else {
                     let all = Set(peers.map(\.id))
-                    Button(draft.devices == all ? "Clear selection" : "Select All") {
+                    Button(draft.devices == all ? "Clear selection" : "Select all") {
                         draft.devices = draft.devices == all ? [] : all
                     }
                     ForEach(peers) { peer in
@@ -48,9 +48,9 @@ struct ShareDestinationFields: View {
                 TextField("Note (optional)", text: $draft.circleNote, axis: .vertical)
             case .teams:
                 if let teamStatus {
-                    Text(teamStatus).font(.footnote).foregroundStyle(.secondary)
+                    Text(teamStatus).font(.footnote).foregroundStyle(.secondaryText)
                 } else if teams.isEmpty {
-                    Text("No teams yet. Join a team in UniSync.").foregroundStyle(.secondary)
+                    Text("No teams yet. Join a team in UniSync.").foregroundStyle(.secondaryText)
                 }
                 Button("Refresh teams", action: reloadTeams)
                     .disabled(reloadingTeams)
@@ -74,7 +74,7 @@ struct ShareDestinationFields: View {
                                 Text(team.name)
                                 Spacer()
                                 Text("\(draft.selected[team.id]?.count ?? 0)/\(team.recipients.count)")
-                                    .monospacedDigit().foregroundStyle(.secondary)
+                                    .monospacedDigit().foregroundStyle(.secondaryText)
                                 Image(systemName: open ? "chevron.up" : "chevron.down").font(.caption)
                             }
                             .frame(minHeight: 44).contentShape(Rectangle())
@@ -91,8 +91,12 @@ struct ShareDestinationFields: View {
                     }
                     Divider()
                 }
-                Text("Recipients · \(draft.recipientCount)    Teams · \(draft.selected.count)")
-                    .font(.subheadline.weight(.medium)).monospacedDigit()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Members · \(draft.recipientCount)    Teams · \(draft.selected.count)")
+                        .font(.subheadline.weight(.medium)).monospacedDigit()
+                    Text("Each member gets it on all their eligible devices.")
+                        .font(.footnote).foregroundStyle(.secondaryText)
+                }
                 TextField("Message (optional)", text: $draft.teamMessage, axis: .vertical)
                 if draft.undoSeconds == MultiTeamShareState.extensionUndoSeconds {
                     LabeledContent("Undo delay", value: "\(draft.undoSeconds)s")
@@ -115,7 +119,15 @@ struct ShareDestinationFields: View {
                 .lineLimit(1...4)
         } else if !descriptionUnavailable {
             if !draft.clipboardDescription.isEmpty { Text(draft.clipboardDescription) }
-            Text("Descriptions can only be edited just after capture.").font(.footnote).foregroundStyle(.secondary)
+            Text("Descriptions can only be edited just after capture.").font(.footnote).foregroundStyle(.secondaryText)
+        }
+    }
+
+    private func title(_ destination: MultiTeamShareState.Destination) -> String {
+        switch destination {
+        case .clipboard: clipboardTitle
+        case .circle: "Devices"
+        case .teams: "Team"
         }
     }
 
@@ -126,7 +138,7 @@ struct ShareDestinationFields: View {
                     .foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                 Text(name).foregroundStyle(.primary)
                 Spacer()
-                if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+                if let detail { Text(detail).font(.caption).foregroundStyle(.secondaryText) }
             }
             .frame(minHeight: 44).contentShape(Rectangle())
         }

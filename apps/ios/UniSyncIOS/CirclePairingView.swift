@@ -19,8 +19,8 @@ struct CirclePairingView: View {
         NavigationStack {
             List {
                 Section {
-                    Text("Personal pairing shares clipboard history. For someone else, use Teams.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("Pairing shares your clipboard history. To share with someone else, use Team.")
+                        .font(.footnote).foregroundStyle(.secondaryText)
                     if let prompt = store.nearbyPairing, prompt.incoming, prompt.isWaitingForOtherDevice {
                         NearbyApprovalNotice(prompt: prompt)
                     }
@@ -31,17 +31,21 @@ struct CirclePairingView: View {
                         } else {
                             Text("Does \(prompt.device_name) show the code \(prompt.verification_code)?")
                                 .font(.subheadline.monospacedDigit())
-                            Button("The Codes Match") { store.respondToNearbyPairing(prompt, approve: true) }
+                            Button("The codes match") { store.respondToNearbyPairing(prompt, approve: true) }
                                 .accessibilityIdentifier("pairing.outgoing.approve")
                         }
-                        Button("Cancel Pairing", role: .destructive) {
+                        Button("Cancel pairing", role: .destructive) {
                             store.respondToNearbyPairing(prompt, approve: false)
                         }
                         .accessibilityIdentifier("pairing.outgoing.cancel")
                     }
                     if store.nearbyDevices.isEmpty {
-                        Text("No unpaired UniSync devices found on this network.")
-                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("No devices found yet").font(.subheadline.weight(.semibold))
+                            Text("On the other device, open UniSync and its Devices page. Check that both are on the same Wi-Fi and that Local Network is allowed. You can also pair with a QR code or PIN below.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondaryText)
+                        }
                     }
                     ForEach(store.nearbyDevices) { peer in
                         HStack(spacing: 12) {
@@ -53,7 +57,7 @@ struct CirclePairingView: View {
                                     .font(.body)
                                 Text(peer.platform)
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.secondaryText)
                             }
                             Spacer()
                             Button("Pair") { store.requestPairing(peer) }
@@ -63,18 +67,18 @@ struct CirclePairingView: View {
                         }
                     }
                 } header: {
-                    Label("Nearby on this network", systemImage: "antenna.radiowaves.left.and.right")
+                    Label("Nearby on this network", systemImage: "antenna.radiowaves.left.and.right").foregroundStyle(.secondaryText)
                         .symbolEffect(.bounce, options: .nonRepeating, value: reduceMotion ? [] : store.nearbyDevices.map(\.id))
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.nearbyDevices.map(\.id))
 
-                Section("Pair a device") {
+                TitledSection("Pair a device") {
                     DeviceNameRow()
                     Button {
                         showingOffer = true
                     } label: {
-                        Label("Show QR code & 6-digit PIN", systemImage: "qrcode")
+                        Label("Show PIN or QR code", systemImage: "qrcode")
                     }
                     .frame(minHeight: 44)
                     .accessibilityIdentifier("circle.showPIN")
@@ -82,18 +86,17 @@ struct CirclePairingView: View {
                     NavigationLink {
                         JoinCircleView()
                     } label: {
-                        Label("Join a Circle", systemImage: "qrcode.viewfinder")
+                        Label("Scan a code or enter a PIN", systemImage: "qrcode.viewfinder")
                             .frame(minHeight: 44)
                     }
                 }
                 .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 .disabled(!store.nativeReady)
 
-                Section("Your Devices") {
-                    E2EEStatusChip(status: store.circle, accessibilityID: nil)
+                TitledSection("Your devices") {
                     if store.circle.peers.isEmpty {
                         Text("Your paired devices will appear here.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                     }
                     ForEach(store.circle.peers) { peer in
                         DisclosureGroup {
@@ -106,11 +109,11 @@ struct CirclePairingView: View {
                                             : "Offline"
                                 )
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.secondaryText)
                                 Button(role: .destructive) {
                                     peerToRevoke = peer
                                 } label: {
-                                    Label("Remove This Device", systemImage: "person.badge.minus")
+                                    Label("Remove this device", systemImage: "person.badge.minus")
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .frame(minHeight: 44)
@@ -132,7 +135,7 @@ struct CirclePairingView: View {
                                     }
                                 }
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.secondaryText)
                             }
                         }
                     }
@@ -141,12 +144,12 @@ struct CirclePairingView: View {
             }
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .navigationTitle("Circle")
+            .navigationTitle("Devices")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }.accessibilityIdentifier("circle.done")
                 }
-                e2eeToolbarItem(placement: .topBarTrailing, status: store.circle, accessibilityID: nil)
             }
             .refreshable {
                 if store.nativeReady {
@@ -158,10 +161,9 @@ struct CirclePairingView: View {
             .sheet(isPresented: $showingOffer) {
                 PairingOfferView()
                     .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(28)
             }
             .confirmationDialog(
-                "Remove \(peerToRevoke?.name ?? "Device")?",
+                "Remove \(peerToRevoke?.name ?? "device")?",
                 isPresented: Binding(
                     get: { peerToRevoke != nil },
                     set: { if !$0 { peerToRevoke = nil } }
@@ -169,7 +171,7 @@ struct CirclePairingView: View {
                 titleVisibility: .visible
             ) {
                 if let peer = peerToRevoke {
-                    Button("Remove Device", role: .destructive) {
+                    Button("Remove device", role: .destructive) {
                         store.revokeDevice(peer)
                         peerToRevoke = nil
                     }
@@ -209,7 +211,7 @@ private struct JoinCircleView: View {
                 Button {
                     requestCameraAndScan()
                 } label: {
-                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                    Label("Scan QR code", systemImage: "qrcode.viewfinder")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
@@ -220,7 +222,7 @@ private struct JoinCircleView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Camera permission is required to scan a pairing QR code.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondaryText)
                         if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                             Link("Open Settings", destination: settingsURL)
                                 .font(.footnote.weight(.semibold))
@@ -240,50 +242,19 @@ private struct JoinCircleView: View {
             }
             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
 
-            if useLink {
-                Section("Pairing link") {
-                    TextField("unisync://…", text: $link, axis: .vertical)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($field, equals: .link)
-                    Button("Join with Link") {
-                        field = nil
-                        store.requestPairing(link: trimmedLink)
-                    }
-                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-                    .disabled(trimmedLink.isEmpty || store.joiningPairing)
-                }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-            } else {
-                Section {
-                    TextField("6-digit PIN", text: $pin)
-                        .keyboardType(.numberPad)
-                        .textContentType(.oneTimeCode)
-                        .focused($field, equals: .pin)
-                        .onChange(of: pin) { _, value in
-                            pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
-                        }
-                    TextField("Device address", text: $address, axis: .vertical)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($field, equals: .address)
-                        .accessibilityIdentifier("circle.joinAddress")
-                    Button(store.joiningPairing ? "Joining…" : "Join with PIN") {
-                        field = nil
-                        store.requestPairing(pin: pin, address: trimmedAddress)
-                    }
-                    .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
-                    .disabled(pin.count != 6 || trimmedAddress.isEmpty || store.joiningPairing)
-                } footer: {
-                    Text("Use the PIN and connection address shown on the inviting device.")
-                }
-                .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-            }
+            if useLink { linkSection } else { pinSection }
         }
         .scrollContentBackground(.hidden)
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
         .disabled(!store.nativeReady)
-        .navigationTitle("Join a Circle")
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { field = nil }.accessibilityIdentifier("circle.keyboardDone")
+            }
+        }
+        .navigationTitle("Join a device")
         .navigationBarTitleDisplayMode(.inline)
         // The confirmation is presented after the scanner has gone, so the two sheets never overlap.
         .sheet(isPresented: $showingScanner, onDismiss: {
@@ -297,6 +268,48 @@ private struct JoinCircleView: View {
             }
             .presentationDragIndicator(.visible)
         }
+    }
+
+    private var linkSection: some View {
+        TitledSection("Pairing link") {
+            TextField("unisync://…", text: $link, axis: .vertical)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused($field, equals: .link)
+            Button("Join with link") {
+                field = nil
+                store.requestPairing(link: trimmedLink)
+            }
+            .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+            .disabled(trimmedLink.isEmpty || store.joiningPairing)
+        }
+        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
+    }
+
+    private var pinSection: some View {
+        Section {
+            TextField("6-digit PIN", text: $pin)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .focused($field, equals: .pin)
+                .onChange(of: pin) { _, value in
+                    pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
+                }
+            TextField("Address, such as 192.168.1.20:4433", text: $address, axis: .vertical)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused($field, equals: .address)
+                .accessibilityIdentifier("circle.joinAddress")
+            Button(store.joiningPairing ? "Joining…" : "Join with PIN") {
+                field = nil
+                store.requestPairing(pin: pin, address: trimmedAddress)
+            }
+            .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme, fullWidth: true))
+            .disabled(pin.count != 6 || trimmedAddress.isEmpty || store.joiningPairing)
+        } footer: {
+            Text("Both are on the other device, under Show PIN or QR code.").foregroundStyle(.secondaryText)
+        }
+        .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
     }
 
     private func requestCameraAndScan() {
@@ -352,8 +365,8 @@ private struct PairingOfferView: View {
                 if !joined {
                     Section {
                         Picker("Pairing method", selection: $method) {
-                            Text("6-digit PIN").tag(OfferMethod.pin)
-                            Text("QR Code").tag(OfferMethod.qr)
+                            Text("PIN").tag(OfferMethod.pin)
+                            Text("QR code").tag(OfferMethod.qr)
                         }
                         .pickerStyle(.segmented)
                     }
@@ -365,53 +378,42 @@ private struct PairingOfferView: View {
                         .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                 } else if active, let offer = store.pairingSession {
                     if method == .pin {
-                        Section("6-digit PIN") {
+                        Section {
                             pinRow(offer)
                         }
                         .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                         addressSection(offer)
                             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-                        if let payload = offer.qrPayload {
-                            Section("Scan QR code") {
-                                HStack {
-                                    Spacer()
-                                    QRCodeCardView(payload: payload)
-                                    Spacer()
-                                }
-                                .padding(.vertical, 8)
-                            }
-                            .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
-                        }
                     } else {
                         if let payload = offer.qrPayload {
-                            Section("Scan QR code") {
+                            Section {
                                 HStack {
                                     Spacer()
                                     QRCodeCardView(payload: payload)
                                     Spacer()
                                 }
                                 .padding(.vertical, 8)
-                                Button(copied == "qr" ? "Pairing Link Copied" : "Copy Pairing Link", systemImage: "doc.on.doc") {
+                                Button(copied == "qr" ? "Pairing link copied" : "Copy pairing link", systemImage: "doc.on.doc") {
                                     copy(payload, field: "qr", offer: offer)
                                 }
                                 .frame(minHeight: 44)
                             }
                             .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                         }
-                        Section("Expiration") {
+                        Section {
                             TimelineView(.periodic(from: .now, by: 1)) { context in
                                 let seconds = max(0, Int(ceil(offer.expiresAt.timeIntervalSince(context.date))))
                                 Text(seconds > 0 ? "Expires in \(seconds)s" : "Preparing a fresh QR code…")
                                     .font(.footnote.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.secondaryText)
                             }
                         }
                         .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
                     }
                 } else if active && !store.offeringPairing {
                     Section {
-                        if let message = store.message { Text(message).foregroundStyle(.secondary) }
-                        Button("Try Again", systemImage: "arrow.clockwise") { startCurrentOffer() }
+                        if let message = store.message { Text(message).foregroundStyle(.secondaryText) }
+                        Button("Try again", systemImage: "arrow.clockwise") { startCurrentOffer() }
                             .frame(minHeight: 44)
                     }
                     .listRowBackground(UniSyncTokens.color("surface.raised", effectiveScheme))
@@ -424,7 +426,7 @@ private struct PairingOfferView: View {
             }
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .navigationTitle(method == .pin ? "6-digit PIN" : "Pairing QR Code")
+            .navigationTitle("Pair a device")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -436,6 +438,7 @@ private struct PairingOfferView: View {
         .onChange(of: store.pairingRequest?.id) { _, request in
             if request != nil { dismiss() }
         }
+        .sensoryFeedback(.success, trigger: joined) { _, now in now }
         .onAppear {
             startingPeers = Set(store.circle.peers.map(\.id))
             visible = true
@@ -455,6 +458,7 @@ private struct PairingOfferView: View {
         }
         .onChange(of: method) { _, _ in
             copied = nil
+            if method == .qr { boostBrightnessForQR() } else { restoreBrightness() }
             store.cancelPairing()
             if active { startCurrentOffer() }
         }
@@ -478,7 +482,7 @@ private struct PairingOfferView: View {
     }
 
     private func boostBrightnessForQR() {
-        guard savedBrightness == nil else { return }
+        guard method == .qr, savedBrightness == nil else { return }
         let screen = currentScreen()
         savedBrightness = screen?.brightness
         screen?.brightness = 1.0
@@ -503,7 +507,7 @@ private struct PairingOfferView: View {
             let seconds = max(0, Int(ceil(offer.expiresAt.timeIntervalSince(context.date))))
             if seconds > 0 {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(offer.pin)
+                    Text(verbatim: "\(offer.pin.prefix(3)) \(offer.pin.suffix(3))")
                         .font(.system(.largeTitle, design: .monospaced, weight: .semibold))
                         .monospacedDigit()
                         .accessibilityLabel(Text(verbatim: "PIN " + spokenPIN))
@@ -512,8 +516,8 @@ private struct PairingOfferView: View {
                         .privacySensitive()
                     Text("New PIN in \(seconds)s")
                         .font(.footnote.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Button(copied == "pin" ? "PIN Copied" : "Copy PIN", systemImage: "doc.on.doc") {
+                        .foregroundStyle(.secondaryText)
+                    Button(copied == "pin" ? "PIN copied" : "Copy PIN", systemImage: "doc.on.doc") {
                         copy(offer.pin, field: "pin", offer: offer)
                     }
                     .frame(minHeight: 44)
@@ -530,19 +534,19 @@ private struct PairingOfferView: View {
                 Text(address)
                     .font(.system(.body, design: .monospaced))
                     .accessibilityIdentifier("circle.connectionAddress")
-                Button(copied == "address" ? "Address Copied" : "Copy Address", systemImage: "doc.on.doc") {
+                Button(copied == "address" ? "Address copied" : "Copy address", systemImage: "doc.on.doc") {
                     copy(address, field: "address", offer: offer)
                 }
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("circle.copyAddress")
             } else {
-                Text("No connection address available. Check your network or pair using Nearby.")
-                    .foregroundStyle(.secondary)
+                Text("No address available. Check your network, or pair with a nearby device.")
+                    .foregroundStyle(.secondaryText)
             }
         } header: {
-            Text("Connection address")
+            Text("Address").foregroundStyle(.secondaryText)
         } footer: {
-            Text("Enter this address and the current PIN on the other device, or scan the QR code below.")
+            Text("Enter this address and the current PIN on the other device.").foregroundStyle(.secondaryText)
         }
     }
 
@@ -611,13 +615,13 @@ struct QRScannerSheetView: View {
                     AVFoundationQRScanner(onScan: onScan)
                 } else {
                     ContentUnavailableView(
-                        "Camera Unavailable",
+                        "Camera unavailable",
                         systemImage: "camera.fill",
-                        description: Text("This device does not have an available camera. Use the 6-digit PIN or pairing link instead.")
+                        description: Text("This device does not have an available camera. Use the 6-digit PIN or pairing link instead.").foregroundStyle(.secondaryText)
                     )
                 }
             }
-            .navigationTitle("Scan QR Code")
+            .navigationTitle("Scan QR code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

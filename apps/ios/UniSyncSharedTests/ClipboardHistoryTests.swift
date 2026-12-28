@@ -4,16 +4,17 @@ import XCTest
 final class ClipboardHistoryTests: XCTestCase {
     func testFeedPassesSearchLensPeerAndOpaqueCursorToNativeHistory() throws {
         let peer = String(repeating: "a", count: 32)
-        let request = ClipboardHistoryQuery(text: "two words", filter: .webContacts, deviceID: peer)
+        let request = ClipboardHistoryQuery(text: "two words", filter: .link, deviceID: peer)
         let args = try JSONSerialization.jsonObject(with: Data(request.arguments(cursor: "scan.page2").utf8)) as? [String: Any]
         XCTAssertEqual(args?["query"] as? String, "two words")
         XCTAssertEqual(args?["tab"] as? String, peer)
-        XCTAssertEqual(args?["smart_lens"] as? String, "web_contacts")
+        XCTAssertEqual(args?["type_filter"] as? String, "link")
+        XCTAssertNil(args?["smart_lens"])
         XCTAssertEqual(args?["cursor"] as? String, "scan.page2")
         XCTAssertEqual(args?["sort_order"] as? String, "pinned_first")
         XCTAssertEqual(args?["include_team_inbox"] as? Bool, false)
 
-        let pinned = try ClipboardHistoryQuery(filter: .pinned).arguments(cursor: nil)
+        let pinned = try ClipboardHistoryQuery(pinnedOnly: true).arguments(cursor: nil)
         let first = try JSONSerialization.jsonObject(with: Data(pinned.utf8)) as? [String: Any]
         XCTAssertEqual(first?["pinned_only"] as? Bool, true)
         XCTAssertNil(first?["cursor"])

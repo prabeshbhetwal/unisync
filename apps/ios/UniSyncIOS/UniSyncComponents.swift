@@ -9,70 +9,56 @@ struct UniSyncLogoMark: View {
     }
 }
 
+/// Shows how many devices are in reach and opens Devices.
 struct E2EEStatusChip: View {
     let status: CircleStatus
-    var accessibilityID: String? = "app.encryptionHelp"
+    var accessibilityID: String? = "app.devices"
+    var iconOnly = false
     @EnvironmentObject private var appearance: UniSyncAppearance
+    @EnvironmentObject private var store: UniSyncStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showingHelp = false
 
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     var body: some View {
-        Button { showingHelp = true } label: {
+        Button { store.showCircle = true } label: {
             HStack(spacing: 5) {
                 Image(systemName: status.glyph)
                     .font(.caption.weight(.semibold))
                     .symbolEffect(.pulse, isActive: status.syncing && !reduceMotion)
                     .accessibilityHidden(true)
-                Text(status.label)
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                if !iconOnly {
+                    Text(status.label)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .lineLimit(1)
+                }
             }
-            .fixedSize(horizontal: true, vertical: false)
+            .fixedSize()
             .padding(.horizontal, 10)
             .frame(minHeight: 32)
             .foregroundStyle(UniSyncTokens.color("e2ee.\(status.style).fg", effectiveScheme))
             .background(UniSyncTokens.color("e2ee.\(status.style).bg", effectiveScheme), in: Capsule())
             .overlay(Capsule().stroke(UniSyncTokens.color("e2ee.\(status.style).border", effectiveScheme), lineWidth: 1))
             .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
+        // A navigation bar offers a button 44 pt; the words need more.
+        .fixedSize()
+        // It shares the navigation bar with the title, which has a fixed height.
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+        .accessibilityShowsLargeContentViewer { Label(status.label, systemImage: status.glyph) }
         .accessibilityIdentifier(accessibilityID ?? "")
         .accessibilityLabel(accessibilityDescription)
-        .popover(isPresented: $showingHelp) {
-            ViewThatFits(in: .vertical) {
-                explanation.fixedSize(horizontal: false, vertical: true)
-                ScrollView { explanation }
-            }
-            .presentationCompactAdaptation(.popover)
-        }
+        .accessibilityHint("Opens Devices")
     }
 
     private var accessibilityDescription: String {
         let detail = status.peers.isEmpty
             ? "No paired devices."
             : "\(status.onlineCount) of \(status.peers.count) devices online."
-        return "End-to-end encrypted. \(status.label). \(detail) Tap for details."
-    }
-
-    private var explanation: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("End-to-end encryption", systemImage: "lock.shield")
-                .font(.headline)
-            Text("UniSync encrypts clipboard items and files on the sending device. Only paired devices in your Circle can decrypt them, even when the connection uses a relay.")
-                .font(.subheadline)
-            Text(status.peers.isEmpty ? "This device has no paired devices." : "\(status.onlineCount) of \(status.peers.count) paired devices online.")
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(.secondary)
-            Button("Done") { showingHelp = false }
-                .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
-        }
-        .padding()
-        .frame(idealWidth: 300, maxWidth: 360, alignment: .leading)
+        return "\(status.label). \(detail) End-to-end encrypted."
     }
 }
 
@@ -81,22 +67,23 @@ struct E2EEStatusChip: View {
 func e2eeToolbarItem(
     placement: ToolbarItemPlacement,
     status: CircleStatus,
-    accessibilityID: String? = "app.encryptionHelp"
+    accessibilityID: String? = "app.devices",
+    iconOnly: Bool = false
 ) -> some ToolbarContent {
 #if compiler(>=6.2)
     if #available(iOS 26.0, *) {
         ToolbarItem(placement: placement) {
-            E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+            E2EEStatusChip(status: status, accessibilityID: accessibilityID, iconOnly: iconOnly)
         }
         .sharedBackgroundVisibility(.hidden)
     } else {
         ToolbarItem(placement: placement) {
-            E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+            E2EEStatusChip(status: status, accessibilityID: accessibilityID, iconOnly: iconOnly)
         }
     }
 #else
     ToolbarItem(placement: placement) {
-        E2EEStatusChip(status: status, accessibilityID: accessibilityID)
+        E2EEStatusChip(status: status, accessibilityID: accessibilityID, iconOnly: iconOnly)
     }
 #endif
 }
@@ -115,7 +102,7 @@ struct TransportTierBadge: View {
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
             Text(tier.statusTitle)
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
         }
         .foregroundStyle(UniSyncTokens.color("transport.\(tier.statusColorToken)", effectiveScheme))
         .padding(.horizontal, 8)
@@ -163,6 +150,20 @@ struct SmartLensBadge: View {
     }
 }
 
+/// A code on screen. Masked codes are never spoken, and shown codes are read one character at a time.
+struct OtpCodeText: View {
+    let otp: OtpInfo
+    let masked: Bool
+
+    var body: some View {
+        if masked {
+            Text(otp.maskedDisplayCode).accessibilityLabel("Hidden verification code")
+        } else {
+            Text(otp.formattedDisplayCode).accessibilityLabel(otp.spokenLabel)
+        }
+    }
+}
+
 struct OtpSmartCard: View {
     let item: PasteItem
     let masked: Bool
@@ -193,7 +194,7 @@ struct OtpSmartCard: View {
                     HStack(spacing: 8) {
                         HStack(spacing: 6) {
                             Image(systemName: "key.fill")
-                                .font(.caption.weight(.bold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                                 .accessibilityHidden(true)
                             Text(otp.displayServiceName)
@@ -205,7 +206,7 @@ struct OtpSmartCard: View {
                         Spacer(minLength: 4)
                         if let countdown { HStack(spacing: 4) {
                             Image(systemName: "timer")
-                                .font(.caption2.weight(.semibold))
+                                .font(.caption.weight(.semibold))
                                 .accessibilityHidden(true)
                             Text(countdown)
                                 .font(.caption.weight(.semibold).monospacedDigit())
@@ -237,13 +238,10 @@ struct OtpSmartCard: View {
                     }
 
                     HStack(alignment: .center, spacing: 10) {
-                        Text(masked ? otp.maskedDisplayCode : otp.formattedDisplayCode)
-                            .speechSpellsOutCharacters()
-                            .font(.system(.title2, design: .monospaced).weight(.bold))
-                            .tracking(2)
+                        OtpCodeText(otp: otp, masked: masked)
+                            .font(.system(.title2, design: .monospaced).weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                             .accessibilityIdentifier("otp.codeText.\(item.id.uuidString)")
-                            .accessibilityLabel(masked ? "Hidden verification code" : "Verification code \(otp.code)")
 
                         Spacer()
 
@@ -256,23 +254,23 @@ struct OtpSmartCard: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("otp.toggleMask.\(item.id.uuidString)")
-                        .accessibilityLabel(masked ? "Reveal verification code" : "Mask verification code")
+                        .accessibilityLabel(masked ? "Show verification code" : "Hide verification code")
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(
                         UniSyncTokens.color("code.bg", effectiveScheme),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
 
                     HStack(spacing: 8) {
                         Button(action: onAutoFillAndBurn ?? onCopy) {
                             Label(
-                                onAutoFillAndBurn != nil ? "Copy & Burn" : "Copy",
-                                systemImage: onAutoFillAndBurn != nil ? "bolt.fill" : "doc.on.doc.fill"
+                                onAutoFillAndBurn != nil ? "Copy and delete" : "Copy",
+                                systemImage: "doc.on.doc"
                             )
                             .font(.footnote.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .frame(maxWidth: .infinity, minHeight: 24)
                         }
                         .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: effectiveScheme))
                         .accessibilityIdentifier("otp.copy")
@@ -286,10 +284,10 @@ struct OtpSmartCard: View {
                                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                     .background(
                                         UniSyncTokens.color("surface.overlay", effectiveScheme),
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
                                     )
                             }
@@ -298,17 +296,17 @@ struct OtpSmartCard: View {
                         }
 
                         Button(action: onBurn) {
-                            Label("Burn", systemImage: "flame.fill")
+                            Label("Delete", systemImage: "trash")
                                 .font(.footnote.weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 44)
-                                .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
+                                .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                 .background(
                                     UniSyncTokens.color("surface.overlay", effectiveScheme),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
                                 )
                         }
@@ -323,10 +321,10 @@ struct OtpSmartCard: View {
                                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                                 .background(
                                     UniSyncTokens.color("surface.overlay", effectiveScheme),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
                                 )
                         }
@@ -356,10 +354,10 @@ struct OtpSmartCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     UniSyncTokens.color("surface.raised", effectiveScheme),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1.5)
                 )
             }
@@ -618,7 +616,7 @@ struct DeliveryReceiptPopoverView: View {
                                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                     .lineLimit(1)
                                 Text(entry.isSelf ? "This device" : "\(entry.platform) · \(entry.transportTitle)")
-                                    .font(.caption2)
+                                    .font(.caption)
                                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                                     .lineLimit(1)
                             }
@@ -627,10 +625,10 @@ struct DeliveryReceiptPopoverView: View {
 
                             HStack(spacing: 4) {
                                 Image(systemName: entry.status.symbol)
-                                    .font(.caption2)
+                                    .font(.caption)
                                     .accessibilityHidden(true)
                                 Text(entry.status.label)
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.caption.weight(.semibold))
                                     .lineLimit(1)
                             }
                             .foregroundStyle(statusColor(for: entry.status))
@@ -648,12 +646,8 @@ struct DeliveryReceiptPopoverView: View {
 
             HStack {
                 Text(footerSummary)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
-                Spacer(minLength: 6)
-                Text("E2EE")
-                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
             }
         }
         .padding(14)
@@ -663,7 +657,7 @@ struct DeliveryReceiptPopoverView: View {
     private var footerSummary: String {
         switch state.kind {
         case .all: "All eligible devices confirmed this revision"
-        case .limit: "Tap Download or Keep Offline to pull"
+        case .limit: "Tap Download or Keep offline to get it"
         case .online: "Waiting for delivery confirmation"
         case .local: entries.contains { !$0.isSelf } ? state.accessibilitySummary : "Saved on this device · pair devices to sync"
         }
@@ -754,7 +748,7 @@ struct DetectedEntityActionsBar: View {
                 onCopy(entity.metadata ?? entity.value, "Copied JWT summary")
             } label: {
                 UniSyncPill(
-                    text: entity.metadata ?? "JWT Token",
+                    text: entity.metadata ?? "Sign-in token",
                     symbol: "key.viewfinder",
                     variant: .status("syncing")
                 )
@@ -825,11 +819,11 @@ struct UniSyncPill: View {
         HStack(spacing: 4) {
             if let symbol {
                 Image(systemName: symbol)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .accessibilityHidden(true)
             }
             Text(text)
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .lineLimit(1)
         }
         .foregroundStyle(foregroundColor)
@@ -896,7 +890,6 @@ struct ToastBanner: View {
 
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffsetY: CGFloat = 0
 
@@ -920,7 +913,7 @@ struct ToastBanner: View {
             Text(text)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
 
             Spacer(minLength: 4)
@@ -935,7 +928,7 @@ struct ToastBanner: View {
 
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     .accessibilityHidden(true)
                     .frame(minWidth: 44, minHeight: 44)
@@ -947,15 +940,9 @@ struct ToastBanner: View {
         .padding(.leading, 14)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
-        .background {
-            if reduceTransparency {
-                Capsule().fill(UniSyncTokens.color("surface.floating", effectiveScheme))
-            } else {
-                Capsule().fill(.regularMaterial)
-            }
-        }
+        .floatingSurface(RoundedRectangle(cornerRadius: 16, style: .continuous), scheme: effectiveScheme)
         .overlay(
-            Capsule()
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
         )
         .shadow(
@@ -963,17 +950,19 @@ struct ToastBanner: View {
             radius: 10,
             y: 4
         )
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .frame(maxWidth: 520)
         .padding(.horizontal, 16)
-        .offset(y: min(0, dragOffsetY))
+        .offset(y: max(0, dragOffsetY))
         .gesture(
             DragGesture(minimumDistance: 12)
                 .onChanged { value in
-                    if value.translation.height < 0 {
+                    if value.translation.height > 0 {
                         dragOffsetY = value.translation.height
                     }
                 }
                 .onEnded { value in
-                    if value.translation.height < -24 {
+                    if value.translation.height > 24 {
                         onDismiss()
                     } else if reduceMotion {
                         dragOffsetY = 0
@@ -992,7 +981,7 @@ struct AccentPicker: View {
     private var effectiveScheme: ColorScheme { appearance.effectiveScheme(for: scheme) }
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 40), spacing: 3)], spacing: 4) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 0)], spacing: 4) {
             ForEach(AccentPalette.allCases) { accent in
                 let selected = appearance.accent == accent
                 Button {
@@ -1005,7 +994,7 @@ struct AccentPicker: View {
                             .overlay {
                                 if selected {
                                     Image(systemName: "checkmark")
-                                        .font(.caption.bold())
+                                        .font(.caption.weight(.semibold))
                                         .foregroundStyle(accent.onSolid(for: effectiveScheme))
                                         .accessibilityHidden(true)
                                 }

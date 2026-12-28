@@ -9,7 +9,7 @@ struct ImageDetailView: View {
     var body: some View {
         NavigationStack {
             ZoomableImage(image: image, request: zoom)
-                .background(Color(uiColor: .systemBackground))
+                .background(Checkerboard())
                 .navigationTitle("Image").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
@@ -17,12 +17,34 @@ struct ImageDetailView: View {
                             .accessibilityIdentifier("imageViewer.done")
                     }
                     ToolbarItemGroup(placement: .bottomBar) {
-                        Button("Fit to Screen") { zoom = ZoomRequest(actual: false) }
+                        Button("Fit to screen") { zoom = ZoomRequest(actual: false) }
                         Spacer()
-                        Button("Actual Size") { zoom = ZoomRequest(actual: true) }
+                        Button("Actual size") { zoom = ZoomRequest(actual: true) }
                     }
                 }
         }
+    }
+}
+
+/// Shows which parts of an image are see-through.
+private struct Checkerboard: View {
+    @EnvironmentObject private var appearance: UniSyncAppearance
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let colors = appearance.effectiveScheme(for: scheme)
+        Canvas { context, size in
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(UniSyncTokens.color("surface.canvas", colors)))
+            var squares = Path()
+            let side: CGFloat = 12
+            for row in 0...Int(size.height / side) {
+                for column in 0...Int(size.width / side) where (row + column).isMultiple(of: 2) {
+                    squares.addRect(CGRect(x: CGFloat(column) * side, y: CGFloat(row) * side, width: side, height: side))
+                }
+            }
+            context.fill(squares, with: .color(UniSyncTokens.color("surface.overlay", colors)))
+        }
+        .accessibilityHidden(true)
     }
 }
 

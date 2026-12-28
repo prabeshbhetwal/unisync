@@ -15,13 +15,13 @@ struct UpgradeGuide: Identifiable {
     static let catalog = [
         Tip(
             id: "mobile-workspace", changedIn: "0.11.0",
-            title: "Teams and clipboard tools",
-            instruction: "Open Teams for membership, Team Inbox, Split & Route, Spaces, Quick Shelf and Copied Stack. In Transfers, select multiple devices before choosing files."
+            title: "Team and clipboard tools",
+            instruction: "Tap More for Quick Shelf, Copied Stack, Devices, Team and Spaces. In Transfers, you can pick several devices before you choose files."
         ),
         Tip(
             id: "attachment-limit", changedIn: "0.9.0",
             title: "Choose an automatic download limit",
-            instruction: "In Settings → Clipboard & Sync, choose text and attachments. Turn on the size limit to set a maximum, or turn it off for unlimited downloads."
+            instruction: "In Settings → Clipboard & sync, choose text and attachments. Turn on the size limit to set a maximum, or turn it off for unlimited downloads."
         )
     ]
 

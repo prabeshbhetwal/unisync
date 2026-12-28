@@ -29,10 +29,11 @@ struct ShareSheetView: View {
     @State private var result: String?
     @State private var problem: String?
 
-    init(ids: [UUID], destination: MultiTeamShareState.Destination = .clipboard, source: PasteItem? = nil) {
+    init(ids: [UUID], destination: MultiTeamShareState.Destination = .clipboard, source: PasteItem? = nil,
+         teamSpace: String? = nil) {
         self.source = source
         self.ids = ids
-        _draft = State(initialValue: MultiTeamShareState(destination: destination))
+        _draft = State(initialValue: MultiTeamShareState(destination: destination, teamSpace: teamSpace))
     }
 
     private var clips: [PasteItem] {
@@ -95,12 +96,12 @@ struct ShareSheetView: View {
                         Text("Verification codes use the separate code sync settings.").font(.footnote)
                     } else if draft.destination == .circle, !draft.circleNote.isEmpty {
                         Text("With a note, clips are sent as file transfers. Text becomes a .txt file.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(.secondaryText)
                     }
                     if draft.destination == .clipboard, ids.count > 1 {
-                        Text("Tags are added to all selected clips.").font(.footnote).foregroundStyle(.secondary)
+                        Text("Tags are added to all selected clips.").font(.footnote).foregroundStyle(.secondaryText)
                     }
-                    if draft.destination == .clipboard, let problem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
+                    if draft.destination == .clipboard, let problem { Text(problem).font(.footnote).foregroundStyle(.secondaryText) }
                     if ids.count == 1, let clip = clips.first, !clip.isOtp {
                         Button("Share with another app", systemImage: "square.and.arrow.up") { external = true }
                             .sheet(isPresented: $external) {
@@ -113,7 +114,7 @@ struct ShareSheetView: View {
             .disabled(sending)
             .padding()
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(UniSyncTokens.color("surface.raised", colors), in: RoundedRectangle(cornerRadius: 16))
+            .background(UniSyncTokens.color("surface.raised", colors), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .padding()
         }
         .scrollContentBackground(.hidden)

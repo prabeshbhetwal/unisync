@@ -22,7 +22,7 @@ struct DeviceNameRow: View {
                         Button("Save", action: save).frame(minHeight: 44).disabled(clean.isEmpty)
                     }
                     Text("Your other devices see this one as “\(store.deviceName)”.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondaryText)
                 }
             }
         }

@@ -21,14 +21,14 @@ struct PairedComputersSection: View {
             }
             if loading { ProgressView() }
             else if let problem {
-                Text(problem).foregroundStyle(.secondary)
-            } else if hosts.isEmpty { Text("No paired computers").foregroundStyle(.secondary) }
+                Text(problem).foregroundStyle(.secondaryText)
+            } else if hosts.isEmpty { Text("No paired computers").foregroundStyle(.secondaryText) }
             Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
                 .disabled(loading)
         } header: {
-            Text("Paired computers")
+            Text("Paired computers").foregroundStyle(.secondaryText)
         } footer: {
-            Text("Allow remote changes on each personal computer. Only the settings it shares appear here.")
+            Text("Allow remote changes on each personal computer. Only the settings it shares appear here.").foregroundStyle(.secondaryText)
         }
     }
 }
@@ -65,7 +65,7 @@ struct RemoteComputersView: View {
                 if host.platform == .linux, let session = host.validSnapshot?.display_session {
                     LabeledContent("Display session", value: session.label)
                 }
-                if let status { Text(status).font(.footnote).foregroundStyle(.secondary) }
+                if let status { Text(status).font(.footnote).foregroundStyle(.secondaryText) }
                 if busy { ProgressView() }
                 else { Button("Refresh") { Task { await request() } } }
             }
@@ -80,13 +80,13 @@ struct RemoteComputersView: View {
                     .disabled(stale || busy || !host.canEdit || phase != .active || !active)
                 }
                 if !snapshot.local_only_statuses.isEmpty {
-                    Section("Managed on this computer") {
+                    TitledSection("Managed on this computer") {
                         ForEach(snapshot.local_only_statuses, id: \.capability) { item in
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(item.title)
                                     Text(item.enabled.map { $0 ? "Enabled" : "Disabled" } ?? "Unknown")
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .font(.caption).foregroundStyle(.secondaryText)
                                 }
                                 Spacer()
                                 Text(host.platform.badge).font(.caption.weight(.medium))
@@ -109,6 +109,7 @@ struct RemoteComputersView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .readableWidth()
         .background(UniSyncTokens.color("surface.canvas", colors))
         .navigationTitle(host.host_name)
         .task(id: phase == .active && active) {
@@ -161,7 +162,7 @@ struct RemoteComputersView: View {
                     HStack {
                         if !unlimited {
                             TextField("Limit in MB", text: $limit).keyboardType(.decimalPad)
-                            Text("MB").foregroundStyle(.secondary)
+                            Text("MB").foregroundStyle(.secondaryText)
                         }
                         Button("Apply") {
                             if let proposed { Task { await request(.incoming(.sizeLimit, proposed)) } }

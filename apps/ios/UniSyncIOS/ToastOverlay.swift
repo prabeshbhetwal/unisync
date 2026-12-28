@@ -2,19 +2,22 @@ import SwiftUI
 
 /// Shows banners over a screen. A sheet covers the one behind it, so each sheet that can cause a banner hosts its own.
 struct ToastOverlay: ViewModifier {
+    /// Room kept free at the bottom, for the dock or a row of buttons.
+    var clearance: CGFloat = 72
+    var enabled = true
     @EnvironmentObject private var store: UniSyncStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("workspace.remoteArrivals") private var remoteArrivals = true
 
     private var transition: AnyTransition {
-        reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
+        reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity)
     }
 
     private var animation: Animation? { reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.15) }
 
     func body(content: Content) -> some View {
-        content.overlay(alignment: .top) {
-            VStack(spacing: 8) {
+        content.overlay(alignment: .bottom) {
+            if enabled { VStack(spacing: 8) {
                 if remoteArrivals, let arrival = store.arrival {
                     ToastBanner(
                         text: "From \(arrival.item.sourceDevice) · \(arrival.item.type.title)",
@@ -31,7 +34,7 @@ struct ToastOverlay: ViewModifier {
                 }
                 if let deletion = store.visibleDeleteToast {
                     ToastBanner(
-                        text: "Item removed · Undo available",
+                        text: "Clip deleted",
                         symbol: "trash.slash",
                         kind: .warning,
                         actionTitle: "Undo",
@@ -52,10 +55,10 @@ struct ToastOverlay: ViewModifier {
                     .transition(transition)
                 }
             }
-            .padding(.top, 8)
+            .padding(.bottom, clearance)
             .animation(animation, value: store.arrival?.id)
             .animation(animation, value: store.visibleDeleteToast?.id)
-            .animation(animation, value: store.statusToast?.id)
+            .animation(animation, value: store.statusToast?.id) }
         }
     }
 }

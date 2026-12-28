@@ -111,7 +111,7 @@ struct CopiedStackView: View {
         }
         .background(UniSyncTokens.color("surface.canvas", effectiveScheme).ignoresSafeArea())
         .confirmationDialog("Empty this stack?", isPresented: $confirmingReset, titleVisibility: .visible) {
-            Button("Empty Stack", role: .destructive) { Task { await performClear(resetSession: true) } }
+            Button("Empty stack", role: .destructive) { Task { await performClear(resetSession: true) } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This removes every clip from the stack and can't be undone. Your clipboard history stays.")
@@ -160,7 +160,6 @@ struct CopiedStackView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-            .presentationCornerRadius(28)
         }
         .sensoryFeedback(.success, trigger: successHapticCount)
         .sensoryFeedback(.selection, trigger: selectionHapticCount)
@@ -184,7 +183,7 @@ struct CopiedStackView: View {
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Copied Stack Locked")
+                        Text("Copied Stack locked")
                             .font(.headline)
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                         Text(state.lockReason ?? "Queue entries and previews are hidden while locked.")
@@ -201,7 +200,7 @@ struct CopiedStackView: View {
                     Button {
                         Task { await performUnlock() }
                     } label: {
-                        Label("Unlock Stack", systemImage: "lock.open.fill")
+                        Label("Unlock stack", systemImage: "lock.open.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(
@@ -261,7 +260,7 @@ struct CopiedStackView: View {
                 Text(
                     store.nativeState == .starting
                         ? "Starting encrypted clipboard engine…"
-                        : "Native engine is not ready yet. Pull clips once active."
+                        : "UniSync is still starting. Try again in a moment."
                 )
                 .font(.footnote)
                 .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
@@ -296,9 +295,9 @@ struct CopiedStackView: View {
                 controller.clearError()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                    .frame(minWidth: 36, minHeight: 44)
+                    .frame(minWidth: 44, minHeight: 44)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss error")
@@ -330,9 +329,9 @@ struct CopiedStackView: View {
                 controller.clearNotice()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
-                    .frame(minWidth: 32, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: 44)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss status")
@@ -341,10 +340,10 @@ struct CopiedStackView: View {
         .padding(.vertical, 6)
         .background(
             UniSyncTokens.color("e2ee.online.bg", effectiveScheme),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(UniSyncTokens.color("e2ee.online.border", effectiveScheme), lineWidth: 1)
         )
     }
@@ -450,7 +449,7 @@ struct CopiedStackView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         UniSyncTokens.color("surface.recess", effectiveScheme),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
                 }
 
@@ -485,7 +484,7 @@ struct CopiedStackView: View {
                     HStack(spacing: 8) {
                         if let next = state.nextItem, next.isTextLike && !next.isOtp {
                             compactActionButton(
-                                title: "Plain Text",
+                                title: "Plain text",
                                 symbol: "text.alignleft",
                                 disabled: !state.armed || controlsBusy,
                                 identifier: "copiedStack.copyNextPlain"
@@ -518,14 +517,14 @@ struct CopiedStackView: View {
 
                         if state.count > 1 {
                             Menu {
-                                Section("Copy & Remove Joined Text") {
+                                TitledSection("Copy and remove joined text") {
                                     ForEach(CopiedStackJoinSeparator.allCases) { sep in
                                         Button("Join with \(sep.title)") {
                                             Task { await performJoinAll(separator: sep.rawValue, clear: true) }
                                         }
                                     }
                                 }
-                                Section("Copy Text & Keep Queue") {
+                                TitledSection("Copy text and keep queue") {
                                     ForEach(CopiedStackJoinSeparator.allCases) { sep in
                                         Button("Join with \(sep.title) (Keep)") {
                                             Task { await performJoinAll(separator: sep.rawValue, clear: false) }
@@ -533,7 +532,7 @@ struct CopiedStackView: View {
                                     }
                                 }
                             } label: {
-                                compactActionLabel(title: "Join Text", symbol: "text.append")
+                                compactActionLabel(title: "Join text", symbol: "text.append")
                             }
                             .disabled(controlsBusy)
                             .accessibilityIdentifier("copiedStack.joinAll")
@@ -557,11 +556,11 @@ struct CopiedStackView: View {
 
     private var copyNextButtonTitle: String {
         if state.count > 0 && !state.armed { return "Stack paused" }
-        guard let next = state.nextItem else { return "Copy Next" }
+        guard let next = state.nextItem else { return "Copy next" }
         if state.keepItems {
-            return "Copy Next (\(next.position)/\(max(state.count, 1)))"
+            return "Copy next (\(next.position)/\(max(state.count, 1)))"
         }
-        return state.count == 1 ? "Copy Final Clip" : "Copy Next (\(state.count) left)"
+        return state.count == 1 ? "Copy final clip" : "Copy next (\(state.count) left)"
     }
 
     private func nextUpPreviewBox(_ item: CopiedStackItem) -> some View {
@@ -572,12 +571,12 @@ struct CopiedStackView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text("NEXT UP")
-                        .font(.caption2.weight(.bold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                     Text("·")
                         .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                     Text(item.displayTypeTitle)
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                 }
 
@@ -608,16 +607,16 @@ struct CopiedStackView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(store.isOtpMasked(liveClip) ? "Reveal code" : "Mask code")
+                .accessibilityLabel(store.isOtpMasked(liveClip) ? "Show code" : "Hide code")
             }
         }
         .padding(12)
         .background(
             UniSyncTokens.color("surface.recess", effectiveScheme),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1)
         )
         .accessibilityIdentifier("copiedStack.nextPreview")
@@ -639,8 +638,8 @@ struct CopiedStackView: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(canRecopy ? "Staged on Clipboard · Switch app to Paste" : "Last Staged · No Longer Available")
-                    .font(.caption2.weight(.semibold))
+                Text(canRecopy ? "On the clipboard · Switch app and paste" : "Last clip · No longer available")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(
                         canRecopy
                             ? UniSyncTokens.color("status.success.fg", effectiveScheme)
@@ -687,7 +686,7 @@ struct CopiedStackView: View {
         SectionCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("Queue Mode")
+                    Text("Queue mode")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                     Spacer()
@@ -697,7 +696,7 @@ struct CopiedStackView: View {
                 }
 
                 Picker(
-                    "Queue Order",
+                    "Queue order",
                     selection: Binding(
                         get: { state.mode },
                         set: { nextMode in
@@ -727,10 +726,10 @@ struct CopiedStackView: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep Clips and Repeat")
+                        Text("Keep clips and repeat")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                        Text("Clips stay in the stack after Copy Next, and it starts again at the end.")
+                        Text("Clips stay in the stack after Copy next, and it starts again at the end.")
                             .font(.caption)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
@@ -749,10 +748,10 @@ struct CopiedStackView: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep Copying in Order")
+                        Text("Keep copying in order")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                        Text("Remembers your place in the stack. Come back and tap Copy Next for each clip.")
+                        Text("Remembers your place in the stack. Come back and tap Copy next for each clip.")
                             .font(.caption)
                             .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                     }
@@ -774,7 +773,7 @@ struct CopiedStackView: View {
                                 Image(systemName: "plus.circle.fill")
                                     .font(.caption.weight(.semibold))
                                     .accessibilityHidden(true)
-                                Text("Add Clips")
+                                Text("Add clips")
                                     .font(.caption.weight(.semibold))
                             }
                             .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
@@ -782,10 +781,10 @@ struct CopiedStackView: View {
                             .frame(minHeight: 38)
                             .background(
                                 appearance.accent.color("subtle", for: effectiveScheme),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .stroke(appearance.accent.color("border", for: effectiveScheme), lineWidth: 1)
                             )
                             .frame(minHeight: 44)
@@ -804,10 +803,10 @@ struct CopiedStackView: View {
                         }
 
                         Menu {
-                            Button("Lock Stack", systemImage: "lock.fill") {
+                            Button("Lock stack", systemImage: "lock.fill") {
                                 Task { await performLock(clear: false) }
                             }
-                            Button("Lock & Clear Queue", systemImage: "lock.slash.fill", role: .destructive) {
+                            Button("Lock and clear queue", systemImage: "lock.slash.fill", role: .destructive) {
                                 Task { await performLock(clear: true) }
                             }
                         } label: {
@@ -817,10 +816,10 @@ struct CopiedStackView: View {
                         .accessibilityIdentifier("copiedStack.lockMenu")
 
                         Menu {
-                            Button("Clear Queue (Undoable)", systemImage: "trash", role: .destructive) {
+                            Button("Clear queue (undoable)", systemImage: "trash", role: .destructive) {
                                 Task { await performClear(resetSession: false) }
                             }
-                            Button("Empty Stack & Undo History", systemImage: "arrow.counterclockwise", role: .destructive) {
+                            Button("Empty stack and undo history", systemImage: "arrow.counterclockwise", role: .destructive) {
                                 confirmingReset = true
                             }
                         } label: {
@@ -839,12 +838,12 @@ struct CopiedStackView: View {
     private var orderedQueueSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Queue Order · \(state.count)")
+                Text("Queue order · \(state.count)")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                 Spacer()
                 Text("Drag or use arrows to reorder")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
             }
             .padding(.horizontal, 4)
@@ -855,7 +854,7 @@ struct CopiedStackView: View {
                         .draggable(item.entryId) {
                             HStack(spacing: 8) {
                                 Text(item.isNext ? "NEXT" : "#\(item.position)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .font(.caption.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
                                 Text(item.displayTypeTitle)
                                     .font(.caption.weight(.medium))
@@ -900,7 +899,7 @@ struct CopiedStackView: View {
         return HStack(spacing: 10) {
             VStack(spacing: 2) {
                 Text(item.isNext ? "NEXT" : "#\(item.position)")
-                    .font(.system(.caption2, design: .monospaced).weight(.bold))
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(
                         item.isNext
@@ -952,7 +951,7 @@ struct CopiedStackView: View {
                                 ? UniSyncTokens.color("text.secondary", effectiveScheme)
                                 : UniSyncTokens.color("text.disabled", effectiveScheme)
                         )
-                        .frame(width: 34, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -969,7 +968,7 @@ struct CopiedStackView: View {
                                 ? UniSyncTokens.color("text.secondary", effectiveScheme)
                                 : UniSyncTokens.color("text.disabled", effectiveScheme)
                         )
-                        .frame(width: 34, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -978,29 +977,29 @@ struct CopiedStackView: View {
 
                 Menu {
                     if !item.isNext {
-                        Button("Make Next (Move to Top)", systemImage: "arrow.up.to.line") {
+                        Button("Make next (move to top)", systemImage: "arrow.up.to.line") {
                             Task { await performReorder(entryID: item.entryId, direction: .next) }
                         }
                     }
                     if index < total - 1 {
-                        Button("Move to Bottom", systemImage: "arrow.down.to.line") {
+                        Button("Move to bottom", systemImage: "arrow.down.to.line") {
                             Task { await performReorder(entryID: item.entryId, direction: .bottom) }
                         }
                     }
                     if !item.stale && !item.workSafeHidden && !item.isExpired {
-                        Button("Copy Clip Now", systemImage: "doc.on.doc") {
+                        Button("Copy clip now", systemImage: "doc.on.doc") {
                             Task { await performPasteNext(plainTextOnly: false, entryID: item.entryId) }
                         }
                     }
                     Divider()
-                    Button("Remove from Stack", systemImage: "minus.circle", role: .destructive) {
+                    Button("Remove from stack", systemImage: "minus.circle", role: .destructive) {
                         Task { await performRemove(entryID: item.entryId) }
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.subheadline)
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
-                        .frame(width: 38, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .disabled(controlsBusy)
@@ -1045,7 +1044,7 @@ struct CopiedStackView: View {
                         .font(.headline)
                         .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
 
-                    Text("Queue clips from your clipboard history, then tap Copy Next to step through them in order without hunting through your feed.")
+                    Text("Queue clips from your clipboard history, then tap Copy next to step through them in order without hunting through your feed.")
                         .font(.footnote)
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                         .multilineTextAlignment(.center)
@@ -1055,7 +1054,7 @@ struct CopiedStackView: View {
                             selectionHapticCount += 1
                             showingClipPicker = true
                         } label: {
-                            Label("Add from History", systemImage: "plus.circle.fill")
+                            Label("Add from history", systemImage: "plus.circle.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(
@@ -1086,11 +1085,11 @@ struct CopiedStackView: View {
             if !recentClips.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("Quick Add from Recent Clips")
+                        Text("Add from recent clips")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                         Spacer()
-                        Button("See All") {
+                        Button("See all") {
                             selectionHapticCount += 1
                             showingClipPicker = true
                         }
@@ -1225,9 +1224,9 @@ struct CopiedStackView: View {
                     .resizable()
                     .scaledToFill()
                     .frame(width: 30, height: 30)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .stroke(UniSyncTokens.color("border.subtle", effectiveScheme), lineWidth: 1)
                     )
                     .accessibilityHidden(true)
@@ -1253,7 +1252,7 @@ struct CopiedStackView: View {
     }
 
     private func displayTitle(for item: CopiedStackItem, liveClip: PasteItem?) -> String {
-        if item.workSafeHidden { return "Hidden in this Space" }
+        if item.workSafeHidden { return "Hidden in this space" }
         if item.stale { return "Clip no longer available" }
         if item.isExpired || (item.isOtp && item.expiresAtMs.map { Double($0) <= Date().timeIntervalSince1970 * 1000 } == true) {
             return "Expired verification code"
@@ -1284,7 +1283,7 @@ struct CopiedStackView: View {
     private func displaySubtitle(for item: CopiedStackItem, liveClip: PasteItem?) -> String {
         if item.workSafeHidden { return "Switch Spaces to use this clip" }
         if item.stale { return "Deleted or pruned from history" }
-        if item.isExpired { return "Expired 2FA code · Skipped on Copy Next" }
+        if item.isExpired { return "Expired code · Skipped on Copy next" }
 
         var parts: [String] = []
         let device = item.originDeviceName.isEmpty ? (liveClip?.sourceDevice ?? "This device") : item.originDeviceName
@@ -1332,10 +1331,10 @@ struct CopiedStackView: View {
         .frame(minHeight: 38)
         .background(
             UniSyncTokens.color("surface.overlay", effectiveScheme),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
         )
         .frame(minHeight: 44)
@@ -1549,7 +1548,7 @@ private struct CopiedStackClipPickerSheet: View {
                     ContentUnavailableView {
                         Label("No clipboard history yet", systemImage: "doc.on.clipboard")
                     } description: {
-                        Text("Copy items on any paired device or capture from the Clipboard tab, then add them to your Copied Stack.")
+                        Text("Copy items on any paired device or capture from the Clipboard tab, then add them to your Copied Stack.").foregroundStyle(.secondaryText)
                     }
                 } else {
                     List {
@@ -1570,7 +1569,7 @@ private struct CopiedStackClipPickerSheet: View {
                 }
             }
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
-            .navigationTitle("Add Clips")
+            .navigationTitle("Add clips")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search clipboard history")
             .toolbar {
@@ -1591,7 +1590,7 @@ private struct CopiedStackClipPickerSheet: View {
                     Button {
                         Task { await addSelectedBatch() }
                     } label: {
-                        Label("Add \(selectedIDs.count) Selected \(selectedIDs.count == 1 ? "Clip" : "Clips")", systemImage: "plus.circle.fill")
+                        Label("Add \(selectedIDs.count) selected \(selectedIDs.count == 1 ? "Clip" : "Clips")", systemImage: "plus.circle.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(
@@ -1641,7 +1640,7 @@ private struct CopiedStackClipPickerSheet: View {
                 HStack(spacing: 10) {
                     if let selectionOrder {
                         Text("\(selectionOrder)")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.caption.weight(.semibold).monospacedDigit())
                             .foregroundStyle(appearance.accent.onSolid(for: effectiveScheme))
                             .frame(width: 24, height: 24)
                             .background(appearance.accent.solid(for: effectiveScheme), in: Circle())

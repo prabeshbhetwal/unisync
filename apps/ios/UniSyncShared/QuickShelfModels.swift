@@ -10,10 +10,10 @@ public enum QuickShelfError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidPayload(let detail):
-            return "Invalid Quick Shelf payload: \(detail)"
+        case .invalidPayload:
+            return "Couldn’t read Quick Shelf. Pull down to refresh."
         case .workSafeLocked:
-            return "Work Safe is ON · Personal Space is locked."
+            return "Work Safe is on · Personal is locked."
         case .requestFailed(let message):
             return message
         }
@@ -113,22 +113,23 @@ public enum ShelfQueryTabKind: String, Codable, Hashable, Sendable {
     case teamDevice = "team_device"
 }
 
+/// The one set of clip filters, in the order every UniSync app shows them.
 public enum ShelfTypeFilter: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case all
     case otp
-    case image
-    case link
-    case code
-    case file
-    case color
     case text
+    case link
+    case image
+    case file
+    case code
+    case color
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .all: "All Types"
-        case .otp: "2FA Codes"
+        case .all: "All"
+        case .otp: "Codes"
         case .image: "Images"
         case .link: "Links"
         case .code: "Code"
@@ -148,6 +149,20 @@ public enum ShelfTypeFilter: String, CaseIterable, Codable, Identifiable, Hashab
         case .file: "doc"
         case .color: "paintpalette"
         case .text: "text.alignleft"
+        }
+    }
+
+    /// Mirrors the engine's `type_filter`, so clips that just arrived sort the same way as stored ones.
+    public func matches(_ item: PasteItem) -> Bool {
+        switch self {
+        case .all: true
+        case .otp: item.isOtp
+        case .text: !item.isOtp && (item.type == .plainText || item.type == .richHtml)
+        case .link: item.type == .url
+        case .image: item.type == .image
+        case .file: item.type == .file
+        case .code: item.type == .code
+        case .color: item.type == .color
         }
     }
 }
@@ -177,7 +192,7 @@ public enum ShelfCopyMode: String, CaseIterable, Codable, Identifiable, Hashable
         case .codeFence: "Copied code fence"
         case .jsonPretty: "Copied formatted JSON"
         case .jsonMinify: "Copied minified JSON"
-        case .ocr: "Copied OCR text"
+        case .ocr: "Copied text from image"
         case .colorHex: "Copied HEX"
         case .colorRgb: "Copied RGB"
         case .colorOklch: "Copied OKLCH"
@@ -923,7 +938,7 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 
     public var typeDisplayLabel: String {
-        if otpInfo != nil { return "2FA Code" }
+        if otpInfo != nil { return "Verification code" }
         if primaryType == "Image" { return "Screenshot" }
         if primaryType == "Color" { return "Color" }
         if primaryType == "File" {
@@ -937,10 +952,10 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
             return "Code"
         }
         if primaryType == "Url" {
-            return UniSyncURLCleaner.hasTrackingParameters(previewText) ? "Clean Link" : "Link"
+            return UniSyncURLCleaner.hasTrackingParameters(previewText) ? "Clean link" : "Link"
         }
-        if primaryType == "Html" || primaryType == "Rtf" { return "Styled Text" }
-        return "Plain Text"
+        if primaryType == "Html" || primaryType == "Rtf" { return "Styled text" }
+        return "Plain text"
     }
 
     public var createdAt: Date {
@@ -2078,7 +2093,7 @@ public final class QuickShelfController: ObservableObject {
         if tab != "all" && tab != "pinned" && tab != "team"
             && spacesEnabled && effectiveSpace == .personal
             && teamDevices.contains(where: { $0.deviceId.caseInsensitiveCompare(tab) == .orderedSame }) {
-            noticeMessage = "Team device tabs are available in Work or Both space."
+            noticeMessage = "Team device tabs are available in Work, or when both spaces show."
             return
         }
         clearResults()
@@ -2520,7 +2535,7 @@ public final class QuickShelfController: ObservableObject {
         burnOtp: Bool = false
     ) async -> ShelfClipCopyResponse? {
         guard isVisible(clip) else {
-            errorMessage = "Clip unavailable in this Space"
+            errorMessage = "Clip unavailable in this space"
             return nil
         }
         let originalSpace = spaces
@@ -2533,7 +2548,7 @@ public final class QuickShelfController: ObservableObject {
             ])
             let resp = try ShelfCodec.decode(ShelfClipCopyResponse.self, from: raw)
             guard resp.copied, resp.itemId == clip.id, originalSpace == spaces, isVisible(clip) else {
-                errorMessage = "Clip unavailable in this Space"
+                errorMessage = "Clip unavailable in this space"
                 return nil
             }
             return resp
@@ -2563,11 +2578,11 @@ public final class QuickShelfController: ObservableObject {
         if burn {
             guard let result = await performClipAction(.burnOtp, itemId: clip.id),
                   result.ok && (result.affectedCount > 0 || clip.burningKeepsClip) else {
-                errorMessage = "Code copied, but it could not be burned"
+                errorMessage = "Code copied, but it couldn’t be deleted"
                 return false
             }
             noticeMessage = clip.burningKeepsClip
-                ? "Code copied. The clip stays in your history." : "Code copied and burned"
+                ? "Code copied. The clip stays in your history." : "Code copied and deleted"
         } else if response.promoted {
             await runQuery()
         }
@@ -2590,7 +2605,7 @@ public final class QuickShelfController: ObservableObject {
     ) async -> ShelfClipActionResponse? {
         guard !changingSpace else { return nil }
         if (action == .moveSpace || action == .bridgeSpace) && (!spacesEnabled || workSafe) {
-            errorMessage = "Enable Spaces and turn off Work Safe to move or bridge clips"
+            errorMessage = "Turn on Spaces and turn off Work Safe to move clips or share them once"
             return nil
         }
         var args: [String: Any] = ["action": action.rawValue]
@@ -2637,7 +2652,7 @@ public final class QuickShelfController: ObservableObject {
                 if let itemId {
                     items.removeAll { $0.id == itemId }
                 }
-                noticeMessage = "Verification code burned"
+                noticeMessage = "Verification code deleted"
             case .dismissOtp:
                 if let itemId {
                     items.removeAll { $0.id == itemId }
@@ -2645,12 +2660,12 @@ public final class QuickShelfController: ObservableObject {
                 noticeMessage = suppressSender == true ? "Dismissed & muted sender" : "Dismissed code"
             case .moveSpace:
                 if let spaceId {
-                    noticeMessage = "Moved to \(spaceId.title) Space"
+                    noticeMessage = "Moved to \(spaceId.title)"
                 }
             case .bridgeSpace:
                 if let spaceId {
                     let mins = max(1, Int((ttlSecs ?? 900) / 60))
-                    noticeMessage = "Bridged to \(spaceId.title) (\(mins)m)"
+                    noticeMessage = "Shared once with \(spaceId.title) for \(mins) min"
                 }
             case .setTags, .editText:
                 noticeMessage = "Clip updated"

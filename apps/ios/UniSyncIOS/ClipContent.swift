@@ -16,7 +16,8 @@ struct ClipThumbnail<Placeholder: View>: View {
     var body: some View {
         Group {
             if let image = image ?? ClipThumbnailCache.image(for: key) {
-                Image(uiImage: image).resizable().scaledToFill()
+                // Filling its own space, so a wide picture cannot stretch the card around it.
+                Color.clear.overlay { Image(uiImage: image).resizable().scaledToFill() }.clipped()
             } else {
                 placeholder()
             }
@@ -113,8 +114,8 @@ struct NotACodeButtons: View {
     let dismiss: (_ suppressSender: Bool) -> Void
 
     var body: some View {
-        Button("Just This One") { dismiss(false) }
-        Button("Always Ignore This Sender") { dismiss(true) }
+        Button("Just this one") { dismiss(false) }
+        Button("Always ignore this sender") { dismiss(true) }
     }
 }
 
