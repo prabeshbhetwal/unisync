@@ -24,16 +24,28 @@ export default defineConfig({
     react(),
     tailwind(),
     {
-      // Added to the built page only: the dev server needs inline scripts.
-      name: "content-security-policy",
-      apply: "build",
-      transformIndexHtml: () => [
-        {
-          tag: "meta",
-          attrs: { "http-equiv": "Content-Security-Policy", content: csp },
-          injectTo: "head-prepend",
+      name: "appearance-before-paint",
+      transformIndexHtml: {
+        // Keep this classic script out of the module bundle so it can run before styles.
+        order: "post",
+        handler: (_html, { server }) => {
+          const themeScript = {
+            tag: "script",
+            attrs: { src: "./theme.js" },
+            injectTo: "head-prepend" as const,
+          };
+          // The dev server needs inline scripts.
+          if (server) return [themeScript];
+          return [
+            {
+              tag: "meta",
+              attrs: { "http-equiv": "Content-Security-Policy", content: csp },
+              injectTo: "head-prepend",
+            },
+            themeScript,
+          ];
         },
-      ],
+      },
     },
     {
       name: "deployment-version",

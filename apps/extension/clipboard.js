@@ -17,12 +17,12 @@ export const smartLenses = [
     "files",
 ];
 export const smartLensLabels = {
-    codes: "Codes (OTP)",
-    notes: "Notes & Docs",
-    web_contacts: "Web & Contacts",
-    dev_design: "Dev & Design",
-    media: "Media",
-    files: "Files",
+    codes: "Verification code",
+    notes: "Text",
+    web_contacts: "Link",
+    dev_design: "Code",
+    media: "Image",
+    files: "File",
 };
 export const smartLensShortLabels = {
     codes: "Codes",
@@ -1413,7 +1413,7 @@ export function deriveReceiptState(item, context = {}) {
         if (circleSize > 0 && ackedIds.length >= circleSize) {
             return {
                 state: "all",
-                label: "Delivered to all Circle devices",
+                label: "Delivered to all your devices",
                 shortLabel: `${ackedIds.length}/${circleSize} Circle`,
                 detail: `100% of Circle confirmed receipt (${ackedIds.length}/${circleSize})`,
                 devices: [
@@ -1483,7 +1483,7 @@ export function deriveReceiptState(item, context = {}) {
         return {
             state: "local",
             label: "Saved in this browser",
-            shortLabel: "In browser",
+            shortLabel: "This browser",
             detail: "Kept in this browser. UniSync Desktop is running.",
             devices: [here("local", "Saved here")],
         };
@@ -1491,7 +1491,7 @@ export function deriveReceiptState(item, context = {}) {
     return {
         state: "local",
         label: "Saved in this browser",
-        shortLabel: "Local only",
+        shortLabel: "This browser",
         detail: context.relayConnected
             ? "Kept in this browser. Not uploaded to the relay."
             : "Kept in this browser only",
@@ -1548,7 +1548,7 @@ export function getPrimaryQuickAction(item) {
         return { id: "desktop-only", label: "On desktop" };
     }
     if (item.otpInfo && !item.otpDismissed) {
-        return { id: "copy-burn-otp", label: "Copy & Burn" };
+        return { id: "copy-burn-otp", label: "Copy and delete" };
     }
     if (item.kind === "color") {
         return { id: "copy-hex", label: "Copy HEX" };

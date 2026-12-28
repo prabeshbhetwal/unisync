@@ -144,20 +144,20 @@ async function check(force = false) {
     const reply = await sendRuntimeMessage({ type: "PROBE_DESKTOP", force });
     const active = Boolean(reply?.desktopActive);
     result.textContent = active
-      ? "Desktop active · Capture hands off to UniSync Desktop with browser Space context."
+      ? "Connected. Captures are sent to UniSync Desktop."
       : reply?.hostProblem === "unregistered"
-        ? "Not connected. Install the unisync command-line tool from the UniSync release, then press Register Host in UniSync Desktop (steps below)."
+        ? "Desktop disconnected. UniSync Desktop is not set up for this browser yet. Follow the steps below."
         : reply?.hostProblem === "not-started"
-          ? "The browser helper didn't start. Install the unisync command-line tool from the UniSync release on your PATH, then press Register Host again."
-          : "Local only · Capture uses the encrypted browser vault.";
+          ? "Desktop disconnected. The unisync command-line tool did not start. Reinstall it, then turn on the connection again in UniSync Desktop."
+          : "Desktop disconnected. You can still capture clips in this browser.";
     if (statusChip) {
-      statusChip.textContent = active ? "Desktop active" : "Local only";
+      statusChip.textContent = active ? "Desktop connected" : "This browser";
       statusChip.classList.toggle("linked", active);
     }
   } catch {
     result.textContent = "UniSync Desktop not detected.";
     if (statusChip) {
-      statusChip.textContent = "Local only";
+      statusChip.textContent = "This browser";
       statusChip.classList.remove("linked");
     }
   }
@@ -180,6 +180,59 @@ async function refreshStorageCount() {
 }
 
 await initAppearance();
+
+const connection = document.getElementById("desktop-connection");
+if (location.hash === "#desktop-connection") connection.focus();
+
+const clearDialog = document.getElementById("clear-dialog");
+const clearClips = document.getElementById("clear-clips");
+clearClips.onclick = () => {
+  clearDialog.returnValue = "";
+  clearDialog.showModal();
+};
+clearDialog.addEventListener("close", async () => {
+  if (clearDialog.returnValue !== "delete") return;
+  const status = document.getElementById("clear-status");
+  clearClips.disabled = true;
+  try {
+    const result = await sendRuntimeMessage({ type: "RESET_VAULT" });
+    if (!result?.ok) throw new Error();
+    await refreshStorageCount();
+    status.textContent = "Clips saved in this browser deleted.";
+  } catch {
+    status.textContent = "Could not delete stored clips. Try again.";
+  } finally {
+    clearClips.disabled = false;
+    clearClips.focus();
+  }
+});
+
+const updateButton = document.getElementById("check-updates");
+updateButton.onclick = async () => {
+  const status = document.getElementById("update-status");
+  const download = document.getElementById("update-download-link");
+  updateButton.disabled = true;
+  download.hidden = true;
+  status.textContent = "Checking for updates…";
+  try {
+    const result = await sendRuntimeMessage({ type: "CHECK_UPDATES" });
+    if (!result?.ok) throw new Error();
+    status.textContent = result.updateAvailable
+      ? "Update available: " + result.latestVersion
+      : "You’re up to date.";
+    if (result.updateAvailable && result.downloadUrl) {
+      const url = new URL(result.downloadUrl);
+      if (url.protocol === "https:") {
+        download.href = url.href;
+        download.hidden = false;
+      }
+    }
+  } catch {
+    status.textContent = "Could not check for updates. Try again.";
+  } finally {
+    updateButton.disabled = false;
+  }
+};
 
 // Chromium browsers need this ID registered by the desktop app. Firefox uses
 // the fixed ID from the manifest, which the desktop already knows.
@@ -205,7 +258,7 @@ document.getElementById("space-profile-form")?.addEventListener("submit", (e) =>
   const hint = String(input?.value || "").trim();
   void saveSpacePatch(
     { browserProfileHint: hint },
-    hint ? `Browser profile hint saved: "${hint}"` : "Browser profile hint cleared.",
+    hint ? `Browser profile name saved: "${hint}"` : "Browser profile name cleared.",
   );
 });
 
@@ -214,7 +267,7 @@ for (const presetBtn of document.querySelectorAll("[data-profile-preset]")) {
     const val = presetBtn.getAttribute("data-profile-preset") || "";
     void saveSpacePatch(
       { browserProfileHint: val },
-      val ? `Browser profile hint set to "${val}".` : "Browser profile hint cleared.",
+      val ? `Browser profile name set to "${val}".` : "Browser profile name cleared.",
     );
   });
 }
@@ -229,14 +282,14 @@ document.getElementById("space-default")?.addEventListener("change", (e) => {
 document.getElementById("otp-enabled")?.addEventListener("change", (e) => {
   void saveOtpPatch(
     { enabled: e.target.checked },
-    e.target.checked ? "Web OTP Auto-Fill enabled." : "Web OTP Auto-Fill paused.",
+    e.target.checked ? "Verification code autofill is on." : "Verification code autofill is off.",
   );
 });
 
 document.getElementById("otp-burn")?.addEventListener("change", (e) => {
   void saveOtpPatch(
     { burnAfterPaste: e.target.checked },
-    e.target.checked ? "Codes will be burned after pasting." : "Codes stay available until expiry.",
+    e.target.checked ? "Codes will be deleted after pasting." : "Codes stay available until expiry.",
   );
 });
 

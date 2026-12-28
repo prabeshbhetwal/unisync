@@ -29,8 +29,7 @@ export function Appearance({
     <section className="appearance">
       <h3>Appearance</h3>
       <p className="muted" style={{ marginBottom: 12 }}>
-        Switch between Obsidian Chrome Dark and Liquid Pearl Light. Plane-1
-        Space &amp; Security signals stay invariant for WCAG 1.4.1 clarity.
+        Choose a theme and accent for this browser.
       </p>
       <div className="seg appearance-seg" role="group" aria-label="Theme">
         {themes.map((theme) => {
@@ -50,7 +49,7 @@ export function Appearance({
           );
         })}
       </div>
-      <h4>Highlight accent</h4>
+      <h4>Accent</h4>
       <div className="swatches" role="group" aria-label="Accent color">
         {accents.map((accent) => {
           const isActive = value.accent === accent;

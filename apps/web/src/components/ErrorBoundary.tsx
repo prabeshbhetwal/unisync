@@ -45,16 +45,15 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (!this.state.error) return this.props.children;
     return (
-      <main className="page" role="alert">
+      <main className="page crash-page" role="alert">
         <div className="panel">
           <h1>Workspace paused to recover</h1>
           <p>
-            The browser interface encountered an unexpected error. Your
-            your clips are still in this browser’s storage.
+            The browser interface encountered an unexpected error. Your clips are saved in this browser.
           </p>
           <p className="row">
             <ShieldCheckIcon size={15} active color="var(--us-sig-em)" />
-            <span>Zero data lost — reload to restore your workspace.</span>
+            <span>Reload to restore your workspace.</span>
           </p>
           <small className="mono">{this.state.error.message}</small>
           <div className="actions" style={{ marginTop: 16 }}>

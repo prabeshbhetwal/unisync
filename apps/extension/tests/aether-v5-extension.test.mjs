@@ -154,7 +154,6 @@ test("inline Solar Icons SVG sprite matches design/icons/manifest.json and all <
 
   const spriteMarkup = buildSolarSpriteMarkup();
   for (const markId of [
-    "us-brand-prism",
     "us-team-diamond",
     "us-space-personal-pip",
     "us-space-work-pip",
@@ -165,15 +164,12 @@ test("inline Solar Icons SVG sprite matches design/icons/manifest.json and all <
     assert.ok(spriteMarkup.includes(`id="${markId}"`), `missing sprite symbol ${markId}`);
   }
 
-  // Every <use href="#..."> in popup.html and options.html must resolve to a local <symbol id="...">
+  const symbolIds = new Set([...spriteMarkup.matchAll(/<symbol\s+id="([^"]+)"/g)].map((m) => m[1]));
   for (const htmlFile of ["popup.html", "options.html"]) {
     const html = fs.readFileSync(path.join(extDir, htmlFile), "utf8");
-    const symbolIds = new Set([...html.matchAll(/<symbol\s+id="([^"]+)"/g)].map((m) => m[1]));
+    assert.doesNotMatch(html, /id="us-solar-sprite"/);
+    assert.match(html, /src="icons\/icon\.svg"/);
     const useRefs = [...html.matchAll(/<use\s+href="#([^"]+)"/g)].map((m) => m[1]);
-    assert.ok(symbolIds.has("us-brand-prism"), `${htmlFile} missing BrandPrismMark symbol`);
-    assert.ok(symbolIds.has("us-team-diamond"), `${htmlFile} missing TeamDiamondMark symbol`);
-    assert.ok(symbolIds.has("us-space-personal-pip"), `${htmlFile} missing Personal SpaceGlyph symbol`);
-    assert.ok(symbolIds.has("solar-case-minimalistic-linear"), `${htmlFile} missing Work briefcase symbol`);
     for (const ref of useRefs) {
       assert.ok(symbolIds.has(ref), `broken SVG <use href="#${ref}"> in ${htmlFile}`);
     }

@@ -313,11 +313,11 @@ const OtpCardBody = memo(function OtpCardBody({
           <button
             type="button"
             className="btn sm"
-            aria-label={masked ? "Reveal code" : "Mask code"}
+            aria-label={masked ? "Show code" : "Mask code"}
             onClick={() => setMasked((m) => !m)}
           >
             {masked ? <EyeIcon size={12} /> : <EyeOffIcon size={12} />}
-            {masked ? "Reveal" : "Mask"}
+            {masked ? "Show" : "Hide"}
           </button>
           {!inline && onBurnOtp && (
             <button
@@ -326,7 +326,7 @@ const OtpCardBody = memo(function OtpCardBody({
               onClick={() => onBurnOtp(item)}
             >
               <ShieldWarningIcon size={12} />
-              Burn
+              Delete code
             </button>
           )}
           {!inline && onDismissOtp && (
@@ -336,7 +336,7 @@ const OtpCardBody = memo(function OtpCardBody({
               onClick={() => onDismissOtp(item)}
             >
               <ForbiddenIcon size={12} />
-              Not an OTP
+              Not a code
             </button>
           )}
         </div>
@@ -664,7 +664,7 @@ export const ClipView = memo(function ClipView({
         <div className="file-preview pdf-folio">
           <FileIcon size={24} active color="var(--us-sig-rose)" />
           <span className="file-meta">
-            {middleTruncate(item.name || item.text, detail ? 64 : 46)}
+            {!detail && middleTruncate(item.name || item.text, 46)}
             <small>
               {bytes(totalBytes)}
               {entryCount > 1 ? ` · ${entryCount} entries` : ""}
@@ -673,7 +673,7 @@ export const ClipView = memo(function ClipView({
           </span>
           <span className={"pill " + (item.lazy ? "lazy" : "cached")}>
             {item.lazy ? <CloudIcon size={12} /> : <HardDriveIcon size={12} />}
-            {item.lazy ? "On native device" : "Cached"}
+            {item.lazy ? "Details only" : "This browser"}
           </span>
         </div>
       );
@@ -725,7 +725,7 @@ export const ClipView = memo(function ClipView({
             {detail ? item.text : middleTruncate(item.text, 78)}
           </small>
           {cleaned.cleaned && (
-            <small className="mono cleaned-url-preview" title={cleaned.url}>
+            <small className="cleaned-url-preview" title={cleaned.url}>
               Clean: {middleTruncate(cleaned.url, 72)}
             </small>
           )}
