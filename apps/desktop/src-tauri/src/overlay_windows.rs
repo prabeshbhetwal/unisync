@@ -91,7 +91,9 @@ pub fn transparent_window_init_script(window_route: &str) -> String {
 
 pub const EVENT_OVERLAY_OPEN: &str = "unisync://overlay-open";
 const EVENT_WORK_OVERLAY_OPEN: &str = "unisync://work-overlay-open";
-const WORK_OVERLAY_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const EVENT_OVERLAY_REPLACED: &str = "unisync://overlay-replaced";
+// The first open also loads the page, which takes seconds on a busy computer.
+const WORK_OVERLAY_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 pub const EVENT_AMBIENT_HUD: &str = "unisync://ambient-hud";
 pub const EVENT_SHELF_POPOVER: &str = "unisync://shelf-popover";
 pub const EVENT_FOCUS_MAIN_ITEM: &str = "unisync://focus-main-item";
@@ -1164,11 +1166,12 @@ fn queue_quick_overlay(app: &AppHandle, request: QuickOverlayRequest) -> Result<
         } else {
             (QUICK_OVERLAY_LABEL, WORK_OVERLAY_LABEL)
         };
-        if let Some(window) = handle
-            .get_webview_window(other)
-            .filter(|w| w.is_visible().unwrap_or(true))
-        {
-            dismiss_overlay(&window);
+        if let Some(window) = handle.get_webview_window(other) {
+            // A paste still running there must not close or reopen anything once it finishes.
+            dispatch_window_event(&window, EVENT_OVERLAY_REPLACED, &());
+            if window.is_visible().unwrap_or(true) {
+                dismiss_overlay(&window);
+            }
         }
         let Some(win) = handle.get_webview_window(label) else {
             // WebView2 creation must start off the UI thread. Recheck the request and policy
@@ -1201,8 +1204,10 @@ fn queue_quick_overlay(app: &AppHandle, request: QuickOverlayRequest) -> Result<
             switching,
         } = request;
         payload.spaces = Some(spaces);
-        if label == WORK_OVERLAY_LABEL {
+        if label == WORK_OVERLAY_LABEL && !switching {
             // Keep the window out until the current session is committed in the Work-only page.
+            // A mode switch stays on screen: this window only ever holds Work clips, and hiding it
+            // would make every switch blink and hand the keyboard to another app.
             dismiss_overlay(&win);
         }
         if !switching {

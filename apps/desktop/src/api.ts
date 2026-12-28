@@ -2154,6 +2154,10 @@ export const api = {
   onWorkOverlayOpen: (handler: (event: WorkOverlayOpen) => void): Promise<UnlistenFn> =>
     listenWithFallback("unisync://work-overlay-open", handler),
 
+  /** The other quick overlay window opened in place of this one. */
+  onOverlayReplaced: (handler: () => void): Promise<UnlistenFn> =>
+    listenWithFallback("unisync://overlay-replaced", handler),
+
   onAmbientHudUpdated: (handler: (state: AmbientHudStateDto) => void): Promise<UnlistenFn> =>
     listenWithFallback<AmbientHudStateDto>("unisync://ambient-hud", handler),
 

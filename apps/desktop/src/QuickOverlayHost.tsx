@@ -340,6 +340,8 @@ export function QuickOverlayHost({ workOnly = false }: { workOnly?: boolean } = 
     }
     const stops = [
       openListener,
+      // This page no longer gets the openings, so end its session here instead.
+      api.onOverlayReplaced(() => { sessionRef.current += 1; }),
       api.onEngineChanged(onEngineChanged),
       api.onOtpArrival((arrival) => {
         setActiveOtps((prev) => [arrival.item, ...prev.filter((i) => i.id !== arrival.item.id)]);

@@ -813,6 +813,30 @@ test("a slow overlay paste runs once and leaves a later opening alone", async ()
   }
 });
 
+for (const outcome of ["finishes", "fails"]) {
+  test(`a paste that ${outcome} after the other overlay window took over leaves that window alone`, async () => {
+    let settle!: () => void;
+    replies.paste_item = new Promise((resolve, reject) => {
+      settle = () => outcome === "finishes" ? resolve(null) : reject(new Error("no target"));
+    });
+    try {
+      await mount(<QuickOverlayHost />);
+      await act(() => emit("unisync://overlay-open", { mode: "stack", privacy_veil: false }));
+      await act(async () => { await Bun.sleep(20); });
+      await act(async () => {
+        win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
+      });
+      expect(calls).toContain("paste_item");
+      await act(() => emit("unisync://overlay-replaced", null));
+      await act(async () => { settle(); await Bun.sleep(5); });
+      expect(calls).not.toContain("hide_quick_overlay");
+      expect(calls).not.toContain("open_quick_overlay");
+    } finally {
+      delete replies.paste_item;
+    }
+  });
+}
+
 test("a click or Enter on a shortened Team text saves nothing, and the named action does", async () => {
   replies.list_team_inbox = [{
     team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha", dispatch_id: "received",
