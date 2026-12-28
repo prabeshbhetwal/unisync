@@ -566,8 +566,11 @@
       display: inline-flex;
       flex-direction: column;
       gap: 6px;
-      min-width: 264px;
+      width: max-content;
       max-width: min(360px, calc(100vw - 16px));
+      max-height: calc(100dvh - 16px);
+      overflow: auto;
+      overscroll-behavior: contain;
       padding: 10px 12px;
       border-radius: 12px;
       background: linear-gradient(160deg, rgba(30, 35, 45, 0.97) 0%, rgba(16, 20, 27, 0.98) 100%);
@@ -628,13 +631,6 @@
         border-color: rgba(169, 47, 76, 0.34);
         color: #A92F4C;
       }
-      .unisync-otp-chip:not([data-theme="dark"]) .paste-btn {
-        background: #1D4ED8;
-        color: #F7FAFF;
-      }
-      .unisync-otp-chip:not([data-theme="dark"]) .paste-btn:hover {
-        background: #1E40AF;
-      }
     }
     .unisync-otp-chip[data-theme="light"] {
       background: linear-gradient(160deg, rgba(255, 255, 255, 0.99) 0%, rgba(244, 242, 237, 0.98) 100%);
@@ -662,17 +658,11 @@
       border-color: rgba(169, 47, 76, 0.34);
       color: #A92F4C;
     }
-    .unisync-otp-chip[data-theme="light"] .paste-btn {
-      background: #1D4ED8;
-      color: #F7FAFF;
-    }
-    .unisync-otp-chip[data-theme="light"] .paste-btn:hover {
-      background: #1E40AF;
-    }
     .row {
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
     }
     .brand-icon {
       width: 20px;
@@ -687,31 +677,30 @@
       align-items: center;
       justify-content: flex-start;
       gap: 6px;
-      background: #60A5FA;
-      color: #04152D;
+      background: var(--otp-accent, #60A5FA);
+      color: var(--otp-on-accent, #04152D);
       border: 0;
       border-radius: 8px;
       padding: 6px 10px;
-      font: 620 12.5px/1.2 "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font: 600 12px/1.2 "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       cursor: pointer;
       white-space: nowrap;
     }
-    .paste-btn:hover { background: #3B82F6; }
+    .paste-btn:hover { background: var(--otp-accent-hover, #3B82F6); }
     .paste-btn:focus-visible,
     .secondary-btn:focus-visible,
     .close-btn:focus-visible {
-      outline: 2px solid rgba(96, 165, 250, 0.55);
+      outline: 2px solid var(--otp-focus, #60A5FA);
       outline-offset: 2px;
     }
     .code-text {
       font-family: "Geist Mono Variable", "Geist Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      letter-spacing: 0.06em;
-      font-weight: 700;
+      font-weight: 600;
     }
     .countdown {
       font-family: "Geist Mono Variable", "Geist Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 10.5px;
-      font-weight: 620;
+      font-size: 12px;
+      font-weight: 600;
       padding: 2px 6px;
       border-radius: 9999px;
       flex: none;
@@ -732,7 +721,7 @@
     }
     .close-btn:hover { opacity: 1; background: rgba(128, 128, 128, 0.16); }
     .meta {
-      font-size: 11px;
+      font-size: 12px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -743,6 +732,16 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+    .announce {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
     .actions {
       display: flex;
       align-items: center;
@@ -750,48 +749,22 @@
       flex-wrap: wrap;
     }
     .secondary-btn {
-      border-radius: 5px;
+      border-radius: 8px;
       padding: 3px 7px;
-      font-size: 11px;
-      font-weight: 540;
+      min-height: 24px;
+      font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
     }
   `;
 
   function buildBrandSvg(doc) {
-    const ns = "http://www.w3.org/2000/svg";
-    const svg = doc.createElementNS(ns, "svg");
-    svg.setAttribute("viewBox", "0 0 32 32");
+    const logo = globalThis.UNISYNC_OTP_DESIGN?.logo;
+    if (!logo) return null;
+    const svg = doc.importNode(new DOMParser().parseFromString(logo, "image/svg+xml").documentElement, true);
     svg.setAttribute("width", "18");
     svg.setAttribute("height", "18");
-    svg.setAttribute("fill", "none");
     svg.setAttribute("aria-hidden", "true");
-    const outer = doc.createElementNS(ns, "rect");
-    outer.setAttribute("x", "1");
-    outer.setAttribute("y", "1");
-    outer.setAttribute("width", "30");
-    outer.setAttribute("height", "30");
-    outer.setAttribute("rx", "9");
-    outer.setAttribute("fill", "#2FE39A");
-    const inner = doc.createElementNS(ns, "rect");
-    inner.setAttribute("x", "4");
-    inner.setAttribute("y", "4");
-    inner.setAttribute("width", "24");
-    inner.setAttribute("height", "24");
-    inner.setAttribute("rx", "6.5");
-    inner.setAttribute("fill", "#07090C");
-    const diamond = doc.createElementNS(ns, "path");
-    diamond.setAttribute("d", "M16 9.2L22.8 16L16 22.8L9.2 16L16 9.2Z");
-    diamond.setAttribute("fill", "#67E3F9");
-    diamond.setAttribute("fill-opacity", "0.24");
-    diamond.setAttribute("stroke", "#67E3F9");
-    diamond.setAttribute("stroke-width", "1.6");
-    const core = doc.createElementNS(ns, "circle");
-    core.setAttribute("cx", "16");
-    core.setAttribute("cy", "16");
-    core.setAttribute("r", "2.75");
-    core.setAttribute("fill", "#2FE39A");
-    svg.append(outer, inner, diamond, core);
     return svg;
   }
 
@@ -823,6 +796,7 @@
     let revealed = false;
     let countdownTimer = null;
     let primaryButton = null;
+    let announcement = null;
 
     function destroyCountdown() {
       if (countdownTimer) {
@@ -842,6 +816,7 @@
       shadow = null;
       chipEl = null;
       primaryButton = null;
+      announcement = null;
     }
 
     function positionChip() {
@@ -861,22 +836,28 @@
           height: Math.max(firstRect.bottom, lastRect.bottom) - Math.min(firstRect.top, lastRect.top),
         };
       }
-      const vw = win.innerWidth || 1024;
-      const vh = win.innerHeight || 768;
+      const viewport = win.visualViewport;
+      const vw = viewport?.width || win.innerWidth || 1024;
+      const vh = viewport?.height || win.innerHeight || 768;
+      const x = viewport?.offsetLeft || 0;
+      const y = viewport?.offsetTop || 0;
+      const gap = 8;
+      chipEl.style.maxWidth = Math.max(0, vw - 2 * gap) + "px";
+      chipEl.style.maxHeight = Math.max(0, vh - 2 * gap) + "px";
       const chipRect = typeof chipEl.getBoundingClientRect === "function"
         ? chipEl.getBoundingClientRect()
         : { width: 290, height: 86 };
       const width = chipRect.width || 290;
       const height = chipRect.height || 86;
-      const gap = 8;
       let top = rect.bottom + gap;
-      if (top + height > vh - 8 && rect.top - height - gap >= 8) {
+      if (top + height > y + vh - gap && rect.top - height - gap >= y + gap) {
         top = rect.top - height - gap;
       }
-      const left = Math.max(8, Math.min(rect.left, vw - width - 8));
+      const left = Math.max(x + gap, Math.min(rect.left, x + vw - width - gap));
+      top = Math.max(y + gap, Math.min(top, y + vh - height - gap));
       chipEl.style.position = "fixed";
-      chipEl.style.left = `${Math.round(left)}px`;
-      chipEl.style.top = `${Math.round(Math.max(8, top))}px`;
+      chipEl.style.left = Math.round(left) + "px";
+      chipEl.style.top = Math.round(top) + "px";
     }
 
     async function acceptOtp() {
@@ -925,7 +906,10 @@
           // Keep focus on the OTP input while clicking chip actions
           e.preventDefault();
         });
-        shadow.appendChild(chipEl);
+        announcement = doc.createElement("div");
+        announcement.className = "announce";
+        announcement.setAttribute("role", "status");
+        shadow.append(announcement, chipEl);
         (doc.documentElement || doc.body).appendChild(host);
       }
 
@@ -937,27 +921,43 @@
       const expiresAtMs = otp.expires_at_ms ?? otp.expiresAtMs;
 
       chipEl.textContent = "";
-      if (currentSettings.theme === "dark" || currentSettings.theme === "light") {
-        chipEl.setAttribute("data-theme", currentSettings.theme);
-      } else {
-        chipEl.removeAttribute("data-theme");
+      const theme = currentSettings.theme === "light" || currentSettings.theme === "dark"
+        ? currentSettings.theme
+        : win.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      chipEl.setAttribute("data-theme", theme);
+      const palettes = globalThis.UNISYNC_OTP_DESIGN?.accents;
+      const accent = (palettes?.[currentSettings.accent] ?? palettes?.indigo)?.[theme];
+      if (accent) {
+        chipEl.style.setProperty("--otp-accent", accent.solid);
+        chipEl.style.setProperty("--otp-on-accent", accent.onSolid);
+        chipEl.style.setProperty("--otp-accent-hover", accent.solidHover);
+        chipEl.style.setProperty("--otp-focus", accent.ring);
       }
+      const live = announcement;
+      win.requestAnimationFrame?.(() => {
+        if (announcement === live && live) {
+          live.textContent = "UniSync verification code available. Press Down Arrow to reach Paste code.";
+        }
+      });
 
       const topRow = doc.createElement("div");
       topRow.className = "row";
 
       const iconWrap = doc.createElement("span");
       iconWrap.className = "brand-icon";
-      iconWrap.appendChild(buildBrandSvg(doc));
+      const brand = buildBrandSvg(doc);
+      if (brand) iconWrap.appendChild(brand);
 
       const pasteBtn = doc.createElement("button");
       pasteBtn.type = "button";
       pasteBtn.className = "paste-btn";
+      pasteBtn.setAttribute("aria-label", "Paste code");
       pasteBtn.title = "Press the down arrow in the code field to reach this button";
       const pastePrefix = doc.createElement("span");
       pastePrefix.textContent = "Paste ";
       const codeSpan = doc.createElement("span");
       codeSpan.className = "code-text";
+      codeSpan.setAttribute("aria-hidden", "true");
       codeSpan.textContent = revealed ? formatOtpCode(rawCode) : maskOtpCode(rawCode);
       pasteBtn.appendChild(pastePrefix);
       pasteBtn.appendChild(codeSpan);
@@ -967,6 +967,7 @@
 
       const countdownEl = doc.createElement("span");
       countdownEl.className = "countdown";
+      countdownEl.setAttribute("aria-hidden", "true");
 
       const updateCountdown = () => {
         if (!host || !host.parentNode) {
@@ -1229,6 +1230,8 @@
     doc.addEventListener("keydown", onKeyDown, true);
     win.addEventListener("scroll", onReposition, true);
     win.addEventListener("resize", onReposition, true);
+    win.visualViewport?.addEventListener("resize", onReposition);
+    win.visualViewport?.addEventListener("scroll", onReposition);
 
     return {
       chip,
@@ -1241,6 +1244,8 @@
         doc.removeEventListener("keydown", onKeyDown, true);
         win.removeEventListener("scroll", onReposition, true);
         win.removeEventListener("resize", onReposition, true);
+        win.visualViewport?.removeEventListener("resize", onReposition);
+        win.visualViewport?.removeEventListener("scroll", onReposition);
       },
     };
   }

@@ -47,16 +47,24 @@ const $ = (id) => document.getElementById(id);
 
 const filters = {
   all: "All",
-  pinned: "Pinned",
   codes: "Codes",
-  notes: "Notes",
-  web_contacts: "Web",
-  dev_design: "Dev",
-  media: "Media",
-  files: "Files",
+  text: "Text",
+  url: "Links",
+  image: "Images",
+  file: "Files",
+  code: "Code",
+  color: "Colors",
 };
+const [primaryFilters, overflowFilters] = [
+  Object.keys(filters).slice(0, 5),
+  Object.keys(filters).slice(5),
+];
+const contentFilter = (item) =>
+  (item.smartLens || classifySmartLens(item)) === "codes" ? "codes"
+    : item.kind === "html" ? "text" : item.kind;
 
 let filter = "all",
+  pinnedOnly = false,
   spaceFilter = "all",
   spaceSettings = {
     browserProfileHint: "",
@@ -388,17 +396,6 @@ async function refreshDesktopOtps(force = false) {
   }
 }
 
-function showHostProblem(probeRes) {
-  notice(
-    "host-notice",
-    probeRes?.hostProblem === "unregistered"
-      ? "UniSync Desktop isn't connected to this browser. Install the unisync command-line tool from the UniSync release, then press Register Host in UniSync Desktop. Options has the steps."
-      : probeRes?.hostProblem === "not-started"
-        ? "UniSync's browser helper didn't start. Install the unisync command-line tool from the UniSync release on your PATH, then press Register Host again."
-        : "",
-  );
-}
-
 async function refreshDesktopClips(force = false) {
   const request = ++desktopListRequest;
   if (!linked && !force) {
@@ -460,7 +457,7 @@ async function message(type, extra = {}) {
   return r;
 }
 
-function appearance(open) {
+function appearance(open, restoreFocus = true) {
   $("preferences").hidden = !open;
   $("appearance").setAttribute("aria-expanded", String(open));
   const useEl = $("appearance-icon")?.querySelector("use");
@@ -468,7 +465,7 @@ function appearance(open) {
     useEl.setAttribute("href", open ? "#solar-palette-duotone" : "#solar-palette-linear");
   }
   if (open) $("theme").focus();
-  else $("appearance").focus();
+  else if (restoreFocus) $("appearance").focus();
 }
 $("appearance").onclick = () => appearance($("preferences").hidden);
 $("close-appearance").onclick = () => appearance(false);
@@ -477,19 +474,19 @@ $("open-options").onclick = () => {
     void extension.runtime.openOptionsPage();
   }
 };
+$("connect-desktop").onclick = () => {
+  void extension.tabs.create({ url: extension.runtime.getURL("options.html#desktop-connection") });
+};
 $("reset-vault").onclick = guard(async () => {
+  if (!window.confirm("Delete all clips saved in this browser?")) return;
   await message("RESET_VAULT");
   toast("Encrypted browser vault reset");
 });
 
 function status() {
-  $("status").textContent = linked
-    ? "Desktop active"
-    : navigator.onLine
-      ? "Local only"
-      : "Offline";
+  $("status").textContent = linked ? "Desktop connected" : navigator.onLine ? "This browser" : "Offline";
   $("status").classList.toggle("linked", linked);
-  $("handoff").hidden = !linked;
+  $("host-notice").hidden = linked;
 }
 window.addEventListener("offline", status);
 window.addEventListener("online", status);
@@ -762,31 +759,24 @@ function renderFilterCounts() {
   const activeItems = all.filter(
     (i) => !i.removedUntil && !(i.otpInfo && isOtpExpired(i, now)) && matchesSpaceFilter(i),
   );
-  const counts = {
-    all: activeItems.length,
-    pinned: 0,
-    codes: 0,
-    notes: 0,
-    web_contacts: 0,
-    dev_design: 0,
-    media: 0,
-    files: 0,
-  };
+  const counts = {};
   for (const item of activeItems) {
-    if (item.pinned) counts.pinned += 1;
-    const lens = item.smartLens || classifySmartLens(item);
-    if (lens in counts) counts[lens] += 1;
+    const key = contentFilter(item);
+    counts[key] = (counts[key] ?? 0) + 1;
   }
-  for (const btn of $("filters").children) {
+  for (const btn of $("filters").querySelectorAll("[data-filter]")) {
     const key = btn.dataset.filter;
     btn.setAttribute("aria-pressed", String(key === filter));
-    const count = counts[key] || 0;
-    btn.textContent = "";
-    btn.append(filters[key]);
-    if (count > 0 && key !== "all") {
-      btn.append(el("span", "filter-count" + (key === "codes" ? " otp-dot" : ""), String(count)));
-    }
+    btn.setAttribute("aria-label", filters[key]);
+    btn.textContent = filters[key];
+    if (counts[key]) btn.append(el("span", "filter-count", String(counts[key])));
   }
+  $("pinned-filter").setAttribute("aria-pressed", String(pinnedOnly));
+  const more = $("more-filters");
+  const label = overflowFilters.includes(filter) ? filters[filter] : "";
+  more.textContent = label || "More";
+  more.setAttribute("aria-label", label ? "More filters, " + label + " selected" : "More filters");
+  more.classList.toggle("has-selection", Boolean(label));
 }
 
 function buildReceiptWidget(item, receipt) {
@@ -809,8 +799,8 @@ function buildReceiptWidget(item, receipt) {
 
   if (isOpen) {
     const fly = el("div", "receipt-flyout");
-    fly.setAttribute("role", "dialog");
-    fly.setAttribute("aria-label", "Delivery receipt breakdown");
+    fly.setAttribute("role", "group");
+    fly.setAttribute("aria-label", "Delivery details");
     const head = el("div", "rp-head");
     head.append(el("strong", "", receipt.label), el("span", "", receipt.shortLabel));
     const rows = el("div", "rp-rows");
@@ -826,7 +816,7 @@ function buildReceiptWidget(item, receipt) {
     }
     const foot = el("div", "rp-foot", receipt.detail);
     fly.append(head, rows, foot);
-    wrap.append(fly);
+    $("receipt-layer").append(fly);
   }
   return wrap;
 }
@@ -1131,11 +1121,11 @@ function buildExpandedBody(item, receipt, now) {
         message("TOGGLE_PIN", { id: item.id }),
       ),
       chipAction(
-        "Remove",
+        "Delete",
         async () => {
           if (expandedId === item.id) expandedId = "";
           await message("DELETE_ITEM", { id: item.id });
-          announce("Clip removed. Undo available for 60 seconds.");
+          announce("Clip deleted. Undo available for 60 seconds.");
         },
         "danger-chip",
       ),
@@ -1172,11 +1162,7 @@ function render() {
     if (i.removedUntil) return false;
     if (i.otpInfo && isOtpExpired(i, now)) return false;
     if (!matchesSpaceFilter(i)) return false;
-    const lens = i.smartLens || classifySmartLens(i);
-    const matchesFilter =
-      filter === "all" ||
-      (filter === "pinned" ? Boolean(i.pinned) : lens === filter);
-    if (!matchesFilter) return false;
+    if ((filter !== "all" && contentFilter(i) !== filter) || (pinnedOnly && !i.pinned)) return false;
     if (!query) return true;
     const searchable = [
       i.text,
@@ -1199,6 +1185,7 @@ function render() {
   if (receiptOpenId && !visible.some((i) => i.id === receiptOpenId)) receiptOpenId = "";
 
   const fragment = document.createDocumentFragment();
+  $("receipt-layer").replaceChildren();
 
   for (let index = 0; index < visible.length; index++) {
     const item = visible[index];
@@ -1230,7 +1217,7 @@ function render() {
       (isExpanded ? "Collapse " : "Expand ") +
         (isOtp
           ? "Verification code " + (item.otpInfo.serviceName || "")
-          : filters[lens] + " from " + (item.source || "Browser") + ": " + clipHeadline(item)),
+          : (filters[contentFilter(item)] || "Clip") + " from " + (item.source || "Browser") + ": " + clipHeadline(item)),
     );
     hit.onclick = () => toggleExpanded(item.id);
     head.append(hit);
@@ -1300,8 +1287,11 @@ function render() {
 
     rowR.append(buildReceiptWidget(item, receipt));
 
-    const chev = el("span", "row-chev");
-    chev.setAttribute("aria-hidden", "true");
+    const chev = el("button", "row-chev");
+    chev.type = "button";
+    chev.setAttribute("aria-label", isExpanded ? "Collapse clip" : "Expand clip");
+    chev.setAttribute("aria-expanded", String(isExpanded));
+    chev.onclick = () => toggleExpanded(item.id);
     chev.append(createSolarIcon("alt-arrow-down", { size: 12, weight: "Linear" }));
     rowR.append(chev);
 
@@ -1385,6 +1375,7 @@ async function save(item) {
 async function saveMany(items) {
   if (!items.length) throw Error("Clipboard is empty.");
   filter = "all";
+  pinnedOnly = false;
   $("search").value = "";
   let lastId = "";
   for (const item of items) {
@@ -1409,7 +1400,6 @@ $("capture").onclick = guard(async () => {
   const ctx = resolveCaptureContext();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
-  showHostProblem(probeRes);
   status();
   if (linked) {
     let clipboardText = "";
@@ -1461,8 +1451,14 @@ window.addEventListener("paste", (e) => {
   }
 });
 
-document.addEventListener("pointerdown", (e) => {
-  if (receiptOpenId && !e.target.closest?.(".receipt-wrap")) {
+document.addEventListener("click", (e) => {
+  if (!$("preferences").hidden && !e.target.closest?.("#preferences, #appearance")) {
+    appearance(false, false);
+  }
+  if (!$("overflow-filters").hidden && !e.target.closest?.("#more-wrap")) {
+    toggleMore(false);
+  }
+  if (receiptOpenId && !e.target.closest?.(".receipt-wrap, .receipt-flyout, .meta-receipt-btn")) {
     receiptOpenId = "";
     render();
   }
@@ -1473,16 +1469,32 @@ $("search").oninput = () => {
   searchTimer = setTimeout(render, 120);
 };
 
+function toggleMore(open) {
+  $("overflow-filters").hidden = !open;
+  $("more-filters").setAttribute("aria-expanded", String(open));
+}
+
 for (const [key, label] of Object.entries(filters)) {
   const b = el("button", "", label);
   b.type = "button";
   b.dataset.filter = key;
   b.onclick = () => {
     filter = key;
+    if (overflowFilters.includes(key)) {
+      toggleMore(false);
+      $("more-filters").focus();
+    }
     render();
   };
-  $("filters").append(b);
+  if (primaryFilters.includes(key)) $("more-wrap").before(b);
+  else $("overflow-filters").append(b);
 }
+
+$("more-filters").onclick = () => toggleMore($("overflow-filters").hidden);
+$("pinned-filter").onclick = () => {
+  pinnedOnly = !pinnedOnly;
+  render();
+};
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
@@ -1491,6 +1503,9 @@ window.addEventListener("keydown", (e) => {
       render();
     } else if (!$("preferences").hidden) {
       appearance(false);
+    } else if (!$("overflow-filters").hidden) {
+      toggleMore(false);
+      $("more-filters").focus();
     } else if ($("search").value) {
       $("search").value = "";
       render();
@@ -1552,7 +1567,7 @@ window.addEventListener("keydown", (e) => {
   }
   const isCardHit = e.target.matches?.(".card-hit");
   // The card button's own click expands or collapses it.
-  if (isCardHit && (e.key === "Enter" || e.key === " ")) return;
+  if (isCardHit && e.key === " ") return;
   const interactive = !isCardHit && Boolean(e.target.closest?.("button,label,a"));
   if (e.key === "Enter" && !interactive) {
     e.preventDefault();
@@ -1592,7 +1607,7 @@ window.addEventListener("keydown", (e) => {
       void guard(async () => {
         if (expandedId === item.id) expandedId = "";
         await message("DELETE_ITEM", { id: item.id });
-        announce("Clip removed. Undo available for 60 seconds.");
+        announce("Clip deleted. Undo available for 60 seconds.");
       })();
     }
   }
@@ -1624,34 +1639,9 @@ function renderUpdateBanner(info) {
   }
 }
 
-if ($("check-updates")) {
-  void sendRuntimeMessage({ type: "CHECK_UPDATES", automatic: true })
-    .then(info => { if (updateRequest === 0) renderUpdateBanner(info); })
-    .catch(() => {});
-  $("check-updates").onclick = () => {
-    void guard(async () => {
-      const btn = $("check-updates");
-      const labelSpan = btn.querySelector("span") || btn;
-      const request = ++updateRequest;
-      btn.disabled = true;
-      labelSpan.textContent = "Checking…";
-      try {
-        const res = await sendRuntimeMessage({ type: "CHECK_UPDATES" });
-        if (request === updateRequest) renderUpdateBanner(res);
-        if (!res?.ok) {
-          toast(`Update check: ${res?.error || "failed"}`);
-        } else if (res.updateAvailable) {
-          toast(`Update available: v${res.latestVersion}`);
-        } else {
-          toast(`Up to date (v${res.currentVersion})`);
-        }
-      } finally {
-        btn.disabled = false;
-        labelSpan.textContent = "Updates";
-      }
-    })();
-  };
-}
+void sendRuntimeMessage({ type: "CHECK_UPDATES", automatic: true })
+  .then((info) => { if (updateRequest === 0) renderUpdateBanner(info); })
+  .catch(() => {});
 
 extension.storage?.onChanged?.addListener((changes, area) => {
   if (area !== "local") return;
@@ -1692,7 +1682,6 @@ void guard(async () => {
   status();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
-  showHostProblem(probeRes);
   status();
   await Promise.all([refreshDesktopOtps(linked), refreshDesktopClips(false)]);
 })();

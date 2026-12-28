@@ -1016,7 +1016,9 @@ test("every button/control ID in popup.html and options.html is wired to a handl
     "dismiss-update",
     "reset-vault",
     "undo",
-    "check-updates",
+    "connect-desktop",
+    "more-filters",
+    "pinned-filter",
     "choose-file",
     "import-file",
     "search",
@@ -1047,6 +1049,9 @@ test("every button/control ID in popup.html and options.html is wired to a handl
     "theme",
     "accents",
     "test",
+    "check-updates",
+    "clear-clips",
+    "clear-dialog",
     "bridge",
     "count",
     "options-status",
@@ -1475,7 +1480,7 @@ test("desktop OTPs require a positive operation acknowledgement from a reachable
 test("popup keeps unrelated clips and ignores pre-action OTPs after burn, copy-and-burn or dismissal", async () => {
   const source = fs.readFileSync(path.join(extDir, "popup.js"), "utf8");
   // Exercise the popup handlers with real clipboard helpers and a deferred runtime bridge.
-  const body = source.slice(source.indexOf("const $ ="), source.indexOf('if ($("check-updates"))'));
+  const body = source.slice(source.indexOf("const $ ="), source.indexOf('void sendRuntimeMessage({ type: "CHECK_UPDATES", automatic: true })'));
   for (const action of ["burnOtp", "copy", "dismissOtp"]) {
     const item = { id: "desktop", fromDesktop: true, otpInfo: { code: "123456" } };
     const other = { id: "other", text: "unrelated" };
@@ -1483,7 +1488,7 @@ test("popup keeps unrelated clips and ignores pre-action OTPs after burn, copy-a
     const sandbox = {
       ...clipboard,
       document: {
-        getElementById: () => ({ append() {} }),
+        getElementById: () => ({ append() {}, before() {} }),
         createElement: () => ({ dataset: {} }),
         querySelectorAll: () => [],
         addEventListener() {},

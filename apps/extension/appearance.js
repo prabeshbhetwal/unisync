@@ -25,6 +25,10 @@ function apply(instant = false) {
   const update = () => {
     root.dataset.theme = resolveTheme(pref.theme);
     root.dataset.accent = pref.accent;
+    try {
+      localStorage.setItem("unisync.appearance", JSON.stringify(pref));
+    } catch {}
+    root.classList.remove("appearance-loading");
     const themeSelect = $("theme");
     if (themeSelect) themeSelect.value = pref.theme;
     const accentsEl = $("accents");
@@ -61,9 +65,7 @@ async function preference(fields) {
   apply(false);
   try {
     await extension.storage.local.set({ unisync_appearance: pref });
-  } catch {
-    localStorage.setItem("unisync.appearance", JSON.stringify(pref));
-  }
+  } catch {}
 }
 
 ensureSolarSprite();

@@ -238,29 +238,10 @@ export const LENS_PLANE_COLOR = Object.freeze({
 
 /**
  * Generates the complete hidden inline SVG sprite markup containing every Solar Icon
- * (Linear + BoldDuotone) and the custom Aether v5.1 marks (BrandPrismMark, TeamDiamondMark, SpaceGlyph).
+ * (Linear + BoldDuotone) and the custom team and space marks.
  */
 export function buildSolarSpriteMarkup() {
   const parts = [
-    '<defs>',
-    '<linearGradient id="us-prism-rim" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">',
-    '<stop offset="0%" stop-color="#E8EEF8"/>',
-    '<stop offset="35%" stop-color="#2FE39A"/>',
-    '<stop offset="70%" stop-color="#67E3F9"/>',
-    '<stop offset="100%" stop-color="#F5D5A6"/>',
-    '</linearGradient>',
-    '<linearGradient id="us-prism-core" x1="10" y1="10" x2="22" y2="22" gradientUnits="userSpaceOnUse">',
-    '<stop offset="0%" stop-color="#FFFFFF"/>',
-    '<stop offset="55%" stop-color="#2FE39A"/>',
-    '<stop offset="100%" stop-color="#67E3F9"/>',
-    '</linearGradient>',
-    '</defs>',
-    '<symbol id="us-brand-prism" viewBox="0 0 32 32">',
-    '<rect x="1" y="1" width="30" height="30" rx="9" fill="url(#us-prism-rim)"/>',
-    '<rect x="4" y="4" width="24" height="24" rx="6.5" fill="var(--us-void, #07090C)"/>',
-    '<path d="M16 9.2L22.8 16L16 22.8L9.2 16L16 9.2Z" fill="url(#us-prism-core)" fill-opacity="0.22" stroke="url(#us-prism-core)" stroke-width="1.5"/>',
-    '<circle cx="16" cy="16" r="2.75" fill="url(#us-prism-core)"/>',
-    '</symbol>',
     '<symbol id="us-team-diamond" viewBox="0 0 16 16">',
     '<path d="M8 1.4L14.6 8L8 14.6L1.4 8Z" fill="currentColor"/>',
     '</symbol>',
@@ -339,19 +320,6 @@ export function createSolarIcon(
       viewBox: "0 0 24 24",
       className: className ? `${regClass} ${className}` : regClass,
       color,
-    },
-    doc,
-  );
-}
-
-/** Custom Aether v5.1 Prism Monolith SVG brand mark. */
-export function createBrandPrismMark({ size = 20, className = "" } = {}, doc = document) {
-  return makeUseSvg(
-    "us-brand-prism",
-    {
-      size,
-      viewBox: "0 0 32 32",
-      className: className ? `brand-prism-mark ${className}` : "brand-prism-mark",
     },
     doc,
   );

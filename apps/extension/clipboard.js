@@ -1483,7 +1483,7 @@ export function deriveReceiptState(item, context = {}) {
         return {
             state: "local",
             label: "Saved in this browser",
-            shortLabel: "In browser",
+            shortLabel: "This browser",
             detail: "Kept in this browser. UniSync Desktop is running.",
             devices: [here("local", "Saved here")],
         };
@@ -1491,7 +1491,7 @@ export function deriveReceiptState(item, context = {}) {
     return {
         state: "local",
         label: "Saved in this browser",
-        shortLabel: "Local only",
+        shortLabel: "This browser",
         detail: context.relayConnected
             ? "Kept in this browser. Not uploaded to the relay."
             : "Kept in this browser only",

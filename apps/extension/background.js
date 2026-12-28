@@ -494,10 +494,11 @@ async function getOtpSettings() {
       "unisync_appearance",
     ]);
     const sanitized = sanitizeOtpSettings(stored.unisync_otp_settings);
-    const theme = stored.unisync_appearance?.theme;
+    const { theme, accent } = stored.unisync_appearance ?? {};
     otpSettingsCache = {
       ...sanitized,
       theme: theme === "dark" || theme === "light" ? theme : "system",
+      accent: ["indigo", "teal", "sky", "violet", "emerald", "amber"].includes(accent) ? accent : "indigo",
     };
     return otpSettingsCache;
   } catch {
@@ -509,7 +510,7 @@ async function setOtpSettings(patch) {
   const current = await getOtpSettings();
   const next = sanitizeOtpSettings({ ...current, ...(patch || {}) });
   await extension.storage.local.set({ unisync_otp_settings: next });
-  otpSettingsCache = { ...next, theme: current.theme || "system" };
+  otpSettingsCache = { ...next, theme: current.theme, accent: current.accent };
   return otpSettingsCache;
 }
 
