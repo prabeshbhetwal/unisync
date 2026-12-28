@@ -37,6 +37,7 @@ private struct UniSyncScene: View {
     @ObservedObject var store: UniSyncStore
     @State private var pendingIncomingURL: URL?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var scheme
     @AppStorage("workspace.contentHidden") private var contentHidden = false
 
     var body: some View {
@@ -49,10 +50,10 @@ private struct UniSyncScene: View {
                     ContentUnavailableView {
                         Label("Content hidden", systemImage: "eye.slash")
                     } description: {
-                        Text("Capture, sync and notifications keep their current settings.")
+                        Text("Capture, sync and notifications keep their current settings.").foregroundStyle(.secondaryText)
                     } actions: {
                         Button("Show content") { contentHidden = false }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: appearance.effectiveScheme(for: scheme)))
                     }
                 }
             }

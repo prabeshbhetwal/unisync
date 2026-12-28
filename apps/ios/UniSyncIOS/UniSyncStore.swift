@@ -88,8 +88,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published var query = "" {
         didSet { if oldValue != query { resetHistory(debounce: true) } }
     }
-    @Published var filter: FeedFilter = .all {
+    @Published var filter: ShelfTypeFilter = .all {
         didSet { if oldValue != filter { resetHistory() } }
+    }
+    @Published var pinnedOnly = false {
+        didSet { if oldValue != pinnedOnly { resetHistory() } }
     }
     @Published var selectedPeerFilterID: String? {
         didSet { if oldValue != selectedPeerFilterID { resetHistory() } }
@@ -341,6 +344,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         ClipboardHistoryQuery(
             text: query.trimmingCharacters(in: .whitespacesAndNewlines),
             filter: filter,
+            pinnedOnly: pinnedOnly,
             deviceID: selectedPeerFilterID == "local-self" ? localDeviceID : selectedPeerFilterID
         )
     }
@@ -471,7 +475,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     if !matchesID && !matchesName { return false }
                 }
             }
-            return filter.matches(item)
+            return filter.matches(item) && (!pinnedOnly || item.pinned)
                 && (query.isEmpty
                     || item.text.localizedCaseInsensitiveContains(query)
                     || (item.fileName?.localizedCaseInsensitiveContains(query) ?? false)
@@ -558,7 +562,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 } else {
                     self.saveOcrText(for: item.id, text: trimmed)
                     self.hapticSuccessCount += 1
-                    self.showToast("Text extracted (OCR)", symbol: "text.viewfinder", kind: .success)
+                    self.showToast("Text extracted", symbol: "text.viewfinder", kind: .success)
                 }
             } catch {
                 self.itemErrors[item.id] = error.localizedDescription
@@ -588,22 +592,15 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         )
     }
 
-    func smartLensCount(for filter: FeedFilter) -> Int {
+    /// How many clips a filter holds, or nil when only part of the history is loaded and the engine keeps no total.
+    func clipCount(for filter: ShelfTypeFilter) -> Int? {
         let now = Date()
+        let loaded = items.filter { filter.matches($0) && !($0.isOtp && $0.isOtpExpired(at: now)) }.count
         switch filter {
-        case .all:
-            return items.filter { !($0.isOtp && $0.isOtpExpired(at: now)) }.count
-        case .pinned:
-            return items.filter { $0.pinned && !($0.isOtp && $0.isOtpExpired(at: now)) }.count
-        case .codes:
-            let localCount = items.filter { $0.resolvedSmartLens == .codes && !$0.isOtpExpired(at: now) }.count
-            return max(localCount, smartLensCounts.codes)
-        default:
-            if let lens = filter.smartLens {
-                let localCount = items.filter { $0.resolvedSmartLens == lens && !($0.isOtp && $0.isOtpExpired(at: now)) }.count
-                return max(localCount, smartLensCounts.count(for: lens))
-            }
-            return 0
+        case .otp: return max(loaded, smartLensCounts.codes)
+        case .image: return max(loaded, smartLensCounts.count(for: .media))
+        case .file: return max(loaded, smartLensCounts.count(for: .files))
+        case .all, .text, .link, .code, .color: return nil
         }
     }
 
@@ -748,7 +745,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             UniSyncSharedContainer.hardenProfileDirectory(directory)
         } catch {
             nativeState = .failed
-            message = "Could not prepare native storage: \(error.localizedDescription)"
+            message = "Couldn’t open your saved clips: \(error.localizedDescription)"
             return
         }
 
@@ -1296,11 +1293,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 if let history = responses.0, self.appActive {
                     do {
                         let page = try history.get()
-                        guard summary != nil else { throw NativeError(message: "The current Space is unknown.") }
+                        guard summary != nil else { throw NativeError(message: "The current space is unknown.") }
                         guard self.matchesWorkspace(page) else {
                             // The Space changed between the two reads. Never show clips from the previous one.
                             self.resetStaleHistory()
-                            throw NativeError(message: "The current Space changed.")
+                            throw NativeError(message: "The current space changed.")
                         }
                         self.refreshFailed = false
                         let items = page.items
@@ -1961,7 +1958,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     self.showToast("No verification code found", symbol: "exclamationmark.circle", kind: .warning)
                 }
             } catch {
-                self.message = "OTP capture failed: \(error.localizedDescription)"
+                self.message = "Couldn’t capture the code: \(error.localizedDescription)"
             }
         }
     }
@@ -1970,7 +1967,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         let code = String(format: "%06d", Int.random(in: 100_000...999_999))
         captureOtp(
             messageText: "Your UniSync test verification code is \(code). It expires in 5 minutes.\n@unisync.example #\(code)",
-            sender: "UniSync Test Capture",
+            sender: "UniSync test capture",
             channel: .shortcut,
             switchToCodes: true
         )
@@ -1989,7 +1986,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             guard nativeReady else { throw NativeError(message: "Sync isn’t running yet. Try again in a moment.") }
             let result = try await MobileWorkspace.request("workspace.visible", ["item_id": id.uuidString])
             guard nativeReady, result["visible"] as? Bool == true, deletionWrites[id] == nil else {
-                throw NativeError(message: "Clip unavailable in this Space.")
+                throw NativeError(message: "Clip unavailable in this space.")
             }
         }
         try Task.checkCancellation()
@@ -2004,7 +2001,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 return
             } catch {
                 refresh()
-                showToast("Clip unavailable in this Space", symbol: "lock.fill", kind: .warning)
+                showToast("Clip unavailable in this space", symbol: "lock.fill", kind: .warning)
             }
         }
     }
@@ -2087,22 +2084,22 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     refresh()
                 }
                 if deleted { removeOtp(item.id) }
-                let toast = deleted ? "Copied & burned code"
+                let toast = deleted ? "Code copied and deleted"
                     : burn ? "Copied. The clip stays in your history" : "Copied verification code"
-                showToast(toast, symbol: deleted ? "flame.fill" : "key.fill", kind: .success)
+                showToast(toast, symbol: deleted ? "trash" : "key.fill", kind: .success)
             } catch {
                 refresh()
-                message = "Could not complete the code action. Check the current Space and code expiry."
+                message = "Could not complete the code action. Check the current space and code expiry."
             }
         }
     }
 
 
     func burnOtp(_ item: PasteItem) {
-        endOtp(item, failure: "Couldn't burn this code") {
+        endOtp(item, failure: "Couldn’t delete this code") {
             let result: NativeOtpConsumeResult = try Self.decode(UniSyncIOSBridge.shared.consumeOtp(item.id, burn: true))
             return result.deleted(item, burn: true)
-                ? ("Verification code burned", true) : ("Code marked as used. The clip stays in your history", false)
+                ? ("Verification code deleted", true) : ("Code marked as used. The clip stays in your history", false)
         }
     }
 
@@ -2203,7 +2200,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 self.pairingRequest = PairingRequest(invitation: invitation, circle: circle)
             } catch {
                 guard !Task.isCancelled else { return }
-                self.message = "Couldn't check your current Circle, so nothing was joined: \(error.localizedDescription)"
+                self.message = "Couldn’t check your current devices, so nothing was joined: \(error.localizedDescription)"
             }
         }
     }
@@ -2274,7 +2271,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 }
             } catch {
                 self?.joiningPairing = false
-                self?.pairingRequestError = "Couldn't check your current Circle: \(error.localizedDescription)"
+                self?.pairingRequestError = "Couldn’t check your current devices: \(error.localizedDescription)"
             }
         }
     }
@@ -2368,7 +2365,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return
         }
         guard !providers.isEmpty else {
-            showToast("No supported content on clipboard", symbol: "doc.on.clipboard", kind: .warning)
+            showToast(ClipboardReadError.empty.localizedDescription, symbol: "doc.on.clipboard", kind: .warning)
             return
         }
         beginCapture { staging in
@@ -2430,15 +2427,20 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 }
                 let payloads = try await load(staging)
                 guard self.appActive else { throw NativeError(message: "Return to UniSync to capture clipboard content.") }
-                guard !payloads.isEmpty else { throw NativeError(message: "No supported content on the clipboard.") }
+                guard !payloads.isEmpty else { throw ClipboardReadError.unsupported }
                 if native {
                     try await self.captureNative(payloads)
                 } else {
                     self.captureLocal(payloads)
                 }
                 self.hapticSuccessCount += 1
+            } catch let error as ClipboardReadError {
+                self.showToast(error.localizedDescription, symbol: "doc.on.clipboard", kind: .warning)
+            } catch let error as NativeError {
+                self.message = "Couldn’t save this: \(error.localizedDescription)"
             } catch {
-                self.message = "Capture failed: \(error.localizedDescription)"
+                // System errors name classes and type identifiers, which mean nothing to the reader.
+                self.showToast(ClipboardReadError.unreadable.localizedDescription, symbol: "doc.on.clipboard", kind: .warning)
             }
             if native {
                 await NativeCalls.run { UniSyncIOSBridge.shared.cleanupClipboardImports() }
@@ -3206,7 +3208,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 }
                 self.refreshPresence()
             } catch {
-                self?.message = "Could not configure relay: \(error.localizedDescription)"
+                self?.message = "Couldn’t save the relay: \(error.localizedDescription)"
             }
         }
     }
@@ -3226,7 +3228,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         pendingDeletes.append(toast)
         visibleDeleteToast = toast
         hapticWarningCount += 1
-        Self.announce("Item removed. Undo available")
+        Self.announce("Clip deleted. Undo available")
 
         deleteToastDismissTask?.cancel()
         // The deletion's own 60-second limit removes the toast when it is kept for assistive technology.
@@ -3258,7 +3260,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 self.deletionWrites[itemID] = nil
                 do {
                     let result: NativeDeleteResult = try Self.decode(response)
-                    guard result.deleted else { throw NativeError(message: "Clip was not removed.") }
+                    guard result.deleted else { throw NativeError(message: "The clip wasn’t deleted.") }
                     self.purgeMaterializedClips([itemID])
                     self.refresh()
                     return true
@@ -3907,7 +3909,7 @@ private enum ClipboardFiles {
     static func read(_ provider: NSItemProvider, formats: [String], into directory: URL) async throws -> ClipboardPayload? {
         let types = provider.registeredTypeIdentifiers.compactMap(UTType.init)
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            let url = try await loadURL(provider, file: true)
+            let url = try await loadFileURL(provider)
             let staged = try await Task.detached { try ClipboardFiles.stage(url, in: directory) }.value
             return .file(staged, formats: formats)
         }
@@ -3918,17 +3920,18 @@ private enum ClipboardFiles {
             } else if let image = try? await loadUIImage(provider), let png = image.pngData(), !png.isEmpty {
                 bytes = png
             } else {
-                throw NativeError(message: "Cannot load representation of type \(advertised.identifier)")
+                throw ClipboardReadError.unreadable
             }
             guard !bytes.isEmpty,
                   let mime = (imageType(bytes) ?? advertised).preferredMIMEType else {
-                throw NativeError(message: "The clipboard image format could not be identified.")
+                throw ClipboardReadError.unsupported
             }
             let thumbnail = await Task.detached { imageThumbnail(bytes) }.value
             return .image(bytes, NativeImageInput(mime_type: mime, thumbnail: thumbnail, formats: formats))
         }
-        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            let url = try await loadURL(provider, file: false)
+        // A link that can’t be read still has text behind it, so fall through instead of failing.
+        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+           let url = await ClipboardTextLoader.url(from: provider) {
             if url.isFileURL {
                 let staged = try await Task.detached { try ClipboardFiles.stage(url, in: directory) }.value
                 return .file(staged, formats: formats)
@@ -3951,18 +3954,7 @@ private enum ClipboardFiles {
         let rtf = provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier)
             ? try? await data(provider, as: UTType.rtf.identifier) : nil
         let html = htmlData.flatMap { String(data: $0, encoding: .utf8) }
-        var resolvedText: String?
-        if provider.canLoadObject(ofClass: NSString.self) {
-            resolvedText = try? await loadString(provider)
-        }
-        if resolvedText == nil, provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) {
-            resolvedText = (try? await data(provider, as: UTType.utf8PlainText.identifier))
-                .flatMap { String(data: $0, encoding: .utf8) }
-        }
-        if resolvedText == nil, provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-            resolvedText = (try? await data(provider, as: UTType.plainText.identifier))
-                .flatMap { String(data: $0, encoding: .utf8) }
-        }
+        var resolvedText = await ClipboardTextLoader.text(from: provider)
         if resolvedText == nil, let rtf {
             resolvedText = plainTextFromRTF(rtf)
         }
@@ -4034,26 +4026,11 @@ private enum ClipboardFiles {
         }
     }
 
-    private static func loadURL(_ provider: NSItemProvider, file: Bool) async throws -> URL {
-        if file, !provider.canLoadObject(ofClass: NSURL.self) {
-            let bytes = try await data(provider, as: UTType.fileURL.identifier)
-            if let url = URL(dataRepresentation: bytes, relativeTo: nil), url.isFileURL { return url }
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            provider.loadObject(ofClass: NSURL.self) { object, error in
-                if let url = object as? URL { continuation.resume(returning: url) }
-                else { continuation.resume(throwing: error ?? NativeError(message: "The clipboard URL is unavailable.")) }
-            }
-        }
-    }
-
-    private static func loadString(_ provider: NSItemProvider) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            provider.loadObject(ofClass: NSString.self) { object, error in
-                if let text = object as? String { continuation.resume(returning: text) }
-                else { continuation.resume(throwing: error ?? NativeError(message: "The clipboard text is unavailable.")) }
-            }
-        }
+    private static func loadFileURL(_ provider: NSItemProvider) async throws -> URL {
+        if let bytes = try? await data(provider, as: UTType.fileURL.identifier),
+           let url = URL(dataRepresentation: bytes, relativeTo: nil), url.isFileURL { return url }
+        guard let url = await ClipboardTextLoader.url(from: provider), url.isFileURL else { throw ClipboardReadError.unreadable }
+        return url
     }
 
     private static func loadUIImage(_ provider: NSItemProvider) async throws -> UIImage {

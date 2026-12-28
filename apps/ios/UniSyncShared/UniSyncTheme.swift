@@ -26,6 +26,17 @@ extension UniSyncTokens {
     }
 }
 
+/// The theme's secondary text. The system's `.secondary` gray is about 3.4:1 on white, under the 4.5:1 floor.
+struct SecondaryTextStyle: ShapeStyle {
+    func resolve(in environment: EnvironmentValues) -> Color {
+        UniSyncTokens.color("text.secondary", environment.colorScheme)
+    }
+}
+
+extension ShapeStyle where Self == SecondaryTextStyle {
+    static var secondaryText: SecondaryTextStyle { SecondaryTextStyle() }
+}
+
 /// Translucent whisper-glass visual tokens for a single `12×12pt` circular delivery receipt state.
 public struct USReceiptTokenSet: Equatable, Sendable {
     public let bgHex: String
@@ -129,7 +140,7 @@ enum ThemeMode: String, CaseIterable, Identifiable, Sendable {
     case system, dark, light
     var id: String { rawValue }
     var displayName: String {
-        switch self { case .system: return "System"; case .dark: return "Graphite"; case .light: return "Paper" }
+        switch self { case .system: return "System"; case .dark: return "Dark"; case .light: return "Light" }
     }
 }
 
@@ -152,9 +163,6 @@ enum AccentPalette: String, CaseIterable, Identifiable, Sendable {
         color(self == .emerald && scheme == .light ? "solidHover" : "solid", for: scheme)
     }
     func onSolid(for scheme: ColorScheme) -> Color { color("onSolid", for: scheme) }
-    func activeDockPill(for scheme: ColorScheme) -> (foreground: Color, background: Color) {
-        (onSolid(for: scheme), solid(for: scheme))
-    }
 
     func fg(for scheme: ColorScheme) -> Color { color("fg", for: scheme) }
 
@@ -198,7 +206,7 @@ struct UniSyncProminentButtonStyle: ButtonStyle {
             .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
             .background(
                 isEnabled ? fill : UniSyncTokens.color("surface.overlay", effectiveScheme),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .opacity(configuration.isPressed ? 0.94 : 1.0)
             .scaleEffect(!reduceMotion && configuration.isPressed ? 0.985 : 1.0)
@@ -233,11 +241,11 @@ struct UniSyncSecondaryButtonStyle: ButtonStyle {
             .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
             .background(
                 UniSyncTokens.color("surface.overlay", effectiveScheme).opacity(configuration.isPressed ? 0.78 : 1.0),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(UniSyncTokens.color("border.default", effectiveScheme), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(UniSyncTokens.color("border.control", effectiveScheme), lineWidth: 1)
             )
     }
 }
