@@ -49,7 +49,7 @@ data class OtpHealthReport(
 
     val android15Guidance: String
         get() = if (redactionDetected) {
-            "Android 15+ hid a sensitive OTP notification body. Enable optional SMS Fallback below to capture SMS codes reliably."
+            "Android hid a code in a notification. Turn on Read codes from SMS below so none are missed."
         } else {
             "Android 15+ may redact SMS verification codes in notifications. Enable optional SMS Fallback if SMS codes don't appear automatically."
         }

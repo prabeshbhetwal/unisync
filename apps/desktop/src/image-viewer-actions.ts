@@ -256,7 +256,7 @@ export async function extractAndCopyOcrAction(
         scope,
         empty: false,
         text: "",
-        error: "OCR canceled.",
+        error: "Reading the text was canceled.",
       };
     }
 
@@ -296,7 +296,7 @@ export async function extractAndCopyOcrAction(
         scope: resolved.scope,
         empty: false,
         text: "",
-        error: "OCR canceled.",
+        error: "Reading the text was canceled.",
       };
     }
 

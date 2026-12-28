@@ -50,8 +50,8 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
                 val burned = codeWasBurned(runCatching { UniSyncBridge.consumeOtp(itemId, burn = burn) }.getOrNull())
                 val text = when {
                     copy -> codeUseMessage("copied", burn, burned)
-                    burned -> "Verification code burned"
-                    else -> "Couldn’t burn this code"
+                    burned -> "Verification code deleted"
+                    else -> "Couldn’t delete this code"
                 }
                 say(appContext, text)
             } finally {

@@ -4,7 +4,6 @@
     <string name="shortcut_sync">Sync clipboard</string>
     <string name="shortcut_scan">Scan to pair</string>
     <string name="shortcut_shelf">Quick Shelf</string>
-    <string name="shortcut_inbox">Team Inbox</string>
     <string name="shortcut_stack">Copied Stack</string>
     <string name="channel_team_offers_name">UniSync Team Offers</string>
     <string name="channel_team_offers_desc">Incoming Team Inbox offers waiting for your decision</string>

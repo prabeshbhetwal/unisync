@@ -158,8 +158,8 @@ internal object StackOps {
 }
 
 internal enum class StackMode(val wireValue: String, val label: String, val shortLabel: String) {
-    FIFO("fifo", "FIFO · Queue", "FIFO"),
-    LIFO("lifo", "LIFO · Stack", "LIFO");
+    FIFO("fifo", "Paste queue", "Oldest first"),
+    LIFO("lifo", "Newest first", "Newest first");
 
     companion object {
         fun fromWire(raw: String?): StackMode = when (raw?.trim()?.lowercase(Locale.ROOT)) {
@@ -2561,7 +2561,7 @@ private fun StackEmptyCard(
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = "Pick clips from your clipboard history to stage and paste them sequentially in FIFO or LIFO order.",
+                text = "Choose clips from your history to paste in order.",
                 style = MaterialTheme.typography.bodySmall,
                 color = c.text.secondary,
                 textAlign = TextAlign.Center,
@@ -2879,7 +2879,7 @@ private fun ClipPickerBottomSheet(
         containerColor = c.surface.base,
         contentColor = c.text.primary,
         scrimColor = c.scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.strong) },
+        dragHandle = { BottomSheetDefaults.DragHandle(color = c.border.control) },
     ) {
         Column(
             modifier = Modifier
@@ -2922,7 +2922,10 @@ private fun ClipPickerBottomSheet(
             )
 
             UniSyncFilterChips(
-                options = ClipFilter.entries.toList(),
+                options = ClipFilter.contentFilters,
+                overflow = true,
+                pinned = filter == ClipFilter.PINNED,
+                onTogglePinned = { onFilterChange(if (filter == ClipFilter.PINNED) ClipFilter.ALL else ClipFilter.PINNED) },
                 selected = filter,
                 label = { it.label },
                 onSelect = onFilterChange,

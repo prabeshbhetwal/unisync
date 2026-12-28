@@ -163,6 +163,16 @@ class TeamDispatchLogicTest {
         put("source_app_name", "SyntheticApp")
     }
 
+    @Test
+    fun hiddenCodesStayOutOfClipTitles() {
+        val json = clipJson(clipCleanId, preview = "482913").put("is_otp", true).put("otp_service", "Example")
+        val clip = TeamDispatchWireCodec.parseClipsResponse(JSONObject().put("clips", JSONArray().put(json))).clips.single()
+
+        assertEquals("Example · code hidden", TeamDispatchLogic.clipTitle(clip, maskCodes = true))
+        assertEquals("Example · 482913", TeamDispatchLogic.clipTitle(clip, maskCodes = false))
+        assertEquals("Verification code hidden", TeamDispatchLogic.clipTitle(clip.copy(otpService = null), maskCodes = true))
+    }
+
     private fun syntheticScreenJson(
         includeSecret: Boolean = true,
         includePersonal: Boolean = false,

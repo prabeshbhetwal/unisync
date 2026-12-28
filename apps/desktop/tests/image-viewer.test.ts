@@ -1224,7 +1224,7 @@ describe("ImageViewer Actions — Local Crop Copy & Local OCR Extraction (Zero N
         scope: "region",
         empty: false,
         text: "",
-        error: "OCR canceled.",
+        error: "Reading the text was canceled.",
       });
       expect(bytesOcrCalls).toBe(1);
       expect(copyTextCalls).toBe(0);
@@ -1257,7 +1257,7 @@ describe("ImageViewer Actions — Local Crop Copy & Local OCR Extraction (Zero N
         scope: "full",
         empty: false,
         text: "",
-        error: "OCR canceled.",
+        error: "Reading the text was canceled.",
       });
       expect(fullOcrCalls).toBe(1);
       expect(copyTextCalls).toBe(0);
@@ -1277,7 +1277,7 @@ describe("ImageViewer Actions — Local Crop Copy & Local OCR Extraction (Zero N
         scope: "region",
         empty: false,
         text: "",
-        error: "OCR canceled.",
+        error: "Reading the text was canceled.",
       });
       expect(renderCalls).toBe(prevRenderCalls);
       expect(bytesOcrCalls).toBe(prevBytesOcrCalls);

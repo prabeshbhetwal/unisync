@@ -25,7 +25,7 @@ export const desktopTips: readonly Tip[] = [
     id: "attachment-limit",
     changedIn: "0.9.0",
     title: "Choose an automatic download limit",
-    instruction: "In Settings → Sync & Privacy, choose text and attachments. Turn on the size limit to set a maximum, or turn it off for unlimited downloads.",
+    instruction: "In Settings, open Clipboard and privacy and choose Everything. Turn on Limit the size to set a maximum.",
     Icon: DownloadIcon,
   },
   {
@@ -39,7 +39,7 @@ export const desktopTips: readonly Tip[] = [
     id: "image-viewer",
     changedIn: "0.9.0",
     title: "Copy part of an image",
-    instruction: "Open Full Size, zoom in and select an area to copy the image crop or extract just its text with OCR.",
+    instruction: "Open an image at full size, zoom in and select an area. Copy that part, or only the text in it.",
     Icon: MaximizeIcon,
   },
   {

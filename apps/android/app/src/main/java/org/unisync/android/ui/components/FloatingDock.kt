@@ -1,19 +1,22 @@
 package org.unisync.android.ui.components
 
+import android.animation.ValueAnimator
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
@@ -47,7 +51,10 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -61,8 +68,7 @@ import kotlin.math.roundToInt
 
 /**
  * PRO-86 Wave 2 — floating frosted dock.
- * Four quiet destinations (Clips, Codes, Transfers, Settings); the active tab smoothly
- * expands to reveal its label. The trailing handle opens the pull-up Quick Shelf.
+ * Four labeled destinations and a More menu for the remaining workspace tools.
  */
 enum class DockTab(val label: String) {
     CLIPS("Clips"),
@@ -94,6 +100,13 @@ object DockNavigationLogic {
 
     /** Selecting the already-active dock tab scrolls that screen to the top instead of navigating. */
     fun isReselect(selected: DockTab, tapped: DockTab): Boolean = selected == tapped
+
+    /** How far labels shrink so that every item, with More last, fits a narrow phone at large text. All sizes in dp. */
+    fun labelScale(labelWidths: List<Float>, itemPadding: Float, around: Float, available: Float): Float =
+        generateSequence(1f) { it - 0.05f }.first { scale ->
+            scale <= 0.5f ||
+                around + labelWidths.sumOf { maxOf(48f, it * scale + itemPadding).toDouble() } <= available
+        }
 }
 
 @Composable
@@ -103,11 +116,32 @@ fun FloatingDock(
     onOpenShelf: () -> Unit,
     modifier: Modifier = Modifier,
     shelfBadge: Int = 0
-) {
+) = BoxWithConstraints(modifier) {
     val c = UniSyncTheme.colors
+    val density = LocalDensity.current
+    val largeText = density.fontScale >= 1.5f
+    val labelPadding = if (largeText) 1.dp else 6.dp
+    val edgePadding = if (largeText) 4.dp else 8.dp
+    val gap = if (largeText) 2.dp else 4.dp
+    val itemShape = if (largeText) RoundedCornerShape(12.dp) else CircleShape
+    val baseStyle = MaterialTheme.typography.labelSmall
+    val measurer = rememberTextMeasurer()
+    val labelScale = remember(maxWidth, density, baseStyle) {
+        val labels = DockNavigationLogic.orderedTabs.map { it.label } + "More"
+        DockNavigationLogic.labelScale(
+            labelWidths = labels.map { with(density) { measurer.measure(it, baseStyle).size.width.toDp().value } },
+            itemPadding = labelPadding.value * 2,
+            around = edgePadding.value * 2 + gap.value * (labels.size - 1),
+            available = maxWidth.value
+        )
+    }
+    val labelStyle = baseStyle.copy(
+        fontSize = baseStyle.fontSize * labelScale,
+        lineHeight = baseStyle.lineHeight * labelScale
+    )
     val openShelf by rememberUpdatedState(onOpenShelf)
     Row(
-        modifier = modifier
+        modifier = Modifier
             .pointerInput(Unit) {
                 var travel = 0f
                 val threshold = 24.dp.toPx()
@@ -122,53 +156,52 @@ fun FloatingDock(
             .clip(RoundedCornerShape(28.dp))
             .background(c.surface.floating)
             .border(1.dp, c.border.default, RoundedCornerShape(28.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .horizontalScroll(rememberScrollState())
+            .selectableGroup()
+            .padding(horizontal = edgePadding, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(gap)
     ) {
         DockNavigationLogic.orderedTabs.forEach { tab ->
             DockItem(
                 tab = tab,
                 selected = tab == selected,
-                modifier = if (tab == selected) Modifier.weight(1f, fill = false) else Modifier,
+                labelPadding = labelPadding,
+                labelStyle = labelStyle,
+                shape = itemShape,
                 onClick = { onSelect(tab) }
             )
         }
-        Box(
+        Column(
             modifier = Modifier
-                .padding(start = 2.dp)
-                .size(44.dp)
-                .clip(CircleShape)
+                .widthIn(min = 48.dp)
+                .heightIn(min = 48.dp)
+                .clip(itemShape)
                 .background(c.surface.recess)
                 .clickable(role = Role.Button, onClick = onOpenShelf)
-                .semantics { contentDescription = "Open Quick Shelf" },
-            contentAlignment = Alignment.Center
+                .padding(horizontal = labelPadding, vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            Icon(
-                imageVector = UniSyncIcons.ExpandUp,
-                contentDescription = null,
-                tint = c.text.secondary,
-                modifier = Modifier.size(20.dp)
-            )
-            if (shelfBadge > 0) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(2.dp)
-                        .height(16.dp)
-                        .widthIn(min = 16.dp)
-                        .clip(CircleShape)
-                        .background(c.accent.solid),
-                    contentAlignment = Alignment.Center
-                ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Icon(
+                    imageVector = UniSyncIcons.More,
+                    contentDescription = null,
+                    tint = c.text.secondary,
+                    modifier = Modifier.size(20.dp)
+                )
+                if (shelfBadge > 0) {
                     Text(
                         text = shelfBadge.toString(),
                         style = MaterialTheme.typography.labelSmall,
                         color = c.accent.onSolid,
-                        maxLines = 1
+                        modifier = Modifier.clip(CircleShape).background(c.accent.solid)
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                            .semantics { contentDescription = "$shelfBadge waiting" }
                     )
                 }
             }
+            Text("More", style = labelStyle, color = c.text.secondary)
         }
     }
 }
@@ -177,46 +210,37 @@ fun FloatingDock(
 private fun DockItem(
     tab: DockTab,
     selected: Boolean,
-    modifier: Modifier,
+    labelPadding: Dp,
+    labelStyle: TextStyle,
+    shape: Shape,
     onClick: () -> Unit
 ) {
     val c = UniSyncTheme.colors
     val container by animateColorAsState(
         targetValue = if (selected) c.accent.subtle else c.surface.floating,
-        animationSpec = tween(180),
+        animationSpec = tween(if (ValueAnimator.areAnimatorsEnabled()) 180 else 0),
         label = "dock-item-bg"
     )
     val content = if (selected) c.accent.fg else c.text.secondary
-    Row(
-        modifier = modifier
-            .animateContentSize(tween(180))
+    Column(
+        modifier = Modifier
             .heightIn(min = 48.dp)
             .widthIn(min = 48.dp)
-            .clip(CircleShape)
+            .clip(shape)
             .background(container)
-            .clickable(role = Role.Tab, onClick = onClick)
-            .semantics { contentDescription = tab.label + if (selected) ", selected" else "" }
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center
+            .then(if (selected) Modifier.border(1.dp, c.accent.border, shape) else Modifier)
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = labelPadding, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
         Icon(
             imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
             contentDescription = null,
             tint = content,
-            modifier = Modifier.size(22.dp)
+            modifier = Modifier.size(20.dp)
         )
-        if (selected) {
-            Text(
-                text = tab.label,
-                modifier = Modifier.padding(start = 6.dp),
-                style = MaterialTheme.typography.labelLarge,
-                color = content,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        Text(tab.label, style = labelStyle, color = content)
     }
 }
 

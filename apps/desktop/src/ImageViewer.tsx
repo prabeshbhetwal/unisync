@@ -904,7 +904,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
 
     if (result.ok) {
       const lines = countNonEmptyLines(result.text);
-      const label = result.scope === "region" ? "region OCR text" : "OCR text";
+      const label = result.scope === "region" ? "text in the selection" : "text in the image";
       const message = `Copied ${lines} ${lines === 1 ? "line" : "lines"} of ${label} to clipboard`;
       setOcrResult({
         text: result.text,
@@ -919,7 +919,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
       setErrorMessage(null);
       announce(message);
       onNotify?.(
-        result.scope === "region" ? "Region text copied" : "OCR text copied",
+        result.scope === "region" ? "Text in the selection copied" : "Text copied",
         message,
         "default",
       );
@@ -928,7 +928,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
       setStatusMessage(null);
       setErrorMessage(result.error);
       announce(result.error);
-      onNotify?.(result.empty ? "No text found" : "OCR failed", result.error, "error");
+      onNotify?.(result.empty ? "No text found" : "Couldn't read the text", result.error, "error");
     }
   }, [
     imageLoaded,
@@ -953,7 +953,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
       await copyTextLocally(snapshot.text);
       if (!mountedRef.current || actionSeqRef.current !== seq) return;
       setOcrRecopied(true);
-      const msg = `Copied ${snapshot.lines} ${snapshot.lines === 1 ? "line" : "lines"} of OCR text to clipboard`;
+      const msg = `Copied ${snapshot.lines} ${snapshot.lines === 1 ? "line" : "lines"} of text`;
       setStatusMessage(msg);
       setErrorMessage(null);
       announce(msg);
@@ -966,8 +966,8 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
     } catch (error) {
       if (!mountedRef.current || actionSeqRef.current !== seq) return;
       const msg = error instanceof Error ? error.message : String(error);
-      setErrorMessage(msg || "Couldn't copy OCR text to clipboard.");
-      announce("Couldn't copy OCR text to clipboard.");
+      setErrorMessage(msg || "Couldn't copy the text.");
+      announce("Couldn't copy the text.");
     } finally {
       busyRef.current = null;
       if (mountedRef.current) setBusyAction(null);
@@ -1437,7 +1437,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
           : `Selected ${selection.width} × ${selection.height} px at (${selection.x}, ${selection.y}) · Cmd/Ctrl+C copies crop · Esc clears`
       : effectiveTool === "select"
         ? "Drag or press Enter to create a region · Arrows: move · Shift+Arrows: resize · Space: pan"
-        : "Drag to pan · Scroll wheel zooms at pointer · Hold Shift+Drag to select a region";
+        : "Drag to move · Scroll to zoom · Shift and drag to select";
 
   const viewerHeading = title?.trim() || "Full-Resolution Preview";
 
@@ -1473,7 +1473,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
               {viewerHeading}
             </h2>
             {imageLoaded && (
-              <span className="img-viewer-meta-pill mono">
+              <span className="img-viewer-meta-pill">
                 {imageSize.width} × {imageSize.height} px
                 {pixelRatio > 1 ? ` · ${Math.round(pixelRatio * 100) / 100}x` : ""}
               </span>
@@ -1529,7 +1529,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
             >
               <ZoomOutIcon size={13} aria-hidden="true" />
             </button>
-            <span className="img-viewer-zoom-readout mono" aria-label="Current zoom level">
+            <span className="img-viewer-zoom-readout" aria-label="Current zoom level">
               {imageLoaded ? zoomPercentLabel : "—"}
             </span>
             <button
@@ -1595,13 +1595,13 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                   ) : (
                     <CopyIcon size={12} aria-hidden="true" />
                   )}
-                  {busyAction === "copy" ? "Copying…" : "Copy Crop"}
+                  {busyAction === "copy" ? "Copying…" : "Copy selection"}
                 </button>
                 <button
                   type="button"
                   className="btn sm em"
                   disabled={!imageLoaded || busyAction !== null}
-                  title="Extract text from selected region locally via OCR and copy to clipboard"
+                  title="Reads the text in the selection on this device and copies it"
                   onClick={() => void handleRunOcr()}
                 >
                   {busyAction === "ocr" ? (
@@ -1609,7 +1609,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                   ) : (
                     <ScannerIcon size={12} aria-hidden="true" />
                   )}
-                  {busyAction === "ocr" ? "Scanning…" : "Copy Region Text"}
+                  {busyAction === "ocr" ? "Scanning…" : "Copy text in selection"}
                 </button>
                 {hasThoroughOcr && (
                   <button
@@ -1617,15 +1617,15 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                     className="btn sm img-viewer-thorough-toggle"
                     aria-pressed={thoroughOcr}
                     disabled={!imageLoaded || busyAction !== null}
-                    title="Toggle Thorough macOS Vision OCR (higher accuracy, slightly slower)"
+                    title="Read the text more carefully. Slightly slower."
                     onClick={() => {
                       const next = !thoroughOcr;
                       setThoroughOcr(next);
-                      announce(next ? "Thorough OCR enabled" : "Standard OCR enabled");
+                      announce(next ? "Careful reading on" : "Careful reading off");
                     }}
                   >
                     <SparklesIcon size={11} active={thoroughOcr} aria-hidden="true" />
-                    Thorough
+                    Careful
                   </button>
                 )}
                 <button
@@ -1649,7 +1649,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                     onClick={handleCreateOrToggleKeyboardRegion}
                   >
                     <CropIcon size={12} aria-hidden="true" />
-                    New Region
+                    New selection
                   </button>
                 )}
                 <button
@@ -1664,13 +1664,13 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                   ) : (
                     <CopyIcon size={12} aria-hidden="true" />
                   )}
-                  {busyAction === "copy" ? "Copying…" : "Copy Image"}
+                  {busyAction === "copy" ? "Copying…" : "Copy image"}
                 </button>
                 <button
                   type="button"
                   className="btn sm"
                   disabled={!imageLoaded || busyAction !== null}
-                  title="Extract text from full image locally via OCR and copy to clipboard"
+                  title="Reads the text in the image on this device and copies it"
                   onClick={() => void handleRunOcr()}
                 >
                   {busyAction === "ocr" ? (
@@ -1678,7 +1678,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                   ) : (
                     <ScannerIcon size={12} aria-hidden="true" />
                   )}
-                  {busyAction === "ocr" ? "Scanning…" : "Copy Text (OCR)"}
+                  {busyAction === "ocr" ? "Scanning…" : "Copy text"}
                 </button>
                 {hasThoroughOcr && (
                   <button
@@ -1686,15 +1686,15 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                     className="btn sm img-viewer-thorough-toggle"
                     aria-pressed={thoroughOcr}
                     disabled={!imageLoaded || busyAction !== null}
-                    title="Toggle Thorough macOS Vision OCR (higher accuracy, slightly slower)"
+                    title="Read the text more carefully. Slightly slower."
                     onClick={() => {
                       const next = !thoroughOcr;
                       setThoroughOcr(next);
-                      announce(next ? "Thorough OCR enabled" : "Standard OCR enabled");
+                      announce(next ? "Careful reading on" : "Careful reading off");
                     }}
                   >
                     <SparklesIcon size={11} active={thoroughOcr} aria-hidden="true" />
-                    Thorough
+                    Careful
                   </button>
                 )}
               </>
@@ -1717,8 +1717,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
               <AlertTriangleIcon size={24} color="var(--sig-rose)" aria-hidden="true" />
               <strong>Couldn&apos;t display this image</strong>
               <p>
-                The image data could not be decoded for full-resolution preview. Crop and OCR
-                actions are disabled for this clip.
+                UniSync can't read this picture, so you can't copy parts of it or its text here.
               </p>
             </div>
           ) : (
@@ -1830,16 +1829,16 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
         )}
 
         {ocrResult && (
-          <section className="img-viewer-ocr-drawer" aria-label="Extracted OCR text"
+          <section className="img-viewer-ocr-drawer" aria-label="Text in the image"
             style={{ visibility: draftDrag ? "hidden" : "visible" }}>
             <div className="img-viewer-ocr-header">
               <div className="img-viewer-ocr-meta">
                 <ScannerIcon size={13} color="var(--sig-em)" aria-hidden="true" />
                 <span>
-                  {ocrResult.scope === "region" ? "Region OCR" : "Full Image OCR"}
-                  {ocrResult.thorough ? " · Thorough" : ""}
+                  {ocrResult.scope === "region" ? "Text in the selection" : "Text in the image"}
+                  {ocrResult.thorough ? " · Careful" : ""}
                 </span>
-                <small className="mono">
+                <small>
                   {ocrResult.lines} {ocrResult.lines === 1 ? "line" : "lines"} ·{" "}
                   {ocrResult.text.length} chars
                 </small>
@@ -1856,7 +1855,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
                   ) : (
                     <CopyIcon size={11} aria-hidden="true" />
                   )}
-                  {ocrRecopied ? "Copied" : "Copy Text"}
+                  {ocrRecopied ? "Copied" : "Copy text"}
                 </button>
                 <button
                   type="button"
@@ -1886,7 +1885,7 @@ export function ImageViewer({ image, onClose, itemId, title, onNotify }: ImageVi
             </div>
             {ocrExpanded && (
               <div className="img-viewer-ocr-body">
-                <pre ref={ocrTextRef} className="img-viewer-ocr-text mono" tabIndex={0}>
+                <pre ref={ocrTextRef} className="img-viewer-ocr-text" tabIndex={0}>
                   {ocrResult.text}
                 </pre>
               </div>

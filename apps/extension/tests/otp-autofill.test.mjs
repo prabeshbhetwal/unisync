@@ -364,12 +364,13 @@ test("manifest.json is valid MV3 with Smart Web OTP content_scripts and required
 
   const cs = manifest.content_scripts[0];
   assert.deepEqual(cs.matches, ["http://*/*", "https://*/*"]);
-  assert.deepEqual(cs.js, ["content-otp.js"]);
+  assert.deepEqual(cs.js, ["otp-design.js", "content-otp.js"]);
   assert.equal(cs.run_at, "document_idle");
   assert.ok(manifest.permissions.includes("nativeMessaging"));
   assert.ok(manifest.permissions.includes("storage"));
 
   for (const rel of [
+    "otp-design.js",
     "content-otp.js",
     "background.js",
     "popup.html",
@@ -748,14 +749,14 @@ test("Shadow DOM floating inline chip renders isolated UI, leaves Enter to the p
   assert.deepEqual(consumed, [{ id: "otp-gh-1", burn: true }]);
   input.value = "";
 
-  // Mask mode + Not an OTP dismiss
+  // Mask mode + Not a code dismiss
   settings = { enabled: true, burnAfterPaste: false, maskByDefault: true, mutedDomains: [] };
   await session.handleTargetInteraction(input);
   assert.ok(session.chip.getShadowRoot().textContent.includes("••• •••"));
   const notOtpBtn = session.chip
     .getShadowRoot()
     .querySelectorAll("button")
-    .find((b) => b.textContent === "Not an OTP");
+    .find((b) => b.textContent === "Not a code");
   assert.ok(notOtpBtn);
   notOtpBtn.dispatchEvent({ type: "click" });
   await Promise.resolve();
@@ -1053,7 +1054,7 @@ test("receipt badge state derivation covers local, online, limit, and all Circle
     desktopActive: false,
   });
   assert.equal(localReceipt.state, "local");
-  assert.equal(localReceipt.shortLabel, "Local only");
+  assert.equal(localReceipt.shortLabel, "This browser");
   assert.equal(localReceipt.devices.length, 1);
 
   // 2. Online peers acked, sleeping device queued

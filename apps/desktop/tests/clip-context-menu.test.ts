@@ -519,7 +519,7 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
     expect(ids).not.toContain("paste-plain");
 
     const removeEntry = sections.flatMap(s => s.entries).find(e => e.id === "remove");
-    expect(removeEntry?.label).toBe("Remove");
+    expect(removeEntry?.label).toBe("Delete");
     expect(removeEntry?.danger).toBe(true);
 
     const pinned = makeClip({ is_pinned: true, space_id: "work" });
@@ -532,7 +532,7 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
     });
     const pinnedEntries = pinnedSections.flatMap(s => s.entries);
     expect(pinnedEntries.find(e => e.id === "toggle-pin")?.label).toBe("Unpin");
-    expect(pinnedEntries.find(e => e.id === "remove")?.label).toBe("Remove pinned…");
+    expect(pinnedEntries.find(e => e.id === "remove")?.label).toBe("Delete pinned…");
     // Work Safe locks Personal Space & Bridge
     expect(pinnedEntries.some(e => e.id === "move-space-personal")).toBe(false);
     expect(pinnedEntries.some(e => e.id === "bridge-space-once")).toBe(false);
@@ -891,7 +891,7 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
       "dismiss-otp",
       "dismiss-otp-suppress",
     ]);
-    expect(maskedEntries.find(e => e.id === "toggle-otp-mask")?.label).toBe("Reveal code");
+    expect(maskedEntries.find(e => e.id === "toggle-otp-mask")?.label).toBe("Show code");
     expect(maskedEntries.find(e => e.id === "burn-otp")?.danger).toBe(true);
     // Never exposes Edit, Paste Stack, Pin, or Team Dispatch
     expect(maskedEntries.some(e => e.id === "edit-text")).toBe(false);
@@ -907,7 +907,7 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
       capabilities: { ...fullCaps, nativeClipboard: false, canToggleOtpMask: true, otpMasked: false },
     }).flatMap(s => s.entries);
     expect(unmaskedNoNative.some(e => e.id === "paste-otp")).toBe(false);
-    expect(unmaskedNoNative.find(e => e.id === "toggle-otp-mask")?.label).toBe("Mask code");
+    expect(unmaskedNoNative.find(e => e.id === "toggle-otp-mask")?.label).toBe("Hide code");
   });
 
   test("a copied code that stays in the history is removed like any other clip", () => {
@@ -920,7 +920,7 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
       mode: "single", items: [kept], primaryItem: kept, surface: "main", capabilities: fullCaps,
     }).flatMap(s => s.entries);
     expect(entries.some(e => e.id === "burn-otp")).toBe(false);
-    expect(entries.find(e => e.id === "remove")).toMatchObject({ label: "Remove", danger: true });
+    expect(entries.find(e => e.id === "remove")).toMatchObject({ label: "Delete", danger: true });
   });
 
   test("multi-selection uses uniform pin/unpin, workSafe space guards, stack, team, and batch remove", () => {
@@ -948,7 +948,7 @@ describe("Declarative Context Menu Command Sets by Clip Type & Multi-Selection",
       "batch-remove",
     ]);
     expect(mixedEntries.find(e => e.id === "batch-pin")?.label).toBe("Pin 3 clips");
-    expect(mixedEntries.find(e => e.id === "batch-remove")?.label).toBe("Remove 3 clips…");
+    expect(mixedEntries.find(e => e.id === "batch-remove")?.label).toBe("Delete 3 clips…");
     expect(mixedEntries.find(e => e.id === "batch-remove")?.danger).toBe(true);
 
     // All pinned + all already in Work Space + Work Safe ON
@@ -1208,7 +1208,7 @@ describe("Privacy, Shield Redaction & Header Sanitization", () => {
     });
     const hiddenHeader = getSafeTeamContextMenuHeader(teamSensitive, false);
     expect(hiddenHeader.sensitive).toBe(true);
-    expect(hiddenHeader.title).toBe("Shielded team clip");
+    expect(hiddenHeader.title).toBe("Private team item");
     expect(hiddenHeader.title).not.toContain("TOP_SECRET");
     expect(hiddenHeader.subtitle).not.toContain("TOP_SECRET");
 
@@ -1575,7 +1575,7 @@ describe("ClipContextMenu SSR Smoke & Privacy Rendering", () => {
 
     expect(html).toContain("3 clips selected");
     expect(html).toContain("Pin 3 clips");
-    expect(html).toContain("Remove 3 clips…");
+    expect(html).toContain("Delete 3 clips…");
     expect(html).toContain('data-active="true"');
   });
 

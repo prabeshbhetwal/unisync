@@ -1,6 +1,13 @@
 package org.unisync.android.service
 
+import android.content.ClipData
 import android.content.Context
+import android.content.Intent
+import android.os.Looper
+import androidx.compose.material3.SnackbarHostState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -16,14 +23,19 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.unisync.android.clipboard.CaptureResult
+import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.nativebridge.OtpCaptureRequest
 import org.unisync.android.nativebridge.OtpChannel
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService.EngineState
 import org.unisync.android.ui.MainActivity
+import org.unisync.android.ui.ShareCaptureModel
+import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.syncOffMessage
 import org.unisync.android.ui.theme.UniSyncPrefs
+import org.unisync.android.ui.theme.UniSyncPrefsState
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -60,6 +72,32 @@ class StopStaysStoppedTest {
             )
         )
         assertNull(app.nextStartedService)
+    }
+
+    @Test
+    fun sharingToUniSyncDoesNotRestartSync() {
+        val model = ShareCaptureModel { _, _ -> error("Nothing may be captured while sync is off") }
+        model.submit(context, Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "hello"))
+        repeat(200) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (model.outcome.value == null) Thread.sleep(10)
+        }
+
+        assertEquals(CaptureResult.SYNC_OFF, model.outcome.value?.problem)
+        assertNull(app.nextStartedService)
+        assertTrue(UniSyncForegroundService.isStoppedByUser(context))
+    }
+
+    @Test
+    fun syncClipboardInTheAppDoesNotRestartSync() {
+        clipboardManager(context).setPrimaryClip(ClipData.newPlainText("test", "hello"))
+        val scope = CoroutineScope(Dispatchers.Main)
+        ClipActions(context, scope, SnackbarHostState(), UniSyncPrefsState(context), { true }) { _, _ -> }.captureNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        scope.cancel()
+
+        assertNull(app.nextStartedService)
+        assertTrue(UniSyncForegroundService.isStoppedByUser(context))
     }
 
     @Test

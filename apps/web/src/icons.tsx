@@ -1718,70 +1718,8 @@ export interface BrandPrismMarkProps
  * UniSync Aether v5.1 Prism Monolith Mark — Obsidian/Pearl specular bevel
  * framing the Emerald-Cyan refractive light core.
  */
-export function BrandPrismMark({
-  size = 20,
-  className,
-  style,
-  ...rest
-}: BrandPrismMarkProps) {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 32 32"
-      fill="none"
-      aria-hidden="true"
-      className={className ? `brand-prism-mark ${className}` : "brand-prism-mark"}
-      style={{ width: size, height: size, flexShrink: 0, display: "block", ...style }}
-      {...rest}
-    >
-      <defs>
-        <linearGradient
-          id={`${uid}-rim`}
-          x1="2"
-          y1="2"
-          x2="30"
-          y2="30"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop offset="0%" stopColor="#E8EEF8" />
-          <stop offset="35%" stopColor="#2FE39A" />
-          <stop offset="70%" stopColor="#67E3F9" />
-          <stop offset="100%" stopColor="#F5D5A6" />
-        </linearGradient>
-        <linearGradient
-          id={`${uid}-core`}
-          x1="10"
-          y1="10"
-          x2="22"
-          y2="22"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop offset="0%" stopColor="#FFFFFF" />
-          <stop offset="55%" stopColor="#2FE39A" />
-          <stop offset="100%" stopColor="#67E3F9" />
-        </linearGradient>
-      </defs>
-      <rect x="1" y="1" width="30" height="30" rx="9" fill={`url(#${uid}-rim)`} />
-      <rect
-        x="4"
-        y="4"
-        width="24"
-        height="24"
-        rx="6.5"
-        fill="var(--us-void, #07090C)"
-      />
-      <path
-        d="M16 9.2L22.8 16L16 22.8L9.2 16L16 9.2Z"
-        fill={`url(#${uid}-core)`}
-        fillOpacity="0.22"
-        stroke={`url(#${uid}-core)`}
-        strokeWidth="1.5"
-      />
-      <circle cx="16" cy="16" r="2.75" fill={`url(#${uid}-core)`} />
-    </svg>
-  );
+export function BrandPrismMark({ size = 20 }: { size?: number }) {
+  return <img src={import.meta.env.BASE_URL + "icon.svg"} width={size} height={size} alt="" />;
 }
 
 export interface TeamDiamondMarkProps

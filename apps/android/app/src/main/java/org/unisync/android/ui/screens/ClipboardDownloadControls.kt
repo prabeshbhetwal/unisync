@@ -13,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,6 +45,7 @@ import org.unisync.android.nativebridge.asLimitBytes
 import org.unisync.android.nativebridge.asMiB
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.ConfirmDialog
+import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.uniSyncFieldColors
 import org.unisync.android.ui.theme.UniSyncTheme
 
@@ -130,7 +132,7 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
     if (confirmingCircle) {
         ConfirmDialog(
             title = "Apply to all paired devices?",
-            text = "This replaces the download rule on every device in your Circle with “${policy?.label().orEmpty()}”.",
+            text = "This replaces the download rule on all your paired devices with “${policy?.label().orEmpty()}”.",
             confirmLabel = "Apply to all",
             onConfirm = { save(applyToCircle = true) },
             onDismiss = { confirmingCircle = false },
@@ -140,8 +142,6 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
 
     Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val source = if (current.usesShared) "Paired devices" else "This device"
-        Text("Active rule · ${current.effective.label()} · $source", style = MaterialTheme.typography.titleSmall)
-        Text("Local rule · ${current.local.label()}", style = MaterialTheme.typography.bodySmall, color = c.text.secondary)
         Column(Modifier.selectableGroup()) {
             ClipboardDownloadMode.entries.forEach { option ->
                 Row(
@@ -165,7 +165,12 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    RadioButton(selected = mode == option, onClick = null, enabled = !saving)
+                    RadioButton(
+                        selected = mode == option,
+                        onClick = null,
+                        enabled = !saving,
+                        colors = RadioButtonDefaults.colors(unselectedColor = c.border.control)
+                    )
                     Text(option.label, style = MaterialTheme.typography.bodyMedium)
                 }
             }
@@ -197,11 +202,11 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                         limitDraft = it
                         feedback = null
                     },
-                    label = { Text("Limit per clipboard item (MB)") },
+                    label = { Text("Size limit (MB)") },
                     singleLine = true,
                     isError = limitBytes == null,
                     supportingText = if (limitBytes == null) {
-                        { Text("Enter a positive size in MB, at least 1 byte and below 8 PB.") }
+                        { Text("Enter a positive size within the supported range.") }
                     } else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     colors = uniSyncFieldColors(),
@@ -241,6 +246,7 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                 color = c.text.secondary
             )
         }
+        Text("Applies to: $source", style = MaterialTheme.typography.labelLarge)
         OutlinedButton(
             onClick = { confirmingCircle = true },
             enabled = policy != null && !saving,
@@ -249,7 +255,7 @@ internal fun ClipboardDownloadControls(automaticClipboardSync: Boolean = true) {
                 .heightIn(min = 48.dp)
         ) { Text("Apply to all paired devices", textAlign = TextAlign.Center) }
         (if (saving) "Saving rule…" else feedback)?.let {
-            Text(it, style = MaterialTheme.typography.bodySmall, color = c.text.secondary)
+            Text(it, modifier = Modifier.announced(), style = MaterialTheme.typography.bodySmall, color = c.text.secondary)
         }
     }
 }

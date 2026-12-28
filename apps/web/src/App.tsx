@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   BoltIcon,
   BrandPrismMark,
@@ -31,16 +31,13 @@ import {
   promoteClipInList,
   readClipboard,
   resolveClipSpace,
-  smartLensLabels,
-  smartLensShortLabels,
   spaceLabels,
   transferred,
   type Clip,
   type ClipSpace,
-  type SmartLens,
   type SpaceFilter,
 } from "./clips";
-import { loadClips, purge, removedIds, resetVault, sampleClips, saveClips } from "./vault";
+import { isExample, loadClips, purge, removedIds, resetVault, sampleClips, saveClips } from "./vault";
 import {
   createRelaySyncController,
   receive,
@@ -60,7 +57,34 @@ import { RelayPanel } from "./components/RelayPanel";
 import { UpdateNotice } from "./components/UpdateNotice";
 import { Downloads } from "./components/Downloads";
 
-type Filter = SmartLens | "all" | "pinned";
+const contentFilters = [
+  ["all", "All", ClockIcon],
+  ["codes", "Codes", smartLensGlyphs.codes],
+  ["text", "Text", smartLensGlyphs.notes],
+  ["url", "Links", smartLensGlyphs.web_contacts],
+  ["image", "Images", smartLensGlyphs.media],
+  ["file", "Files", smartLensGlyphs.files],
+  ["code", "Code", smartLensGlyphs.dev_design],
+  ["color", "Colors", smartLensGlyphs.dev_design],
+] as const;
+type Filter = (typeof contentFilters)[number][0];
+
+function clipContentFilter(clip: Clip): Exclude<Filter, "all"> {
+  if (classifySmartLens(clip) === "codes") return "codes";
+  return clip.kind === "html" ? "text" : clip.kind;
+}
+
+function useMedia(query: string) {
+  const [matches, setMatches] = useState(() => matchMedia(query).matches);
+  useEffect(() => {
+    const media = matchMedia(query);
+    const update = () => setMatches(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, [query]);
+  return matches;
+}
 type Page = "history" | "relay" | "downloads" | "settings";
 
 const destinations: ReadonlyArray<{
@@ -69,11 +93,11 @@ const destinations: ReadonlyArray<{
   shortName: string;
   Icon: SolarIconComponent;
 }> = [
-  { id: "relay", name: "Relay & Circle", shortName: "Relay", Icon: PlugIcon },
+  { id: "relay", name: "Relay", shortName: "Relay", Icon: PlugIcon },
   {
     id: "downloads",
-    name: "Apps & Downloads",
-    shortName: "Apps",
+    name: "Downloads",
+    shortName: "Downloads",
     Icon: FolderIcon,
   },
   { id: "settings", name: "Settings", shortName: "Settings", Icon: SettingsIcon },
@@ -557,6 +581,10 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
 
 export default function App() {
   const appearance = useAppearance();
+  const compact = useMedia("(width < 768px)");
+  const narrow = useMedia("(width < 480px)");
+  const fullFilters = useMedia("(width >= 1100px)");
+  const touch = useMedia("(pointer: coarse)");
   const [items, setItems] = useState<Clip[]>([]),
     [ready, setReady] = useState(false),
     [failure, setFailure] = useState(""),
@@ -564,6 +592,7 @@ export default function App() {
   const [page, setPage] = useState<Page>("history"),
     [spaceFilter, setSpaceFilter] = useState<SpaceFilter>("all"),
     [filter, setFilter] = useState<Filter>("all"),
+    [pinnedOnly, setPinnedOnly] = useState(false),
     [moreFiltersOpen, setMoreFiltersOpen] = useState(false),
     [query, search] = useState("");
   const [cursor, select] = useState(""),
@@ -571,6 +600,8 @@ export default function App() {
     [receiptOpenId, setReceiptOpenId] = useState(""),
     [ordered, setOrdered] = useState<string[]>([]),
     [inspectorOpen, setInspectorOpen] = useState(false);
+  // Kept here, in memory only, so leaving the Relay page does not lose it.
+  const [relayLink, setRelayLink] = useState("");
   const [notice, notify] = useState(""),
     [srAnnouncement, setSrAnnouncement] = useState(""),
     [drag, setDrag] = useState(false),
@@ -590,6 +621,9 @@ export default function App() {
 
   const dialog = useRef<HTMLDialogElement>(null),
     confirmDialog = useRef<HTMLDialogElement>(null),
+    inspectorDialog = useRef<HTMLDialogElement>(null),
+    inspectorTrigger = useRef<HTMLElement | null>(null),
+    moreFilterButton = useRef<HTMLButtonElement>(null),
     searchInput = useRef<HTMLInputElement>(null),
     upload = useRef<HTMLInputElement>(null);
   const channel = useRef<BroadcastChannel | null>(null),
@@ -610,7 +644,8 @@ export default function App() {
     [items, clockNow],
   );
 
-  const spaceCounts = useMemo(() => countClipsBySpace(active), [active]);
+  const realClips = useMemo(() => active.filter((item) => !isExample(item)), [active]);
+  const spaceCounts = useMemo(() => countClipsBySpace(realClips), [realClips]);
 
   const spaceScoped = useMemo(
     () => filterClipsBySpace(active, spaceFilter),
@@ -618,31 +653,21 @@ export default function App() {
   );
 
   const filterCounts = useMemo(() => {
-    const counts: Record<Filter, number> = {
-      all: spaceScoped.length,
-      pinned: 0,
-      codes: 0,
-      notes: 0,
-      web_contacts: 0,
-      dev_design: 0,
-      media: 0,
-      files: 0,
-    };
+    const counts = { all: 0, codes: 0, text: 0, url: 0, image: 0, file: 0, code: 0, color: 0 };
     for (const item of spaceScoped) {
-      if (item.pinned) counts.pinned += 1;
-      counts[classifySmartLens(item)] += 1;
+      if (isExample(item)) continue;
+      counts.all += 1;
+      counts[clipContentFilter(item)] += 1;
     }
     return counts;
   }, [spaceScoped]);
 
-  const visible = useMemo(() => {
+  const matching = useMemo(() => {
     const q = query.trim().toLowerCase();
     return spaceScoped.filter(
       (i) =>
-        (filter === "all" ||
-          (filter === "pinned"
-            ? i.pinned
-            : classifySmartLens(i) === filter)) &&
+        (filter === "all" || clipContentFilter(i) === filter) &&
+        (!pinnedOnly || i.pinned) &&
         (!q ||
           [
             i.text,
@@ -659,17 +684,42 @@ export default function App() {
             .toLowerCase()
             .includes(q)),
     );
-  }, [spaceScoped, filter, query]);
+  }, [spaceScoped, filter, pinnedOnly, query]);
 
   const sections = useMemo(
-    () => groupStreamItems(visible, clockNow),
-    [visible, clockNow],
+    () => {
+      const groups = groupStreamItems(matching.filter((item) => !isExample(item)), clockNow);
+      const examples = matching.filter(isExample);
+      return examples.length ? [...groups, { key: "examples", label: "Examples", items: examples }] : groups;
+    },
+    [matching, clockNow],
   );
+  // Arrow keys and range selection follow the order on screen.
+  const visible = useMemo(() => sections.flatMap((section) => section.items), [sections]);
 
   const current = useMemo(
     () => visible.find((i) => i.id === cursor) || visible[0],
     [visible, cursor],
   );
+
+  useEffect(() => {
+    if (!session) setRelayLink("");
+  }, [session]);
+
+  const drawerOpen = compact && inspectorOpen && page === "history" && Boolean(current);
+  const inspectedId = current?.id;
+  useLayoutEffect(() => {
+    const el = inspectorDialog.current;
+    if (!drawerOpen || !el) return;
+    const trigger = inspectorTrigger.current;
+    el.showModal();
+    el.querySelector<HTMLElement>(".mobile-close-btn")?.focus();
+    return () => {
+      el.close();
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+      else if (trigger) searchInput.current?.focus({ preventScroll: true });
+    };
+  }, [drawerOpen, inspectedId]);
 
   const removed = useMemo(
     () =>
@@ -990,8 +1040,8 @@ export default function App() {
     }).catch(() => {});
     if (expandedId === item.id) setExpandedId("");
     setInspectorOpen(false);
-    setSrAnnouncement("Verification code burned.");
-    notify("Verification code burned");
+    setSrAnnouncement("Verification code deleted.");
+    notify("Verification code deleted");
   }
   function copyAndBurnOtp(item: Clip) {
     const code = item.otpInfo?.normalizedCode || item.otpInfo?.code || item.text;
@@ -1003,8 +1053,8 @@ export default function App() {
         }).catch(() => {});
         if (expandedId === item.id) setExpandedId("");
         setInspectorOpen(false);
-        setSrAnnouncement("Verification code copied and burned.");
-        notify("Code copied & burned");
+        setSrAnnouncement("Verification code copied and deleted.");
+        notify("Code copied and deleted");
       },
       () => notify("Clipboard permission required"),
     );
@@ -1029,7 +1079,7 @@ export default function App() {
   }
   async function add(incoming: Clip[]) {
     if (!incoming.length) {
-      notify("Clipboard is empty. Paste text or drop a file here.");
+      notify("Clipboard is empty. Paste text or choose a file.");
       return;
     }
     const tagged = incoming.map((c) => ({
@@ -1042,6 +1092,7 @@ export default function App() {
       return [...tagged, ...latest.filter((c) => !ids.has(c.id))];
     });
     go("history", "all");
+    setPinnedOnly(false);
     search("");
     select(tagged[0].id);
     notify(
@@ -1128,6 +1179,20 @@ export default function App() {
     await relayRuntimeRef.current!.transfer(item);
   }
 
+  function openInspector(item: Clip, trigger?: HTMLElement) {
+    inspectorTrigger.current = trigger ?? document.getElementById("clip-" + item.id)?.querySelector(".card-hit") ?? null;
+    select(item.id);
+    setInspectorOpen(true);
+  }
+
+  async function removeExamples() {
+    await transaction(async (latest) => {
+      await purge(latest.filter(isExample).map((item) => item.id));
+      return latest.filter((item) => !isExample(item));
+    });
+    notify("Examples removed");
+  }
+
   function handleRowClick(e: React.MouseEvent, item: Clip) {
     select(item.id);
     setReceiptOpenId("");
@@ -1151,10 +1216,7 @@ export default function App() {
     } else {
       anchorRef.current = item.id;
       rangeBaseRef.current = [];
-      // On compact mobile viewports (<768px), tapping opens the slide-over Detail Stage.
-      if (typeof window !== "undefined" && window.innerWidth < 768) {
-        setInspectorOpen(true);
-      }
+      if (compact) openInspector(item, e.currentTarget as HTMLElement);
     }
   }
 
@@ -1166,7 +1228,7 @@ export default function App() {
 
   eventHandlersRef.current = {
     paste(e: ClipboardEvent) {
-      if (editable(e.target) || welcome || confirmRemove || !e.clipboardData)
+      if (editable(e.target) || welcome || confirmRemove || drawerOpen || !e.clipboardData)
         return;
       const clips = transferred(e.clipboardData, captureSpace);
       if (clips.length) {
@@ -1176,7 +1238,7 @@ export default function App() {
     },
     key(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
-      if (welcome || confirmRemove) return;
+      if (welcome || confirmRemove || drawerOpen || e.defaultPrevented) return;
       if (
         (mod && e.key.toLowerCase() === "k") ||
         (e.key === "/" && !editable(e.target))
@@ -1202,6 +1264,7 @@ export default function App() {
       if (e.key === "Escape") {
         if (moreFiltersOpen) {
           setMoreFiltersOpen(false);
+          moreFilterButton.current?.focus();
         } else if (receiptOpenId) {
           setReceiptOpenId("");
         } else if (inspectorOpen) {
@@ -1330,31 +1393,42 @@ export default function App() {
       ? "Relay problem"
       : syncing
         ? "Checking relay"
-        : "Relay";
+        : "Relay connected";
   const statusDetail = !session
-    ? "Clips are kept in this browser only. UniSync desktop and phone apps cannot sync with this page yet."
+    ? "Clips are saved in this browser."
     : relayProblem
       ? `${relayProblem} Retrying automatically.`
       : `Connected to ${session.base}. Uploaded clips reach only browsers using the same ID and key.`;
 
-  // CD-09: Responsive toolbar chips (2FA auto-hides when 0; More holds overflow)
-  const primaryChips: Array<{ id: Filter; label: string; hideMd?: boolean }> = [
-    { id: "all", label: "All" },
-    ...(filterCounts.codes > 0 || filter === "codes"
-      ? [{ id: "codes" as const, label: "2FA" }]
-      : []),
-    { id: "media", label: smartLensShortLabels.media },
-    { id: "web_contacts", label: smartLensShortLabels.web_contacts },
-    { id: "dev_design", label: smartLensShortLabels.dev_design, hideMd: true },
-    { id: "files", label: smartLensShortLabels.files, hideMd: true },
-  ];
-  const overflowChips: Array<{ id: Filter; label: string }> = [
-    { id: "pinned", label: "Pinned" },
-    { id: "notes", label: smartLensLabels.notes },
-    { id: "dev_design", label: smartLensLabels.dev_design },
-    { id: "files", label: smartLensLabels.files },
-  ];
-  const overflowActive = filter === "pinned" || filter === "notes";
+  const filterLimit = fullFilters ? contentFilters.length : narrow ? 2 : 4;
+  const primaryChips = contentFilters.slice(0, filterLimit);
+  const overflowChips = contentFilters.slice(filterLimit);
+  const overflowActive = overflowChips.find(([id]) => id === filter);
+  const hasFilters = Boolean(query || pinnedOnly || filter !== "all" || spaceFilter !== "all");
+  const inspector = current && (
+    <Inspector
+      key={current?.id}
+      item={current}
+      relayConnected={Boolean(session)}
+      change={(item) => {
+        if (!current) return;
+        const changes: Partial<Clip> = {};
+        if (item.text !== current.text) changes.text = item.text;
+        if (item.pinned !== current.pinned) changes.pinned = item.pinned;
+        if (item.tags !== current.tags) changes.tags = item.tags;
+        if (item.space !== current.space) changes.space = item.space;
+        update(item, changes);
+      }}
+      copy={(i, p) => void copy([i], p)}
+      promote={(i) => void promote(i)}
+      remove={remove}
+      burnOtp={burnOtp}
+      dismissOtp={dismissOtp}
+      send={session ? (i) => void transfer(i) : undefined}
+      syncing={syncing}
+      notify={notify}
+    />
+  );
 
   return (
     <div
@@ -1416,7 +1490,7 @@ export default function App() {
               className={
                 page === "history" && spaceFilter === "personal" ? "on-em" : ""
               }
-              title={`Personal Space (${MOD_GLYPH}\`)`}
+              title="Personal Space"
               onClick={() => {
                 setPage("history");
                 setSpaceFilter("personal");
@@ -1424,7 +1498,7 @@ export default function App() {
             >
               <SpaceGlyph space="personal" size={8} />
               <span>Personal</span>
-              <span className="seg-cnt mono">{spaceCounts.personal}</span>
+              <span className="seg-cnt">{spaceCounts.personal}</span>
             </button>
             <button
               type="button"
@@ -1432,7 +1506,7 @@ export default function App() {
               className={
                 page === "history" && spaceFilter === "work" ? "on-work" : ""
               }
-              title={`Work Space (${MOD_GLYPH}\`)`}
+              title="Work Space"
               onClick={() => {
                 setPage("history");
                 setSpaceFilter("work");
@@ -1445,7 +1519,7 @@ export default function App() {
                 active={page === "history" && spaceFilter === "work"}
               />
               <span>Work</span>
-              <span className="seg-cnt mono">{spaceCounts.work}</span>
+              <span className="seg-cnt">{spaceCounts.work}</span>
             </button>
             <button
               type="button"
@@ -1453,7 +1527,7 @@ export default function App() {
               className={
                 page === "history" && spaceFilter === "all" ? "on" : ""
               }
-              title={`All Spaces (${MOD_GLYPH}\`)`}
+              title="All Spaces"
               onClick={() => {
                 setPage("history");
                 setSpaceFilter("all");
@@ -1461,7 +1535,7 @@ export default function App() {
             >
               <SpaceGlyph space="both" size={8} />
               <span>All</span>
-              <span className="seg-cnt mono hide-sm">{spaceCounts.all}</span>
+              <span className="seg-cnt hide-sm">{spaceCounts.all}</span>
             </button>
           </div>
         </div>
@@ -1484,7 +1558,7 @@ export default function App() {
 
           <button
             type="button"
-            className="btn pri pill"
+            className={"btn pill" + (page === "history" ? " pri" : "")}
             aria-label="Capture clipboard"
             title="Capture clipboard"
             onClick={capture}
@@ -1538,14 +1612,14 @@ export default function App() {
           className="dash-toolbar"
           onClick={(e) => e.stopPropagation()}
         >
-          <label className="search-box">
+          <div className="search-box">
             <SearchIcon size={13} color="var(--us-ink-3)" />
             <input
               ref={searchInput}
               value={query}
               onChange={(e) => search(e.target.value)}
               type="search"
-              placeholder="Search clips, URLs, colors, OTPs, files…"
+              placeholder="Search clips…"
               aria-label="Search clipboard"
             />
             {query ? (
@@ -1553,99 +1627,85 @@ export default function App() {
                 type="button"
                 className="search-clear"
                 aria-label="Clear search"
-                onClick={() => search("")}
+                onClick={() => {
+                  search("");
+                  searchInput.current?.focus();
+                }}
               >
                 <CloseIcon size={11} />
               </button>
             ) : (
-              <kbd className="hide-sm">/</kbd>
+              !touch && <kbd className="hide-sm">/</kbd>
             )}
-          </label>
+          </div>
 
           <div className="filter-strip" role="group" aria-label="Content filters">
-            {primaryChips.map((chip) => {
-              const isActive = filter === chip.id;
-              const isOtpChip = chip.id === "codes";
-              const ChipIcon =
-                chip.id === "all"
-                  ? ClockIcon
-                  : chip.id === "pinned"
-                    ? PinIcon
-                    : smartLensGlyphs[chip.id];
-              return (
-                <button
-                  type="button"
-                  key={chip.id}
-                  aria-pressed={isActive}
-                  className={
-                    "fchip" +
-                    (isActive ? " on" : "") +
-                    (isOtpChip ? " otp-chip" : "") +
-                    (chip.hideMd ? " hide-md" : "")
-                  }
-                  onClick={() => setFilter(chip.id)}
-                >
-                  <ChipIcon size={12} active={isActive} />
-                  <span>{chip.label}</span>
-                  {chip.id !== "all" && filterCounts[chip.id] > 0 && (
-                    <span className="fchip-cnt mono">
-                      {filterCounts[chip.id]}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-
-            <div className="more-wrap">
+            {primaryChips.map(([id, label, Icon]) => (
               <button
                 type="button"
-                className={"fchip" + (overflowActive ? " on" : "")}
-                aria-expanded={moreFiltersOpen}
-                onClick={() => setMoreFiltersOpen((v) => !v)}
+                key={id}
+                className={"fchip" + (filter === id ? " on" : "")}
+                aria-pressed={filter === id}
+                aria-label={label}
+                onClick={() => {
+                  setFilter(id);
+                  setMoreFiltersOpen(false);
+                }}
               >
-                <span>
-                  {filter === "pinned"
-                    ? "Pinned"
-                    : filter === "notes"
-                      ? "Notes"
-                      : "More"}
-                </span>
-                <ChevronDownIcon size={11} />
+                <Icon size={12} active={filter === id} />
+                <span>{label}</span>
+                {id !== "all" && filterCounts[id] > 0 && <span className="fchip-cnt">{filterCounts[id]}</span>}
               </button>
-              {moreFiltersOpen && (
-                <div className="dropdown-menu" role="group" aria-label="More filters">
-                  {overflowChips.map((chip) => {
-                    const isActive = filter === chip.id;
-                    const ChipIcon =
-                      chip.id === "pinned"
-                        ? PinIcon
-                        : chip.id === "all"
-                          ? ClockIcon
-                          : smartLensGlyphs[chip.id];
-                    return (
+            ))}
+            {overflowChips.length > 0 && (
+              <div className="more-wrap">
+                <button
+                  ref={moreFilterButton}
+                  type="button"
+                  className={"fchip" + (overflowActive ? " on" : "")}
+                  aria-expanded={moreFiltersOpen}
+                  aria-label={overflowActive ? "More filters, " + overflowActive[1] + " selected" : "More filters"}
+                  onClick={() => setMoreFiltersOpen((v) => !v)}
+                >
+                  <span>{overflowActive?.[1] ?? "More"}</span>
+                  <ChevronDownIcon size={11} />
+                </button>
+                {moreFiltersOpen && (
+                  <div className="dropdown-menu" role="group" aria-label="More filters">
+                    {overflowChips.map(([id, label, Icon]) => (
                       <button
                         type="button"
-                        aria-pressed={isActive}
-                        key={chip.id}
-                        className={"dropdown-item" + (isActive ? " on" : "")}
+                        aria-pressed={filter === id}
+                        aria-label={label}
+                        key={id}
+                        className={"dropdown-item" + (filter === id ? " on" : "")}
                         onClick={() => {
-                          setFilter(chip.id);
+                          setFilter(id);
                           setMoreFiltersOpen(false);
+                          moreFilterButton.current?.focus();
                         }}
                       >
-                        <span className="row">
-                          <ChipIcon size={13} active={isActive} />
-                          <span>{chip.label}</span>
-                        </span>
-                        <span className="mono muted">
-                          {filterCounts[chip.id]}
-                        </span>
+                        <span className="row"><Icon size={13} active={filter === id} />{label}</span>
+                        <span className="muted">{filterCounts[id]}</span>
                       </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            <button
+              type="button"
+              className={"fchip pinned-filter" + (pinnedOnly ? " on" : "")}
+              aria-label="Pinned"
+              title="Pinned"
+              aria-pressed={pinnedOnly}
+              onClick={() => {
+                setPinnedOnly((value) => !value);
+                setMoreFiltersOpen(false);
+              }}
+            >
+              <PinIcon size={14} active={pinnedOnly} />
+            </button>
           </div>
         </div>
       )}
@@ -1655,7 +1715,7 @@ export default function App() {
           ================================================================= */}
       {page === "history" ? (
         <div className="split-layout">
-          <main className="master-pane" aria-label="Clipboard stream">
+          <main className={"master-pane" + (!current ? " master-empty" : "")} aria-label="Clips">
             <div className="master-scroll">
               {failure && (
                 <div className="vault-alert" role="alert">
@@ -1722,7 +1782,11 @@ export default function App() {
                   <div key={section.key} className="stream-group">
                     <div className="group-lbl">
                       <span>{section.label}</span>
-                      <span className="mono">{section.items.length}</span>
+                      {section.key === "examples" ? (
+                        <button className="btn sm" type="button" onClick={() => void removeExamples().catch(() => {})}>
+                          Remove examples
+                        </button>
+                      ) : <span>{section.items.length}</span>}
                     </div>
                     {section.items.map((item) => (
                       <InlineClipRow
@@ -1757,10 +1821,7 @@ export default function App() {
                           notify(`Moved to ${spaceLabels[target]} Space`);
                         }}
                         onRemove={remove}
-                        onOpenInspector={(i) => {
-                          select(i.id);
-                          setInspectorOpen(true);
-                        }}
+                        onOpenInspector={openInspector}
                         onSendRelay={
                           session ? (i) => void transfer(i) : undefined
                         }
@@ -1773,97 +1834,85 @@ export default function App() {
               {!visible.length && !failure && (
                 <div className="empty">
                   <ClipboardIcon size={30} active color="var(--us-ink-3)" />
-                  <h2>
-                    {ready
-                      ? query || filter !== "all" || spaceFilter !== "all"
-                        ? "No matching clips"
-                        : "No clips yet"
-                      : "Opening workspace…"}
-                  </h2>
+                  <h2>{!ready ? "Opening workspace…" : hasFilters ? "No matching clips" : "Paste or choose a file to add a clip"}</h2>
                   {ready && (
-                    <>
-                      <p>
-                        {query
-                          ? "Try a different search or clear your filters."
-                          : spaceFilter !== "all"
-                            ? `No clips in ${spaceLabels[spaceFilter]} Space yet. Capture here or switch to All Spaces.`
-                            : "Capture your clipboard, paste with Ctrl/Cmd+V, or drop a file below."}
-                      </p>
-                      <div className="actions" style={{ justifyContent: "center" }}>
-                        {(query || filter !== "all" || spaceFilter !== "all") && (
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => {
-                              search("");
-                              setFilter("all");
-                              setSpaceFilter("all");
-                            }}
-                          >
-                            Show all clips
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn pri"
-                          onClick={capture}
-                        >
-                          <BoltIcon size={13} active />
-                          Capture now
-                        </button>
-                        {!items.length && (
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => void add(sampleClips()).catch(() => {})}
-                          >
-                            Show examples
-                          </button>
-                        )}
-                      </div>
-                    </>
+                    <div className="actions" style={{ justifyContent: "center" }}>
+                      {hasFilters ? (
+                        <button type="button" className="btn" onClick={() => {
+                          search("");
+                          setFilter("all");
+                          setPinnedOnly(false);
+                          setSpaceFilter("all");
+                        }}>Show all clips</button>
+                      ) : (
+                        <>
+                          <button type="button" className="btn" onClick={capture}>Paste</button>
+                          <button type="button" className="btn" onClick={() => upload.current?.click()}>Choose a file</button>
+                          {!items.some(isExample) && (
+                            <button type="button" className="btn" onClick={() => void add(sampleClips()).catch(() => {})}>Try examples</button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
             </div>
 
-            <button
+            {current && <button
               type="button"
               className="dropzone"
               onClick={() => upload.current?.click()}
             >
-              <UploadIcon size={14} color="var(--us-sig-em)" />
+              <UploadIcon size={14} color="var(--us-accent-fg)" />
               <span className="trunc">
                 Paste or drop into {spaceLabels[captureSpace]}
               </span>
-              <kbd>{MOD_GLYPH}V</kbd>
-            </button>
+              {!touch && <kbd>{MOD_GLYPH}V</kbd>}
+            </button>}
           </main>
 
-          <Inspector
-            key={current?.id ?? "empty"}
-            item={current}
-            open={inspectorOpen}
-            relayConnected={Boolean(session)}
-            close={() => setInspectorOpen(false)}
-            change={(item) => {
-              if (!current) return;
-              const changes: Partial<Clip> = {};
-              if (item.text !== current.text) changes.text = item.text;
-              if (item.pinned !== current.pinned) changes.pinned = item.pinned;
-              if (item.tags !== current.tags) changes.tags = item.tags;
-              if (item.space !== current.space) changes.space = item.space;
-              update(item, changes);
-            }}
-            copy={(i, p) => void copy([i], p)}
-            promote={(i) => void promote(i)}
-            remove={remove}
-            burnOtp={burnOtp}
-            dismissOtp={dismissOtp}
-            send={session ? (i) => void transfer(i) : undefined}
-            syncing={syncing}
-            notify={notify}
-          />
+          {current && (compact ? (
+            <dialog
+              ref={inspectorDialog}
+              className="inspector-dialog"
+              aria-labelledby="inspector-title"
+              onKeyDown={(e) => {
+                if (e.key !== "Tab") return;
+                const focusable = [...e.currentTarget.querySelectorAll<HTMLElement>(
+                  "button, a[href], input, textarea, select, summary, [tabindex]",
+                )].filter((el) => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
+                const first = focusable[0];
+                const last = focusable.at(-1);
+                if (e.shiftKey && document.activeElement === first) {
+                  e.preventDefault();
+                  last?.focus();
+                } else if (!e.shiftKey && document.activeElement === last) {
+                  e.preventDefault();
+                  first?.focus();
+                }
+              }}
+              onCancel={(e) => {
+                e.preventDefault();
+                if (receiptOpenId) setReceiptOpenId("");
+                else setInspectorOpen(false);
+              }}
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setInspectorOpen(false);
+              }}
+            >
+              {drawerOpen && (
+                <>
+                  <button className="btn icon-only mobile-close-btn" type="button"
+                    aria-label="Close clip details" onClick={() => setInspectorOpen(false)}>
+                    <CloseIcon size={16} />
+                  </button>
+                  {inspector}
+                </>
+              )}
+              {drawerOpen && notice && <div className="drawer-notice" role="status">{notice}</div>}
+            </dialog>
+          ) : inspector)}
 
           {(multi.length > 0 || pendingCopy) && (
             <div className="selection-dock" role="region" aria-label="Selection actions">
@@ -1895,7 +1944,7 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <span className="mono dock-count">
+                  <span className="dock-count">
                     {multi.length} selected
                   </span>
                   <button
@@ -1947,6 +1996,8 @@ export default function App() {
               problem={relayProblem}
               lastOk={relayHealth.lastOk}
               syncing={syncing}
+              shareLink={relayLink}
+              setShareLink={setRelayLink}
               onConnect={(next) => {
                 if (next) connectRelay(next);
                 else lockRelay();
@@ -1970,7 +2021,7 @@ export default function App() {
                   Browser workspace
                 </h2>
                 <p>
-                  {active.length} clips stored in this browser (
+                  {realClips.length} clips saved in this browser (
                   {spaceCounts.personal} Personal · {spaceCounts.work} Work).
                   They are scrambled with a key kept in the same browser profile,
                   so anyone who can use this profile can read them.
@@ -2006,10 +2057,10 @@ export default function App() {
           />
           <LockIcon size={12} color="var(--us-ink-3)" />
           <span className="trunc">
-            Kept in this browser · UniSync apps cannot sync with this page yet
+            {session ? status : "This browser"}
           </span>
         </span>
-        <span className="status-bar-hints hide-md mono">
+        <span className="status-bar-hints hide-md">
           {MOD_GLYPH}K Search · {MOD_GLYPH}` Space · ↵ Copy
         </span>
         <span className="status-bar-right">UniSync Web</span>
@@ -2023,7 +2074,7 @@ export default function App() {
           onClick={() => go("history")}
         >
           <ClockIcon size={16} active={page === "history"} />
-          <span>Stream</span>
+          <span>Clips</span>
         </button>
         {destinations.map(({ id, shortName, Icon }) => {
           const activePage = page === id;
@@ -2058,7 +2109,7 @@ export default function App() {
 
       {drag && (
         <div className="drop-overlay" aria-hidden="true">
-          <DownloadIcon size={28} active color="var(--us-sig-em)" />
+          <DownloadIcon size={28} active color="var(--us-accent-fg)" />
           <span>Drop to capture into {spaceLabels[captureSpace]}</span>
         </div>
       )}
@@ -2068,7 +2119,7 @@ export default function App() {
         {removed[0] && (
           <UndoToast key={removed[0].id} item={removed[0]} onUndo={undo} />
         )}
-        {notice && (
+        {notice && !drawerOpen && (
           <div role="status" aria-live="polite" className="toast-pill">
             <CheckIcon size={13} active color="var(--us-sig-em)" />
             <span>{notice}</span>
@@ -2080,13 +2131,11 @@ export default function App() {
         <BrandPrismMark size={40} />
         <h1>Your private clipboard</h1>
         <p>
-          Clips and attachments are kept in this browser. Organize clips across
-          Personal and Work Spaces. A self-hosted relay can pass clips between
-          browsers; UniSync desktop and phone apps cannot sync with this page yet.
+          Clips and attachments are saved in this browser. Organize them in
+          Personal and Work, or link another browser through a relay.
         </p>
         <p>
-          Select any clip to inspect rich previews, decode JWTs, convert colors,
-          or reclassify its Space in one click.
+          Select a clip to see its details or move it between spaces.
         </p>
         <button type="button" className="btn pri" onClick={dismiss}>
           Open workspace
@@ -2100,7 +2149,7 @@ export default function App() {
           setConfirmRemove(null);
         }}
       >
-        <h1>Remove pinned clip?</h1>
+        <h1>Delete pinned clip?</h1>
         <p>This clip is pinned. You can undo the removal for 60 seconds.</p>
         <div className="actions">
           <button
@@ -2113,14 +2162,14 @@ export default function App() {
           </button>
           <button
             type="button"
-            className="btn rose"
+            className="btn rose confirm-delete"
             onClick={() => {
               const target = confirmRemove;
               setConfirmRemove(null);
               if (target) commitRemove(target);
             }}
           >
-            Remove
+            Delete
           </button>
         </div>
       </dialog>

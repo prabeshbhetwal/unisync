@@ -50,6 +50,7 @@ internal enum class CaptureResult(val message: String) {
     PAUSED("Automatic clipboard capture paused"),
     UNREADABLE("Couldn't read the attachment. Share the original through Share → UniSync."),
     NO_SPACE("Not enough space on this phone to add this"),
+    SYNC_OFF("Sync is off. Turn it on in UniSync, then try again."),
     UNAVAILABLE("UniSync is unavailable. Open the app and try again."),
     FAILED("Couldn't add this clip to UniSync")
 }

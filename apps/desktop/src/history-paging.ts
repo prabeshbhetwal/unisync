@@ -461,7 +461,7 @@ export function formatSelectToggleLabel(params: {
   const { visibleCount, allVisibleSelected, hasMore, variant } = params;
   if (variant === "dock") {
     if (allVisibleSelected) return "None";
-    return hasMore ? "Select loaded" : "Select All";
+    return hasMore ? "Select loaded" : "Select all";
   }
   if (allVisibleSelected) {
     return `Clear ${visibleCount}`;

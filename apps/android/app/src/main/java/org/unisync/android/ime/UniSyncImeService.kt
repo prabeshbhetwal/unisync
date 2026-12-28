@@ -78,7 +78,7 @@ import java.util.Locale
  * tokens and the user's Dark/Light + accent choice (`UniSyncPrefs`).
  *
  * Designed as a fast secondary clipboard-picker keyboard: switch to it from any text field to browse
- * and paste your Circle history (or Grab the current clipboard), then tap `⌨` to return in one tap
+ * and paste your synced history (or capture the current clipboard), then tap the keyboard button to return
  * to your typing keyboard.
  */
 class UniSyncImeService : InputMethodService() {
@@ -220,30 +220,33 @@ class UniSyncImeService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(imeLabel("UniSync", 15f, c.text.primary.argb(), bold = true))
-        val e2ee = imeLabel("Local only", 11f, c.e2ee.localOnly.fg.argb())
+        val e2ee = imeLabel("Checking sync…", 12f, c.text.secondary.argb())
         e2eeLabel = e2ee
         titleCol.addView(e2ee)
         header.addView(titleCol)
 
-        val grab = pillButton("⚡ Grab", c.accent.onSolid.argb(), c.accent.solid.argb(), null, ripple) {
+        val grab = pillButton("Capture", c.accent.onSolid.argb(), c.accent.solid.argb(), null, ripple) {
             captureCurrentClipboard(announce = true)
         }
         grabButton = grab
         header.addView(grab)
         header.addView(
-            pillButton("⌨", c.text.primary.argb(), c.surface.overlay.argb(), c.border.default.argb(), ripple) {
-                returnToPreviousKeyboard()
-            }.apply {
-                minWidth = dp(48)
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_ime_keyboard)
+                setColorFilter(c.text.primary.argb())
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = rippleBg(c.surface.overlay.argb(), 24f, c.border.default.argb(), ripple)
+                isFocusable = true
+                setOnClickListener { returnToPreviousKeyboard() }
                 contentDescription = "Return to previous keyboard. Long-press to choose keyboard."
                 setOnLongClickListener {
                     showKeyboardPicker()
                     true
                 }
                 layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { leftMargin = dp(8) }
+                    dp(48),
+                    dp(48)
+                ).apply { marginStart = dp(8) }
             }
         )
         root.addView(header)
@@ -307,7 +310,7 @@ class UniSyncImeService : InputMethodService() {
         root.addView(ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(minOf(264, resources.configuration.screenHeightDp * 2 / 5))
+                dp(minOf(168, resources.configuration.screenHeightDp / 4))
             )
             addView(list)
         })
@@ -382,7 +385,8 @@ class UniSyncImeService : InputMethodService() {
             ) return@launch
             val result = when {
                 clip == null -> readResult
-                !UniSyncForegroundService.startFromDefaultKeyboard(this@UniSyncImeService, explicit = announce) ->
+                UniSyncForegroundService.isStoppedByUser(this@UniSyncImeService) -> CaptureResult.SYNC_OFF
+                !UniSyncForegroundService.resumeIfAllowed(this@UniSyncImeService) ->
                     CaptureResult.UNAVAILABLE
                 else -> ClipboardCapture.capture(this@UniSyncImeService, clip, "UniSync keyboard") {
                     announce || (canAutoCaptureInService(this@UniSyncImeService) &&
@@ -441,11 +445,14 @@ class UniSyncImeService : InputMethodService() {
         refreshJob?.cancel()
         val locked = clipsLocked(this)
         grabButton?.visibility = if (locked) View.GONE else View.VISIBLE
+        e2eeLabel?.text = "Checking sync…"
+        e2eeLabel?.visibility = if (locked) View.GONE else View.VISIBLE
         if (locked) {
             showNotice(c, "Unlock to see clips")
             return
         }
         if (!UniSyncForegroundService.hasProfile(this)) {
+            e2eeLabel?.text = "Setup needed"
             showNotice(c, "Set up UniSync to see your clips here.", "Open UniSync") {
                 startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
@@ -480,7 +487,7 @@ class UniSyncImeService : InputMethodService() {
                 status?.relayConfigured == true ||
                 UniSyncPrefs.relayActive(this@UniSyncImeService)
             val chip = buildE2eeChip(status, syncing = false, relayConfigured = relayActive)
-            e2eeLabel?.text = chip.label
+            e2eeLabel?.text = if (status == null) "Sync status unavailable" else chip.label
             shownFor = field
             if (field?.isPasswordField() == true) {
                 // One-time codes are often typed into password fields, so only the code stays available.
@@ -504,9 +511,12 @@ class UniSyncImeService : InputMethodService() {
         refreshItems()
     }
 
-    private fun showSyncOff(c: UniSyncExtendedColors) = showNotice(c, "Sync is off", "Start") {
-        if (UniSyncForegroundService.start(this)) refreshItems()
-        else Toast.makeText(this, "Couldn't start background sync", Toast.LENGTH_SHORT).show()
+    private fun showSyncOff(c: UniSyncExtendedColors) {
+        e2eeLabel?.visibility = View.GONE
+        showNotice(c, "Sync is off", "Start") {
+            if (UniSyncForegroundService.start(this)) refreshItems()
+            else Toast.makeText(this, "Couldn't start background sync", Toast.LENGTH_SHORT).show()
+        }
     }
 
     /** Takes every clip and code off the keyboard at once and stops any that are still loading. */
@@ -609,7 +619,7 @@ class UniSyncImeService : InputMethodService() {
 
         if (prioritized.isEmpty()) {
             row.addView(
-                imeLabel("Copy on any Circle device — clips appear here", 11.5f, c.text.tertiary.argb())
+                imeLabel("Clips from your devices appear here", 12f, c.text.tertiary.argb())
             )
             return
         }
@@ -713,7 +723,8 @@ class UniSyncImeService : InputMethodService() {
             background = rippleBg(c.accent.subtle.argb(), 12f, c.accent.border.argb(), c.accent.ring.argb())
             isClickable = true
             isFocusable = true
-            contentDescription = "Insert $service code $displayCode, expires in $countdown"
+            val codeLabel = if (masked) "code hidden" else "code $displayCode"
+            contentDescription = "Insert $service, $codeLabel, expires in $countdown"
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -725,7 +736,7 @@ class UniSyncImeService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         leftCol.addView(
-            imeLabel("$service · ${otp.channel.displayLabel} · $countdown", 11f, c.accent.fg.argb(), bold = true)
+            imeLabel("$service · ${otp.channel.displayLabel} · $countdown", 12f, c.accent.fg.argb(), bold = true)
         )
         leftCol.addView(
             imeLabel(displayCode, 16f, c.text.primary.argb(), bold = true, mono = true)
@@ -742,7 +753,7 @@ class UniSyncImeService : InputMethodService() {
         if (items.isEmpty()) {
             container.addView(
                 imeLabel(
-                    if (showPinned) "No pinned clips yet." else "Tap Grab to add the current clipboard.",
+                    if (showPinned) "No pinned clips yet." else "Tap Capture to add the current clipboard.",
                     13f, c.text.secondary.argb()
                 ).apply { setPadding(dp(4), dp(24), dp(4), dp(24)) }
             )
@@ -757,7 +768,7 @@ class UniSyncImeService : InputMethodService() {
         }
     }
 
-    private fun buildCard(
+    internal fun buildCard(
         c: UniSyncExtendedColors,
         item: PasteItem,
         now: Long,
@@ -765,6 +776,9 @@ class UniSyncImeService : InputMethodService() {
     ): View {
         val kind = item.kind()
         val text = item.displayText()
+        val otp = item.otpInfo
+        val masked = otp != null && UniSyncPrefs.otpMaskByDefault(this)
+        val codeText = otp?.let { if (masked) maskOtpCode(it.code) else formatOtpCode(it.code) }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             minimumHeight = dp(48)
@@ -772,7 +786,11 @@ class UniSyncImeService : InputMethodService() {
             background = rippleBg(c.surface.raised.argb(), 12f, c.border.subtle.argb(), c.accent.ring.argb())
             isClickable = true
             isFocusable = true
-            contentDescription = "${kind.label}: ${text.take(60)}"
+            contentDescription = when {
+                masked -> "Verification code hidden"
+                codeText != null -> "Verification code $codeText"
+                else -> "${kind.label}: ${text.take(60)}"
+            }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -817,7 +835,7 @@ class UniSyncImeService : InputMethodService() {
             ClipKind.COLOR -> c.contentType.color
         }.argb()
         val meta = buildString {
-            append(kind.label.uppercase())
+            append(kind.label)
             append("  ·  ").append(item.originDeviceName.ifBlank { "This phone" })
             append("  ·  ").append(relativeTime(item.updatedMs, now))
             if (item.isPinned) append("  ·  Pinned")
@@ -831,7 +849,7 @@ class UniSyncImeService : InputMethodService() {
             )
         }
         metaRow.addView(
-            imeLabel(meta, 10f, tint, bold = true).apply {
+            imeLabel(meta, 12f, tint, bold = true).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
         )
@@ -844,9 +862,6 @@ class UniSyncImeService : InputMethodService() {
 
         val body: View = when (kind) {
             ClipKind.OTP -> {
-                val otp = item.otpInfo
-                val masked = UniSyncPrefs.otpMaskByDefault(this)
-                val codeText = otp?.let { if (masked) maskOtpCode(it.code) else formatOtpCode(it.code) } ?: text
                 val label = listOfNotNull(
                     otp?.serviceName,
                     otp?.channel?.displayLabel,
@@ -854,9 +869,9 @@ class UniSyncImeService : InputMethodService() {
                 ).joinToString(" · ")
                 LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    addView(imeLabel(codeText, 16f, c.text.primary.argb(), bold = true, mono = true))
+                    addView(imeLabel(codeText.orEmpty(), 16f, c.text.primary.argb(), bold = true, mono = true))
                     if (label.isNotEmpty()) {
-                        addView(imeLabel(label, 11.5f, c.accent.fg.argb()))
+                        addView(imeLabel(label, 12f, c.accent.fg.argb()))
                     }
                 }
             }

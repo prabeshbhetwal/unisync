@@ -182,7 +182,7 @@ describe("OtpSettingsSection UI validation, saving disable, and recovery sequenc
     );
 
     const toggleRuleSwitch = inputByLabel("Toggle rule Regional Bank");
-    const removeRuleBtn = button("Remove rule Regional Bank");
+    const removeRuleBtn = button("Delete rule Regional Bank");
     const unsuppressSenderBtn = button("Stop ignoring PromoAlerts");
     const unsuppressAppBtn = button("Stop ignoring the app com.example.noisy");
     const maskSwitch = inputByLabel("Hide codes until you show them");

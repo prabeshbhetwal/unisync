@@ -6,6 +6,7 @@ import { Window } from "happy-dom";
 import { act, useRef } from "react";
 import type { Root } from "react-dom/client";
 import { chipsForWidth } from "../src/chip-room";
+import { platformName } from "../src/clips";
 import { createCoalescer } from "../src/coalesce";
 import { useDialog } from "../src/dialog";
 import { describeError, isFailureTitle } from "../src/errors";
@@ -16,6 +17,8 @@ import { describeOtherDevices } from "../src/presence";
 import { clampPreview } from "../src/preview-text";
 import { formatShortcut, isHeldAction, isPrimaryModifier, pressButtonsOnce } from "../src/shortcuts";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
+import { extensionLetters, languageName } from "../src/KindBadge";
+import { resolveDeviceTintColor } from "../src/ShelfPopover";
 import { moveClips } from "../src/space-moves";
 import { ToastHost, trimToasts, useToasts, type Notify, type Toast } from "../src/toasts";
 import type { PasteItemDto, PeerDto } from "../src/types";
@@ -315,4 +318,15 @@ test("a refused paste says whether the clip reached the clipboard", () => {
   expect(queuePasteNotice({ outcome: "missing", message: "This clip is gone." })?.title).toBe("Couldn't paste");
   // Versions before this reply existed send neither field.
   expect(queuePasteNotice({})).toBeNull();
+});
+
+test("badges and names read the way people write them", () => {
+  expect(["windows", "macos", "ios", "android", "Haiku"].map(platformName)).toEqual(["Windows", "macOS", "iOS", "Android", "Haiku"]);
+  expect([languageName("typescript"), languageName("sql"), languageName("zig"), languageName(null)]).toEqual(["TypeScript", "SQL", "Zig", "Code"]);
+  expect(["Budget.xlsx", "photo.JPEG", "notes.md", "archive.numbers", "README", null].map(extensionLetters))
+    .toEqual(["XLS", "JPG", "MD", null, null, null]);
+});
+
+test("a device color follows the theme by itself", () => {
+  expect(resolveDeviceTintColor(3)).toBe("var(--us-device-tint-slot3)");
 });

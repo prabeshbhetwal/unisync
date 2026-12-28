@@ -2294,21 +2294,14 @@ fn trigger_quick_overlay_from_hotkey(
         return;
     }
 
-    let work_safe = state.engine.get_spaces_state().work_safe;
-
     if already_open {
-        let partial = overlay_windows::OverlayOpenPartialPayload {
-            work_safe: Some(work_safe),
-            ..Default::default()
-        };
         if let Err(err) =
-            overlay_windows::switch_quick_overlay_mode(app, &state.overlays, mode, Some(partial))
+            overlay_windows::switch_quick_overlay_mode(app, &state.overlays, mode, None)
         {
             warn!("failed switching quick-overlay mode via hotkey: {err}");
         }
     } else {
-        let mut payload = overlay_windows::OverlayOpenPayload::for_mode(mode);
-        payload.work_safe = Some(work_safe);
+        let payload = overlay_windows::OverlayOpenPayload::for_mode(mode);
         if let Err(err) = overlay_windows::open_quick_overlay(app, &state.overlays, payload) {
             warn!("failed opening quick-overlay via hotkey: {err}");
         }
@@ -8172,12 +8165,21 @@ pub fn run() {
             let status_item = MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let show_item = MenuItem::with_id(app, "show", "Open UniSync", true, None::<&str>)?;
-            let capture_item =
-                MenuItem::with_id(app, "capture", "Capture now", true, None::<&str>)?;
+            let shelf_item =
+                MenuItem::with_id(app, "quick_shelf", "Quick Shelf", true, None::<&str>)?;
+            let stack_item =
+                MenuItem::with_id(app, "copied_stack", "Copied Stack", true, None::<&str>)?;
+            let capture_item = MenuItem::with_id(
+                app,
+                "capture",
+                "Save the clipboard now",
+                true,
+                None::<&str>,
+            )?;
             let toggle_capture_item = CheckMenuItem::with_id(
                 app,
                 "toggle_capture",
-                "Automatic capture",
+                "Save what I copy",
                 true,
                 prefs.setup_completed && prefs.capture_enabled,
                 None::<&str>,
@@ -8185,20 +8187,20 @@ pub fn run() {
             let toggle_auto_sync_item = CheckMenuItem::with_id(
                 app,
                 "toggle_auto_sync",
-                "Automatic clipboard sync",
+                "Sync automatically",
                 true,
                 prefs.automatic_clipboard_sync,
                 None::<&str>,
             )?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let send_item =
-                MenuItem::with_id(app, "send", "File Transfers…", true, None::<&str>)?;
+                MenuItem::with_id(app, "send", "Transfers…", true, None::<&str>)?;
             let circle_item =
                 MenuItem::with_id(app, "circle", "Add a device…", true, None::<&str>)?;
             let updates_item = MenuItem::with_id(
                 app,
                 "updates",
-                "Check for Updates…",
+                "Check for updates…",
                 true,
                 None::<&str>,
             )?;
@@ -8212,6 +8214,8 @@ pub fn run() {
                     &status_item,
                     &sep1,
                     &show_item,
+                    &shelf_item,
+                    &stack_item,
                     &capture_item,
                     &toggle_capture_item,
                     &toggle_auto_sync_item,
@@ -8246,10 +8250,14 @@ pub fn run() {
                 tray.icon(app.default_window_icon().cloned().ok_or("Missing tray icon")?)
             };
             let _tray = tray
-                .tooltip("UniSync — Encrypted Clipboard & File Sharing")
+                .tooltip("UniSync")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_standard_window(app, false, None),
+                    "quick_shelf" => handle_hotkey_action(app, hotkeys::HotkeyAction::QuickShelf),
+                    "copied_stack" => {
+                        handle_hotkey_action(app, hotkeys::HotkeyAction::CopiedStack);
+                    }
                     "send" | "circle" | "settings" => {
                         show_standard_window(app, false, Some(event.id.as_ref()));
                     }
@@ -8573,6 +8581,7 @@ pub fn run() {
             v5_commands::spaces::set_work_safe,
             v5_commands::spaces::set_device_space_role,
             v5_commands::spaces::upsert_space_routing_rule,
+            v5_commands::spaces::delete_space_routing_rule,
             // Aether v5.1 — Sequential Paste Stack (9)
             v5_commands::stack::get_paste_stack_state,
             v5_commands::stack::copy_paste_stack_joined,
@@ -8590,6 +8599,8 @@ pub fn run() {
             v5_commands::overlay::set_content_hidden,
             v5_commands::overlay::open_quick_overlay,
             v5_commands::overlay::hide_quick_overlay,
+            v5_commands::overlay::resize_ambient_hud,
+            v5_commands::overlay::request_paste_permission,
             v5_commands::overlay::resize_quick_overlay_stack,
             v5_commands::overlay::switch_quick_overlay_mode,
             v5_commands::overlay::open_shelf_popover,

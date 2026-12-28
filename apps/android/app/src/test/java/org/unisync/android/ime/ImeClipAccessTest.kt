@@ -21,6 +21,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.unisync.android.nativebridge.ItemText
+import org.unisync.android.nativebridge.DeliveryReceiptState
+import org.unisync.android.nativebridge.OtpInfo
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.testClip
 import org.unisync.android.ui.state.loadWholeText
@@ -52,8 +54,8 @@ class ImeClipAccessTest {
             keyguard.setKeyguardLocked(keyguardShowing)
             val shown = visibleText()
             assertTrue(shown.toString(), "Unlock to see clips" in shown)
-            assertTrue("⌨" in shown)
-            assertFalse("⚡ Grab" in shown)
+            assertTrue(shown.any { it.startsWith("Return to previous keyboard") })
+            assertFalse("Capture" in shown)
             assertFalse("Recent" in shown)
         }
     }
@@ -107,6 +109,27 @@ class ImeClipAccessTest {
         assertEquals("Short", loadWholeText(testClip("Short")) { error("must not be loaded") })
     }
 
+    @Test
+    fun hiddenCodeIsAbsentFromTheCardLabelAndVisibleText() {
+        val service = Robolectric.buildService(UniSyncImeService::class.java).create()
+        try {
+            val item = testClip("Your code is 482910").copy(otpInfo = OtpInfo("482910", "482910"))
+            val colors = UniSyncPrefs.resolveColors(context, false)
+            UniSyncPrefs.setOtpMaskByDefault(context, true)
+            val hidden = service.get().buildCard(colors, item, 0, DeliveryReceiptState.Local)
+            assertEquals("Verification code hidden", hidden.contentDescription)
+            assertTrue("••• •••" in hidden.visibleLabels())
+            assertTrue(hidden.visibleLabels().none { "482910" in it || "482 910" in it })
+
+            UniSyncPrefs.setOtpMaskByDefault(context, false)
+            val shown = service.get().buildCard(colors, item, 0, DeliveryReceiptState.Local)
+            assertEquals("Verification code 482 910", shown.contentDescription)
+            assertTrue("482 910" in shown.visibleLabels())
+        } finally {
+            service.destroy()
+        }
+    }
+
     private fun visibleText(): List<String> {
         val service = Robolectric.buildService(UniSyncImeService::class.java).create()
         return try {
@@ -120,6 +143,6 @@ class ImeClipAccessTest {
         visibility != View.VISIBLE -> emptyList()
         this is TextView -> listOf(text.toString())
         this is ViewGroup -> (0 until childCount).flatMap { getChildAt(it).visibleLabels() }
-        else -> emptyList()
+        else -> listOfNotNull(contentDescription?.toString())
     }
 }

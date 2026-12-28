@@ -37,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
@@ -105,16 +106,15 @@ fun OtpClipCard(
     }
     val shownCode = if (revealed) formatOtpCode(otp.code) else maskOtpCode(otp.code)
     val a11ySummary = buildString {
-        append(serviceTitle)
-        append(" verification code from ")
+        append(if (otp.serviceName.isNullOrBlank()) "Verification code from " else "$serviceTitle verification code from ")
         append(otp.channel.displayLabel)
         if (remote) append(" on ").append(item.originDeviceName)
         append(", expires in ").append(countdownText)
     }
     val accessibilityActions = listOfNotNull(
-        CustomAccessibilityAction("Copy and burn") { onCopyAndBurnOtp(); true }.takeIf { item.codeCanBeBurned },
+        CustomAccessibilityAction("Copy and delete") { onCopyAndBurnOtp(); true }.takeIf { item.codeCanBeBurned },
         CustomAccessibilityAction("Copy code") { onCopyOtp(); true },
-        CustomAccessibilityAction(if (revealed) "Hide code" else "Reveal code") {
+        CustomAccessibilityAction(if (revealed) "Hide code" else "Show code") {
             revealed = !revealed
             true
         },
@@ -150,7 +150,7 @@ fun OtpClipCard(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .semantics(mergeDescendants = true) { contentDescription = a11ySummary },
+                        .clearAndSetSemantics { contentDescription = a11ySummary },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -196,9 +196,9 @@ fun OtpClipCard(
                     text = shownCode,
                     style = MaterialTheme.typography.headlineMedium.copy(
                         fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         fontSize = 26.sp,
-                        letterSpacing = 2.sp
+                        letterSpacing = 0.sp
                     ),
                     color = c.text.primary,
                     maxLines = 1,
@@ -207,7 +207,7 @@ fun OtpClipCard(
                 )
                 UniSyncIconButton(
                     icon = if (revealed) UniSyncIcons.VisibilityOff else UniSyncIcons.Visibility,
-                    contentDescription = if (revealed) "Hide verification code" else "Reveal verification code",
+                    contentDescription = if (revealed) "Hide verification code" else "Show verification code",
                     onClick = { revealed = !revealed },
                     tint = c.text.secondary
                 )
@@ -282,7 +282,7 @@ fun OtpClipCard(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.size(6.dp))
-                        Text(if (item.codeCanBeBurned) "Copy & Burn" else "Copy code", style = MaterialTheme.typography.labelLarge)
+                        Text(if (item.codeCanBeBurned) "Copy and delete" else "Copy code", style = MaterialTheme.typography.labelLarge)
                     }
                     if (expanded && item.codeCanBeBurned) {
                         OutlinedButton(
@@ -346,6 +346,7 @@ fun SmartEntityChipsRow(
                     .clip(CircleShape)
                     .background(if (hasAction) c.accent.subtle else c.surface.overlay)
                     .border(1.dp, if (hasAction) c.accent.border else c.border.subtle, CircleShape)
+                    .heightIn(min = 48.dp)
                     .clickable(role = Role.Button) { onActivate(entity) }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,

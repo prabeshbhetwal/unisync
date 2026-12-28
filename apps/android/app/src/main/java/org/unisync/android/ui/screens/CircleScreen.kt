@@ -83,12 +83,14 @@ fun CircleScreen(
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     openScanner: Boolean = false,
-    onScannerOpened: () -> Unit = {}
+    onScannerOpened: () -> Unit = {},
+    onBack: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     var requesting by remember { mutableStateOf(false) }
     var pairingFromQr by remember { mutableStateOf(false) }
     val join = remember { JoinCircleDraft() }
+    var showPin by rememberSaveable { mutableStateOf(false) }
     var showScanner by rememberSaveable { mutableStateOf(false) }
     // Coming back to this tab must not start the camera.
     LaunchedEffect(active) { if (!active) showScanner = false }
@@ -100,6 +102,9 @@ fun CircleScreen(
     }
     val shownNearby = remember { mutableSetOf<String>() }
     val nearby = status?.nearby.orEmpty()
+    LaunchedEffect(pairingFromQr) {
+        if (pairingFromQr) listState.scrollToItem(0)
+    }
     // The link is a secret, so it stays out of saved instance state.
     var scanned by remember { mutableStateOf<Pair<String, JoinReview>?>(null) }
 
@@ -130,7 +135,7 @@ fun CircleScreen(
                     if (res?.optBoolean("ok", false) == true) {
                         actions.confirmFeedback()
                         val name = res.optJSONObject("data")?.optString("peer_name").orEmpty()
-                        actions.message(if (name.isBlank()) "Joined your Circle" else "Paired with $name")
+                        actions.message(if (name.isBlank()) "Device paired" else "Paired with $name")
                     } else {
                         actions.rejectFeedback()
                         actions.message(
@@ -183,16 +188,31 @@ fun CircleScreen(
                 }
             }
         }
+        if (onBack != null) item(key = "back") {
+            TextButton(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) { Text("Back") }
+        }
         item(key = "nearby-heading") {
             Text("Nearby on this network", Modifier.asHeading(), style = MaterialTheme.typography.titleMedium)
         }
         if (nearby.isEmpty()) {
             item(key = "nearby-empty") {
-                Text(
-                    "No nearby devices found yet.",
-                    color = UniSyncTheme.colors.text.secondary,
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Column {
+                    Text(
+                        "Open UniSync on the other device and check that both devices are on the same Wi-Fi.",
+                        color = UniSyncTheme.colors.text.secondary,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    TextButton(onClick = { showScanner = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Scan QR code")
+                    }
+                    if (showPin) {
+                        JoinCircleCard(actions = actions, draft = join, onOpenScanner = null)
+                    } else {
+                        TextButton(onClick = { showPin = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text("Enter a PIN")
+                        }
+                    }
+                }
             }
         }
         items(nearby, key = { "nearby-${it.deviceId}" }) { peer ->
@@ -249,7 +269,7 @@ fun CircleScreen(
         item(key = "circle-header") { CircleHeaderCard() }
         item(key = "devices") { DevicesSection(status, actions) }
         item(key = "add-device") { AddDeviceCard(status, actions, active = active) }
-        item(key = "join-circle") {
+        if (nearby.isNotEmpty() || !showPin) item(key = "join-circle") {
             JoinCircleCard(actions = actions, draft = join, onOpenScanner = { showScanner = true })
         }
     }
@@ -302,7 +322,7 @@ private fun OutgoingNearbyPairingCard(prompt: NearbyPairingPrompt, actions: Clip
         ) {
             Text(
                 text = prompt.code,
-                style = UniSyncPin.copy(fontSize = 28.sp, letterSpacing = 4.sp),
+                style = UniSyncPin.copy(fontSize = 24.sp),
                 color = c.text.primary
             )
         }
@@ -370,14 +390,14 @@ private fun CircleHeaderCard() {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(UniSyncIcons.E2eeOnline, null, tint = c.accent.fg, modifier = Modifier.size(20.dp))
             Text(
-                "Device Circle",
+                "Devices",
                 style = MaterialTheme.typography.titleSmall,
                 color = c.text.primary,
                 modifier = Modifier.weight(1f)
             )
         }
         Text(
-            text = "Only devices paired in your Circle can decrypt and sync your clipboard.",
+            text = "Your paired devices sync your clipboard with end-to-end encryption.",
             style = MaterialTheme.typography.bodySmall,
             color = c.text.secondary,
             modifier = Modifier.padding(top = 8.dp)

@@ -53,6 +53,18 @@ class DockTimelineDropTest {
     }
 
     @Test
+    fun `dock labels shrink only when a narrow phone cannot fit them`() {
+        val doubleText = listOf(52f, 64f, 100f, 86f, 56f)
+        fun width(scale: Float) = 16f + doubleText.sumOf { maxOf(48f, it * scale + 2f).toDouble() }
+
+        assertEquals(1f, DockNavigationLogic.labelScale(doubleText, 2f, 16f, 411f - 16f), 0f)
+        val narrow = DockNavigationLogic.labelScale(doubleText, 2f, 16f, 360f - 16f)
+        assertTrue(width(narrow) <= 360 - 16)
+        // 12 sp doubled is 24, so the labels stay well above normal size.
+        assertTrue(narrow >= 0.8f)
+    }
+
+    @Test
     fun `reselecting the active tab is detected for scroll-to-top`() {
         assertTrue(DockNavigationLogic.isReselect(DockTab.CLIPS, DockTab.CLIPS))
         assertFalse(DockNavigationLogic.isReselect(DockTab.CLIPS, DockTab.CODES))

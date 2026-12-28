@@ -939,15 +939,17 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
       {
         selector: ".seg button.on",
         props: [
-          { prop: "background", token: "--us-accent-solid" },
-          { prop: "color", token: "--us-accent-on-solid" },
+          { prop: "background", token: "--us-accent-subtle" },
+          { prop: "color", token: "--us-accent-fg" },
+          { prop: "border-color", token: "--us-accent-border" },
         ],
       },
       {
         selector: '.segments button[aria-pressed="true"]',
         props: [
-          { prop: "background", token: "--us-accent-solid" },
-          { prop: "color", token: "--us-accent-on-solid" },
+          { prop: "background", token: "--us-accent-subtle" },
+          { prop: "color", token: "--us-accent-fg" },
+          { prop: "border-color", token: "--us-accent-border" },
         ],
       },
       {
@@ -989,7 +991,6 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
         selector: ".search-box:focus-within",
         props: [
           { prop: "border-color", token: "--us-accent-border" },
-          { prop: "box-shadow", token: "--us-accent-subtle" },
         ],
       },
       {
@@ -1011,13 +1012,12 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
         selector: ".list-row.on::before",
         props: [
           { prop: "background", token: "--us-accent-solid" },
-          { prop: "box-shadow", token: "--us-accent-glow" },
         ],
       },
       {
         selector: ".list-row.checked",
         props: [
-          { prop: "background", token: "--us-accent-subtle-hover" },
+          { prop: "background", token: "--us-accent-subtle" },
           { prop: "border-color", token: "--us-accent-border" },
         ],
       },
@@ -1030,13 +1030,6 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
         props: [
           { prop: "background", token: "--us-accent-solid" },
           { prop: "border-color", token: "--us-accent-solid" },
-        ],
-      },
-      {
-        selector: ".selection-dock",
-        props: [
-          { prop: "border", token: "--us-accent-border" },
-          { prop: "box-shadow", token: "--us-accent-glow" },
         ],
       },
       {
@@ -1058,7 +1051,6 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
         selector: ".focusable-input:focus",
         props: [
           { prop: "border-color", token: "--us-accent-border" },
-          { prop: "box-shadow", token: "--us-accent-subtle" },
         ],
       },
       {
@@ -1080,7 +1072,6 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
         selector: ".settings-content input:focus",
         props: [
           { prop: "border-color", token: "--us-accent-border" },
-          { prop: "box-shadow", token: "--us-accent-subtle" },
         ],
       },
       {
@@ -1128,7 +1119,6 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
         selector: ".qs-search:focus-within",
         props: [
           { prop: "border-color", token: "--us-accent-border" },
-          { prop: "box-shadow", token: "--us-accent-subtle" },
         ],
       },
       {
@@ -1177,14 +1167,12 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
         selector: ".stack-row.on::before",
         props: [
           { prop: "background", token: "--us-accent-solid" },
-          { prop: "box-shadow", token: "--us-accent-glow" },
         ],
       },
       {
         selector: ".fifo-hud",
         props: [
           { prop: "border", token: "--us-accent-border" },
-          { prop: "box-shadow", token: "--us-accent-glow" },
         ],
       },
     ];
@@ -1223,16 +1211,12 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
     expect(lightTokens["--sig-violet"]).toBe("#6D3CC9");
 
     const semanticRules: Array<{ selector: string; mustContain: string[] }> = [
-      { selector: ".seg button.on-em", mustContain: ["--sig-em"] },
-      { selector: ".seg button.on-work", mustContain: ["--sig-work"] },
-      { selector: ".seg button.on-cyan", mustContain: ["--sig-cyan"] },
       { selector: ".btn.em", mustContain: ["--sig-em"] },
       { selector: ".btn.work", mustContain: ["--sig-work"] },
       { selector: ".btn.cyan", mustContain: ["--sig-cyan"] },
-      { selector: ".btn.cyan-pri", mustContain: ["--sig-cyan", "--sig-cyan-ink"] },
       { selector: ".btn.amb", mustContain: ["--sig-amber"] },
-      { selector: ".btn.rose", mustContain: ["--sig-rose"] },
-      { selector: ".button.danger", mustContain: ["--sig-rose"] },
+      { selector: ".btn.rose:hover:not(:disabled)", mustContain: ["--sig-rose"] },
+      { selector: ".button.danger", mustContain: ["--us-status-danger-solid"] },
       { selector: ".space-pip.personal", mustContain: ["--sig-em"] },
       { selector: ".space-pip.work", mustContain: ["--sig-work"] },
       { selector: ".dot", mustContain: ["--sig-em"] },
@@ -1260,7 +1244,7 @@ describe("CSS Interactive Accent Bindings & Semantic Preservation Contracts", ()
       { selector: ".fchip.otp-chip.on", mustContain: ["--sig-amber"] },
       { selector: ".otp-pill-hud", mustContain: ["--sig-amber-bdr"] },
       { selector: ".edge-blade", mustContain: ["--sig-cyan-bdr"] },
-      { selector: ".dispatch-shell", mustContain: ["--sig-cyan-bdr"] },
+      { selector: ".dispatch-shell", mustContain: ["--rim"] },
       { selector: ".shield-drawer", mustContain: ["--sig-amber-bdr"] },
       { selector: ".danger-text", mustContain: ["--sig-rose"] },
       { selector: ".error-recovery-detail", mustContain: ["--sig-rose"] },

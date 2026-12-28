@@ -45,33 +45,23 @@ async function initialize() {
 }
 
 /** Example clips, added only when someone asks to see them. */
+const sampleContents = [
+  "Example note\nPin, tag and search your clips. Delete the examples whenever you like.",
+  "#2FE39A",
+  "const total = prices.reduce((sum, p) => sum + p, 0)",
+  "https://github.com/prabeshbhetwal/unisync",
+] as const;
+
+export function isExample(clip: Clip): boolean {
+  return clip.source === "Sample" && !clip.syncedViaRelay;
+}
+
 export function sampleClips(): Clip[] {
   const samples = [
-    {
-      ...clip(
-        "Example note\nPin, tag and search your clips. Delete the examples whenever you like.",
-        "text",
-        "Sample",
-        false,
-        "work",
-      ),
-      tags: ["design"],
-    },
-    { ...clip("#2FE39A", "color", "Sample", false, "work"), tags: ["palette"] },
-    clip(
-      "const total = prices.reduce((sum, p) => sum + p, 0)",
-      "code",
-      "Sample",
-      false,
-      "work",
-    ),
-    clip(
-      "https://github.com/prabeshbhetwal/unisync",
-      "url",
-      "Sample",
-      false,
-      "personal",
-    ),
+    { ...clip(sampleContents[0], "text", "Sample", false, "work"), tags: ["design"] },
+    { ...clip(sampleContents[1], "color", "Sample", false, "work"), tags: ["palette"] },
+    clip(sampleContents[2], "code", "Sample", false, "work"),
+    clip(sampleContents[3], "url", "Sample", false, "personal"),
   ];
   return samples.map((s, i) => ({ ...s, created: s.created - i * 60000 }));
 }

@@ -378,7 +378,7 @@ impl UniSyncEngine {
             controller_name: controller.device_name.clone(),
             at_ms: now_unix_ms(),
             setting: match scope {
-                Scope::Startup => "Launch at login",
+                Scope::Startup => "Open at login",
                 Scope::Hotkeys => "Keyboard shortcuts",
                 Scope::WorkSafe => "Work Safe",
                 Scope::SyncPolicy if matches!(request.action, Action::SetAutoSync(_)) => {

@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api } from "./api";
+import { useDialog } from "./dialog";
 import { describeError } from "./errors";
 import type { TeamArrivalOfferDto, TeamCircleDto, TeamNearbyJoinRequestDto } from "./types";
 
@@ -39,6 +40,9 @@ export function TeamRequestDialog({ request, circles, onDecision, onFailure }: {
   const [error, setError] = useState("");
   const circle = choices.find(c => c.team_circle_id === selected);
   const creating = chooses && selected === "new";
+  const dialog = useRef<HTMLDivElement>(null);
+  // Closing without an answer would leave the other person waiting, so Escape does nothing here.
+  useDialog(dialog, { onClose: () => {} });
   async function respond(approve: boolean) {
     if (busy) return;
     setBusy(true);
@@ -59,7 +63,7 @@ export function TeamRequestDialog({ request, circles, onDecision, onFailure }: {
         onDecision();
         return;
       }
-      const message = "Couldn’t complete this request. Check the circle and ask them to try again.";
+      const message = "Couldn’t complete this request. Check the team and ask them to try again.";
       setError(message);
       onFailure(message);
     } finally {
@@ -67,25 +71,25 @@ export function TeamRequestDialog({ request, circles, onDecision, onFailure }: {
     }
   }
   return (
-    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Team request">
-      <div className="modal-glass" style={{ maxWidth: 440, borderColor: "var(--sig-cyan-bdr)" }}>
-        <strong>{request.display_name} wants to join from {request.device_name}</strong>
+    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Team request" ref={dialog}>
+      <div className="modal-glass" style={{ maxWidth: 440 }}>
+        <strong style={{ fontSize: 15 }}>{request.display_name} wants to join from {request.device_name}</strong>
         <p>Compare this code on both screens. Only items you choose to send will be shared. Your clipboard history stays private.</p>
-        <strong className="mono" style={{ fontSize: 24, letterSpacing: 3 }}>{request.verification_code}</strong>
+        <strong className="mono" style={{ fontSize: 22 }}>{request.verification_code}</strong>
         {chooses ? (
-          <select aria-label="Choose a circle" value={selected} onChange={e => setSelected(e.target.value)} disabled={busy}>
-            <option value="">Choose a circle…</option>
+          <select aria-label="Choose a team" value={selected} onChange={e => setSelected(e.target.value)} disabled={busy}>
+            <option value="">Choose a team…</option>
             {choices.map(c => <option key={c.team_circle_id} value={c.team_circle_id}>{c.name}</option>)}
-            <option value="new">Create a new circle…</option>
+            <option value="new">Create a new team…</option>
           </select>
-        ) : <strong>{circle?.name ?? "This circle is unavailable"}</strong>}
-        {creating && <input aria-label="New circle name" placeholder="Circle name" value={name} maxLength={64}
+        ) : <strong>{circle?.name ?? "This team is unavailable"}</strong>}
+        {creating && <input aria-label="New team name" placeholder="Team name" value={name} maxLength={64}
           onChange={e => setName(e.target.value)} disabled={busy} />}
-        {error && <p role="alert">{error}</p>}
+        {error && <p role="alert" className="inline-alert">{error}</p>}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <button className="btn sm" disabled={busy} onClick={() => void respond(false)}>Decline</button>
-          <button className="btn sm cyan-pri" disabled={busy || (!circle && !(creating && name.trim()))}
-            onClick={() => void respond(true)}>{creating ? "Create and add" : "Add to circle"}</button>
+          <button className="btn sm pri" disabled={busy || (!circle && !(creating && name.trim()))}
+            onClick={() => void respond(true)}>{creating ? "Create and add" : "Add to team"}</button>
         </div>
       </div>
     </div>
@@ -130,11 +134,11 @@ export function IncomingShare({ offer, refresh }: { offer: TeamArrivalOfferDto; 
         <small>{offer.items.length} {offer.items.length === 1 ? "item" : "items"} for {offer.team_circle_name}
           {offer.has_sensitive_items ? " · May contain private information" : ""}</small>
         <small className="trunc">{offerContents(offer)}</small>
-        {error && <small role="alert">Couldn’t respond. {error}</small>}
+        {error && <small role="alert" className="inline-alert">Couldn’t respond. {error}</small>}
       </div>
       <button className="btn xs" disabled={busy || answered} onClick={() => void respond(false)}>Decline</button>
-      <button className="btn xs cyan-pri" disabled={busy || answered} onClick={() => void respond(true)}>
-        {review ? "Confirm receipt" : "Accept into inbox"}
+      <button className="btn xs pri" disabled={busy || answered} onClick={() => void respond(true)}>
+        {review ? "Accept anyway" : "Accept"}
       </button>
     </div>
   );

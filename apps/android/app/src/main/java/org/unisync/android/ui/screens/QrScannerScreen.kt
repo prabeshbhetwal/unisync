@@ -11,6 +11,8 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +25,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -101,10 +102,9 @@ fun QrScannerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(UniSyncSpacing.screen),
-                verticalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     UniSyncIconButton(
@@ -131,7 +131,7 @@ fun QrScannerScreen(
                         )
                         Text(
                             if (camera.denied) {
-                                "Camera permission was denied. You can enable it in Android Settings or paste the pairing link manually in Join a Circle."
+                                "Camera permission was denied. You can enable it in Android Settings or paste the pairing link manually in Devices."
                             } else {
                                 "UniSync uses the camera only while scanning a pairing QR code on your other device. Frames stay on this phone and are never stored."
                             },
@@ -327,7 +327,6 @@ private fun CameraScannerViewport(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -335,7 +334,7 @@ private fun CameraScannerViewport(
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(Color(0xFF0B0D12).copy(alpha = 0.65f))
+                    .background(Color(0xFF0B0D12))
             ) {
                 UniSyncIconButton(
                     icon = UniSyncIcons.Close,
@@ -348,7 +347,7 @@ private fun CameraScannerViewport(
                 Box(
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(Color(0xFF0B0D12).copy(alpha = 0.65f))
+                        .background(Color(0xFF0B0D12))
                 ) {
                     UniSyncIconButton(
                         icon = if (torchOn) UniSyncIcons.FlashOn else UniSyncIcons.FlashOff,
@@ -358,7 +357,7 @@ private fun CameraScannerViewport(
                             torchOn = next
                             camera?.cameraControl?.enableTorch(next)
                         },
-                        tint = if (torchOn) c.accent.fg else Color.White
+                        tint = Color.White
                     )
                 }
             }
