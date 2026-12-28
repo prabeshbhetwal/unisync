@@ -46,6 +46,11 @@ jobs:
       android: ${{ steps.filter.outputs.android || 'true' }}
       ios: ${{ steps.filter.outputs.ios || 'true' }}
     steps:
+      # A pull request is compared through the API. A push is compared with git, which needs the code.
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # "every" makes the exclusions apply: with the default "some", '**' alone would
       # match README.md and other docs.
       - id: code
