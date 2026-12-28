@@ -20,13 +20,16 @@ export const smartLenses = [
 export type SmartLens = (typeof smartLenses)[number];
 
 export const smartLensLabels: Record<SmartLens, string> = {
-  codes: "Codes (OTP)",
-  notes: "Notes & Docs",
-  web_contacts: "Web & Contacts",
-  dev_design: "Dev & Design",
-  media: "Media",
-  files: "Files",
+  codes: "Verification code",
+  notes: "Text",
+  web_contacts: "Link",
+  dev_design: "Code",
+  media: "Image",
+  files: "File",
 };
+
+export const clipTypeLabel = (item: Clip) =>
+  item.kind === "color" ? "Color" : smartLensLabels[classifySmartLens(item)];
 
 export const smartLensShortLabels: Record<SmartLens, string> = {
   codes: "Codes",

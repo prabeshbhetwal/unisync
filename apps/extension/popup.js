@@ -436,7 +436,7 @@ async function message(type, extra = {}) {
   if (r?.vaultCorrupted) {
     $("vault-recovery").hidden = false;
     $("vault-recovery-text").textContent =
-      r.error || "Encrypted browser vault could not be unlocked.";
+      r.error || "Your saved clips could not be unlocked.";
     throw Error(r.error || "Encrypted vault unavailable.");
   }
   if (!r || r.error) throw Error(r?.error || "Browser storage unavailable.");
@@ -480,7 +480,7 @@ $("connect-desktop").onclick = () => {
 $("reset-vault").onclick = guard(async () => {
   if (!window.confirm("Delete all clips saved in this browser?")) return;
   await message("RESET_VAULT");
-  toast("Encrypted browser vault reset");
+  toast("Clips deleted");
 });
 
 function status() {

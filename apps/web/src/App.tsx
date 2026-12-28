@@ -600,6 +600,8 @@ export default function App() {
     [receiptOpenId, setReceiptOpenId] = useState(""),
     [ordered, setOrdered] = useState<string[]>([]),
     [inspectorOpen, setInspectorOpen] = useState(false);
+  // Kept here, in memory only, so leaving the Relay page does not lose it.
+  const [relayLink, setRelayLink] = useState("");
   const [notice, notify] = useState(""),
     [srAnnouncement, setSrAnnouncement] = useState(""),
     [drag, setDrag] = useState(false),
@@ -660,7 +662,7 @@ export default function App() {
     return counts;
   }, [spaceScoped]);
 
-  const visible = useMemo(() => {
+  const matching = useMemo(() => {
     const q = query.trim().toLowerCase();
     return spaceScoped.filter(
       (i) =>
@@ -686,17 +688,23 @@ export default function App() {
 
   const sections = useMemo(
     () => {
-      const groups = groupStreamItems(visible.filter((item) => !isExample(item)), clockNow);
-      const examples = visible.filter(isExample);
+      const groups = groupStreamItems(matching.filter((item) => !isExample(item)), clockNow);
+      const examples = matching.filter(isExample);
       return examples.length ? [...groups, { key: "examples", label: "Examples", items: examples }] : groups;
     },
-    [visible, clockNow],
+    [matching, clockNow],
   );
+  // Arrow keys and range selection follow the order on screen.
+  const visible = useMemo(() => sections.flatMap((section) => section.items), [sections]);
 
   const current = useMemo(
     () => visible.find((i) => i.id === cursor) || visible[0],
     [visible, cursor],
   );
+
+  useEffect(() => {
+    if (!session) setRelayLink("");
+  }, [session]);
 
   const drawerOpen = compact && inspectorOpen && page === "history" && Boolean(current);
   const inspectedId = current?.id;
@@ -1988,6 +1996,8 @@ export default function App() {
               problem={relayProblem}
               lastOk={relayHealth.lastOk}
               syncing={syncing}
+              shareLink={relayLink}
+              setShareLink={setRelayLink}
               onConnect={(next) => {
                 if (next) connectRelay(next);
                 else lockRelay();

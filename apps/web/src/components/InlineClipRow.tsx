@@ -29,7 +29,7 @@ import {
   language,
   prettifyJson,
   resolveClipSpace,
-  smartLensLabels,
+  clipTypeLabel,
   spaceLabels,
   stripTrackingParams,
   type Clip,
@@ -236,7 +236,7 @@ export const InlineClipRow = memo(function InlineClipRow({
           className="card-hit"
           aria-current={focused ? "true" : undefined}
           aria-label={
-            (isOtp ? "OTP code" : smartLensLabels[lens]) +
+            clipTypeLabel(item) +
             " (" +
             spaceLabels[space] +
             ") from " +
@@ -730,7 +730,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                   ))}
                 </span>
                 <span className="inline-meta-r">
-                  {smartLensLabels[lens]} ·{" "}
+                  {clipTypeLabel(item)} ·{" "}
                   {relayConnected ? "Relay connected" : "This browser"}
                 </span>
               </div>

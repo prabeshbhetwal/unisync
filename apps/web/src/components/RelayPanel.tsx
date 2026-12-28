@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   KeyIcon,
   PlugIcon,
@@ -47,6 +47,8 @@ function randomKey(): string {
 
 export function RelayPanel({
   session,
+  shareLink,
+  setShareLink,
   syncing = false,
   onConnect,
   refresh,
@@ -56,6 +58,8 @@ export function RelayPanel({
   problem?: string;
   lastOk?: number;
   session?: Session;
+  shareLink: string;
+  setShareLink: (link: string) => void;
   syncing?: boolean;
   onConnect: (s?: Session) => void;
   refresh: () => void;
@@ -76,11 +80,7 @@ export function RelayPanel({
 
   const [mode, setMode] = useState<"create" | "join" | "advanced">("create");
   const [joinLink, setJoinLink] = useState("");
-  const [shareLink, setShareLink] = useState("");
   const [setupError, setSetupError] = useState(false);
-  useEffect(() => {
-    if (!session) setShareLink("");
-  }, [session]);
   const parsedLink = parseRelayLink(joinLink);
   const baseValid = validEndpoint(base);
   const epochValid = /^\d+$/.test(epoch) && Number.isSafeInteger(Number(epoch));
@@ -126,7 +126,7 @@ export function RelayPanel({
         <PlugIcon size={20} active />
       </div>
       <h1>Browser-to-browser relay</h1>
-      <p>Send clips between web browsers through a relay you host. Images and files may arrive as previews or details only.</p>
+      <p>Send clips between web browsers through a relay you host. Images and files may arrive as previews or details only. The desktop and phone apps can’t sync with this page yet.</p>
       <div className="panel">
         <h2>
           <ShieldCheckIcon size={16} active color="var(--us-sig-em)" />

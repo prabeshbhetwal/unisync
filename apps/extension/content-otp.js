@@ -960,14 +960,17 @@
       const pasteBtn = doc.createElement("button");
       pasteBtn.type = "button";
       pasteBtn.className = "paste-btn";
-      pasteBtn.setAttribute("aria-label", "Paste code");
       pasteBtn.title = "Press the down arrow in the code field to reach this button";
       const pastePrefix = doc.createElement("span");
       pastePrefix.textContent = "Paste ";
       const codeSpan = doc.createElement("span");
       codeSpan.className = "code-text";
       codeSpan.setAttribute("aria-hidden", "true");
-      codeSpan.textContent = revealed ? formatOtpCode(rawCode) : maskOtpCode(rawCode);
+      const showCode = () => {
+        codeSpan.textContent = revealed ? formatOtpCode(rawCode) : maskOtpCode(rawCode);
+        pasteBtn.setAttribute("aria-label", revealed ? `Paste code ${formatOtpCode(rawCode)}` : "Paste code");
+      };
+      showCode();
       pasteBtn.appendChild(pastePrefix);
       pasteBtn.appendChild(codeSpan);
       pasteBtn.addEventListener("click", (event) => {
@@ -1033,7 +1036,7 @@
         revealBtn.textContent = "Reveal";
         revealBtn.addEventListener("click", () => {
           revealed = !revealed;
-          codeSpan.textContent = revealed ? formatOtpCode(rawCode) : maskOtpCode(rawCode);
+          showCode();
           revealBtn.textContent = revealed ? "Hide" : "Reveal";
         });
         actionsRow.appendChild(revealBtn);

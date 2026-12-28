@@ -255,6 +255,28 @@ test("phone drawer traps focus and returns it to the clip across narrow widths",
   await expect(row).toHaveCount(0);
 });
 
+test("arrow keys follow the order on screen when a pinned example is listed last", async ({ page }) => {
+  await page.route("https://**/*", (route) => route.abort());
+  await page.goto(origin);
+  await button(page, "Open workspace").click();
+  await button(page, "Try examples").click();
+  await page.locator(".card-hit").last().click();
+  await page.locator(".inspector").getByRole("button", { name: "Pin", exact: true }).click();
+  await page.evaluate(() => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", "a real clip");
+    document.body.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  });
+  const rows = page.locator(".card-hit");
+  await expect(rows).toHaveCount(5);
+  await expect(rows.first()).toHaveAttribute("aria-current", "true");
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.keyboard.press("ArrowUp");
+  await expect(rows.first()).toHaveAttribute("aria-current", "true");
+  await page.keyboard.press("ArrowDown");
+  await expect(rows.nth(1)).toHaveAttribute("aria-current", "true");
+});
+
 test("a setup link connects another browser without writing secrets to storage", async ({ page, browser }) => {
   const relay = await startRelay(origin);
   const other = await browser.newPage();
@@ -274,6 +296,10 @@ test("a setup link connects another browser without writing secrets to storage",
     await page.getByText("Advanced", { exact: true }).click();
     await page.getByLabel("Access token").fill(relay.token);
     await button(page, "Create setup link").click();
+    await expect(button(page, "Copy setup link")).toBeVisible();
+    // Leaving the page must not lose the only copy of the link.
+    await button(page, "Settings").click();
+    await page.locator(".status-pill").click();
     await button(page, "Copy setup link").click();
     const link = await page.evaluate(() => window.lastCopy!);
     expect(link).toContain("#unisync-relay=");

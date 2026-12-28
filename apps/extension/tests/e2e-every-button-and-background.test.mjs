@@ -1239,8 +1239,11 @@ test("content-otp.js supports Reveal/Hide toggle, Paste click, Close button, and
   revealBtn.dispatchEvent({ type: "click" });
   assert.equal(revealBtn.textContent, "Hide");
   assert.ok(chip.getShadowRoot().textContent.includes("654 321"));
+  const pasteLabel = () => buttons.find((b) => b.className === "paste-btn").getAttribute("aria-label");
+  assert.equal(pasteLabel(), "Paste code 654 321");
   revealBtn.dispatchEvent({ type: "click" });
   assert.equal(revealBtn.textContent, "Reveal");
+  assert.equal(pasteLabel(), "Paste code");
   assert.ok(chip.getShadowRoot().textContent.includes("••• •••"));
 
   // Click Paste button -> fills input & calls consumeOtp

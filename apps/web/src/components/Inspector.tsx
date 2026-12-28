@@ -29,7 +29,7 @@ import {
   plain,
   prettifyJson,
   resolveClipSpace,
-  smartLensLabels,
+  clipTypeLabel,
   spaceLabels,
   stripTrackingParams,
   type Clip,
@@ -159,7 +159,7 @@ export function Inspector({
                 <div className="detail-hero-kicker">
                   <span className="detail-source">{item.source}</span>
                 </div>
-                <h2 id="inspector-title" className="trunc">{item.kind === "file" || item.kind === "image" ? clipHeadline(item) : isOtp ? "Verification code" : smartLensLabels[lens]}</h2>
+                <h2 id="inspector-title" className="trunc">{item.kind === "file" || item.kind === "image" ? clipHeadline(item) : clipTypeLabel(item)}</h2>
               </div>
             </div>
 
@@ -511,7 +511,7 @@ export function Inspector({
         {!isOtp && entities.filter((e) => e.kind !== "color").length > 0 && (
           <div className="detail-section-card">
             <div className="caps" style={{ marginBottom: 8 }}>
-              Detected entities
+              Found in this clip
             </div>
             <div className="entity-inspector-list">
               {entities

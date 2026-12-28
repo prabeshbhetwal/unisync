@@ -17,12 +17,12 @@ export const smartLenses = [
     "files",
 ];
 export const smartLensLabels = {
-    codes: "Codes (OTP)",
-    notes: "Notes & Docs",
-    web_contacts: "Web & Contacts",
-    dev_design: "Dev & Design",
-    media: "Media",
-    files: "Files",
+    codes: "Verification code",
+    notes: "Text",
+    web_contacts: "Link",
+    dev_design: "Code",
+    media: "Image",
+    files: "File",
 };
 export const smartLensShortLabels = {
     codes: "Codes",

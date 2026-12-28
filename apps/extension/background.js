@@ -933,7 +933,7 @@ async function getItems() {
   });
   const corrupted = unreadable.length;
   if (items.length === 0 && corrupted > 0) {
-    const err = new Error("Encrypted browser vault key does not match stored clips.");
+    const err = new Error("Your saved clips could not be unlocked: the key does not match.");
     err.vaultCorrupted = true;
     throw err;
   }

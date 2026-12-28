@@ -145,7 +145,11 @@ async function check(force = false) {
     const active = Boolean(reply?.desktopActive);
     result.textContent = active
       ? "Connected. Captures are sent to UniSync Desktop."
-      : "Desktop disconnected. You can still capture clips in this browser.";
+      : reply?.hostProblem === "unregistered"
+        ? "Desktop disconnected. UniSync Desktop is not set up for this browser yet. Follow the steps below."
+        : reply?.hostProblem === "not-started"
+          ? "Desktop disconnected. The unisync command-line tool did not start. Reinstall it, then turn on the connection again in UniSync Desktop."
+          : "Desktop disconnected. You can still capture clips in this browser.";
     if (statusChip) {
       statusChip.textContent = active ? "Desktop connected" : "This browser";
       statusChip.classList.toggle("linked", active);
