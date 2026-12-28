@@ -484,6 +484,15 @@ struct TeamDispatchBatchReceipt: Identifiable, Hashable, Sendable {
     let retriedFromDispatchID: String?
 
     var id: String { batchID }
+
+    var outcomeText: String {
+        let delivered = deviceReceipts.count { $0.state == .acceptedVerified }
+        let waiting = deviceReceipts.count { !$0.state.isTerminal }
+        return TeamSendOutcome.text(
+            delivered: delivered, waiting: waiting, failed: deviceReceipts.count - delivered - waiting,
+            leftOut: excludedItemIDs.count
+        )
+    }
 }
 
 struct TeamDispatchHistoryItem: Identifiable, Hashable, Sendable {
@@ -2029,11 +2038,11 @@ final class TeamDispatchViewModel: ObservableObject {
         guard let receipt = try? TeamDispatchWireCodec.decodeBatchReceipt(payload) else {
             activeTab = .receipts
             await refreshReceipts(silent: true)
-            statusNotice = "Sent, but UniSync couldn’t confirm delivery. Check Sent before sending again."
+            statusNotice = "UniSync couldn’t confirm delivery. Check Sent before sending again."
             return
         }
         guard teamID == activeTeam?.id, user == localUserID, device == localDeviceID else {
-            statusNotice = "Sent. Check Sent before sending again."
+            statusNotice = "Check Sent for delivery before sending again."
             return
         }
         receiptsRevision += 1
@@ -2042,13 +2051,7 @@ final class TeamDispatchViewModel: ObservableObject {
         selectedBatchID = receipt.batchID
         activeTab = .receipts
         hapticSuccessTrigger += 1
-        if split {
-            statusNotice = "Sent to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
-        } else if !receipt.excludedItemIDs.isEmpty {
-            statusNotice = "Sent to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices") · \(receipt.excludedItemIDs.count) sensitive \(receipt.excludedItemIDs.count == 1 ? "clip" : "clips") left out."
-        } else {
-            statusNotice = "Sent to \(receipt.totalDevices) \(receipt.totalDevices == 1 ? "device" : "devices")."
-        }
+        statusNotice = receipt.outcomeText
         await refreshHistory(silent: true)
     }
 
@@ -2434,12 +2437,12 @@ final class TeamDispatchViewModel: ObservableObject {
         if refreshPending && retryingDispatchIDs.isEmpty { await refreshAll() }
         guard user == localUserID, device == localDeviceID,
               teams.contains(where: { $0.id == retriedBatch.teamCircleID }) else {
-            statusNotice = "Sent again. Check Sent before retrying."
+            statusNotice = "Check Sent for delivery before retrying."
             return
         }
         upsertBatchReceipt(retriedBatch)
         selectedBatchID = retriedBatch.batchID
-        statusNotice = "Sent again."
+        statusNotice = retriedBatch.outcomeText
         hapticSuccessTrigger += 1
         await refreshReceipts(silent: true)
         await refreshHistory(silent: true)
@@ -2725,7 +2728,8 @@ struct TeamDispatchView: View {
         }
         .sheet(isPresented: $sharingWithSeveralTeams) {
             NavigationStack {
-                ShareSheetView(ids: viewModel.activeCandidateIDs.compactMap(UUID.init(uuidString:)), destination: .teams)
+                ShareSheetView(ids: viewModel.activeCandidateIDs.compactMap(UUID.init(uuidString:)), destination: .teams,
+                               teamSpace: viewModel.targetSpace.rawValue)
             }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)

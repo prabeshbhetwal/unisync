@@ -100,6 +100,9 @@ final class MobileOverhaulTests: XCTestCase {
         draft.toggleWhole(team("a"))
         let args = try draft.dispatchArguments(teams: [team("a")], ids: ["1","2"], versions: ["1":"r","2":"s"])
         XCTAssertEqual(Set(args.keys), ["team_targets","item_ids","review_versions","message","undo_delay_secs","shield_policy"])
+        draft.teamSpace = "personal"
+        let personal = try draft.dispatchArguments(teams: [team("a")], ids: ["1"], versions: ["1":"r"])
+        XCTAssertEqual(personal["target_space"] as? String, "personal")
         XCTAssertEqual(args["message"] as? String, "project")
         XCTAssertEqual(args["undo_delay_secs"] as? Int, 10)
         XCTAssertEqual(args["item_ids"] as? [String], ["1","2"])

@@ -32,6 +32,8 @@ struct MultiTeamShareState {
     var tagText = ""
     var circleNote = ""
     var teamMessage = ""
+    /// The space the clips land in for the team. UniSync uses Work when this is not set.
+    var teamSpace: String?
     static let appUndoDelays = [5, 10, 15]
     static let extensionUndoSeconds = 1
     var undoSeconds = 5
@@ -122,6 +124,7 @@ struct MultiTeamShareState {
         ]
         let message = teamMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         if !message.isEmpty { args["message"] = message }
+        if let teamSpace { args["target_space"] = teamSpace }
         return args
     }
 }

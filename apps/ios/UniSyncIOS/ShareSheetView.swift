@@ -29,10 +29,11 @@ struct ShareSheetView: View {
     @State private var result: String?
     @State private var problem: String?
 
-    init(ids: [UUID], destination: MultiTeamShareState.Destination = .clipboard, source: PasteItem? = nil) {
+    init(ids: [UUID], destination: MultiTeamShareState.Destination = .clipboard, source: PasteItem? = nil,
+         teamSpace: String? = nil) {
         self.source = source
         self.ids = ids
-        _draft = State(initialValue: MultiTeamShareState(destination: destination))
+        _draft = State(initialValue: MultiTeamShareState(destination: destination, teamSpace: teamSpace))
     }
 
     private var clips: [PasteItem] {
