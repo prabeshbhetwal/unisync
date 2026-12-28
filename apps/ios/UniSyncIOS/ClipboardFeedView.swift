@@ -951,6 +951,13 @@ struct InlineStreamRow: View {
         return parts.joined(separator: " · ")
     }
 
+    private var age: some View {
+        ClipAge(date: item.updatedAt)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
+            .lineLimit(1)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Collapsed / Header Row (Zero Eye-Travel)
@@ -986,6 +993,9 @@ struct InlineStreamRow: View {
                                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                                     .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
 
+                                // Beside the name it would leave too little width and break words in half.
+                                if typeSize.isAccessibilitySize { age }
+
                                 if isOverLimit {
                                     Text("Too large to download")
                                         .font(.caption.weight(.semibold))
@@ -1005,11 +1015,7 @@ struct InlineStreamRow: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        ClipAge(date: item.updatedAt)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
-                            .lineLimit(1)
-                            .layoutPriority(1)
+                        if !typeSize.isAccessibilitySize { age.layoutPriority(1) }
                     }
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())

@@ -9,8 +9,8 @@ final class WideLayoutTests: XCTestCase {
     func testClipOpensBesideTheList() throws {
         let fixture = "WideClip" + UUID().uuidString.prefix(8)
         let app = UITestApp.launch(self, clipboardText: fixture)
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Needs an iPad")
         XCUIDevice.shared.orientation = .landscapeLeft
-        try XCTSkipUnless(app.windows.firstMatch.frame.width >= 1000, "Needs an iPad")
         XCTAssertTrue(app.staticTexts["No clip open"].waitForExistence(timeout: 10))
 
         let paste = app.buttons["clipboard.paste"]
