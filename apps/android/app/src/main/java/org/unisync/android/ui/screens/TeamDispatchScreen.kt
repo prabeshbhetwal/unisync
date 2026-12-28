@@ -107,6 +107,7 @@ import org.unisync.android.ui.state.relativeTime
 import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncCode
 import org.unisync.android.ui.theme.UniSyncMicro
+import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.Locale
@@ -1045,11 +1046,17 @@ internal object TeamDispatchLogic {
         }
     }
 
-    fun clipTitle(clip: DispatchClip): String = when {
-        clip.isOtp -> listOfNotNull(
-            clip.otpService?.takeIf { it.isNotBlank() } ?: "2FA Code",
-            clip.previewText.trim().take(24).takeIf { it.isNotBlank() }
-        ).joinToString(" · ")
+    fun clipTitle(clip: DispatchClip, maskCodes: Boolean): String = when {
+        clip.isOtp -> {
+            val service = clip.otpService?.takeIf { it.isNotBlank() }
+            when {
+                maskCodes -> service?.let { "$it · code hidden" } ?: "Verification code hidden"
+                else -> listOfNotNull(
+                    service ?: "Verification code",
+                    clip.previewText.trim().take(24).takeIf { it.isNotBlank() }
+                ).joinToString(" · ")
+            }
+        }
         !clip.fileName.isNullOrBlank() -> clip.fileName
         !clip.urlTitle.isNullOrBlank() -> clip.urlTitle
         !clip.colorHex.isNullOrBlank() -> clip.colorHex.uppercase(Locale.ROOT)
@@ -3595,7 +3602,7 @@ private fun ShieldPolicyAndTtlCard(
                             )
                             Text(
                                 text = primary?.maskedPreview?.takeIf { it.isNotBlank() }
-                                    ?: TeamDispatchLogic.clipTitle(clip),
+                                    ?: dispatchClipTitle(clip),
                                 style = UniSyncCode,
                                 color = c.text.primary,
                                 maxLines = 1,
@@ -3818,7 +3825,7 @@ private fun DispatchClipRowCard(
             ClipTypeGlyph(clip)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = TeamDispatchLogic.clipTitle(clip),
+                    text = dispatchClipTitle(clip),
                     style = MaterialTheme.typography.titleSmall,
                     color = c.text.primary,
                     maxLines = 2,
@@ -3995,7 +4002,7 @@ private fun OfflineClipsDrawerCard(
             Text("Download in Clipboard, then refresh Dispatch.", style = UniSyncCaption, color = c.text.secondary)
             offlineClips.forEach { clip ->
                 Text(
-                    text = "• ${TeamDispatchLogic.clipTitle(clip)} (${clip.originDeviceName} · ${formatBytes(clip.totalSizeBytes)})",
+                    text = "• ${dispatchClipTitle(clip)} (${clip.originDeviceName} · ${formatBytes(clip.totalSizeBytes)})",
                     style = UniSyncCaption,
                     color = c.text.secondary,
                     maxLines = 1,
@@ -4298,7 +4305,7 @@ private fun SplitRouteMemberCard(
                     val pinnedDevId = pinnedDevicesByClip[clip.id]?.get(member.id)
                     val pinnedName = pinnedDevId?.let { id -> member.devices.firstOrNull { it.id == id }?.name }
                     val chipText = buildString {
-                        append(TeamDispatchLogic.clipTitle(clip).take(22))
+                        append(dispatchClipTitle(clip).take(22))
                         if (pinnedName != null) append(" (${pinnedName.substringBefore(' ')})")
                         append(" ×")
                     }
@@ -4895,6 +4902,11 @@ private fun MemberInitialsBadge(initials: String, highlighted: Boolean) {
         )
     }
 }
+
+/** A clip's name in every list on this screen, with its code hidden when codes are masked. */
+@Composable
+private fun dispatchClipTitle(clip: DispatchClip): String =
+    TeamDispatchLogic.clipTitle(clip, UniSyncPrefs.otpMaskByDefault(LocalContext.current))
 
 @Composable
 private fun DeviceTargetChip(
