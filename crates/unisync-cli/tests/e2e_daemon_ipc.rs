@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
@@ -38,7 +39,7 @@ impl DaemonGuard {
             cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
 
-        let child = cmd.spawn().expect("spawn unisync daemon binary");
+        let child = spawn(&mut cmd);
         let guard = Self {
             child: Some(child),
             data_dir: data_dir.to_path_buf(),
@@ -149,6 +150,17 @@ fn send_graceful_signal(_pid: u32) -> bool {
     false
 }
 
+/// Starts one program at a time. macOS cannot create a pipe that is private from the start, so a
+/// program started at the same moment on another thread can inherit it. The reader then waits until
+/// that other program ends too, which for a pairing request is a whole minute.
+fn spawn(cmd: &mut Command) -> Child {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cmd.spawn().expect("spawn unisync")
+}
+
 fn run_cli_raw(data_dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
     let mut cmd = Command::new(unisync_bin());
     cmd.arg("--data-dir")
@@ -161,7 +173,7 @@ fn run_cli_raw(data_dir: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Ou
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd.spawn().expect("spawn unisync cli");
+    let mut child = spawn(&mut cmd);
     if let Some(bytes) = stdin_bytes {
         use std::io::Write;
         if let Some(mut s) = child.stdin.take() {
