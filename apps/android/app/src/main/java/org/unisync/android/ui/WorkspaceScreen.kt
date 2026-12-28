@@ -1,6 +1,9 @@
 package org.unisync.android.ui
 
+import android.animation.ValueAnimator
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,13 +24,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -54,7 +59,7 @@ import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
 enum class WorkspacePage(val title: String) {
-    MEMBERS("Teams & members"), INBOX("Team Inbox"), DISPATCH("Send to Team"),
+    MEMBERS("Teams & members"), INBOX("Team Inbox"), DISPATCH("Send to team"),
     SPACES("Spaces"), SHELF("Quick Shelf"), STACK("Copied Stack"),
     BACKUP("Encrypted backup"), MAIL("Email codes"), STORAGE("Storage & transfers"),
     COMPUTERS("Paired computers")
@@ -109,14 +114,14 @@ internal fun WorkspaceHome(
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
         item {
-            SettingsGroup("Teams", UniSyncIcons.Teams) {
+            SettingsGroup("Team", UniSyncIcons.Teams) {
                 SettingRow("Teams & members", subtitle = if (summary.requests > 0) {
                     "Join requests · ${summary.requests}"
                 } else "Create or join a team and manage access", onClick = { open(WorkspacePage.MEMBERS) })
                 SettingRow("Team Inbox", subtitle = if (summary.inbox > 0) {
                     "Offers and unread deliveries · ${summary.inbox}"
                 } else "Review offers separately from your clipboard", onClick = { open(WorkspacePage.INBOX) })
-                SettingRow("Send to Team", subtitle = "Send together or use Split & Route",
+                SettingRow("Send to team", subtitle = "Send the same clips to everyone or choose clips by recipient",
                     onClick = { open(WorkspacePage.DISPATCH) })
             }
         }
@@ -133,9 +138,20 @@ internal fun WorkspaceHome(
 }
 
 @Composable
-internal fun WorkspaceDetail(page: WorkspacePage, initialIds: List<String>, actions: ClipActions, back: () -> Unit) {
+internal fun WorkspaceDetail(
+    page: WorkspacePage,
+    initialIds: List<String>,
+    actions: ClipActions,
+    onPairDevice: () -> Unit,
+    back: () -> Unit
+) {
     BackHandler(onBack = back)
-    Column(Modifier.fillMaxSize()) {
+    val motion = ValueAnimator.areAnimatorsEnabled()
+    val opacity = remember(page, motion) { Animatable(if (motion) 0f else 1f) }
+    LaunchedEffect(opacity) {
+        if (motion) opacity.animateTo(1f, tween(180))
+    }
+    Column(Modifier.fillMaxSize().graphicsLayer { alpha = opacity.value }) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = back) { Icon(UniSyncIcons.ArrowBack, "Back") }
             Text(
@@ -156,7 +172,7 @@ internal fun WorkspaceDetail(page: WorkspacePage, initialIds: List<String>, acti
             WorkspacePage.BACKUP -> VaultBackupScreen(actions, content)
             WorkspacePage.MAIL -> MailCodesScreen(actions, content)
             WorkspacePage.STORAGE -> StorageControlsScreen(actions, content)
-            WorkspacePage.COMPUTERS -> RemoteComputersScreen(actions, content)
+            WorkspacePage.COMPUTERS -> RemoteComputersScreen(actions, content, onPairDevice = onPairDevice)
         }
     }
 }

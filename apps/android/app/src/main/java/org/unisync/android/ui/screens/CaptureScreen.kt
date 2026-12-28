@@ -52,6 +52,7 @@ import org.unisync.android.shizuku.shizukuSupported
 import org.unisync.android.ui.components.CaptureLayerCard
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.UniSyncCard
+import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
 import org.unisync.android.ui.state.CaptureCoverage
@@ -203,6 +204,19 @@ fun CaptureScreen(
 
         item {
             CaptureLayerCard(
+                icon = UniSyncIcons.Capture,
+                title = "Quick Settings tile",
+                description = "Recommended for this phone. Tap “Sync clipboard” after copying to capture a clip and return to your app.",
+                statusText = if (layers.tileAdded) "Manual · ready" else "Manual · not added",
+                statusStyle = if (layers.tileAdded) PillStyle.SUCCESS else PillStyle.NEUTRAL,
+                statusIcon = if (layers.tileAdded) UniSyncIcons.CheckCircle else null,
+                actionLabel = "Add tile",
+                onAction = { requestAddTile(context, actions) }
+            )
+        }
+
+        item {
+            CaptureLayerCard(
                 icon = UniSyncIcons.Notifications,
                 title = "Background sync",
                 description = "Keeps your history syncing when you minimise UniSync or dismiss it from Recents. " +
@@ -231,7 +245,13 @@ fun CaptureScreen(
             )
         }
 
-        if (shizukuSupported(context) || prefs.shizukuCapture) {
+        if (!shizukuSupported(context) && !prefs.shizukuCapture) {
+            item {
+                SettingsGroup("Optional background capture", UniSyncIcons.Capture) {
+                    Text("Shizuku capture is unavailable on this phone.", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        } else {
             item {
                 ShizukuCaptureCard(
                     status = shizuku,
@@ -243,28 +263,16 @@ fun CaptureScreen(
             }
         }
 
-        item {
-            CaptureLayerCard(
-                icon = UniSyncIcons.Capture,
-                title = "Quick Settings tile",
-                description = "Tap “Sync clipboard” to capture the current clipboard and return to your app.",
-                statusText = if (layers.tileAdded) "Added" else "Not added",
-                statusStyle = if (layers.tileAdded) PillStyle.SUCCESS else PillStyle.NEUTRAL,
-                statusIcon = if (layers.tileAdded) UniSyncIcons.CheckCircle else null,
-                actionLabel = "Add tile",
-                onAction = { requestAddTile(context, actions) }
-            )
-        }
 
         item {
             val ime = layers
             CaptureLayerCard(
                 icon = UniSyncIcons.Keyboard,
                 title = "UniSync Clipboard Keyboard",
-                description = "A fast secondary clipboard-switcher panel (no letter keys). Keep your usual typing keyboard, switch to UniSync from the keyboard globe to paste history or grab a clip, then tap ⌨ to return in one tap.",
+                description = "A fast secondary clipboard-switcher panel (no letter keys). Keep your usual typing keyboard, switch to UniSync from the keyboard globe to paste history or grab a clip, then tap the keyboard switch to return.",
                 statusText = when {
-                    !ime.imeEnabled -> "Not enabled"
-                    ime.imeDefault -> "Selected"
+                    !ime.imeEnabled -> "Off"
+                    ime.imeDefault -> "On"
                     else -> "Ready in switcher"
                 },
                 statusStyle = if (ime.imeEnabled) PillStyle.SUCCESS else PillStyle.NEUTRAL,

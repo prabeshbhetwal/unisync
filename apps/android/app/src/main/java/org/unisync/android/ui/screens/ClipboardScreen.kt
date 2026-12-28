@@ -2,6 +2,8 @@ package org.unisync.android.ui.screens
 
 import android.os.Build
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -25,6 +27,8 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -74,9 +78,9 @@ import org.unisync.android.ui.components.ClipDetailSheet
 import org.unisync.android.ui.components.DeliveryReceiptSheet
 import org.unisync.android.ui.components.EdgeTimeline
 import org.unisync.android.ui.components.OtpClipCard
-import org.unisync.android.ui.components.PeerFilterStrip
 import org.unisync.android.ui.components.SectionLabel
 import org.unisync.android.ui.components.UniSyncFilterChips
+import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncSearchField
 import org.unisync.android.ui.state.AttachmentRequest
@@ -139,6 +143,8 @@ fun ClipboardScreen(
     modifier: Modifier = Modifier,
     otpConfig: OtpConfig = OtpConfig(),
     activeOtpCount: Int = 0,
+    pinnedOnly: Boolean = false,
+    onTogglePinned: () -> Unit = {},
     activeSpace: String? = null,
     onWorkspace: (WorkspacePage, String?) -> Unit = { _, _ -> },
     listState: LazyListState = rememberLazyListState(),
@@ -176,6 +182,7 @@ fun ClipboardScreen(
 
     val thisDeviceId = status?.deviceId?.takeIf { it.isNotEmpty() }
     val peers = status?.peers.orEmpty()
+    var showSources by remember { mutableStateOf(false) }
     val sections = remember(items, nowMs / 60_000L) { buildSections(items, nowMs) }
 
     fun requestDelete(clips: List<PasteItem>) {
@@ -195,30 +202,58 @@ fun ClipboardScreen(
     Box(modifier = modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (activeSpace != null) {
-                    TextButton(onClick = { onWorkspace(WorkspacePage.SPACES, null) }) {
-                        Text(activeSpace)
-                    }
-                }
-                Spacer(Modifier.weight(1f))
                 if (selectionActive) {
                     if (dropState.selectionActive) {
                         val hidden = dropState.selectedIds.size - selectedClips.size
                         Text(
-                            "${selectedClips.size} selected" + if (hidden > 0) " · $hidden not shown" else "",
+                            "${selectedClips.size} selected" + if (hidden > 0) " · $hidden hidden" else "",
+                            modifier = Modifier.weight(1f),
                             style = MaterialTheme.typography.labelLarge,
                             color = c.text.secondary
                         )
                         TextButton(onClick = { dropState.selectAll(selectableIds) }) { Text("All") }
-                        TextButton(onClick = { dropState.clear() }) { Text("Clear") }
+                        TextButton(onClick = dropState::clear) { Text("Clear") }
+                    } else {
+                        Text("Select clips", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
                     }
-                    TextButton(onClick = {
-                        dropState.clear()
-                    }) { Text("Done", color = c.accent.fg) }
+                    TextButton(onClick = dropState::clear) { Text("Done", color = c.accent.fg) }
                 } else {
+                    UniSyncSearchField(
+                        value = query,
+                        onValueChange = onQueryChange,
+                        placeholder = "Search clips",
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (peers.isNotEmpty() || activeSpace != null) {
+                        Box {
+                            UniSyncIconButton(
+                                UniSyncIcons.Phone,
+                                selectedPeerId?.let { id -> peers.firstOrNull { it.deviceId == id }?.deviceName }
+                                    ?.let { "Clip source: $it" } ?: "Clip sources and spaces",
+                                { showSources = true },
+                                tint = if (selectedPeerId != null) c.accent.fg else c.text.secondary
+                            )
+                            DropdownMenu(expanded = showSources, onDismissRequest = { showSources = false }) {
+                                if (peers.isNotEmpty()) {
+                                    DropdownMenuItem(text = { Text("All devices") }, onClick = {
+                                        onPeerChange(null); showSources = false
+                                    })
+                                    peers.forEach { peer ->
+                                        DropdownMenuItem(text = {
+                                            Text(if (peer.isSelf) "This phone" else peer.deviceName)
+                                        }, onClick = { onPeerChange(peer.deviceId); showSources = false })
+                                    }
+                                }
+                                if (activeSpace != null) DropdownMenuItem(text = { Text("Spaces · $activeSpace") }, onClick = {
+                                    showSources = false
+                                    onWorkspace(WorkspacePage.SPACES, null)
+                                })
+                            }
+                        }
+                    }
                     TextButton(onClick = { dropState.selectionArmed = true }) { Text("Select") }
                 }
             }
@@ -238,32 +273,16 @@ fun ClipboardScreen(
                     }
                 )
             }
-            UniSyncSearchField(
-                value = query,
-                onValueChange = onQueryChange,
-                placeholder = "Search clips, tags and image text",
-                modifier = Modifier.padding(horizontal = UniSyncSpacing.screen)
-            )
-            if (peers.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                PeerFilterStrip(
-                    peers = peers,
-                    selectedPeerId = selectedPeerId,
-                    onSelectPeer = onPeerChange
-                )
-            }
-            Spacer(Modifier.height(6.dp))
             UniSyncFilterChips(
-                options = ClipFilter.entries.toList(),
+                options = ClipFilter.contentFilters,
                 selected = filter,
-                label = { chipFilter ->
-                    if (chipFilter == ClipFilter.CODES && activeOtpCount > 0) {
-                        "${chipFilter.label} ($activeOtpCount)"
-                    } else {
-                        chipFilter.label
-                    }
+                label = { option ->
+                    if (option == ClipFilter.CODES && activeOtpCount > 0) "Codes ($activeOtpCount)" else option.label
                 },
-                onSelect = onFilterChange
+                onSelect = onFilterChange,
+                overflow = true,
+                pinned = pinnedOnly,
+                onTogglePinned = onTogglePinned
             )
             if (pendingRemovalCount > 0) {
                 RecentlyRemovedChip(pendingRemovalCount, pendingSecondsLeft) {
@@ -273,9 +292,14 @@ fun ClipboardScreen(
             }
             if (sections.isEmpty() && !hasMore && !loading && !loadFailed) {
                 EmptyFeed(
-                    searching = query.isNotBlank() || filter != ClipFilter.ALL || selectedPeerId != null,
+                    searching = query.isNotBlank() || filter != ClipFilter.ALL || selectedPeerId != null || pinnedOnly,
                     filter = filter,
-                    onCapture = actions::captureNow,
+                    onClearFilters = {
+                        onQueryChange("")
+                        onFilterChange(ClipFilter.ALL)
+                        onPeerChange(null)
+                        if (pinnedOnly) onTogglePinned()
+                    },
                     // Offered only when the engine has answered, so "none" is known and not assumed.
                     onPairDevice = onPairDevice.takeIf { status != null && peers.none { !it.isSelf } },
                     onAddTile = { requestAddTile(context, actions) }
@@ -502,7 +526,7 @@ fun ClipboardScreen(
         ExtendedFloatingActionButton(
             onClick = actions::captureNow,
             expanded = fabExpanded,
-            icon = { Icon(UniSyncIcons.Capture, contentDescription = null) },
+            icon = { Icon(UniSyncIcons.Capture, contentDescription = if (fabExpanded) null else "Sync clipboard") },
             text = { Text("Sync clipboard", style = MaterialTheme.typography.labelLarge) },
             containerColor = c.accent.solid,
             contentColor = c.accent.onSolid,
@@ -624,7 +648,8 @@ fun ClipboardScreen(
             repository = share.repository,
             onDone = {},
             onDismiss = share::close,
-            retained = share.draft
+            retained = share.draft,
+            onPairDevice = { onPairDevice?.invoke() }
         )
     }
 
@@ -636,9 +661,9 @@ fun ClipboardScreen(
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text(if (clips.size == 1) "Remove pinned item?" else "Remove ${clips.size} clips?") },
+            title = { Text(if (clips.size == 1) "Delete pinned clip?" else "Delete ${clips.size} clips?") },
             text = {
-                val where = if (actions.localOnlyDeletes) "this device" else "every device in your Circle"
+                val where = if (actions.localOnlyDeletes) "this device" else "all your paired devices"
                 Text(
                     if (clips.size == 1) "It will disappear from $where. You can undo for 60 seconds."
                     else "$pinnedCount pinned. They will disappear from $where. You can undo for 60 seconds."
@@ -691,7 +716,7 @@ private fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Unit
 private fun EmptyFeed(
     searching: Boolean,
     filter: ClipFilter,
-    onCapture: () -> Unit,
+    onClearFilters: () -> Unit,
     onPairDevice: (() -> Unit)?,
     onAddTile: () -> Unit
 ) {
@@ -700,7 +725,8 @@ private fun EmptyFeed(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(32.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(start = 32.dp, end = 32.dp, top = 24.dp, bottom = 88.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -713,8 +739,8 @@ private fun EmptyFeed(
         Spacer(Modifier.height(12.dp))
         Text(
             text = when {
+                searching && !isCodes -> "No matching clips"
                 isCodes -> "No active verification codes"
-                searching -> "No matching clips"
                 else -> "Nothing here yet"
             },
             style = MaterialTheme.typography.titleSmall,
@@ -724,7 +750,7 @@ private fun EmptyFeed(
         Text(
             text = when {
                 isCodes -> "SMS, email, and notification OTPs appear here automatically and expire after a few minutes."
-                searching -> "Try a different search or Smart View."
+                searching -> "Clear the filters to show all clips."
                 // Android 10 and later only let UniSync read a copy when the user asks for it.
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
                     "Copy something, then tap the Sync clipboard tile in Quick Settings."
@@ -734,11 +760,12 @@ private fun EmptyFeed(
             color = c.text.secondary,
             textAlign = TextAlign.Center
         )
-        if (!searching) {
-            Spacer(Modifier.height(16.dp))
-            TextButton(onClick = onCapture, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("Sync clipboard", color = c.accent.fg)
+        if (searching) {
+            TextButton(onClick = onClearFilters, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Clear filters")
             }
+        } else {
+            Spacer(Modifier.height(16.dp))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !isCodes) {
                 TextButton(onClick = onAddTile, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text("Add tile", color = c.accent.fg)

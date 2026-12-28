@@ -235,11 +235,16 @@ class SmartViewsAndBridgeTest {
         val imageItem = sampleItem(id = "8", primaryType = "Image", previewText = "", fileName = "shot.png", isPinned = true)
         val fileItem = sampleItem(id = "9", primaryType = "File", previewText = "", fileName = "spec.pdf")
 
-        // Smart Views chips check
         assertEquals(
-            listOf("All", "Pinned", "Codes", "Notes & Docs", "Web & Contacts", "Dev & Design", "Media", "Files"),
-            ClipFilter.entries.map { it.label }
+            listOf("All", "Codes", "Text", "Links", "Images", "Files", "Code", "Colors"),
+            ClipFilter.contentFilters.map { it.label }
         )
+        assertTrue(ClipFilter.TEXT.matches(plainNote))
+        assertTrue(ClipFilter.TEXT.matches(richNote))
+        assertFalse(ClipFilter.TEXT.matches(otpItem))
+        assertTrue(ClipFilter.LINKS.matches(urlItem))
+        assertTrue(ClipFilter.COLORS.matches(colorItem))
+        assertTrue(ClipFilter.IMAGES.matches(imageItem))
 
         assertTrue(ClipFilter.CODES.matches(otpItem))
         assertFalse(ClipFilter.NOTES.matches(otpItem))
