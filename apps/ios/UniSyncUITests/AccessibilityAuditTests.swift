@@ -190,8 +190,11 @@ final class AccessibilityAuditTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(caption.frame.minY, app.searchFields["Search settings"].firstMatch.frame.maxY)
         // The audit is right about the caption here. The other rows have moved under the bars, so they are not judged again.
         try app.performAccessibilityAudit(for: .contrast) { issue in
-            if issue.element == nil || issue.element?.label == Self.syncCaption {
-                XCTFail("Settings, in full view: \(issue.compactDescription): \(issue.element?.label ?? "no element")")
+            // The audit can also put a finding about the caption on the switch that holds it.
+            let element = issue.element
+            if element == nil || element?.label == Self.syncCaption || element?.identifier == "settings.automaticClipboardSync" {
+                let name = element.map { "\($0.elementType.rawValue) \($0.identifier) \($0.label) \($0.frame)" } ?? "no element"
+                XCTFail("Settings, in full view: \(issue.compactDescription): \(name)")
             }
             return true
         }
