@@ -2,6 +2,7 @@ import XCTest
 
 final class AccessibilityAuditTests: XCTestCase {
     private static let tabs = ["Clips", "Codes", "Transfers", "Settings"]
+    private static let syncCaption = "Prepare incoming text for Paste while UniSync is open."
 
     /// `.dynamicType` stays off. It asks again at larger sizes and reports every row that has moved off the screen
     /// by then. `testEveryTabFitsTheLargestText` opens the app at the largest size instead.
@@ -51,6 +52,41 @@ final class AccessibilityAuditTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(name.frame.height, whole.height - 2, size.rawValue)
             app.terminate()
         }
+    }
+
+    /// The audits below trust this measurement, so it must never pass text that a person cannot read.
+    func testTheContrastMeasurementRejectsFaintText() throws {
+        let area = CGRect(x: 0, y: 0, width: 90, height: 45)
+        func contrast(text: Int?, on background: Int, line: Int? = nil, area: CGRect = area) throws -> Double? {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 3
+            format.preferredRange = .standard
+            func color(_ level: Int) -> UIColor { UIColor(white: Double(level) / 255, alpha: 1) }
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 30, height: 15), format: format).image { context in
+                color(background).setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 30, height: 15))
+                if let text {
+                    ("Clips" as NSString).draw(at: CGPoint(x: 1, y: 1), withAttributes: [
+                        .font: UIFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: color(text),
+                    ])
+                }
+                if let line {
+                    color(line).setFill()
+                    context.fill(CGRect(x: 0, y: 7, width: 30, height: 1))
+                }
+            }
+            return Self.textContrast(in: try XCTUnwrap(image.cgImage), area: area)
+        }
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(contrast(text: 0x44, on: 0xFF)), 4.5)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(contrast(text: 0xFF, on: 0x22)), 4.5)
+        XCTAssertLessThan(try XCTUnwrap(contrast(text: 0xAA, on: 0xBB)), 1.5)
+        XCTAssertLessThan(try XCTUnwrap(contrast(text: 0xAA, on: 0xBB, line: 0x33)), 1.5)
+
+        XCTAssertNil(try contrast(text: nil, on: 0xBB), "nothing is drawn")
+        XCTAssertNil(try contrast(text: nil, on: 0xBB, line: 0x33), "a line is not text")
+        XCTAssertNil(try contrast(text: 0x44, on: 0xFF, area: .zero), "empty area")
+        XCTAssertNil(try contrast(text: 0x44, on: 0xFF, area: area.offsetBy(dx: 0, dy: 20)), "partly outside")
+        XCTAssertNil(try contrast(text: 0x44, on: 0xFF, area: area.offsetBy(dx: 0, dy: 100)), "outside")
     }
 
     @MainActor
@@ -111,7 +147,6 @@ final class AccessibilityAuditTests: XCTestCase {
             // The bar is drawn 5 points past its buttons, and its shadow (radius 12, 4 down) about 24 more.
             .insetBy(dx: -29, dy: -29).offsetBy(dx: 0, dy: 4)
         let screen = app.windows.firstMatch.frame
-        var cutByTheScreen: [String] = []
         try XCTContext.runActivity(named: tab) { _ in
             try app.performAccessibilityAudit(for: types) { issue in
                 if issue.auditType == .contrast, let element = issue.element {
@@ -121,14 +156,13 @@ final class AccessibilityAuditTests: XCTestCase {
                     // Pages scroll behind the dock and its shadow. The audit also reports captions that only touch
                     // the shadow, although their pixels measure 5.2:1 or more. The dock’s own names are still checked.
                     if !isDockName, dock.intersects(element.frame) { return true }
-                    // The bottom of the screen cuts through these letters, and iOS 27.3 judges the sliver that is left.
-                    // They are measured below, once they are in full view.
-                    if element.elementType == .staticText, element.frame.maxY > screen.maxY {
-                        cutByTheScreen.append(element.label)
-                        return true
-                    }
+                    // The bottom of an iPhone 16 screen cuts through this caption, and iOS 27.3 judges the 5 points that
+                    // are left. It is checked below, in full view.
+                    if tab == "Settings", element.elementType == .staticText, element.label == Self.syncCaption,
+                       element.frame.maxY > screen.maxY { return true }
                     // iOS 27.3 reports the selected name “Clips”, which measures 5.8:1. So measure what is drawn.
-                    if isDockName, dock.contains(element.frame), Self.contrast(in: element.frame) >= 4.5 { return true }
+                    if isDockName, dock.contains(element.frame), let contrast = Self.textContrast(at: element.frame),
+                       contrast >= 4.5 { return true }
                 }
                 // The system draws the prompt in these two on one line, and it only just fits a phone at the largest size.
                 if issue.auditType == .textClipped, let element = issue.element, element.elementType == .searchField,
@@ -138,43 +172,73 @@ final class AccessibilityAuditTests: XCTestCase {
                 return true
             }
         }
-        for label in cutByTheScreen {
-            let text = app.staticTexts[label].firstMatch
-            for _ in 0..<3 where text.frame.maxY > dock.minY {
-                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
-                start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -250)),
-                            withVelocity: .slow, thenHoldForDuration: 0.3)
+        // Always, because the audit can also miss a caption that is too faint while the screen cuts through it.
+        if tab == "Settings", types.contains(.contrast) { try checkSyncCaptionInFullView(app, above: dock) }
+    }
+
+    @MainActor
+    private func checkSyncCaptionInFullView(_ app: XCUIApplication, above dock: CGRect) throws {
+        let captions = app.staticTexts.matching(NSPredicate(format: "label == %@", Self.syncCaption))
+        XCTAssertEqual(captions.count, 1)
+        let caption = captions.firstMatch
+        for _ in 0..<3 where caption.frame.maxY > dock.minY {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -250)),
+                        withVelocity: .slow, thenHoldForDuration: 0.3)
+        }
+        XCTAssertLessThanOrEqual(caption.frame.maxY, dock.minY)
+        XCTAssertGreaterThanOrEqual(caption.frame.minY, app.searchFields["Search settings"].firstMatch.frame.maxY)
+        // The audit is right about the caption here. The other rows have moved under the bars, so they are not judged again.
+        try app.performAccessibilityAudit(for: .contrast) { issue in
+            if issue.element == nil || issue.element?.label == Self.syncCaption {
+                XCTFail("Settings, in full view: \(issue.compactDescription): \(issue.element?.label ?? "no element")")
             }
-            XCTAssertLessThanOrEqual(text.frame.maxY, dock.minY, label)
-            XCTAssertGreaterThanOrEqual(Self.contrast(in: text.frame), 4.5, "\(tab): \(label)")
+            return true
         }
     }
 
-    /// The contrast between the most common color in an area of the screen and the strongest color drawn on it.
     @MainActor
-    private static func contrast(in frame: CGRect) -> Double {
+    private static func textContrast(at frame: CGRect) -> Double? {
         let screenshot = XCUIScreen.main.screenshot().image
-        let area = frame.applying(CGAffineTransform(scaleX: screenshot.scale, y: screenshot.scale)).integral
-        guard let image = screenshot.cgImage?.cropping(to: area) else { return 0 }
-        var pixels = [UInt8](repeating: 0, count: image.width * image.height * 4)
-        CGContext(data: &pixels, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
-                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?
-            .draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        let colors = stride(from: 0, to: pixels.count, by: 4).map { Array(pixels[$0..<$0 + 3]) }
-        let counts = Dictionary(colors.map { ($0, 1) }, uniquingKeysWith: +)
-        guard let background = counts.max(by: { $0.value < $1.value })?.key else { return 0 }
-        func luminance(_ color: [UInt8]) -> Double {
-            let linear = color.map { value -> Double in
-                let level = Double(value) / 255
+        guard let image = screenshot.cgImage else { return nil }
+        return textContrast(in: image, area: frame.applying(CGAffineTransform(scaleX: screenshot.scale, y: screenshot.scale)))
+    }
+
+    /// The contrast that at least half of the drawn pixels reach against what is behind them. It is nil when the area is
+    /// not all in the image, or when what is drawn there does not look like text. Soft edges of letters count too, so
+    /// this is a little below the contrast of the color itself.
+    private static func textContrast(in image: CGImage, area: CGRect) -> Double? {
+        let area = area.integral
+        // `cropping` gives back a smaller image when part of the area is outside.
+        guard area.width >= 1, area.height >= 1,
+              CGRect(x: 0, y: 0, width: image.width, height: image.height).contains(area),
+              let crop = image.cropping(to: area), crop.width == Int(area.width), crop.height == Int(area.height),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8,
+                                      bytesPerRow: crop.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+        guard let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+
+        let luminances = (0..<crop.width * crop.height).map { pixel -> Double in
+            let linear = (0..<3).map { channel -> Double in
+                let level = Double(bytes[pixel * 4 + channel]) / 255
                 return level <= 0.04045 ? level / 12.92 : pow((level + 0.055) / 1.055, 2.4)
             }
             return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
         }
-        let base = luminance(background)
-        // A few stray pixels are not the color of the text.
-        return counts.filter { $0.value * 300 >= colors.count }.keys.map { color in
-            let other = luminance(color)
-            return (max(base, other) + 0.05) / (min(base, other) + 0.05)
-        }.max() ?? 0
+        // Text covers well under half of its own frame, so the middle value is the background, also on the dock’s glass.
+        let background = luminances.sorted()[luminances.count / 2]
+        let drawn = luminances.enumerated().compactMap { pixel, luminance -> (pixel: Int, contrast: Double)? in
+            let contrast = (max(luminance, background) + 0.05) / (min(luminance, background) + 0.05)
+            return contrast >= 1.1 ? (pixel, contrast) : nil
+        }
+        // Real labels cover 14 to 31% of the area, over 65% or more of its height and width. A line or a speck does not.
+        let share = Double(drawn.count) / Double(luminances.count)
+        let rows = Set(drawn.map { $0.pixel / crop.width }).count
+        let columns = Set(drawn.map { $0.pixel % crop.width }).count
+        guard (0.08...0.45).contains(share), rows * 2 >= crop.height, columns * 2 >= crop.width else { return nil }
+        return drawn.map(\.contrast).sorted()[drawn.count / 2]
     }
 }
