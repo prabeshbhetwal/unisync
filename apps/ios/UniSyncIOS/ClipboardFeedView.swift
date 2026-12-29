@@ -1004,8 +1004,9 @@ struct InlineStreamRow: View {
                                           ? .system(.subheadline, design: .monospaced).weight(.medium)
                                           : .subheadline.weight(.medium))
                                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
-                                    .lineLimit(typeSize.isAccessibilitySize ? 3 : isExpanded ? 2 : 1)
+                                    .lineLimit(typeSize.isAccessibilitySize ? 3 : isExpanded || typeSize > .large ? 2 : 1)
                                     .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
 
                                 if item.pinned {
                                     Image(systemName: "pin.fill")
@@ -1015,14 +1016,16 @@ struct InlineStreamRow: View {
                                 }
                             }
 
-                            let metadata = typeSize.isAccessibilitySize
+                            let metadata = typeSize > .large
                                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
                                 : AnyLayout(HStackLayout(spacing: 6))
                             metadata {
                                 Text(subtitleMeta)
                                     .font(.caption)
                                     .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
-                                    .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
+                                    .multilineTextAlignment(.leading)
+                                    // A list squeezes a row that asks for more height, and would cut a long device name.
+                                    .fixedSize(horizontal: false, vertical: true)
 
                                 // Beside the name it would leave too little width and break words in half.
                                 if typeSize.isAccessibilitySize { age }

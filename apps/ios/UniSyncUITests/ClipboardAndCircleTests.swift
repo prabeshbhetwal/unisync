@@ -559,11 +559,32 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["clipboard.smartViews"].firstMatch.waitForExistence(timeout: 10))
         let pinned = app.buttons["smartView.Pinned"].firstMatch
         if pinned.isSelected != (title == "Pinned") { pinned.tap() }
+        expectation(for: NSPredicate(format: "selected == %@", NSNumber(value: title == "Pinned")), evaluatedWith: pinned)
+        waitForExpectations(timeout: 5)
         guard title != "Pinned" else { return }
         let chip = app.buttons["smartView.\(title)"].firstMatch
-        if !chip.exists { app.buttons["smartView.more"].firstMatch.tap() }
+        let more = app.buttons["smartView.more"].firstMatch
+        let isInMenu = !chip.exists
+        if isInMenu { more.tap() }
         XCTAssertTrue(chip.waitForExistence(timeout: 5))
+        expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: chip)
+        waitForExpectations(timeout: 5)
         chip.tap()
+        // On a slow machine the menu can still be opening and miss the tap. Left open, it takes the next one.
+        // A menu that is only slow to close must not be tapped again.
+        if isInMenu {
+            if !chip.waitForNonExistence(timeout: 3), !(more.exists && more.value as? String == title), chip.isHittable {
+                chip.tap()
+            }
+            XCTAssertTrue(chip.waitForNonExistence(timeout: 3), "The filter menu is still open.")
+        }
+        // A closed menu does not prove that the filter changed. A filter under More shows as the value of that button.
+        if isInMenu {
+            expectation(for: NSPredicate(format: "value == %@", title), evaluatedWith: more)
+        } else {
+            expectation(for: NSPredicate(format: "selected == true"), evaluatedWith: chip)
+        }
+        waitForExpectations(timeout: 5)
     }
 
     @MainActor
