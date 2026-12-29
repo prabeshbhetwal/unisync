@@ -6,9 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.14.0] - 2026-12-29
+## [0.14.1] - 2026-12-29
 
-A design and usability release for every app. The overall look stays the same, but text is easier to read, wording matches everywhere, and many controls that were cut off, hidden or misleading are fixed.
+A design and usability release for every app. The overall look stays the same, but text is easier to read, wording matches everywhere, and many controls that were cut off, hidden or misleading are fixed. It also contains the changes prepared for 0.14.0, which was not published.
 
 ### Added
 - On a Mac, **Settings → Shortcuts** and the setup screen show whether UniSync may paste for you, with a button to allow it. Without permission, the Quick Shelf and Copied Stack say that they only copy.
@@ -31,7 +31,7 @@ A design and usability release for every app. The overall look stays the same, b
 - On Android, hidden verification codes stay private in the clipboard keyboard.
 - On iPhone and iPad, pasting a link or plain text works. A paste stops with a message if the space changes, and an app that does not answer no longer holds it up.
 - On iPhone and iPad, Team sends show how many devices received the clip, are still waiting, or were not reached. Deleting a pinned clip always asks first.
-- At the largest text sizes on iPhone and iPad, names wrap instead of being cut off, and VoiceOver reaches only the tab you can see.
+- At larger text sizes on iPhone and iPad, clip names get more lines and device names always show in full. VoiceOver reaches only the tab you can see.
 - On Android, the share screen stays open until the result is known.
 - The small paste windows on the desktop fit their content, so menus, buttons and long device names are not cut off.
 - Messages about backups on Android, iPhone and iPad say correctly that clips go back to the space they came from. Clips from older backups go into Personal.
