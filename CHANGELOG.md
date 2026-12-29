@@ -6,7 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
+A design and usability release for every app. The overall look stays the same, but text is easier to read, wording matches everywhere, and many controls that were cut off, hidden or misleading are fixed.
+
+### Added
+- On a Mac, **Settings → Shortcuts** and the setup screen show whether UniSync may paste for you, with a button to allow it. Without permission, the Quick Shelf and Copied Stack say that they only copy.
+- Delete a sorting rule for Personal and Work on the desktop, with Undo. Before, you could only switch it off.
+- On a wide iPad, the open clip sits beside the list. Choosing another clip asks before dropping unsaved edits.
+- In Web Companion, create or paste a private relay setup link, and remove all example clips together.
+
+### Changed
+- Small text, outlines and status colors have more contrast in light and dark. Accent colors match in every app.
+- The same words are used everywhere: **Devices** for your own, **Team** for other people, **Delete**, and **verification code**. Technical words are gone from menus and messages.
+- On phones, every icon in the bottom bar has a name, and Devices, Team and Quick Shelf are easier to find.
+- Desktop Settings is grouped into plain categories, and its search finds settings by what they do.
+- Setup starts with connecting your own devices.
+- On a Mac, clicking the menu bar icon opens the menu. Choose **Open UniSync** there to open the window.
+- New Mac installs open the Quick Shelf with ⌥⇧S, so ⇧⌘V still pastes plain text in other apps. Shortcuts you have saved stay as they are.
+- On Android, sharing to UniSync while sync is stopped now says that sync is off and saves nothing. Before, it quietly turned sync back on.
+
 ### Fixed
+- With Work Safe on, the Quick Shelf and Copied Stack use a separate window that only ever holds Work clips, so a Personal clip cannot appear for a moment as they open.
+- On Android, hidden verification codes stay private in the clipboard keyboard.
+- On iPhone and iPad, pasting a link or plain text works. A paste stops with a message if the space changes, and an app that does not answer no longer holds it up.
+- On iPhone and iPad, Team sends show how many devices received the clip, are still waiting, or were not reached. Deleting a pinned clip always asks first.
+- At the largest text sizes on iPhone and iPad, names wrap instead of being cut off, and VoiceOver reaches only the tab you can see.
+- On Android, the share screen stays open until the result is known.
+- The small paste windows on the desktop fit their content, so menus, buttons and long device names are not cut off.
+- Messages about backups on Android, iPhone and iPad say correctly that clips go back to the space they came from. Clips from older backups go into Personal.
+- In the browser extension, hidden codes are not read aloud, and the code prompt stays closed after a paste.
 - Cleaning up storage on a phone waits briefly when UniSync is saving a clip, and tells you if it could not run. Before, it could finish without cleaning anything.
 
 ## [0.13.0] - 2026-12-28

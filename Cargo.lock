@@ -7068,7 +7068,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "unisync-cli"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "clap",
@@ -7093,7 +7093,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "age",
  "argon2",
@@ -7149,7 +7149,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-desktop"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -7184,7 +7184,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-desktop-clipboard"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "tempfile",
  "tokio",
@@ -7194,7 +7194,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-ffi"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "android_logger",
  "base64 0.22.1",
@@ -7215,7 +7215,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-mcp"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "clap",
@@ -7237,7 +7237,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-platform-linux"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "ciborium",
@@ -7260,7 +7260,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-platform-macos"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "ciborium",
@@ -7283,7 +7283,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-platform-windows"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "hex",
  "image",
@@ -7302,7 +7302,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-plugins"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "hex",
@@ -7318,14 +7318,14 @@ dependencies = [
 
 [[package]]
 name = "unisync-presence"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "unisync-protocol"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -7339,7 +7339,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-relay"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blake3",
  "clap",
@@ -7360,7 +7360,7 @@ dependencies = [
 
 [[package]]
 name = "unisync-sqlcipher"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cc",
  "sqlcipher-src",
