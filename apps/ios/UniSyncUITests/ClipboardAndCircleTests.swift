@@ -571,8 +571,11 @@ final class ClipboardAndCircleTests: XCTestCase {
         waitForExpectations(timeout: 5)
         chip.tap()
         // On a slow machine the menu can still be opening and miss the tap. Left open, it takes the next one.
-        if isInMenu, !chip.waitForNonExistence(timeout: 3) {
-            chip.tap()
+        // A menu that is only slow to close must not be tapped again.
+        if isInMenu {
+            if !chip.waitForNonExistence(timeout: 3), !(more.exists && more.value as? String == title), chip.isHittable {
+                chip.tap()
+            }
             XCTAssertTrue(chip.waitForNonExistence(timeout: 3), "The filter menu is still open.")
         }
         // A closed menu does not prove that the filter changed. A filter under More shows as the value of that button.
