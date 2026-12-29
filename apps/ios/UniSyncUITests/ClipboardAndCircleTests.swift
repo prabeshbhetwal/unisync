@@ -561,9 +561,15 @@ final class ClipboardAndCircleTests: XCTestCase {
         if pinned.isSelected != (title == "Pinned") { pinned.tap() }
         guard title != "Pinned" else { return }
         let chip = app.buttons["smartView.\(title)"].firstMatch
-        if !chip.exists { app.buttons["smartView.more"].firstMatch.tap() }
+        let isInMenu = !chip.exists
+        if isInMenu { app.buttons["smartView.more"].firstMatch.tap() }
         XCTAssertTrue(chip.waitForExistence(timeout: 5))
         chip.tap()
+        // On a slow machine the menu can still be opening and miss the tap. Left open, it takes the next one.
+        if isInMenu, !chip.waitForNonExistence(timeout: 3) {
+            chip.tap()
+            XCTAssertTrue(chip.waitForNonExistence(timeout: 3), "The filter menu is still open.")
+        }
     }
 
     @MainActor
