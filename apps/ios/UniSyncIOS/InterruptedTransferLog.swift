@@ -16,8 +16,32 @@ enum InterruptedTransferLog {
 
     static func save(_ records: [InterruptedTransferRecord]) {
         let kept = Array(records.prefix(limit))
+        write(kept, to: file)
+    }
+
+    private static var pendingTextFile: URL {
+        URL.applicationSupportDirectory.appending(path: "pending-transfer-text.json", directoryHint: .notDirectory)
+    }
+
+    static func loadPendingText() -> [CompanionTextCheckpoint] {
+        guard let data = try? Data(contentsOf: pendingTextFile) else { return [] }
+        return (try? JSONDecoder().decode([CompanionTextCheckpoint].self, from: data)) ?? []
+    }
+
+    static func savePendingText(_ entries: [CompanionTextCheckpoint]) {
+        write(entries, to: pendingTextFile)
+    }
+
+    /// Finish queued checkpoints before releasing iOS background execution time.
+    static func flush() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
+    private static func write<T: Encodable & Sendable>(_ value: T, to file: URL) {
         queue.async {
-            guard let data = try? JSONEncoder().encode(kept) else { return }
+            guard let data = try? JSONEncoder().encode(value) else { return }
             try? FileManager.default.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
             try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             UniSyncSharedContainer.applyStorageProtection(to: file)

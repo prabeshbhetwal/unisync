@@ -64,7 +64,7 @@ struct CopiedStackView: View {
         return byID.values.sorted { lhs, rhs in
             if lhs.isOtp != rhs.isOtp { return lhs.isOtp }
             if lhs.pinned != rhs.pinned { return lhs.pinned }
-            return lhs.updatedAt > rhs.updatedAt
+            return lhs.wasCopiedAfter(rhs)
         }
     }
 

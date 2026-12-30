@@ -22,6 +22,8 @@ struct ShareSheetView: View {
     @State private var reviewAttempt = 0
     @State private var loadingTeams = false
     @State private var sending = false
+    @State private var canCancelSend = false
+    @State private var sendProgressText = "Working…"
     @State private var submitTask: Task<Void, Never>?
     @State private var leftDuringReview = false
     @State private var confirm = false
@@ -94,14 +96,28 @@ struct ShareSheetView: View {
                     }
                     if draft.destination == .circle, clips.contains(where: \.isOtp) {
                         Text("Verification codes use the separate code sync settings.").font(.footnote)
-                    } else if draft.destination == .circle, !draft.circleNote.isEmpty {
+                    } else if draft.destination == .circle, !draft.trimmedCircleNote.isEmpty {
                         Text("With a note, clips are sent as file transfers. Text becomes a .txt file.")
                             .font(.footnote).foregroundStyle(.secondaryText)
+                    } else if draft.destination == .circle {
+                        let hasAttachments = clips.contains { $0.type == .file || $0.type == .image }
+                        let hasNonAttachments = clips.contains { $0.type != .file && $0.type != .image }
+                        if hasAttachments && hasNonAttachments {
+                            Text("Images and files send as full originals via Transfers. Text clips stay as text.")
+                                .font(.footnote).foregroundStyle(.secondaryText)
+                        } else if hasAttachments {
+                            Text("Images and files send as full originals via Transfers.")
+                                .font(.footnote).foregroundStyle(.secondaryText)
+                        }
                     }
                     if draft.destination == .clipboard, ids.count > 1 {
                         Text("Tags are added to all selected clips.").font(.footnote).foregroundStyle(.secondaryText)
                     }
-                    if draft.destination == .clipboard, let problem { Text(problem).font(.footnote).foregroundStyle(.secondaryText) }
+                    if (draft.destination == .clipboard || draft.destination == .circle), let problem {
+                        Text(problem)
+                            .font(.footnote)
+                            .foregroundStyle(UniSyncTokens.color("status.danger.fg", colors))
+                    }
                     if ids.count == 1, let clip = clips.first, !clip.isOtp {
                         Button("Share with another app", systemImage: "square.and.arrow.up") { external = true }
                             .sheet(isPresented: $external) {
@@ -127,6 +143,9 @@ struct ShareSheetView: View {
                 Button("Close") { dismiss() }.disabled(sending)
             }
         }
+        .onChange(of: draft.destination) { _, _ in
+            problem = nil
+        }
         .onChange(of: phase) { _, phase in
             if phase == .background, sending, draft.destination == .teams {
                 leftDuringReview = true
@@ -135,12 +154,30 @@ struct ShareSheetView: View {
         }
         .onDisappear {
             delivery.undo()
-            submitTask?.cancel()
+            // Once a Circle send has started native offers/syncs (canCancelSend == false),
+            // let it finish recording and syncing companion text instead of dropping pending text.
+            if draft.destination != .circle || canCancelSend {
+                submitTask?.cancel()
+            }
         }
         .interactiveDismissDisabled(sending)
         .safeAreaInset(edge: .bottom) {
-            if sending { ShareProgress(delivery: delivery, fallback: "Working…") }
-            else if result == nil {
+            if sending {
+                if draft.destination == .teams {
+                    ShareProgress(delivery: delivery, fallback: "Working…")
+                } else {
+                    HStack {
+                        ProgressView()
+                        Text(sendProgressText)
+                        Spacer()
+                        if canCancelSend {
+                            Button("Cancel") { cancelInFlightSend() }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding()
+                }
+            } else if result == nil {
                 Button {
                     if draft.destination == .clipboard { submit() } else { confirm = true }
                 } label: {
@@ -200,13 +237,28 @@ struct ShareSheetView: View {
         } catch { if !Task.isCancelled { teamStatus = error.localizedDescription } }
     }
 
+    private func cancelInFlightSend() {
+        guard canCancelSend else { return }
+        canCancelSend = false
+        sendProgressText = "Cancelling…"
+        submitTask?.cancel()
+    }
+
     private func submit() {
         guard ready else { return }
         sending = true
+        canCancelSend = draft.destination == .circle
+        sendProgressText = draft.destination == .circle ? "Preparing…" : "Working…"
         leftDuringReview = false
         problem = nil
         submitTask = Task {
-            defer { submitTask = nil; sending = false; store.refresh() }
+            defer {
+                submitTask = nil
+                sending = false
+                canCancelSend = false
+                sendProgressText = "Working…"
+                store.refresh()
+            }
             do {
                 for id in ids {
                     try Task.checkCancellation()
@@ -225,11 +277,19 @@ struct ShareSheetView: View {
                     try await save()
                     result = "Saved to Clipboard"
                 case .circle:
-                    result = try await sendToCircle()
+                    let outcome = try await sendToCircle()
+                    result = outcome.message
+                }
+            } catch is CancellationError {
+                if draft.destination == .circle {
+                    problem = "Send cancelled."
                 }
             } catch {
-                if draft.destination == .clipboard { problem = error.localizedDescription }
-                else { result = error.localizedDescription + "\nCheck history before trying again." }
+                if draft.destination == .clipboard || draft.destination == .circle {
+                    problem = error.localizedDescription
+                } else {
+                    result = error.localizedDescription + "\nCheck history before trying again."
+                }
             }
         }
     }
@@ -255,34 +315,13 @@ struct ShareSheetView: View {
         }
     }
 
-    private func sendToCircle() async throws -> String {
-        guard clips.count == ids.count else { throw SharedBridgeError(message: "A clip is no longer available.") }
-        if draft.circleNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            var acknowledged = 0
-            for peer in draft.devices {
-                for id in ids {
-                    let data = try await MobileWorkspace.request("workspace.sync", ["device_id": peer, "item_id": id.uuidString])
-                    if data["acknowledged"] as? Bool == true { acknowledged += 1 }
-                }
-            }
-            return "\(acknowledged) of \(ids.count * draft.devices.count) sync requests confirmed."
-        }
-        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        var urls: [URL] = []
-        for (index, clip) in clips.enumerated() {
-            if clip.type == .file || clip.type == .image {
-                urls += try await store.prepareAttachments(clip)
-            } else {
-                let url = directory.appending(path: "Clip-\(index + 1).txt")
-                let text = try await store.fullText(clip)
-                try text.write(to: url, atomically: true, encoding: .utf8)
-                urls.append(url)
-            }
-        }
-        for id in ids { try await store.requireVisible(id) }
-        let batch = try await store.startFileTransferBatch(toPeerIds: draft.devices.sorted(), urls: urls, note: draft.circleNote)
-        return batch.targetSummaryBadge + " · Check Transfers for progress."
+    private func sendToCircle() async throws -> CircleShareResult {
+        let plan = try draft.circleSharePlan(for: clips, expectedIDs: ids)
+        return try await store.sendStoredClipsToCircle(
+            plan: plan,
+            clips: clips,
+            onPhaseChange: { sendProgressText = $0 },
+            onOffersStarting: { canCancelSend = false }
+        )
     }
 }

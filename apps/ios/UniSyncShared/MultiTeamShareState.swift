@@ -49,6 +49,49 @@ struct MultiTeamShareState {
     }
 
     var trimmedDescription: String { clipboardDescription.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var trimmedCircleNote: String { circleNote.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func circleSharePlan(for clips: [PasteItem], expectedIDs: [UUID]) throws -> CircleSharePlan {
+        guard destination == .circle else {
+            throw SharedBridgeError(message: "Select Devices to send directly to a device.")
+        }
+        guard !expectedIDs.isEmpty,
+              clips.count == expectedIDs.count,
+              Set(expectedIDs).count == expectedIDs.count,
+              clips.map(\.id) == expectedIDs else {
+            throw SharedBridgeError(message: "A clip is no longer available.")
+        }
+        guard !clips.contains(where: \.isOtp) else {
+            throw SharedBridgeError(message: "Verification codes use the separate code sync settings.")
+        }
+        let peerIDs = Array(
+            Set(devices.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+        guard !peerIDs.isEmpty else {
+            throw SharedBridgeError(message: "Choose at least one recipient device.")
+        }
+        let note = trimmedCircleNote
+        let attachmentClips = clips.filter { $0.type == .file || $0.type == .image }
+        let nonAttachmentClips = clips.filter { $0.type != .file && $0.type != .image }
+
+        if attachmentClips.isEmpty && note.isEmpty {
+            return .workspaceSync(peerIDs: peerIDs, itemIDs: expectedIDs)
+        }
+        if !attachmentClips.isEmpty && !nonAttachmentClips.isEmpty && note.isEmpty {
+            return .mixed(
+                peerIDs: peerIDs,
+                transferEntries: attachmentClips.map { .attachment($0.id) },
+                syncItemIDs: nonAttachmentClips.map(\.id)
+            )
+        }
+        let entries: [CircleSharePlan.TransferEntry] = clips.enumerated().map { index, clip in
+            if clip.type == .file || clip.type == .image {
+                return .attachment(clip.id)
+            }
+            return .textFile(clip.id, fileName: "Clip-\(index + 1).txt")
+        }
+        return .directFileTransfer(peerIDs: peerIDs, entries: entries, note: note.isEmpty ? nil : note)
+    }
 
     @MainActor static func loadDescription(id: UUID, using request: ShareRequest = MobileWorkspace.request) async throws -> String {
         let data = try await request("share.metadata", ["item_id": id.uuidString])
@@ -126,6 +169,400 @@ struct MultiTeamShareState {
         if !message.isEmpty { args["message"] = message }
         if let teamSpace { args["target_space"] = teamSpace }
         return args
+    }
+}
+
+enum CircleSharePlan: Equatable, Sendable {
+    enum TransferEntry: Equatable, Sendable {
+        case attachment(UUID)
+        case textFile(UUID, fileName: String)
+
+        var itemID: UUID {
+            switch self {
+            case let .attachment(id), let .textFile(id, _):
+                return id
+            }
+        }
+    }
+
+    case workspaceSync(peerIDs: [String], itemIDs: [UUID])
+    case directFileTransfer(peerIDs: [String], entries: [TransferEntry], note: String?)
+    case mixed(peerIDs: [String], transferEntries: [TransferEntry], syncItemIDs: [UUID])
+
+    var peerIDs: [String] {
+        switch self {
+        case let .workspaceSync(peerIDs, _),
+             let .directFileTransfer(peerIDs, _, _),
+             let .mixed(peerIDs, _, _):
+            return peerIDs
+        }
+    }
+
+    var transferEntries: [TransferEntry] {
+        switch self {
+        case .workspaceSync:
+            return []
+        case let .directFileTransfer(_, entries, _),
+             let .mixed(_, entries, _):
+            return entries
+        }
+    }
+
+    var transferSourceItemIDs: [UUID] {
+        var seen = Set<UUID>()
+        return transferEntries.map(\.itemID).filter { seen.insert($0).inserted }
+    }
+
+    var syncItemIDs: [UUID] {
+        switch self {
+        case let .workspaceSync(_, itemIDs),
+             let .mixed(_, _, itemIDs):
+            return itemIDs
+        case .directFileTransfer:
+            return []
+        }
+    }
+
+    var note: String? {
+        switch self {
+        case let .directFileTransfer(_, _, note):
+            return note
+        case .workspaceSync, .mixed:
+            return nil
+        }
+    }
+
+    var allItemIDs: [UUID] {
+        var seen = Set<UUID>()
+        return (transferSourceItemIDs + syncItemIDs).filter { seen.insert($0).inserted }
+    }
+}
+
+struct CircleShareResult: Equatable, Sendable {
+    let message: String
+    let fullyConfirmed: Bool
+    let pendingTextByPeer: [String: [UUID]]
+
+    init(
+        message: String,
+        fullyConfirmed: Bool,
+        pendingTextByPeer: [String: [UUID]] = [:]
+    ) {
+        self.message = message
+        self.fullyConfirmed = fullyConfirmed
+        self.pendingTextByPeer = pendingTextByPeer
+    }
+}
+
+@MainActor
+enum CircleShareExecutor {
+    static func execute(
+        plan: CircleSharePlan,
+        clips: [PasteItem],
+        requireVisible: @MainActor (UUID) async throws -> Void,
+        prepareAttachments: @MainActor (PasteItem) async throws -> [URL],
+        textRepresentations: @MainActor (PasteItem) async throws -> NativeItemText,
+        offerFiles: @MainActor (_ peerIDs: [String], _ urls: [URL], _ note: String?, _ sourceItemIDs: [UUID], _ onOffersStarting: (@MainActor () -> Void)?) async throws -> SendBatchOfferResult,
+        syncClip: @MainActor (_ peerID: String, _ itemID: UUID) async throws -> Bool,
+        syncCompanion: (@MainActor (_ peerID: String, _ itemID: UUID, _ transferID: String) async throws -> Bool)? = nil,
+        onPendingTextUpdate: (@MainActor (_ batchID: UUID, _ peerID: String, _ transferID: String, _ remainingItemIDs: [UUID]) -> Void)? = nil,
+        onPendingTextSyncingChange: (@MainActor (_ batchID: UUID, _ peerID: String, _ active: Bool) -> Void)? = nil,
+        onPhaseChange: (@MainActor (String) -> Void)? = nil,
+        onOffersStarting: (@MainActor () -> Void)? = nil,
+        temporaryRoot: URL = URL.temporaryDirectory
+    ) async throws -> CircleShareResult {
+        try Task.checkCancellation()
+        let clipsByID = Dictionary(clips.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        onPhaseChange?("Checking clips…")
+        for id in plan.allItemIDs {
+            try Task.checkCancellation()
+            try await requireVisible(id)
+            try Task.checkCancellation()
+        }
+
+        let transferEntries = plan.transferEntries
+        let needsTempDirectory = transferEntries.contains {
+            if case .textFile = $0 { return true }
+            return false
+        }
+        let tempDir: URL?
+        if needsTempDirectory {
+            let dir = temporaryRoot.appending(path: "unisync-share-\(UUID().uuidString)", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            tempDir = dir
+        } else {
+            tempDir = nil
+        }
+        defer {
+            if let tempDir {
+                try? FileManager.default.removeItem(at: tempDir)
+            }
+        }
+
+        var urls: [URL] = []
+        if !transferEntries.isEmpty {
+            onPhaseChange?("Preparing files…")
+            for entry in transferEntries {
+                try Task.checkCancellation()
+                switch entry {
+                case let .attachment(id):
+                    guard let clip = clipsByID[id] else {
+                        throw SharedBridgeError(message: "A clip is no longer available.")
+                    }
+                    let prepared = try await prepareAttachments(clip)
+                    try Task.checkCancellation()
+                    guard !prepared.isEmpty else {
+                        throw SharedBridgeError(message: "Couldn’t prepare every attachment. Nothing was sent.")
+                    }
+                    urls += prepared
+                case let .textFile(id, fileName):
+                    guard let clip = clipsByID[id], let tempDir else {
+                        throw SharedBridgeError(message: "A clip is no longer available.")
+                    }
+                    let content = try await textRepresentations(clip)
+                    try Task.checkCancellation()
+                    urls.append(try content.writeShareFile(to: tempDir.appending(path: fileName)))
+                }
+            }
+
+            // Re-verify Space visibility and cancellation after potentially slow materialization.
+            for id in plan.allItemIDs {
+                try Task.checkCancellation()
+                try await requireVisible(id)
+                try Task.checkCancellation()
+            }
+        }
+
+        switch plan {
+        case let .workspaceSync(peerIDs, itemIDs):
+            try Task.checkCancellation()
+            onOffersStarting?()
+            onPhaseChange?("Syncing to devices…")
+            let outcome = try await runWorkspaceSync(peerIDs: peerIDs, itemIDs: itemIDs, syncClip: syncClip)
+            guard outcome.acknowledged > 0 else {
+                throw SharedBridgeError(
+                    message: outcome.firstError ?? "No device confirmed the sync request. Check that it’s online and try again."
+                )
+            }
+            let fullyConfirmed = outcome.acknowledged == outcome.total && outcome.failed == 0
+            let message: String
+            if fullyConfirmed {
+                message = outcome.total == 1
+                    ? "Synced to device."
+                    : "\(outcome.acknowledged) of \(outcome.total) sync requests confirmed."
+            } else {
+                message = "\(outcome.acknowledged) of \(outcome.total) sync requests confirmed."
+            }
+            return CircleShareResult(message: message, fullyConfirmed: fullyConfirmed)
+
+        case let .directFileTransfer(peerIDs, _, note):
+            try Task.checkCancellation()
+            onPhaseChange?("Starting transfer…")
+            let offer = try await offerFiles(peerIDs, urls, note, plan.transferSourceItemIDs, onOffersStarting)
+            return try evaluateOfferResult(offer, totalPeers: peerIDs.count)
+
+        case let .mixed(peerIDs, _, syncItemIDs):
+            try Task.checkCancellation()
+            onPhaseChange?("Starting transfer…")
+            let normalizedSyncIDs = SendBatchState.normalizeSourceItemIDs(syncItemIDs)
+            let offer = try await offerFiles(peerIDs, urls, nil, plan.transferSourceItemIDs, onOffersStarting)
+            let transferOutcome = try evaluateOfferResult(offer, totalPeers: peerIDs.count)
+            // Companion text is only attempted for peers with a safely confirmed file offer
+            // (never failed or unconfirmed offers). Any remaining unconfirmed text IDs are
+            // tracked per peer so Transfers can retry only the missing text without resending files.
+            let confirmedTargets: [(peerID: String, transferID: String)] = offer.confirmedRecipients.compactMap { recipient in
+                guard let transferID = recipient.transferId else { return nil }
+                return (recipient.peerId, transferID)
+            }
+            let confirmedTransferByPeer = Dictionary(
+                confirmedTargets.map { ($0.peerID, $0.transferID) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            var activeSyncPeers = Set(confirmedTargets.map(\.peerID))
+            for target in confirmedTargets {
+                onPendingTextSyncingChange?(offer.batch.id, target.peerID, true)
+            }
+            defer {
+                for target in confirmedTargets where activeSyncPeers.remove(target.peerID) != nil {
+                    onPendingTextSyncingChange?(offer.batch.id, target.peerID, false)
+                }
+            }
+
+            let total = peerIDs.count * normalizedSyncIDs.count
+            var confirmed = 0
+            var remainingByPeer: [String: [UUID]] = [:]
+            for recipient in offer.batch.recipients where recipient.isPaired {
+                let peer = recipient.peerId
+                guard let transferID = confirmedTransferByPeer[peer] else {
+                    if !normalizedSyncIDs.isEmpty {
+                        remainingByPeer[peer] = normalizedSyncIDs
+                    }
+                    continue
+                }
+                let remaining = await sendPendingText(
+                    peerID: peer,
+                    itemIDs: normalizedSyncIDs,
+                    syncClip: { peerID, itemID in
+                        if let syncCompanion {
+                            return try await syncCompanion(peerID, itemID, transferID)
+                        }
+                        return try await syncClip(peerID, itemID)
+                    },
+                    onProgress: { currentRemaining in
+                        onPendingTextUpdate?(offer.batch.id, peer, transferID, currentRemaining)
+                    }
+                )
+                onPendingTextUpdate?(offer.batch.id, peer, transferID, remaining)
+                if activeSyncPeers.remove(peer) != nil {
+                    onPendingTextSyncingChange?(offer.batch.id, peer, false)
+                }
+                confirmed += normalizedSyncIDs.count - remaining.count
+                if !remaining.isEmpty {
+                    remainingByPeer[peer] = remaining
+                }
+            }
+            let textWord = total == 1 ? "text clip" : "text clips"
+            let syncMessage = confirmed == total
+                ? "Synced \(confirmed) of \(total) \(textWord)."
+                : "Confirmed \(confirmed) of \(total) \(textWord)."
+            let fullyConfirmed = transferOutcome.fullyConfirmed && confirmed == total && remainingByPeer.isEmpty
+            return CircleShareResult(
+                message: "\(transferOutcome.message) \(syncMessage)",
+                fullyConfirmed: fullyConfirmed,
+                pendingTextByPeer: remainingByPeer
+            )
+        }
+    }
+
+    static func evaluateOfferResult(_ offer: SendBatchOfferResult, totalPeers: Int) throws -> CircleShareResult {
+        guard !offer.isAllFailed else {
+            throw SharedBridgeError(message: offer.primaryFailureMessage)
+        }
+        if offer.startedCount == 0 && offer.unconfirmedCount > 0 {
+            return CircleShareResult(
+                message: "Transfer status couldn’t be confirmed. Check Transfers before retrying.",
+                fullyConfirmed: false
+            )
+        }
+        if offer.startedCount > 0 && offer.failedPeerIds.isEmpty && offer.unconfirmedCount == 0 {
+            let summary = offer.startedCount == 1
+                ? "Transfer started · Check Transfers for progress."
+                : "Started sending to \(offer.startedCount) devices · Check Transfers for progress."
+            return CircleShareResult(message: summary, fullyConfirmed: true)
+        }
+        let detail = offer.feedbackMessage.isEmpty
+            ? "Started sending to \(offer.startedCount) of \(totalPeers) devices"
+            : offer.feedbackMessage
+        return CircleShareResult(
+            message: "\(detail) · Check Transfers for progress.",
+            fullyConfirmed: false
+        )
+    }
+
+    private static func runWorkspaceSync(
+        peerIDs: [String],
+        itemIDs: [UUID],
+        syncClip: @MainActor (_ peerID: String, _ itemID: UUID) async throws -> Bool
+    ) async throws -> (acknowledged: Int, failed: Int, total: Int, firstError: String?) {
+        var acknowledged = 0
+        var failed = 0
+        var firstError: String?
+        for peer in peerIDs {
+            for id in itemIDs {
+                try Task.checkCancellation()
+                do {
+                    if try await syncClip(peer, id) {
+                        acknowledged += 1
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    failed += 1
+                    if firstError == nil { firstError = error.localizedDescription }
+                }
+            }
+        }
+        return (acknowledged, failed, peerIDs.count * itemIDs.count, firstError)
+    }
+
+    static func sendPendingText(
+        peerID: String,
+        itemIDs: [UUID],
+        syncClip: @MainActor (_ peerID: String, _ itemID: UUID) async throws -> Bool,
+        onProgress: (@MainActor (_ remaining: [UUID]) -> Void)? = nil
+    ) async -> [UUID] {
+        let normalized = SendBatchState.normalizeSourceItemIDs(itemIDs)
+        guard !normalized.isEmpty else {
+            onProgress?([])
+            return []
+        }
+        var remaining = normalized
+        for id in normalized {
+            if (try? await syncClip(peerID, id)) == true {
+                remaining.removeAll { $0 == id }
+                onProgress?(remaining)
+            }
+        }
+        return remaining
+    }
+
+    /// Retries ONLY missing companion text for recipients whose file offers are already
+    /// safely confirmed (`.offered`, `.transferring`, or `.completed`) and still paired.
+    /// Never re-offers files and never requires retained staged files on disk.
+    static func retryMissingCompanionText(
+        batch: SendBatchState,
+        peerIDs: [String],
+        latestTransfers: [NativeFileTransfer],
+        pairedPeerIDs: Set<String>,
+        syncClip: @MainActor (_ peerID: String, _ itemID: UUID) async throws -> Bool,
+        onProgress: (@MainActor (_ peerID: String, _ transferID: String, _ remaining: [UUID]) -> Void)? = nil
+    ) async -> (batch: SendBatchState, attemptedCount: Int, confirmedCount: Int, missingCount: Int) {
+        var verified = batch
+        verified.reconcile(with: latestTransfers, pairedPeerIds: pairedPeerIDs)
+        let targets = verified.confirmedTextRetryTargets(for: peerIDs)
+        var attemptedCount = 0
+        var confirmedCount = 0
+        var missingCount = 0
+        for target in targets {
+            attemptedCount += target.itemIDs.count
+            let remaining = await sendPendingText(
+                peerID: target.peerId,
+                itemIDs: target.itemIDs,
+                syncClip: syncClip,
+                onProgress: { current in
+                    onProgress?(target.peerId, target.transferId, current)
+                }
+            )
+            verified.setPendingTextItemIDs(remaining, forPeer: target.peerId, expectedTransferId: target.transferId)
+            onProgress?(target.peerId, target.transferId, remaining)
+            confirmedCount += target.itemIDs.count - remaining.count
+            missingCount += remaining.count
+        }
+        return (verified, attemptedCount, confirmedCount, missingCount)
+    }
+}
+
+extension NativeItemText {
+    /// Preserve the original representation chosen by the native export check.
+    /// Converting rich text to display text would change the payload.
+    func writeShareFile(to target: URL) throws -> URL {
+        let url: URL
+        let bytes: Data
+        if let text {
+            url = target
+            bytes = Data(text.utf8)
+        } else if let html {
+            url = target.deletingPathExtension().appendingPathExtension("html")
+            bytes = Data(html.utf8)
+        } else if let rtf = rtf_b64 {
+            url = target.deletingPathExtension().appendingPathExtension("rtf")
+            bytes = rtf
+        } else {
+            throw SharedBridgeError(message: "The complete text is unavailable.")
+        }
+        try bytes.write(to: url, options: .atomic)
+        return url
     }
 }
 
