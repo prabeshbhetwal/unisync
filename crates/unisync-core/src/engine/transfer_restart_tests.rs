@@ -1,8 +1,95 @@
 use super::transfer_recovery_tests::{config, pair};
 use super::*;
 use crate::transfer::stream_send_file;
+use std::time::Duration;
 use tempfile::tempdir;
 use unisync_protocol::TransferFileEntry;
+
+#[tokio::test]
+async fn retry_after_timeout_asks_for_fresh_consent_and_does_not_revive_the_old_offer() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let a = UniSyncEngine::start(config(src.path(), "sender")).await.unwrap();
+    let b = UniSyncEngine::start(config(dst.path(), "receiver")).await.unwrap();
+    pair(&a, &b).await;
+    let id = Uuid::now_v7();
+    let peer = b.device_id();
+    let path = src.path().join("page.png");
+    std::fs::write(&path, b"long page").unwrap();
+    let (entries, sources, total_bytes) = crate::transfer::collect_transfer_entries(&[path]).unwrap();
+    b.handle_trusted_message(a.device_id(), WireMessage::FileTransferOffer {
+        transfer_id: id,
+        sender_device_id: a.device_id(),
+        sender_device_name: "sender".into(),
+        entries: entries.clone(),
+        total_bytes,
+        note: None,
+        created_at_ms: 1,
+    }).await;
+    let mut sent = b.get_transfer(id).unwrap();
+    sent.direction = TransferDirection::Outgoing;
+    sent.peer_device_id = peer;
+    let (tx, rx) = oneshot::channel();
+    let (flag, notify) = a.transfers.insert_outgoing(sent, sources, tx).unwrap();
+    a.transfers.backdate_offer_for_test(id, 1);
+    a.clone().run_outgoing_transfer_worker(id, peer, entries, flag, notify, rx, true).await;
+    assert_eq!(a.get_transfer(id).unwrap().status, TransferStatus::Failed);
+    assert_eq!(b.get_transfer(id).unwrap().status, TransferStatus::Cancelled);
+    let retried = a.retry_transfer(id).await.unwrap();
+    assert_ne!(id, retried.transfer_id);
+    assert_eq!(b.get_transfer(id).unwrap().status, TransferStatus::Cancelled);
+    assert_eq!(b.get_transfer(retried.transfer_id).unwrap().status, TransferStatus::Offered);
+    b.accept_transfer(retried.transfer_id, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while a.get_transfer(retried.transfer_id).unwrap().status != TransferStatus::Completed {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let saved = b.get_transfer(retried.transfer_id).unwrap().saved_paths;
+    assert_eq!(std::fs::read(&saved[0]).unwrap(), b"long page");
+    a.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test]
+async fn offline_cancellation_survives_clear_and_reconnect() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let a = UniSyncEngine::start(config(src.path(), "sender")).await.unwrap();
+    let b = UniSyncEngine::start(config(dst.path(), "receiver")).await.unwrap();
+    pair(&a, &b).await;
+    let peer = b.device_id();
+    let path = src.path().join("image.png");
+    std::fs::write(&path, b"cancel this image").unwrap();
+    let id = a.send_files_to_peer(peer, vec![path], None).await.unwrap().transfer_id;
+    assert_eq!(b.get_transfer(id).unwrap().status, TransferStatus::Offered);
+    b.shutdown();
+    drop(b);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !a.connected_peers().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    a.cancel_transfer(id, None).await.unwrap();
+    a.clear_finished_transfers();
+    assert!(a.get_transfer(id).is_none());
+    assert_eq!(a.transfers.pending_withdrawals(peer), [id]);
+    a.shutdown();
+    drop(a);
+    let sender = UniSyncEngine::start(config(src.path(), "sender")).await.unwrap();
+    let receiver = UniSyncEngine::start(config(dst.path(), "receiver")).await.unwrap();
+    sender.connect_peer_quic(peer, receiver.local_quic_addr()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while receiver.get_transfer(id).unwrap().status != TransferStatus::Cancelled
+            || !sender.transfers.pending_withdrawals(peer).is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    assert!(receiver.accept_transfer(id, None).await.is_err());
+    sender.shutdown();
+    receiver.shutdown();
+}
 
 #[tokio::test]
 async fn reopen_after_publication_before_final_receipt() {
@@ -312,5 +399,276 @@ fn restart_resumes_only_authorized_accepted_files() {
             .await
             .unwrap();
         assert!(a.get_transfer(id).is_none());
+    });
+}
+
+#[test]
+fn startup_recovers_journaled_unseen_offer_and_respects_expiry_and_cleared_tombstones() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let runt = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+
+    let (id_live, id_expired, id_done_cleared, id_declined_cleared, sender_id, receiver_id) =
+        runt().block_on(async {
+            let mut a_cfg = config(src.path(), "AndroidSender");
+            a_cfg.platform = PlatformKind::Android;
+            let a = UniSyncEngine::start(a_cfg).await.unwrap();
+            let mut b_cfg = config(dst.path(), "MacReceiver");
+            b_cfg.auto_accept_file_transfers = true;
+            let b = UniSyncEngine::start(b_cfg).await.unwrap();
+            pair(&a, &b).await;
+
+            // 1. Complete and clear a transfer on receiver, plus decline and clear another.
+            let done_file = src.path().join("already_done.jpg");
+            std::fs::write(&done_file, b"already-received-bytes").unwrap();
+            let id_done_cleared = a
+                .send_files_to_peer(b.device_id(), vec![done_file], None)
+                .await
+                .unwrap()
+                .transfer_id;
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while a.get_transfer(id_done_cleared).unwrap().status != TransferStatus::Completed
+                    || b
+                        .get_transfer(id_done_cleared)
+                        .is_none_or(|s| s.status != TransferStatus::Completed)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            b.clear_finished_transfers();
+
+            b.transfers.configure(false, None);
+            let id_declined_cleared = Uuid::now_v7();
+            b.handle_trusted_message(
+                a.device_id(),
+                WireMessage::FileTransferOffer {
+                    transfer_id: id_declined_cleared,
+                    sender_device_id: a.device_id(),
+                    sender_device_name: "AndroidSender".into(),
+                    entries: vec![TransferFileEntry {
+                        file_index: 0,
+                        relative_path: "declined_restart.jpg".into(),
+                        size_bytes: 5,
+                        is_dir: false,
+                        unix_mode: None,
+                        mime_type: None,
+                    }],
+                    total_bytes: 5,
+                    note: None,
+                    created_at_ms: now_unix_ms(),
+                },
+            )
+            .await;
+            b.decline_transfer(id_declined_cleared, Some("nope".into()))
+                .await
+                .unwrap();
+            b.clear_finished_transfers();
+
+            // 2. Journal two outgoing offers on sender WITHOUT delivering them to receiver:
+            //    one fresh (must recover on startup/reconnect) and one expired (must fail & never re-offer).
+            let live_path = src.path().join("recover_me.jpg");
+            std::fs::write(&live_path, b"recovered-after-restart-image").unwrap();
+            let (live_entries, live_sources, live_bytes) =
+                crate::transfer::collect_transfer_entries(std::slice::from_ref(&live_path))
+                    .unwrap();
+            let id_live = Uuid::now_v7();
+            let now = now_unix_ms();
+            let live_snap = TransferSnapshot {
+                transfer_id: id_live,
+                direction: TransferDirection::Outgoing,
+                peer_device_id: b.device_id(),
+                peer_device_name: "MacReceiver".into(),
+                entries: live_entries,
+                total_files: 1,
+                completed_files: 0,
+                total_bytes: live_bytes,
+                transferred_bytes: 0,
+                bytes_per_sec: 0,
+                eta_secs: None,
+                current_file: None,
+                status: TransferStatus::Offered,
+                note: Some("android photo".into()),
+                save_dir: None,
+                saved_paths: Vec::new(),
+                error: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            let (tx_live, _rx_live) = oneshot::channel();
+            a.transfers
+                .insert_outgoing_offer(
+                    live_snap,
+                    live_sources,
+                    tx_live,
+                    Some("android photo".into()),
+                    vec![],
+                )
+                .unwrap();
+
+            let expired_path = src.path().join("too_old.jpg");
+            std::fs::write(&expired_path, b"expired-image").unwrap();
+            let (exp_entries, exp_sources, exp_bytes) =
+                crate::transfer::collect_transfer_entries(std::slice::from_ref(&expired_path))
+                    .unwrap();
+            let id_expired = Uuid::now_v7();
+            let exp_snap = TransferSnapshot {
+                transfer_id: id_expired,
+                direction: TransferDirection::Outgoing,
+                peer_device_id: b.device_id(),
+                peer_device_name: "MacReceiver".into(),
+                entries: exp_entries,
+                total_files: 1,
+                completed_files: 0,
+                total_bytes: exp_bytes,
+                transferred_bytes: 0,
+                bytes_per_sec: 0,
+                eta_secs: None,
+                current_file: None,
+                status: TransferStatus::Offered,
+                note: None,
+                save_dir: None,
+                saved_paths: Vec::new(),
+                error: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            let (tx_exp, _rx_exp) = oneshot::channel();
+            a.transfers
+                .insert_outgoing(exp_snap, exp_sources, tx_exp)
+                .unwrap();
+            a.transfers.backdate_offer_for_test(id_expired, 1);
+
+            assert!(b.get_transfer(id_live).is_none());
+            assert!(b.get_transfer(id_expired).is_none());
+
+            (
+                id_live,
+                id_expired,
+                id_done_cleared,
+                id_declined_cleared,
+                a.device_id(),
+                b.device_id(),
+            )
+        });
+
+    // Restart both engines from disk only.
+    runt().block_on(async {
+        let mut b_cfg = config(dst.path(), "MacReceiver");
+        b_cfg.auto_accept_file_transfers = true;
+        let b = UniSyncEngine::start(b_cfg).await.unwrap();
+        assert_eq!(b.device_id(), receiver_id);
+        assert!(b.get_transfer(id_done_cleared).is_none());
+        assert!(b.get_transfer(id_declined_cleared).is_none());
+
+        let mut a_cfg = config(src.path(), "AndroidSender");
+        a_cfg.platform = PlatformKind::Android;
+        let a = UniSyncEngine::start(a_cfg).await.unwrap();
+        assert_eq!(a.device_id(), sender_id);
+
+        // Expired outgoing offer must be failed at startup without re-offering.
+        assert_eq!(
+            a.get_transfer(id_expired).unwrap().status,
+            TransferStatus::Failed
+        );
+
+        a.connect_peer_quic(receiver_id, b.local_quic_addr())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while a.get_transfer(id_live).unwrap().status != TransferStatus::Completed
+                || b
+                    .get_transfer(id_live)
+                    .is_none_or(|s| s.status != TransferStatus::Completed)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("unseen journaled offer must recover and complete after restart/reconnect");
+
+        let received = b.get_transfer(id_live).unwrap();
+        assert_eq!(received.saved_paths.len(), 1);
+        assert_eq!(
+            std::fs::read(&received.saved_paths[0]).unwrap(),
+            b"recovered-after-restart-image"
+        );
+        assert_eq!(received.note.as_deref(), Some("android photo"));
+        assert!(!dst.path().join("downloads/recover_me (2).jpg").exists());
+        assert!(
+            b.get_transfer(id_expired).is_none(),
+            "expired outgoing offer must never be re-offered after restart"
+        );
+
+        // Cleared tombstones survive restart: late re-offers must not resurrect or duplicate files.
+        assert!(matches!(
+            b.handle_trusted_message(
+                sender_id,
+                WireMessage::FileTransferOffer {
+                    transfer_id: id_done_cleared,
+                    sender_device_id: sender_id,
+                    sender_device_name: "AndroidSender".into(),
+                    entries: vec![TransferFileEntry {
+                        file_index: 0,
+                        relative_path: "already_done.jpg".into(),
+                        size_bytes: 22,
+                        is_dir: false,
+                        unix_mode: None,
+                        mime_type: None,
+                    }],
+                    total_bytes: 22,
+                    note: None,
+                    created_at_ms: now_unix_ms(),
+                },
+            )
+            .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: true,
+                ..
+            }) if transfer_id == id_done_cleared
+        ));
+        assert!(b.get_transfer(id_done_cleared).is_none());
+        assert!(!dst.path().join("downloads/already_done (2).jpg").exists());
+
+        assert!(matches!(
+            b.handle_trusted_message(
+                sender_id,
+                WireMessage::FileTransferOffer {
+                    transfer_id: id_declined_cleared,
+                    sender_device_id: sender_id,
+                    sender_device_name: "AndroidSender".into(),
+                    entries: vec![TransferFileEntry {
+                        file_index: 0,
+                        relative_path: "declined_restart.jpg".into(),
+                        size_bytes: 5,
+                        is_dir: false,
+                        unix_mode: None,
+                        mime_type: None,
+                    }],
+                    total_bytes: 5,
+                    note: None,
+                    created_at_ms: now_unix_ms(),
+                },
+            )
+            .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: false,
+                ..
+            }) if transfer_id == id_declined_cleared
+        ));
+        assert!(b.get_transfer(id_declined_cleared).is_none());
+
+        a.shutdown();
+        b.shutdown();
     });
 }

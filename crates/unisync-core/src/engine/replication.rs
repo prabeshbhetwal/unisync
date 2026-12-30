@@ -12,6 +12,14 @@ fn replica_state_digest(state: &ReplicaState) -> Option<[u8; 32]> {
     Some(*blake3::hash(&bytes).as_bytes())
 }
 
+// Peers that predate revision digests re-encode what their decoder understands.
+fn legacy_copy_time_digest(state: &ReplicaState) -> Option<[u8; 32]> {
+    state.base.copied_hlc.as_ref()?;
+    let mut projected = state.clone();
+    projected.base.copied_hlc = None;
+    replica_state_digest(&projected)
+}
+
 fn replica_state_space(state: &ReplicaState) -> SpaceId {
     state
         .mutations
@@ -39,6 +47,7 @@ fn project_legacy_replica(state: &mut ReplicaState) {
         && state.base.content_hash == [0; 32]
     {
         state.base.updated_hlc = state.base.created_hlc;
+        state.base.copied_hlc = None;
     }
 }
 
@@ -365,6 +374,7 @@ impl UniSyncEngine {
         let Some(wire_digest) = replica_state_digest(&state) else {
             return false;
         };
+        let legacy_digest = legacy_copy_time_digest(&state);
         let local_digest = if original == state {
             wire_digest
         } else {
@@ -381,14 +391,14 @@ impl UniSyncEngine {
         };
         let reply = Self::replica_exchange(link, self, &message).await;
         if let Some(WireMessage::ReplicaDeclined { item_id, digest, reason }) = reply {
-            if item_id == id && digest == wire_digest {
+            if item_id == id && (digest == wire_digest || Some(digest) == legacy_digest) {
                 self.record_replica_decline(peer.device_id, id, local_digest, reason);
             }
             return false;
         }
         if let Some(WireMessage::ReplicaAck { item_id, digest }) = reply {
             if item_id == id
-                && digest == wire_digest
+                && (digest == wire_digest || Some(digest) == legacy_digest)
                 && self
                     .storage
                     .acknowledge_direct_replica(link.device_id, id, local_digest)
@@ -447,6 +457,7 @@ impl UniSyncEngine {
         let Some(expected_ack_digest) = replica_state_digest(&offer.state) else {
             return false;
         };
+        let legacy_digest = legacy_copy_time_digest(&offer.state);
         let msg = WireMessage::ReplicaPush {
             bridge_source,
             state: Box::new(offer.state),
@@ -455,14 +466,14 @@ impl UniSyncEngine {
         };
         let reply = Self::replica_exchange(link, self, &msg).await;
         if let Some(WireMessage::ReplicaDeclined { item_id, digest, reason }) = reply {
-            if item_id == id && digest == expected_ack_digest {
+            if item_id == id && (digest == expected_ack_digest || Some(digest) == legacy_digest) {
                 self.record_replica_decline(peer.device_id, id, offer.digest, reason);
             }
             return false;
         }
         if let Some(WireMessage::ReplicaAck { item_id, digest }) = reply {
             if item_id == id
-                && digest == expected_ack_digest
+                && (digest == expected_ack_digest || Some(digest) == legacy_digest)
                 && self
                     .storage
                     .finish_live_offer(peer.device_id, id, &offer.capture_id, offer.digest)
@@ -844,7 +855,8 @@ impl UniSyncEngine {
                                             &mut current,
                                             &peer,
                                             self.last_known_spaces_support(&peer),
-                                        ).is_ok() && replica_state_digest(&current) == Some(digest)
+                                        ).is_ok() && (replica_state_digest(&current) == Some(digest)
+                                            || legacy_copy_time_digest(&current) == Some(digest))
                                         {
                                             local_digest = original.unwrap_or(digest);
                                         }
@@ -864,7 +876,8 @@ impl UniSyncEngine {
                                     if let Ok(Some(mut current)) = self.storage.replica_for_delivery(circle, item_id) {
                                         let local = replica_state_digest(&current);
                                         if self.prepare_replica(&mut current, &peer, self.last_known_spaces_support(&peer)).is_ok()
-                                            && replica_state_digest(&current) == Some(digest)
+                                            && (replica_state_digest(&current) == Some(digest)
+                                                || legacy_copy_time_digest(&current) == Some(digest))
                                         {
                                             if let Some(local) = local {
                                                 self.record_replica_decline(id, item_id, local, reason);
@@ -1258,14 +1271,21 @@ mod tests {
         ).await.unwrap().unwrap();
         let expiry = record.otp_info.as_ref().unwrap().badge_expires_at_ms.unwrap();
         let circle = engine.circle_id_and_epoch().unwrap().0;
-        let state = engine.storage.replica_for_delivery(circle, record.id).unwrap().unwrap();
+        let mut state = engine.storage.replica_for_delivery(circle, record.id).unwrap().unwrap();
+        let copied = unisync_protocol::HlcTimestamp::new(record.created_hlc.physical_ms + 1, 0, engine.device_id());
+        state.base.updated_hlc = copied;
+        state.base.copied_hlc = Some(Box::new(copied));
 
         let mut legacy = state.clone();
         engine.prepare_replica(&mut legacy, &profile, false).unwrap();
         assert_eq!(legacy.base.otp_info.as_ref().unwrap().badge_expires_at_ms, None);
+        assert_eq!(legacy.base.copied_hlc.as_deref(), Some(&copied));
         assert_eq!(legacy.base.plain_text_preview(), state.base.plain_text_preview());
         assert_eq!(legacy.base.expires_at_ms, state.base.expires_at_ms);
         assert_ne!(replica_state_digest(&legacy), replica_state_digest(&state));
+        let legacy_digest = legacy_copy_time_digest(&legacy);
+        legacy.base.copied_hlc = None;
+        assert_eq!(legacy_digest, replica_state_digest(&legacy));
 
         engine.revision_capable_peers.lock().unwrap().insert(profile.device_id);
         let mut current = state;
@@ -1426,6 +1446,7 @@ mod tests {
             origin_device_id: engine.device_id(),
             created_hlc: unisync_protocol::HlcTimestamp::new(1, 1, engine.device_id()),
             updated_hlc: unisync_protocol::HlcTimestamp::new(1, 1, engine.device_id()),
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: [1u8; 32],
             representations: Vec::new(),

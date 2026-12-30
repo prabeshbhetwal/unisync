@@ -122,7 +122,7 @@ pub(crate) fn checked_destination(root: &Path, relative: &str) -> Result<PathBuf
 
 impl TransferRecord {
     fn incoming_expired(&self, now_ms: u64) -> bool {
-        if self.snapshot.direction != TransferDirection::Incoming {
+        if self.tombstone || self.snapshot.direction != TransferDirection::Incoming {
             return false;
         }
         let age = now_ms.saturating_sub(self.snapshot.updated_at_ms);
@@ -132,6 +132,92 @@ impl TransferRecord {
                 age >= INCOMING_PART_RETENTION_MS
             }
             _ => false,
+        }
+    }
+
+    pub(super) fn tombstone_expired(&self, now_ms: u64) -> bool {
+        self.tombstone
+            && now_ms.saturating_sub(self.snapshot.updated_at_ms) >= INCOMING_TOMBSTONE_RETENTION_MS
+    }
+
+    fn effective_offer_started_at_ms(&self) -> u64 {
+        if self.offer_started_at_ms != 0 {
+            self.offer_started_at_ms
+        } else if self.snapshot.updated_at_ms != 0 {
+            self.snapshot.updated_at_ms
+        } else {
+            self.snapshot.created_at_ms
+        }
+    }
+
+    fn outgoing_offer_expired(&self, now_ms: u64) -> bool {
+        !self.tombstone
+            && self.snapshot.direction == TransferDirection::Outgoing
+            && self.snapshot.status == TransferStatus::Offered
+            && !self.sender_accepted
+            && now_ms.saturating_sub(self.effective_offer_started_at_ms()) >= OUTGOING_OFFER_TTL_MS
+    }
+
+    fn remaining_offer_wait_ms(&self, now_ms: u64) -> u64 {
+        if self.sender_accepted {
+            return OUTGOING_OFFER_TTL_MS;
+        }
+        OUTGOING_OFFER_TTL_MS
+            .saturating_sub(now_ms.saturating_sub(self.effective_offer_started_at_ms()))
+    }
+
+    fn wire_offer_note(&self) -> Option<String> {
+        if self.offer_note_recorded {
+            self.offer_note.clone()
+        } else {
+            self.snapshot.note.clone()
+        }
+    }
+
+    pub(super) fn as_tombstone(
+        &self,
+        status: TransferStatus,
+        error: Option<String>,
+        now_ms: u64,
+    ) -> TransferRecord {
+        TransferRecord {
+            snapshot: TransferSnapshot {
+                transfer_id: self.snapshot.transfer_id,
+                direction: self.snapshot.direction,
+                peer_device_id: self.snapshot.peer_device_id,
+                peer_device_name: String::new(),
+                entries: Vec::new(),
+                total_files: 0,
+                completed_files: 0,
+                total_bytes: 0,
+                transferred_bytes: 0,
+                bytes_per_sec: 0,
+                eta_secs: None,
+                current_file: None,
+                status,
+                note: None,
+                save_dir: None,
+                saved_paths: Vec::new(),
+                error,
+                created_at_ms: self.snapshot.created_at_ms,
+                updated_at_ms: now_ms,
+            },
+            scope: self.scope,
+            finished_indices: HashSet::new(),
+            local_sources: HashMap::new(),
+            source_stamps: HashMap::new(),
+            completed_file_bytes: 0,
+            partial_key: None,
+            use_staging_dir: false,
+            sender_accepted: false,
+            installing: None,
+            offer_confirmed: true,
+            offer_started_at_ms: self.snapshot.created_at_ms,
+            withdrawal: self.withdrawal,
+            offer_note: None,
+            offer_note_recorded: false,
+            source_items: Vec::new(),
+            tombstone: true,
         }
     }
 
@@ -147,7 +233,8 @@ impl TransferRecord {
     }
 
     fn needs_outgoing_sources(&self) -> bool {
-        self.snapshot.direction == TransferDirection::Outgoing
+        !self.tombstone
+            && self.snapshot.direction == TransferDirection::Outgoing
             && (!self.snapshot.is_terminal()
                 || (self.snapshot.status == TransferStatus::Failed && self.sender_accepted))
     }
@@ -207,15 +294,60 @@ impl FileTransferStore {
         journal: TransferJournal,
     ) -> Result<Self, StorageError> {
         let mut store = Self::new(dir, auto);
+        let now = now_unix_ms();
         for mut record in journal.load()? {
             let id = record.snapshot.transfer_id;
-            if record.incoming_expired(now_unix_ms())
-                || record.scope.is_none()
+            if record.scope.is_none()
                 || journal.scope(record.snapshot.peer_device_id) != record.scope
             {
                 journal.forget(id)?;
                 record.discard_parts();
                 continue;
+            }
+            if record.tombstone {
+                if record.tombstone_expired(now) {
+                    journal.forget(id)?;
+                    continue;
+                }
+                let state = TransferEntryState::from_record(record);
+                store
+                    .transfers
+                    .get_mut()
+                    .expect("transfers")
+                    .insert(id, state);
+                continue;
+            }
+            if record.incoming_expired(now) {
+                record.discard_parts();
+                let tombstone = record.as_tombstone(
+                    TransferStatus::Cancelled,
+                    Some("offer expired".into()),
+                    now,
+                );
+                journal.save(&tombstone)?;
+                let state = TransferEntryState::from_record(tombstone);
+                store
+                    .transfers
+                    .get_mut()
+                    .expect("transfers")
+                    .insert(id, state);
+                continue;
+            }
+            if record.outgoing_offer_expired(now) {
+                record.snapshot.status = TransferStatus::Failed;
+                record.snapshot.error = Some("offer expired".into());
+                record.withdrawal = Withdrawal::Pending;
+                record.snapshot.bytes_per_sec = 0;
+                record.snapshot.eta_secs = None;
+                record.snapshot.updated_at_ms = now;
+                record.sender_accepted = false;
+                journal.save(&record)?;
+            }
+            if record.sender_accepted {
+                record.offer_confirmed = true;
+            }
+            if record.offer_started_at_ms == 0 {
+                record.offer_started_at_ms = record.effective_offer_started_at_ms();
             }
             if record.snapshot.is_terminal() && record.snapshot.status != TransferStatus::Failed {
                 record.discard_parts();
@@ -253,7 +385,7 @@ impl FileTransferStore {
             .get_mut()
             .expect("transfers")
             .iter()
-            .filter_map(|(id, s)| s.installing.is_some().then_some(*id))
+            .filter_map(|(id, s)| (!s.tombstone && s.installing.is_some()).then_some(*id))
             .collect();
         for id in installing {
             if let Err(e) = store.reconcile_install(id) {
@@ -287,18 +419,34 @@ impl FileTransferStore {
             .write()
             .expect("transfers")
             .retain(|id, state| {
+                if state.tombstone {
+                    if state.tombstone_expired(now)
+                        && self
+                            .journal
+                            .as_ref()
+                            .is_none_or(|journal| journal.forget(*id).is_ok())
+                    {
+                        return false;
+                    }
+                    return true;
+                }
                 if !state.incoming_expired(now) || state.receive_lock.try_lock().is_err() {
                     return true;
                 }
-                if self
-                    .journal
-                    .as_ref()
-                    .is_some_and(|journal| journal.forget(*id).is_err())
-                {
+                let tombstone = state.record.as_tombstone(
+                    TransferStatus::Cancelled,
+                    Some("offer expired".into()),
+                    now,
+                );
+                if self.save(&tombstone).is_err() {
                     return true;
                 }
                 discarded.push(state.record.clone());
-                false
+                state.record = tombstone;
+                state.restart_worker = false;
+                state.cancel_flag.store(true, Ordering::Release);
+                state.cancel_notify.notify_waiters();
+                true
             });
         for record in discarded {
             record.discard_parts();
@@ -349,30 +497,477 @@ impl FileTransferStore {
             .is_some_and(|state| state.needs_outgoing_sources() && self.authorized(state))
     }
 
-    pub(crate) fn recovered_workers(&self, peer: DeviceId) -> Vec<RecoveredTransferWorker> {
-        let mut map = self.transfers.write().expect("transfers");
-        map.values_mut()
-            .filter(|s| s.restart_worker && s.snapshot.peer_device_id == peer && self.authorized(s))
-            .map(|state| {
-                state.restart_worker = false;
-                let (tx, rx) = oneshot::channel();
-                state.response_tx = Some(tx);
-                (
-                    state.snapshot.clone(),
-                    state.cancel_flag.clone(),
-                    state.cancel_notify.clone(),
-                    rx,
-                )
+    /// A second Send on an interrupted single-clip share must not start a
+    /// second delivery alongside the worker that reconnect will resume.
+    pub(crate) fn pending_clip_transfer(&self, peer: DeviceId, item: Uuid) -> Option<TransferSnapshot> {
+        self.transfers.read().expect("transfers").values()
+            .filter(|state| state.snapshot.peer_device_id == peer
+                && state.source_items == [item] && state.wire_offer_note().is_none()
+                && state.needs_outgoing_sources() && self.authorized(state))
+            .max_by_key(|state| state.snapshot.created_at_ms)
+            .map(|state| state.snapshot.clone())
+    }
+
+    /// Only return the direct children of this staging root used by live
+    /// or retryable receipts. Transfer source paths are canonical at insert.
+    pub(crate) fn retained_stages(&self, root: &Path) -> std::io::Result<HashSet<PathBuf>> {
+        let canonical = root.canonicalize()?;
+        let transfers = self.transfers.read().expect("transfers");
+        Ok(transfers.values()
+            .filter(|state| !state.tombstone && state.snapshot.direction == TransferDirection::Outgoing
+                && (!state.snapshot.is_terminal() || state.snapshot.status == TransferStatus::Failed))
+            .flat_map(|state| state.local_sources.values())
+            .filter_map(|source| {
+                let child = source.strip_prefix(&canonical).ok()?.components().next()?;
+                Some(root.join(child))
             })
+            .collect())
+    }
+
+    pub(crate) fn recovered_workers(
+        &self,
+        peer: DeviceId,
+    ) -> (Vec<RecoveredTransferWorker>, Vec<TransferSnapshot>) {
+        let now = now_unix_ms();
+        let mut map = self.transfers.write().expect("transfers");
+        let mut workers = Vec::new();
+        let mut expired = Vec::new();
+        for state in map
+            .values_mut()
+            .filter(|s| s.restart_worker && s.snapshot.peer_device_id == peer && self.authorized(s))
+        {
+            if state.outgoing_offer_expired(now) {
+                let mut next = state.record.clone();
+                next.snapshot.status = TransferStatus::Failed;
+                next.snapshot.error = Some("offer expired".into());
+                next.withdrawal = Withdrawal::Pending;
+                next.snapshot.bytes_per_sec = 0;
+                next.snapshot.eta_secs = None;
+                next.snapshot.updated_at_ms = now;
+                next.sender_accepted = false;
+                if self.save(&next).is_ok() {
+                    state.record = next;
+                    state.restart_worker = false;
+                    expired.push(state.snapshot.clone());
+                }
+                continue;
+            }
+            // Claim a failed stream under the same lock as prepare_retry. A
+            // reconnect may be triggered by Retry itself. Leaving it Failed
+            // here would let a second worker replace our decision channel.
+            if state.snapshot.status == TransferStatus::Failed {
+                let mut next = state.record.clone();
+                next.snapshot.status = TransferStatus::Transferring;
+                next.snapshot.error = None;
+                next.snapshot.updated_at_ms = now;
+                if self.save(&next).is_err() {
+                    continue;
+                }
+                state.record = next;
+            }
+            state.restart_worker = false;
+            let (tx, rx) = oneshot::channel();
+            state.response_tx = Some(tx);
+            workers.push((
+                state.snapshot.clone(),
+                state.cancel_flag.clone(),
+                state.cancel_notify.clone(),
+                rx,
+            ));
+        }
+        (workers, expired)
+    }
+
+    pub(crate) fn notify_peer_ready(&self, peer: DeviceId) {
+        let map = self.transfers.read().expect("transfers");
+        for state in map.values() {
+            if !state.tombstone
+                && !state.restart_worker
+                && state.snapshot.direction == TransferDirection::Outgoing
+                && state.snapshot.peer_device_id == peer
+                && !state.snapshot.is_terminal()
+                && self.authorized(state)
+            {
+                state.peer_wake.notify_one();
+            }
+        }
+    }
+
+    pub(crate) fn peer_wake(&self, id: Uuid) -> Option<Arc<Notify>> {
+        self.transfers
+            .read()
+            .expect("transfers")
+            .get(&id)
+            .filter(|state| !state.tombstone && self.authorized(state))
+            .map(|state| state.peer_wake.clone())
+    }
+
+    pub(crate) fn is_authorized_transfer(&self, id: Uuid) -> bool {
+        self.transfers
+            .read()
+            .expect("transfers")
+            .get(&id)
+            .is_some_and(|state| !state.tombstone && self.authorized(state))
+    }
+
+    pub(crate) fn is_offer_confirmed(&self, id: Uuid) -> bool {
+        self.transfers
+            .read()
+            .expect("transfers")
+            .get(&id)
+            .is_some_and(|state| !state.tombstone && (state.offer_confirmed || state.sender_accepted))
+    }
+
+    pub(crate) fn mark_offer_confirmed(&self, id: Uuid) {
+        let mut map = self.transfers.write().expect("transfers");
+        let Some(state) = map.get_mut(&id) else {
+            return;
+        };
+        if state.tombstone
+            || !self.authorized(state)
+            || state.offer_confirmed
+            || state.snapshot.direction != TransferDirection::Outgoing
+        {
+            return;
+        }
+        let mut next = state.record.clone();
+        next.offer_confirmed = true;
+        if self.save(&next).is_ok() {
+            state.record = next;
+        }
+    }
+
+    pub(crate) fn remaining_offer_wait(&self, id: Uuid) -> std::time::Duration {
+        let now = now_unix_ms();
+        let ms = self
+            .transfers
+            .read()
+            .expect("transfers")
+            .get(&id)
+            .filter(|state| !state.tombstone && self.authorized(state))
+            .map_or(0, |state| state.remaining_offer_wait_ms(now));
+        std::time::Duration::from_millis(ms)
+    }
+
+    /// Validates whether an outgoing transfer may safely be re-offered with the same
+    /// `transfer_id` to `expected_peer`. Filesystem metadata checks happen outside the store lock.
+    pub(crate) fn prepare_reoffer(&self, id: Uuid, expected_peer: DeviceId) -> ReofferPlan {
+        let (snapshot, note, sources, stamps) = {
+            let map = self.transfers.read().expect("transfers");
+            let Some(state) = map.get(&id) else {
+                return ReofferPlan::NotNeeded;
+            };
+            if state.tombstone
+                || state.snapshot.direction != TransferDirection::Outgoing
+                || state.snapshot.peer_device_id != expected_peer
+            {
+                return ReofferPlan::NotNeeded;
+            }
+            if !self.authorized(state) {
+                return ReofferPlan::Abort {
+                    status: TransferStatus::Cancelled,
+                    reason: "transfer peer is no longer authorized".into(),
+                };
+            }
+            if state.cancel_flag.load(Ordering::Acquire)
+                || state.snapshot.status != TransferStatus::Offered
+                || state.sender_accepted
+                || state.offer_confirmed
+            {
+                return ReofferPlan::NotNeeded;
+            }
+            if state.outgoing_offer_expired(now_unix_ms()) {
+                return ReofferPlan::Abort {
+                    status: TransferStatus::Failed,
+                    reason: "timed out waiting for recipient to accept".into(),
+                };
+            }
+            (
+                state.snapshot.clone(),
+                state.wire_offer_note(),
+                state.local_sources.clone(),
+                state.source_stamps.clone(),
+            )
+        };
+        for (index, path) in &sources {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return ReofferPlan::Abort {
+                    status: TransferStatus::Failed,
+                    reason: "source file changed since the offer".into(),
+                };
+            };
+            let Ok(stamp) = SourceStamp::read(&meta) else {
+                return ReofferPlan::Abort {
+                    status: TransferStatus::Failed,
+                    reason: "source file changed since the offer".into(),
+                };
+            };
+            if stamps.get(index) != Some(&stamp) {
+                return ReofferPlan::Abort {
+                    status: TransferStatus::Failed,
+                    reason: "source file changed since the offer".into(),
+                };
+            }
+        }
+        ReofferPlan::Send { snapshot: Box::new(snapshot), note }
+    }
+
+    /// Checks whether `transfer_id` already exists (live or tombstoned) before processing a
+    /// `FileTransferOffer`, preserving peer binding, consent, expiry, and terminal outcomes.
+    pub(crate) fn existing_offer_reply(&self, id: Uuid, peer: DeviceId) -> ExistingOfferAction {
+        let now = now_unix_ms();
+        let mut discarded = None;
+        let action = {
+            let mut map = self.transfers.write().expect("transfers");
+            let Some(state) = map.get_mut(&id) else {
+                return ExistingOfferAction::New;
+            };
+            if !self.authorized(state)
+                || state.snapshot.direction != TransferDirection::Incoming
+                || state.snapshot.peer_device_id != peer
+            {
+                return ExistingOfferAction::Ignore;
+            }
+            if !state.tombstone
+                && state.incoming_expired(now)
+                && state.receive_lock.try_lock().is_ok()
+            {
+                let tombstone = state.record.as_tombstone(
+                    TransferStatus::Cancelled,
+                    Some("offer expired".into()),
+                    now,
+                );
+                if self.save(&tombstone).is_ok() {
+                    discarded = Some(state.record.clone());
+                    state.record = tombstone;
+                    state.restart_worker = false;
+                    state.cancel_flag.store(true, Ordering::Release);
+                    state.cancel_notify.notify_waiters();
+                }
+                WireMessage::FileTransferResponse {
+                    transfer_id: id,
+                    accepted: false,
+                    reason: Some("offer expired".into()),
+                    resume_offsets: Vec::new(),
+                }
+            } else if state.snapshot.status == TransferStatus::Offered {
+                WireMessage::FileTransferAck {
+                    transfer_id: id,
+                    file_index: None,
+                    ok: true,
+                    error: None,
+                }
+            } else {
+                let accepted = state.snapshot.status == TransferStatus::Completed
+                    || (matches!(state.snapshot.status, TransferStatus::Transferring | TransferStatus::Failed)
+                        && state.snapshot.save_dir.is_some());
+                WireMessage::FileTransferResponse {
+                    transfer_id: id,
+                    accepted,
+                    reason: state.snapshot.error.clone(),
+                    resume_offsets: Vec::new(),
+                }
+            }
+        };
+        if let Some(record) = discarded {
+            record.discard_parts();
+        }
+        ExistingOfferAction::Reply(Box::new(action))
+    }
+
+    /// Expires a live incoming transfer (caller holds `receive_lock`) if past its retention window.
+    pub(crate) fn expire_if_due(&self, id: Uuid, peer: DeviceId) -> Option<WireMessage> {
+        let now = now_unix_ms();
+        let mut discarded = None;
+        let reply = {
+            let mut map = self.transfers.write().expect("transfers");
+            let state = map.get_mut(&id)?;
+            if state.tombstone
+                || !self.authorized(state)
+                || state.snapshot.direction != TransferDirection::Incoming
+                || state.snapshot.peer_device_id != peer
+                || !state.incoming_expired(now)
+            {
+                return None;
+            }
+            let tombstone = state.record.as_tombstone(
+                TransferStatus::Cancelled,
+                Some("offer expired".into()),
+                now,
+            );
+            if self.save(&tombstone).is_ok() {
+                discarded = Some(state.record.clone());
+                state.record = tombstone;
+                state.restart_worker = false;
+                state.cancel_flag.store(true, Ordering::Release);
+                state.cancel_notify.notify_waiters();
+            }
+            Some(WireMessage::FileTransferResponse {
+                transfer_id: id,
+                accepted: false,
+                reason: Some("offer expired".into()),
+                resume_offsets: Vec::new(),
+            })
+        };
+        if let Some(record) = discarded {
+            record.discard_parts();
+        }
+        reply
+    }
+
+    /// A new peer may retry only after explicit confirmation that the ID was never seen.
+    /// A cleared or expired receipt always answers with its original terminal decision.
+    pub(crate) fn tombstone_query_reply(
+        &self,
+        id: Uuid,
+        peer: DeviceId,
+        file_index: Option<u32>,
+    ) -> Option<WireMessage> {
+        let map = self.transfers.read().expect("transfers");
+        let Some(state) = map.get(&id) else {
+            return file_index.is_none().then(|| WireMessage::FileTransferAck {
+                transfer_id: id,
+                file_index: None,
+                ok: false,
+                error: Some(MISSING_OFFER.into()),
+            });
+        };
+        if !state.tombstone
+            || !self.authorized(state)
+            || state.snapshot.direction != TransferDirection::Incoming
+            || state.snapshot.peer_device_id != peer
+        {
+            return None;
+        }
+        if state.snapshot.status == TransferStatus::Completed {
+            return Some(match file_index {
+                Some(index) => WireMessage::FileTransferCheckpoint {
+                    transfer_id: id,
+                    file_index: index,
+                    offset: 0,
+                    completed: true,
+                    resume_ready: true,
+                },
+                None => WireMessage::FileTransferResponse {
+                    transfer_id: id,
+                    accepted: true,
+                    reason: None,
+                    resume_offsets: Vec::new(),
+                },
+            });
+        }
+        Some(WireMessage::FileTransferResponse {
+            transfer_id: id,
+            accepted: false,
+            reason: state.snapshot.error.clone(),
+            resume_offsets: Vec::new(),
+        })
+    }
+
+    /// Records a bounded cancelled tombstone when a peer cancels an offer that has not arrived yet.
+    pub(crate) fn record_early_cancel(&self, id: Uuid, peer: DeviceId, reason: Option<String>) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let scope = match &self.journal {
+            Some(journal) => match journal.scope(peer) {
+                Some(scope) => Some(scope),
+                None => return false,
+            },
+            None => None,
+        };
+        let mut map = self.transfers.write().expect("transfers");
+        if let Some(state) = map.get(&id) {
+            return state.tombstone && state.snapshot.peer_device_id == peer && self.authorized(state);
+        }
+        let peer_tombstones = map
+            .values()
+            .filter(|state| state.tombstone && state.snapshot.peer_device_id == peer)
+            .take(MAX_EARLY_CANCEL_TOMBSTONES_PER_PEER)
+            .count();
+        if peer_tombstones >= MAX_EARLY_CANCEL_TOMBSTONES_PER_PEER {
+            return false;
+        }
+        let now = now_unix_ms();
+        let record = TransferRecord {
+            snapshot: TransferSnapshot {
+                transfer_id: id,
+                direction: TransferDirection::Incoming,
+                peer_device_id: peer,
+                peer_device_name: String::new(),
+                entries: Vec::new(),
+                total_files: 0,
+                completed_files: 0,
+                total_bytes: 0,
+                transferred_bytes: 0,
+                bytes_per_sec: 0,
+                eta_secs: None,
+                current_file: None,
+                status: TransferStatus::Cancelled,
+                note: None,
+                save_dir: None,
+                saved_paths: Vec::new(),
+                error: reason,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            scope,
+            finished_indices: HashSet::new(),
+            local_sources: HashMap::new(),
+            source_stamps: HashMap::new(),
+            completed_file_bytes: 0,
+            partial_key: None,
+            use_staging_dir: false,
+            sender_accepted: false,
+            installing: None,
+            offer_confirmed: true,
+            offer_started_at_ms: now,
+            withdrawal: Withdrawal::None,
+            offer_note: None,
+            offer_note_recorded: false,
+            source_items: Vec::new(),
+            tombstone: true,
+        };
+        if self.save(&record).is_err() {
+            return false;
+        }
+        map.insert(id, TransferEntryState::from_record(record));
+        true
+    }
+
+    pub(crate) fn pending_withdrawals(&self, peer: DeviceId) -> Vec<Uuid> {
+        let now = now_unix_ms();
+        self.transfers.read().expect("transfers").values()
+            .filter(|s| s.snapshot.peer_device_id == peer && s.withdrawal == Withdrawal::Pending
+                && now.saturating_sub(s.snapshot.updated_at_ms) < INCOMING_TOMBSTONE_RETENTION_MS
+                && self.authorized(s))
+            .map(|s| s.snapshot.transfer_id)
             .collect()
+    }
+
+    pub(crate) fn withdrawal_pending(&self, peer: DeviceId, id: Uuid) -> bool {
+        self.transfers.read().expect("transfers").get(&id).is_some_and(|s| {
+            s.snapshot.peer_device_id == peer && s.withdrawal == Withdrawal::Pending && self.authorized(s)
+        })
+    }
+
+    pub(crate) fn confirm_withdrawal(&self, id: Uuid) {
+        let mut map = self.transfers.write().expect("transfers");
+        if let Some(state) = map.get_mut(&id).filter(|s| s.withdrawal == Withdrawal::Pending) {
+            let mut next = state.record.clone();
+            next.withdrawal = Withdrawal::Confirmed;
+            if self.save(&next).is_ok() {
+                state.record = next;
+            }
+        }
     }
 
     /// Re-arms a failed outgoing transfer so the user can manually retry and resume from any
     /// partial receiver offsets without starting over from scratch.
-    pub(crate) fn prepare_retry(&self, id: Uuid) -> Result<RecoveredTransferWorker, String> {
+    pub(crate) fn prepare_retry(&self, id: Uuid) -> Result<(RecoveredTransferWorker, bool, Option<String>), String> {
         let mut map = self.transfers.write().expect("transfers");
         let state = map.get_mut(&id).ok_or("transfer not found")?;
-        if !self.authorized(state) {
+        if state.tombstone || !self.authorized(state) {
             return Err("transfer peer is no longer authorized".into());
         }
         if state.snapshot.direction != TransferDirection::Outgoing {
@@ -381,13 +976,37 @@ impl FileTransferStore {
         if state.snapshot.status != TransferStatus::Failed {
             return Err("transfer is not in a failed state".into());
         }
+        let now = now_unix_ms();
         let mut next = state.record.clone();
         next.snapshot.status = TransferStatus::Offered;
         next.snapshot.error = None;
         next.snapshot.bytes_per_sec = 0;
         next.snapshot.eta_secs = None;
-        next.snapshot.updated_at_ms = now_unix_ms();
-        self.save(&next).map_err(|e| e.to_string())?;
+        next.snapshot.updated_at_ms = now;
+        next.offer_started_at_ms = now;
+        next.offer_confirmed = next.sender_accepted;
+        // After expiry the old ID is permanently cancelled at the receiver.
+        // A manual retry must request fresh consent. Accepted streams keep their
+        // original ID so a retry can still use the receiver's checkpoint.
+        let state = if !next.sender_accepted && next.withdrawal != Withdrawal::None {
+            let new_id = Uuid::now_v7();
+            next.snapshot.transfer_id = new_id;
+            next.snapshot.created_at_ms = now;
+            next.withdrawal = Withdrawal::None;
+            let mut old = state.record.clone();
+            old.snapshot.status = TransferStatus::Cancelled;
+            old.snapshot.updated_at_ms = now;
+            if let Some(journal) = &self.journal {
+                journal.save_retry(&old, &next).map_err(|e| e.to_string())?;
+            }
+            state.record = old;
+            map.entry(new_id).or_insert_with(|| TransferEntryState::from_record(next.clone()))
+        } else {
+            self.save(&next).map_err(|e| e.to_string())?;
+            state
+        };
+        let offer_confirmed = next.offer_confirmed;
+        let offer_note = next.wire_offer_note();
         state.record = next;
         state.restart_worker = false;
         state.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -395,10 +1014,14 @@ impl FileTransferStore {
         let (tx, rx) = oneshot::channel();
         state.response_tx = Some(tx);
         Ok((
-            state.snapshot.clone(),
-            state.cancel_flag.clone(),
-            state.cancel_notify.clone(),
-            rx,
+            (
+                state.snapshot.clone(),
+                state.cancel_flag.clone(),
+                state.cancel_notify.clone(),
+                rx,
+            ),
+            offer_confirmed,
+            offer_note,
         ))
     }
 
@@ -418,7 +1041,8 @@ impl FileTransferStore {
         let stamp = SourceStamp::read(metadata).map_err(|e| e.to_string())?;
         let map = self.transfers.read().expect("transfers");
         let state = map.get(&id).ok_or("missing transfer")?;
-        if !self.authorized(state)
+        if state.tombstone
+            || !self.authorized(state)
             || state.cancel_flag.load(Ordering::Acquire)
             || !state.sender_accepted
         {
@@ -456,14 +1080,19 @@ impl FileTransferStore {
                 })
         });
         let state = map.get_mut(&id).ok_or("transfer not found")?;
-        if state.snapshot.direction != TransferDirection::Incoming
+        if state.tombstone
+            || state.snapshot.direction != TransferDirection::Incoming
             || state.snapshot.status != TransferStatus::Offered
             || state.cancel_flag.load(Ordering::Acquire)
         {
             return Err("offer already decided".into());
         }
+        let now = now_unix_ms();
+        if !self.authorized(state) || state.incoming_expired(now) {
+            return Err("offer expired or no longer available".into());
+        }
         let mut next = state.record.clone();
-        next.snapshot.updated_at_ms = now_unix_ms();
+        next.snapshot.updated_at_ms = now;
         next.snapshot.error = reason;
         let mut created = Vec::new();
         if let Some(dir) = destination {
@@ -674,6 +1303,16 @@ impl FileTransferStore {
             }
         }
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn backdate_offer_for_test(&self, id: Uuid, timestamp_ms: u64) {
+        let mut map = self.transfers.write().expect("transfers");
+        if let Some(state) = map.get_mut(&id) {
+            state.record.snapshot.created_at_ms = timestamp_ms;
+            state.record.snapshot.updated_at_ms = timestamp_ms;
+            state.record.offer_started_at_ms = timestamp_ms;
+            let _ = self.save(&state.record);
+        }
     }
 }
 

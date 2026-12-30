@@ -4,6 +4,7 @@ pub use remote_control::*;
 mod nearby_pairing;
 mod backup;
 mod clipboard_download;
+mod clip_export;
 mod spaces;
 mod team;
 mod team_mdns;
@@ -46,8 +47,9 @@ use crate::relay_client::RelayClient;
 use crate::storage::{ClipboardReadTarget, InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
 use crate::transfer::{
     ack_file, collect_transfer_manifest, disambiguate_root_name, nack_file, receive_file_part,
-    stream_open_file, FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream,
-    ReceivePartParams, StreamOpenParams, TransferDirection, TransferSnapshot, TransferStatus,
+    stream_open_file, ExistingOfferAction, FileTransferStore, OfferDecision, PeerRecvStream,
+    PeerSendStream, ReceivePartParams, ReofferPlan, StreamOpenParams, TransferDirection,
+    TransferSnapshot, TransferStatus, Withdrawal,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -574,6 +576,23 @@ const LOCAL_DEVICE_NAME_KEY: &str = "local_device_name";
 const LAST_CONFIG_DEVICE_NAME_KEY: &str = "last_config_device_name";
 
 type AttachmentResumes = HashMap<String, (Weak<tokio::sync::Mutex<()>>, u64)>;
+
+enum OfferSendOutcome {
+    ConfirmedPending,
+    Decision(OfferDecision),
+    Unconfirmed,
+    PermanentError(String),
+    TransientError,
+}
+
+enum WorkerDecisionAbort {
+    Cancelled,
+    TimedOut,
+    Terminal {
+        status: TransferStatus,
+        reason: String,
+    },
+}
 
 /// Unified UniSync engine shared across macOS, Windows, Linux, Android (UniFFI), CLI, and MCP.
 pub struct UniSyncEngine {
@@ -1344,8 +1363,20 @@ impl UniSyncEngine {
         self.transfers.needs_outgoing_sources(id)
     }
 
-    pub fn clear_finished_transfers(&self) {
-        self.transfers.clear_finished();
+    /// Look up an outstanding original-file send for this clip and recipient.
+    pub fn pending_clip_transfer(&self, peer: DeviceId, item: Uuid) -> Option<TransferSnapshot> {
+        self.transfers.pending_clip_transfer(peer, item)
+    }
+
+    /// Staging directories still referenced by outgoing file transfers.
+    pub fn retained_transfer_stages(&self, root: &Path) -> std::io::Result<HashSet<PathBuf>> {
+        self.transfers.retained_stages(root)
+    }
+
+    /// IDs actually retired while holding the transfer lock, including transfers
+    /// that finished between the confirmation prompt and the clear operation.
+    pub fn clear_finished_transfers(&self) -> Vec<Uuid> {
+        self.transfers.clear_finished()
     }
 
     /// Shuts down mDNS, QUIC, and background workers gracefully.
@@ -2337,6 +2368,7 @@ impl UniSyncEngine {
             origin_device_id: self.device_id(),
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type,
             content_hash,
             representations: reps,
@@ -2429,6 +2461,7 @@ impl UniSyncEngine {
             probe,
             self.evaluate_capture(probe, false),
             Some(self.storage.clipboard_image_capture()),
+            || Ok(None),
         )
         .await
     }
@@ -2453,6 +2486,7 @@ impl UniSyncEngine {
             probe,
             self.evaluate_capture(probe, true),
             None,
+            || Ok(None),
         )
         .await
     }
@@ -2464,6 +2498,21 @@ impl UniSyncEngine {
         mime_type: String,
         share: bool,
     ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_screenshot_with_preview(bytes, mime_type, share, None, || Ok(None)).await
+    }
+
+    /// A sampled preview keeps long images viewable within Android's per-call bitmap limits.
+    /// If a newer action superseded this capture, retain its original position
+    /// and replicate it as history without writing any peer's live clipboard.
+    /// The callback checks clipboard ordering and opt-in after the slow blob write.
+    pub async fn capture_screenshot_with_preview(
+        self: &Arc<Self>,
+        bytes: Vec<u8>,
+        mime_type: String,
+        share: bool,
+        preview: Option<Vec<u8>>,
+        history_at_ms: impl FnOnce() -> Result<Option<u64>, EngineError>,
+    ) -> Result<Option<PasteRecord>, EngineError> {
         let probe = ClipboardProbe {
             platform: Some(PlatformKind::Android),
             source_app_name: Some("Screenshot".into()),
@@ -2473,7 +2522,7 @@ impl UniSyncEngine {
         if !share && !matches!(decision, CaptureDecision::Ignore { .. }) {
             decision = CaptureDecision::CaptureLocalOnly;
         }
-        self.capture_image_inner(bytes, mime_type, None, None, None, &probe, decision, None).await
+        self.capture_image_inner(bytes, mime_type, None, None, preview, &probe, decision, None, history_at_ms).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2487,16 +2536,12 @@ impl UniSyncEngine {
         probe: &ClipboardProbe,
         decision: CaptureDecision,
         clipboard_image_capture: Option<crate::storage::ClipboardImageCapture>,
+        history_at_ms: impl FnOnce() -> Result<Option<u64>, EngineError>,
     ) -> Result<Option<PasteRecord>, EngineError> {
         if matches!(decision, CaptureDecision::Ignore { .. }) {
             return Ok(None);
         }
 
-        let extra = crate::storage::PasteSideIndex {
-            clipboard_image_capture,
-            team_only: probe.team_only,
-            ..Default::default()
-        };
         let size = raw_bytes.len() as u64;
         let _blob_write = self.blob_lifecycle.read().await;
         let blob_store = self.blob_store.clone();
@@ -2505,13 +2550,24 @@ impl UniSyncEngine {
             .map_err(|e| EngineError::State(e.to_string()))??;
         let thumbnail_bytes = thumbnail_bytes.filter(|b| b.len() <= MAX_INLINE_THUMBNAIL_BYTES);
         let hlc = self.clock.tick();
+        let history_at_ms = history_at_ms()?;
+        let extra = crate::storage::PasteSideIndex {
+            clipboard_image_capture,
+            history_only: history_at_ms.is_some(),
+            team_only: probe.team_only,
+            ..Default::default()
+        };
+        let captured = history_at_ms.map_or(hlc, |ms| {
+            unisync_protocol::HlcTimestamp::new(ms.min(hlc.physical_ms), 0, self.device_id())
+        });
         let ext = clipboard_download::image_extension(&mime_type);
 
         let rec = PasteRecord {
             id: Uuid::now_v7(),
             origin_device_id: self.device_id(),
-            created_hlc: hlc,
+            created_hlc: captured,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Image,
             content_hash: blob_hash,
             representations: vec![PasteRepresentation {
@@ -2521,7 +2577,7 @@ impl UniSyncEngine {
                 blob_ref: Some(BlobRef {
                     blob_hash,
                     total_size_bytes: size,
-                    file_name: Some(format!("image-{}.{ext}", hlc.physical_ms)),
+                    file_name: Some(format!("image-{}.{ext}", captured.physical_ms)),
                     image_width: width,
                     image_height: height,
                     thumbnail_bytes,
@@ -2854,6 +2910,7 @@ impl UniSyncEngine {
             origin_device_id: self.device_id(),
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::File,
             content_hash: bundle.bundle_hash,
             representations: reps,
@@ -2884,8 +2941,8 @@ impl UniSyncEngine {
             manifest_hashes: &bundle.child_hashes,
             component_sources: spilled_components,
             stored_media_bytes: Some(bundle.stored_media_bytes),
-            clipboard_image_capture: None,
             team_only: probe.team_only,
+            ..Default::default()
         };
         self.commit_and_broadcast_local_with_index(
             rec,
@@ -2947,10 +3004,12 @@ impl UniSyncEngine {
             }
             None => self.resolve_space_for_capture(&rec).space,
         };
-        let peers = self
-            .live_replica_recipients_for_space(scope, resolved_space, None)
-            .await;
-        let browser_relay_key = (resolved_space == unisync_protocol::SpaceId::Personal)
+        let peers = if extra.history_only {
+            Vec::new()
+        } else {
+            self.live_replica_recipients_for_space(scope, resolved_space, None).await
+        };
+        let browser_relay_key = (!extra.history_only && resolved_space == unisync_protocol::SpaceId::Personal)
             .then(|| self.browser_relay_key(scope, &rec))
             .flatten();
         // A window of zero switches the one-time-code merge off.
@@ -2980,14 +3039,21 @@ impl UniSyncEngine {
             }
         };
 
-        self.materialized_clipboard
-            .lock()
-            .expect("materialized clipboard lock")
-            .clear_materialized();
-
+        if !extra.history_only {
+            self.materialized_clipboard
+                .lock()
+                .expect("materialized clipboard lock")
+                .clear_materialized();
+        }
         let _ = self.events.send(EngineEvent::LocalPasteCaptured(saved.clone()));
-
-        self.queue_live_replica(peers);
+        if extra.history_only {
+            if scope != SharingScope::Local {
+                self.replica_wake.notify_one();
+                self.mailbox_wake.notify_one();
+            }
+        } else {
+            self.queue_live_replica(peers);
+        }
 
         Ok(Some(saved))
     }
@@ -3314,6 +3380,7 @@ impl UniSyncEngine {
             origin_device_id: self.device_id(),
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash,
             representations: vec![PasteRepresentation {
@@ -4097,6 +4164,35 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         note: Option<String>,
     ) -> Result<TransferSnapshot, EngineError> {
+        self.send_files_with_id(Uuid::now_v7(), peer_id, paths, note, None).await
+    }
+
+    /// Send originals through the file transport without changing clipboard sync settings.
+    /// The source identities remain local and are retained across transfer retries.
+    pub async fn send_clip_files_to_peer(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        paths: Vec<PathBuf>,
+        note: Option<String>,
+        item_ids: Vec<Uuid>,
+    ) -> Result<TransferSnapshot, EngineError> {
+        self.send_files_with_id(Uuid::now_v7(), peer_id, paths, note, Some(item_ids)).await
+    }
+
+    /// A bridge may reserve a fresh ID before starting its worker so it can
+    /// reconcile a journaled offer even if the worker's reply is interrupted.
+    pub async fn send_files_with_id(
+        self: &Arc<Self>,
+        transfer_id: Uuid,
+        peer_id: DeviceId,
+        paths: Vec<PathBuf>,
+        note: Option<String>,
+        source_clips: Option<Vec<Uuid>>,
+    ) -> Result<TransferSnapshot, EngineError> {
+        if source_clips.as_ref().is_some_and(|ids| ids.is_empty() || paths.len() < ids.len()) {
+            return Err(EngineError::State("Incomplete selection of clip files".into()));
+        }
+        let item_ids = source_clips.unwrap_or_default();
         if paths.is_empty() {
             return Err(EngineError::State("no files or folders selected to send".into()));
         }
@@ -4109,10 +4205,20 @@ impl UniSyncEngine {
 
         self.ensure_connected(peer_id).await?;
 
-        let manifest =
-            tokio::task::spawn_blocking(move || collect_transfer_manifest(&paths))
-                .await
-                .map_err(|e| EngineError::State(e.to_string()))??;
+        if !item_ids.is_empty() {
+            let link = self.transfer_link(peer_id).await.map_err(EngineError::State)?;
+            self.check_clip_file_access(peer_id, link.supports_spaces, &item_ids)?;
+        }
+        let engine = Arc::clone(self);
+        let (manifest, item_ids) = tokio::task::spawn_blocking(move || {
+            let manifest = collect_transfer_manifest(&paths)?;
+            if !item_ids.is_empty() {
+                engine.verify_clip_export(&item_ids, &manifest)?;
+            }
+            Ok::<_, EngineError>((manifest, item_ids))
+        })
+        .await
+        .map_err(|e| EngineError::State(e.to_string()))??;
         let entries = manifest.entries;
         let source_map = manifest.sources;
         let total_bytes = manifest.total_bytes;
@@ -4126,7 +4232,6 @@ impl UniSyncEngine {
             return Err(EngineError::State(format!("no readable files or folders found. {}", manifest.skipped.join(", "))));
         }
 
-        let transfer_id = Uuid::now_v7();
         let now = now_unix_ms();
         let total_files = entries.iter().filter(|e| !e.is_dir).count() as u32;
         let snapshot = TransferSnapshot {
@@ -4154,7 +4259,7 @@ impl UniSyncEngine {
         let (resp_tx, resp_rx) = oneshot::channel();
         let (cancel_flag, cancel_notify) = self
             .transfers
-            .insert_outgoing(snapshot.clone(), source_map, resp_tx)?;
+            .insert_outgoing_offer(snapshot.clone(), source_map, resp_tx, note.clone(), item_ids)?;
         self.emit_transfer_updated(snapshot.clone());
 
         let sender_name = self.local_profile().device_name;
@@ -4168,54 +4273,55 @@ impl UniSyncEngine {
             created_at_ms: now,
         };
 
-        let mut last_error = None;
+        let mut permanent_error = None;
+        let mut offer_delivered = false;
         for attempt in 0..3 {
-            let delivered = async {
-                let link = self.transfer_link(peer_id).await?;
-                let (mut send, mut recv) = self
-                    .open_bi_on_link(&link)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
-                send.write_wire(&offer).await.map_err(|error| match error {
-                    NetworkError::Protocol(unisync_protocol::ProtocolError::FrameTooLarge { .. }) =>
-                        "This folder has too many or too-long paths for one offer. Send it in smaller groups.".to_owned(),
-                    other => other.to_string(),
-                })?;
-                send.finish().await;
-                if let Some(WireMessage::FileTransferResponse {
-                    transfer_id: id,
-                    accepted,
-                    reason,
-                    resume_offsets,
-                }) = recv.read_wire().await.map_err(|e| e.to_string())?
-                {
-                    if id == transfer_id {
-                        self.transfers.deliver_offer_response(
-                            id,
-                            OfferDecision {
-                                accepted,
-                                reason,
-                                resume_offsets,
-                            },
-                        );
-                    }
-                }
-                Ok::<(), String>(())
+            if cancel_flag.load(Ordering::Acquire) {
+                break;
             }
-            .await;
-            match delivered {
-                Ok(()) => {
-                    last_error = None;
+            match self.send_offer_once(peer_id, &offer, transfer_id).await {
+                OfferSendOutcome::ConfirmedPending => {
+                    self.transfers.mark_offer_confirmed(transfer_id);
+                    offer_delivered = true;
                     break;
                 }
-                Err(reason) => last_error = Some(reason),
+                OfferSendOutcome::Decision(decision) => {
+                    self.transfers.mark_offer_confirmed(transfer_id);
+                    self.transfers.deliver_offer_response(transfer_id, decision);
+                    offer_delivered = true;
+                    break;
+                }
+                OfferSendOutcome::Unconfirmed => {
+                    // Legacy peer or superseded link drop: keep `offer_confirmed = false` so the
+                    // worker can verify receipt via `FileTransferQuery` and safely re-offer if needed.
+                    offer_delivered = true;
+                    break;
+                }
+                OfferSendOutcome::PermanentError(reason) => {
+                    permanent_error = Some(reason);
+                    break;
+                }
+                OfferSendOutcome::TransientError => {}
             }
             if attempt < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                tokio::select! {
+                    biased;
+                    _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                }
             }
         }
-        if let Some(reason) = last_error {
+        if let Some(reason) = permanent_error {
+            if let Some(failed) = self.transfers.update_state(transfer_id, |st| {
+                st.snapshot.status = TransferStatus::Failed;
+                st.snapshot.error = Some(reason.clone());
+            }) {
+                self.emit_transfer_updated(failed);
+            }
+            return Err(EngineError::State(reason));
+        }
+        if !offer_delivered && !self.transfers.is_authorized_transfer(transfer_id) {
+            let reason = "transfer peer is no longer authorized".to_owned();
             if let Some(failed) = self.transfers.update_state(transfer_id, |st| {
                 st.snapshot.status = TransferStatus::Failed;
                 st.snapshot.error = Some(reason.clone());
@@ -4225,7 +4331,9 @@ impl UniSyncEngine {
             return Err(EngineError::State(reason));
         }
 
-        // Spawn async sender worker
+        // Spawn async sender worker. If the initial offer send hit transient transport drops
+        // after journaling, start in recovering mode so it immediately re-verifies/re-offers
+        // as soon as the link recovers or `on_peer_ready` fires.
         let eng = self.clone();
         let mut stop = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
@@ -4238,7 +4346,7 @@ impl UniSyncEngine {
                     cancel_flag,
                     cancel_notify,
                     resp_rx,
-                    false,
+                    !offer_delivered,
                 ) => {}
             }
         });
@@ -4272,45 +4380,57 @@ impl UniSyncEngine {
         // peer never leaves the transfer stranded in `Offered` without a worker.
         self.ensure_connected(peer_id).await?;
 
-        let (snapshot, cancel_flag, cancel_notify, resp_rx) = self
-            .transfers
-            .prepare_retry(transfer_id)
-            .map_err(EngineError::State)?;
+        let ((snapshot, cancel_flag, cancel_notify, resp_rx), offer_confirmed, offer_note) =
+            match self.transfers.prepare_retry(transfer_id) {
+                Ok(retry) => retry,
+                Err(error) => {
+                    // Connecting can itself resume an accepted transfer. Let
+                    // that worker keep the checkpoint and report its state.
+                    if let Some(active) = self.get_transfer(transfer_id).filter(|t| matches!(
+                        t.status, TransferStatus::Offered | TransferStatus::Transferring | TransferStatus::Completed
+                    )) {
+                        return Ok(active);
+                    }
+                    return Err(EngineError::State(error));
+                }
+            };
+        if snapshot.transfer_id != transfer_id {
+            if let Some(withdrawn) = self.transfers.get_snapshot(transfer_id) {
+                self.emit_transfer_updated(withdrawn);
+            }
+        }
+        let transfer_id = snapshot.transfer_id;
         self.emit_transfer_updated(snapshot.clone());
 
-        // Re-deliver offer if the receiver never persisted it (idempotent if already accepted).
-        let offer = WireMessage::FileTransferOffer {
-            transfer_id,
-            sender_device_id: self.device_id(),
-            sender_device_name: self.local_profile().device_name,
-            entries: snapshot.entries.clone(),
-            total_bytes: snapshot.total_bytes,
-            note: snapshot.note.clone(),
-            created_at_ms: snapshot.created_at_ms,
-        };
-        if let Ok(link) = self.transfer_link(peer_id).await {
-            if let Ok((mut send, mut recv)) = self.open_bi_on_link(&link).await {
-                if send.write_wire(&offer).await.is_ok() {
-                    send.finish().await;
-                    if let Ok(Some(WireMessage::FileTransferResponse {
-                        transfer_id: id,
-                        accepted,
-                        reason,
-                        resume_offsets,
-                    })) = recv.read_wire().await
-                    {
-                        if id == transfer_id {
-                            self.transfers.deliver_offer_response(
-                                id,
-                                OfferDecision {
-                                    accepted,
-                                    reason,
-                                    resume_offsets,
-                                },
-                            );
-                        }
-                    }
+        // Re-deliver offer only if the receiver has not already accepted/confirmed it.
+        if !offer_confirmed {
+            let offer = WireMessage::FileTransferOffer {
+                transfer_id,
+                sender_device_id: self.device_id(),
+                sender_device_name: self.local_profile().device_name,
+                entries: snapshot.entries.clone(),
+                total_bytes: snapshot.total_bytes,
+                note: offer_note,
+                created_at_ms: snapshot.created_at_ms,
+            };
+            match self.send_offer_once(peer_id, &offer, transfer_id).await {
+                OfferSendOutcome::ConfirmedPending => {
+                    self.transfers.mark_offer_confirmed(transfer_id);
                 }
+                OfferSendOutcome::Decision(decision) => {
+                    self.transfers.mark_offer_confirmed(transfer_id);
+                    self.transfers.deliver_offer_response(transfer_id, decision);
+                }
+                OfferSendOutcome::PermanentError(reason) => {
+                    if let Some(failed) = self.transfers.update_state(transfer_id, |st| {
+                        st.snapshot.status = TransferStatus::Failed;
+                        st.snapshot.error = Some(reason.clone());
+                    }) {
+                        self.emit_transfer_updated(failed);
+                    }
+                    return Err(EngineError::State(reason));
+                }
+                OfferSendOutcome::Unconfirmed | OfferSendOutcome::TransientError => {}
             }
         }
 
@@ -4431,8 +4551,73 @@ impl UniSyncEngine {
         .map_err(|_| "transfer checkpoint timed out".to_string())?
     }
 
+    fn check_outgoing_sources(&self, transfer_id: Uuid, link: &ActivePeerLink) -> Result<(), String> {
+        let items = self.transfers.source_items(transfer_id)
+            .ok_or_else(|| "Transfer is no longer available".to_string())?;
+        self.check_clip_file_access(link.device_id, link.supports_spaces, &items)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn send_offer_once(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        offer: &WireMessage,
+        transfer_id: Uuid,
+    ) -> OfferSendOutcome {
+        let link = match self.transfer_link(peer_id).await {
+            Ok(link) => link,
+            Err(_) => return OfferSendOutcome::TransientError,
+        };
+        let (mut send, mut recv) = match self.open_bi_on_link(&link).await {
+            Ok(pair) => pair,
+            Err(_) => return OfferSendOutcome::TransientError,
+        };
+        if let Err(reason) = self.check_outgoing_sources(transfer_id, &link) {
+            return OfferSendOutcome::PermanentError(reason);
+        }
+        send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+        if let Err(error) = send.write_wire(offer).await {
+            return match error {
+                NetworkError::Protocol(unisync_protocol::ProtocolError::FrameTooLarge { .. }) => {
+                    OfferSendOutcome::PermanentError(
+                        "This folder has too many or too-long paths for one offer. Send it in smaller groups."
+                            .to_owned(),
+                    )
+                }
+                _ => OfferSendOutcome::TransientError,
+            };
+        }
+        send.finish().await;
+        match recv.read_wire().await {
+            Ok(Some(WireMessage::FileTransferAck {
+                transfer_id: id,
+                file_index: None,
+                ok: true,
+                ..
+            })) if id == transfer_id => OfferSendOutcome::ConfirmedPending,
+            Ok(Some(WireMessage::FileTransferResponse {
+                transfer_id: id,
+                accepted,
+                reason,
+                resume_offsets,
+            })) if id == transfer_id => OfferSendOutcome::Decision(OfferDecision {
+                accepted,
+                reason,
+                resume_offsets,
+            }),
+            // Once the offer has been written, a lost reply is ambiguous.
+            // The worker queries receipt state before considering another offer.
+            _ => OfferSendOutcome::Unconfirmed,
+        }
+    }
+
     fn resume_peer_transfers(self: &Arc<Self>, peer: DeviceId) {
-        for (snapshot, flag, notify, rx) in self.transfers.recovered_workers(peer) {
+        let (workers, expired) = self.transfers.recovered_workers(peer);
+        for snapshot in expired {
+            self.emit_transfer_updated(snapshot);
+        }
+        for (snapshot, flag, notify, rx) in workers {
+            self.emit_transfer_updated(snapshot.clone());
             let engine = self.clone();
             let mut stop = self.shutdown_tx.subscribe();
             tokio::spawn(async move {
@@ -4450,6 +4635,20 @@ impl UniSyncEngine {
                 }
             });
         }
+        self.transfers.notify_peer_ready(peer);
+        let cancellations = self.transfers.pending_withdrawals(peer);
+        if !cancellations.is_empty() {
+            let engine = Arc::clone(self);
+            let mut stop = self.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                for id in cancellations {
+                    tokio::select! {
+                        _ = stop.recv() => break,
+                        _ = engine.deliver_withdrawal(peer, id, None) => {}
+                    }
+                }
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4464,21 +4663,207 @@ impl UniSyncEngine {
         recovering: bool,
     ) {
         let mut resp_rx = resp_rx;
-        let decision = match tokio::time::timeout(std::time::Duration::from_secs(600), async {
-            loop {
-                tokio::select! {
-                    decision = &mut resp_rx => return decision,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                        if let Ok(WireMessage::FileTransferResponse { transfer_id: id, accepted, reason, resume_offsets }) =
-                            self.query_transfer(peer_id, transfer_id, None).await {
-                            if id == transfer_id { return Ok(OfferDecision { accepted, reason, resume_offsets }); }
+        let peer_wake = self
+            .transfers
+            .peer_wake(transfer_id)
+            .unwrap_or_else(|| Arc::new(Notify::new()));
+        let remaining_wait = self.transfers.remaining_offer_wait(transfer_id);
+        let decision = if remaining_wait.is_zero() {
+            Err(WorkerDecisionAbort::TimedOut)
+        } else {
+            let deadline = tokio::time::Instant::now() + remaining_wait;
+            let wait_result = tokio::time::timeout_at(deadline, async {
+                let mut check_now = recovering;
+                let mut reoffer_attempts_since_wake: u32 = 0;
+                let mut total_unconfirmed_reoffers: u32 = 0;
+                let mut transient_reoffer_failures: u32 = 0;
+                let mut next_reoffer_at = tokio::time::Instant::now();
+                loop {
+                    match resp_rx.try_recv() {
+                        Ok(decision) => return Ok(decision),
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            return Err(WorkerDecisionAbort::Cancelled);
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Err(WorkerDecisionAbort::Cancelled);
+                    }
+                    if check_now {
+                        check_now = false;
+                    } else {
+                        tokio::select! {
+                            biased;
+                            decision = &mut resp_rx => {
+                                return decision.map_err(|_| WorkerDecisionAbort::Cancelled);
+                            }
+                            _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => {
+                                return Err(WorkerDecisionAbort::Cancelled);
+                            }
+                            _ = peer_wake.notified() => {
+                                reoffer_attempts_since_wake = 0;
+                                transient_reoffer_failures = 0;
+                                next_reoffer_at = tokio::time::Instant::now();
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                         }
                     }
+
+                    let query_outcome = tokio::select! {
+                        biased;
+                        decision = &mut resp_rx => {
+                            return decision.map_err(|_| WorkerDecisionAbort::Cancelled);
+                        }
+                        _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => {
+                            return Err(WorkerDecisionAbort::Cancelled);
+                        }
+                        res = self.query_transfer(peer_id, transfer_id, None) => res,
+                    };
+
+                    match query_outcome {
+                        Ok(WireMessage::FileTransferResponse {
+                            transfer_id: id,
+                            accepted,
+                            reason,
+                            resume_offsets,
+                        }) if id == transfer_id => {
+                            self.transfers.mark_offer_confirmed(transfer_id);
+                            return Ok(OfferDecision {
+                                accepted,
+                                reason,
+                                resume_offsets,
+                            });
+                        }
+                        Ok(WireMessage::FileTransferAck {
+                            transfer_id: id,
+                            file_index: None,
+                            ok: true,
+                            ..
+                        }) if id == transfer_id => {
+                            self.transfers.mark_offer_confirmed(transfer_id);
+                            transient_reoffer_failures = 0;
+                        }
+                        Ok(WireMessage::FileTransferAck {
+                            transfer_id: id,
+                            file_index: None,
+                            ok: false,
+                            error: Some(reason),
+                        }) if id == transfer_id && reason == crate::transfer::MISSING_OFFER => {
+                            if self.transfers.is_offer_confirmed(transfer_id) {
+                                continue;
+                            }
+                            let now_inst = tokio::time::Instant::now();
+                            if now_inst < next_reoffer_at
+                                || reoffer_attempts_since_wake >= 2
+                                || total_unconfirmed_reoffers >= 6
+                            {
+                                continue;
+                            }
+                            let plan = {
+                                let transfers = Arc::clone(&self.transfers);
+                                tokio::task::spawn_blocking(move || {
+                                    transfers.prepare_reoffer(transfer_id, peer_id)
+                                })
+                                .await
+                                .unwrap_or(ReofferPlan::NotNeeded)
+                            };
+                            match plan {
+                                ReofferPlan::NotNeeded => {}
+                                ReofferPlan::Abort { status, reason } => {
+                                    return Err(WorkerDecisionAbort::Terminal { status, reason });
+                                }
+                                ReofferPlan::Send { snapshot, note } => {
+                                    let offer = WireMessage::FileTransferOffer {
+                                        transfer_id,
+                                        sender_device_id: self.device_id(),
+                                        sender_device_name: self.local_profile().device_name,
+                                        entries: snapshot.entries,
+                                        total_bytes: snapshot.total_bytes,
+                                        note,
+                                        created_at_ms: snapshot.created_at_ms,
+                                    };
+                                    let outcome = tokio::select! {
+                                        biased;
+                                        decision = &mut resp_rx => {
+                                            return decision.map_err(|_| WorkerDecisionAbort::Cancelled);
+                                        }
+                                        _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => {
+                                            self.send_to_peer(
+                                                peer_id,
+                                                &WireMessage::FileTransferCancel {
+                                                    transfer_id,
+                                                    reason: Some("transfer cancelled".into()),
+                                                },
+                                            )
+                                            .await;
+                                            return Err(WorkerDecisionAbort::Cancelled);
+                                        }
+                                        res = self.send_offer_once(peer_id, &offer, transfer_id) => res,
+                                    };
+                                    if cancel_flag.load(Ordering::Acquire) {
+                                        self.send_to_peer(
+                                            peer_id,
+                                            &WireMessage::FileTransferCancel {
+                                                transfer_id,
+                                                reason: Some("transfer cancelled".into()),
+                                            },
+                                        )
+                                        .await;
+                                        return Err(WorkerDecisionAbort::Cancelled);
+                                    }
+                                    match outcome {
+                                        OfferSendOutcome::ConfirmedPending => {
+                                            self.transfers.mark_offer_confirmed(transfer_id);
+                                            transient_reoffer_failures = 0;
+                                        }
+                                        OfferSendOutcome::Decision(decision) => {
+                                            self.transfers.mark_offer_confirmed(transfer_id);
+                                            return Ok(decision);
+                                        }
+                                        OfferSendOutcome::Unconfirmed => {
+                                            reoffer_attempts_since_wake += 1;
+                                            total_unconfirmed_reoffers += 1;
+                                            transient_reoffer_failures = 0;
+                                            let backoff_secs =
+                                                (4u64 << reoffer_attempts_since_wake.min(3))
+                                                    .min(30);
+                                            next_reoffer_at = tokio::time::Instant::now()
+                                                + std::time::Duration::from_secs(backoff_secs);
+                                        }
+                                        OfferSendOutcome::PermanentError(reason) => {
+                                            return Err(WorkerDecisionAbort::Terminal {
+                                                status: TransferStatus::Failed,
+                                                reason,
+                                            });
+                                        }
+                                        OfferSendOutcome::TransientError => {
+                                            transient_reoffer_failures =
+                                                transient_reoffer_failures.saturating_add(1);
+                                            let backoff_secs =
+                                                (2u64 << transient_reoffer_failures.min(4)).min(30);
+                                            next_reoffer_at = tokio::time::Instant::now()
+                                                + std::time::Duration::from_secs(backoff_secs);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // A silent legacy peer may be waiting for a decision, or may
+                        // have cleared a decline. Silence never authorizes a re-offer.
+                        _ => {}
+                    }
                 }
+            })
+            .await;
+            match wait_result {
+                Ok(res) => res,
+                Err(_) => Err(WorkerDecisionAbort::TimedOut),
             }
-        }).await {
-            Ok(Ok(d)) => d,
-            Ok(Err(_)) => {
+        };
+
+        let decision = match decision {
+            Ok(d) => d,
+            Err(WorkerDecisionAbort::Cancelled) => {
                 if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
                     if !st.snapshot.is_terminal() {
                         st.snapshot.status = TransferStatus::Cancelled;
@@ -4489,22 +4874,38 @@ impl UniSyncEngine {
                 }
                 return;
             }
-            Err(_) => {
+            Err(WorkerDecisionAbort::Terminal { status, reason }) => {
                 if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
-                    st.snapshot.status = TransferStatus::Failed;
-                    st.sender_accepted = false;
-                    st.snapshot.error = Some("timed out waiting for recipient to accept".into());
+                    if !st.snapshot.is_terminal() {
+                        st.snapshot.status = status;
+                        if status == TransferStatus::Failed {
+                            st.withdrawal = Withdrawal::Pending;
+                        }
+                        st.sender_accepted = false;
+                        st.restart_worker = false;
+                        st.snapshot.error = Some(reason.clone());
+                        st.snapshot.bytes_per_sec = 0;
+                        st.snapshot.eta_secs = None;
+                    }
                 }) {
                     self.emit_transfer_updated(snap);
                 }
-                self.send_to_peer(
-                    peer_id,
-                    &WireMessage::FileTransferCancel {
-                        transfer_id,
-                        reason: Some("offer timed out".into()),
-                    },
-                )
-                .await;
+                if status == TransferStatus::Failed {
+                    self.deliver_withdrawal(peer_id, transfer_id, Some(reason)).await;
+                }
+                return;
+            }
+            Err(WorkerDecisionAbort::TimedOut) => {
+                if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
+                    st.snapshot.status = TransferStatus::Failed;
+                    st.sender_accepted = false;
+                    st.restart_worker = false;
+                    st.snapshot.error = Some("timed out waiting for recipient to accept".into());
+                    st.withdrawal = Withdrawal::Pending;
+                }) {
+                    self.emit_transfer_updated(snap);
+                }
+                self.deliver_withdrawal(peer_id, transfer_id, Some("offer timed out".into())).await;
                 return;
             }
         };
@@ -4578,6 +4979,7 @@ impl UniSyncEngine {
                 if cancel_flag.load(Ordering::Relaxed) {
                     return;
                 }
+                let mut clip_unavailable = false;
                 let result: Result<(), String> = async {
                     let mut resume_ready = false;
                     if recovering || attempt > 0 || start_offset > 0 {
@@ -4621,6 +5023,10 @@ impl UniSyncEngine {
                         entry.file_index,
                         &file.metadata().await.map_err(|e| e.to_string())?,
                     )?;
+                    if let Err(error) = self.check_outgoing_sources(transfer_id, &link) {
+                        clip_unavailable = true;
+                        return Err(error);
+                    }
                     stream_open_file(
                         &mut send,
                         &mut recv,
@@ -4653,6 +5059,15 @@ impl UniSyncEngine {
                     .await
                 }
                 .await;
+                if clip_unavailable && !cancel_flag.load(Ordering::Acquire) {
+                    // Changing Spaces or deleting the clip revokes this offer. Do not
+                    // leave it resumable or the recipient waiting for a stream.
+                    let reason = "The original clip is no longer available.".to_string();
+                    if self.cancel_transfer(transfer_id, Some(reason)).await.is_ok() {
+                        return;
+                    }
+                    break result;
+                }
                 if result.is_ok() || cancel_flag.load(Ordering::Acquire) || attempt >= 8 {
                     break result;
                 }
@@ -4663,6 +5078,7 @@ impl UniSyncEngine {
                     _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => {
                         break Err("transfer cancelled".into());
                     }
+                    _ = peer_wake.notified() => {}
                     _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
                 }
             };
@@ -4823,18 +5239,31 @@ impl UniSyncEngine {
     ) -> Result<(), EngineError> {
         let (peer_id, snap) = self
             .transfers
-            .mark_cancelled(transfer_id, reason.clone())
+            .mark_cancelled(transfer_id, reason.clone(), true)
             .ok_or_else(|| EngineError::State("transfer not found".into()))?;
         self.emit_transfer_updated(snap);
-        self.send_to_peer(
-            peer_id,
-            &WireMessage::FileTransferCancel {
-                transfer_id,
-                reason,
-            },
-        )
-        .await;
+        self.deliver_withdrawal(peer_id, transfer_id, reason).await;
         Ok(())
+    }
+
+    async fn deliver_withdrawal(&self, peer: DeviceId, id: Uuid, reason: Option<String>) {
+        let Some(link) = self.peer_links.read().await.get(&peer).cloned() else { return };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut send, mut recv) = self.open_bi_on_link(&link).await.ok()?;
+            if !self.transfers.withdrawal_pending(peer, id) {
+                return None;
+            }
+            send.set_priority(crate::transfer::STREAM_PRIORITY_URGENT);
+            send.write_wire(&WireMessage::FileTransferCancel { transfer_id: id, reason }).await.ok()?;
+            send.finish().await;
+            if matches!(recv.read_wire().await,
+                Ok(Some(WireMessage::FileTransferAck { transfer_id, file_index: None, ok: true, .. }))
+                    if transfer_id == id
+            ) {
+                self.transfers.confirm_withdrawal(id);
+            }
+            Some(())
+        }).await;
     }
 
     async fn handle_incoming_file_stream(self: &Arc<Self>, stream: IncomingFileStream) {
@@ -5989,7 +6418,11 @@ impl UniSyncEngine {
                 transfer_id,
                 file_index,
             } => {
-                let lock = self.transfers.receive_lock(transfer_id, from_peer)?;
+                let Some(lock) = self.transfers.receive_lock(transfer_id, from_peer) else {
+                    return self
+                        .transfers
+                        .tombstone_query_reply(transfer_id, from_peer, file_index);
+                };
                 // If the sender is only polling offer acceptance while a file stream already holds
                 // `receive_lock`, answer immediately from the committed snapshot instead of blocking
                 // behind an active multi-GB transfer.
@@ -6023,12 +6456,21 @@ impl UniSyncEngine {
                 };
                 let transfers = Arc::clone(&self.transfers);
                 tokio::task::spawn_blocking(move || {
+                    if let Some(expired_reply) = transfers.expire_if_due(transfer_id, from_peer) {
+                        return Some(expired_reply);
+                    }
                     transfers.reconcile_install(transfer_id).ok()?;
                     let snap = transfers.get_snapshot(transfer_id)?;
-                    if snap.direction != TransferDirection::Incoming
-                        || snap.status == TransferStatus::Offered
-                    {
+                    if snap.direction != TransferDirection::Incoming {
                         return None;
+                    }
+                    if snap.status == TransferStatus::Offered {
+                        return file_index.is_none().then_some(WireMessage::FileTransferAck {
+                            transfer_id,
+                            file_index: None,
+                            ok: true,
+                            error: None,
+                        });
                     }
                     let accepted = matches!(
                         snap.status,
@@ -6075,6 +6517,11 @@ impl UniSyncEngine {
                 note,
                 created_at_ms: _,
             } => {
+                match self.transfers.existing_offer_reply(transfer_id, from_peer) {
+                    ExistingOfferAction::New => {}
+                    ExistingOfferAction::Ignore => return None,
+                    ExistingOfferAction::Reply(reply) => return Some(*reply),
+                }
                 let reject = |reason: &str| Some(WireMessage::FileTransferResponse {
                     transfer_id,
                     accepted: false,
@@ -6177,7 +6624,12 @@ impl UniSyncEngine {
                 };
                 match inserted {
                     Ok(true) => {}
-                    Ok(false) => return None,
+                    Ok(false) => {
+                        return match self.transfers.existing_offer_reply(transfer_id, from_peer) {
+                            ExistingOfferAction::Reply(reply) => Some(*reply),
+                            ExistingOfferAction::New | ExistingOfferAction::Ignore => None,
+                        };
+                    }
                     Err(error) => {
                         warn!("persist incoming offer: {error}");
                         return Some(WireMessage::FileTransferResponse {
@@ -6204,7 +6656,12 @@ impl UniSyncEngine {
                         }
                     });
                 }
-                None
+                Some(WireMessage::FileTransferAck {
+                    transfer_id,
+                    file_index: None,
+                    ok: true,
+                    error: None,
+                })
             }
             WireMessage::FileTransferResponse {
                 transfer_id,
@@ -6217,6 +6674,7 @@ impl UniSyncEngine {
                 }) {
                     return None;
                 }
+                self.transfers.mark_offer_confirmed(transfer_id);
                 self.transfers.deliver_offer_response(
                     transfer_id,
                     OfferDecision {
@@ -6231,17 +6689,22 @@ impl UniSyncEngine {
                 transfer_id,
                 reason,
             } => {
-                if !self
-                    .transfers
-                    .get_snapshot(transfer_id)
-                    .is_some_and(|s| s.peer_device_id == from_peer)
-                {
-                    return None;
-                }
-                if let Some((_, snap)) = self.transfers.mark_cancelled(transfer_id, reason) {
+                let cancelled = if let Some(snapshot) = self.transfers.get_snapshot(transfer_id) {
+                    if snapshot.peer_device_id != from_peer {
+                        return None;
+                    }
+                    let (_, snap) = self.transfers.mark_cancelled(transfer_id, reason, false)?;
                     self.emit_transfer_updated(snap);
-                }
-                None
+                    true
+                } else {
+                    self.transfers.record_early_cancel(transfer_id, from_peer, reason)
+                };
+                cancelled.then_some(WireMessage::FileTransferAck {
+                    transfer_id,
+                    file_index: None,
+                    ok: true,
+                    error: None,
+                })
             }
             msg @ WireMessage::PersonalUserIdentitySync { .. } => {
                 self.handle_personal_user_identity_sync(&msg);
@@ -7634,6 +8097,7 @@ mod transfer_recovery_tests {
         assert!(phone.capture_manual_text("Excluded".into(), None, None, &ignored).await.unwrap().is_none());
         for record in records {
             assert!(phone.storage.visible_item(record.id).unwrap().is_some());
+            assert!(phone.check_clip_file_access(personal.device_id(), true, &[record.id]).is_err());
             assert!(phone.set_tags(record.id, vec!["team".into()]).await.unwrap());
             assert_eq!(phone.storage.item_replication_scope(record.id).unwrap(), None);
             assert!(phone.sync_clip_to_peer(record.id, personal.device_id()).await.is_err());
@@ -7678,6 +8142,119 @@ mod transfer_recovery_tests {
         assert_eq!(phone.storage.item_replication_scope(local_again.id).unwrap(), None);
         phone.update_privacy_config(PrivacyPolicyConfig::default());
         assert!(shot(b"paused", true).await.unwrap().is_none());
+        mac.shutdown();
+        phone.shutdown();
+    }
+
+    #[tokio::test]
+    async fn late_scrolling_screenshot_replicates_as_history_at_its_original_time() {
+        let phone_dir = tempdir().unwrap();
+        let mac_dir = tempdir().unwrap();
+        let mut cfg = config(phone_dir.path(), "Phone");
+        cfg.platform = PlatformKind::Android;
+        let phone = UniSyncEngine::start(cfg).await.unwrap();
+        let mac = UniSyncEngine::start(config(mac_dir.path(), "Laptop")).await.unwrap();
+        pair(&phone, &mac).await;
+        let captured_at = now_unix_ms().saturating_sub(70_000);
+        let mut events = mac.subscribe();
+        let current = phone.capture_screenshot(b"newer".to_vec(), "image/png".into(), true)
+            .await.unwrap().unwrap();
+        let late = phone.capture_screenshot_with_preview(
+            b"stitched".to_vec(), "image/png".into(), true, None, || Ok(Some(captured_at)),
+        ).await.unwrap().unwrap();
+        assert!(current.last_copied_hlc() > late.last_copied_hlc());
+        assert_eq!(late.last_copied_hlc().physical_ms, captured_at);
+        assert!(late.updated_hlc > current.updated_hlc);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (mut live, mut history) = (false, false);
+            while !live || !history {
+                match events.recv().await.unwrap() {
+                    EngineEvent::RemotePasteReceived(r) => {
+                        assert_ne!(r.id, late.id, "a late import must not replace a newer clipboard");
+                        live |= r.id == current.id;
+                    }
+                    EngineEvent::RemoteHistoryUpdated(r) if r.id == late.id => {
+                        assert_eq!(r.last_copied_hlc().physical_ms, captured_at);
+                        history = true;
+                    }
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        mac.shutdown();
+        phone.shutdown();
+    }
+
+    #[tokio::test]
+    async fn explicit_screenshot_share_delivers_only_to_the_chosen_authorized_mac() {
+        use unisync_protocol::SpaceId;
+
+        let phone_dir = tempdir().unwrap();
+        let mac_dir = tempdir().unwrap();
+        let other_dir = tempdir().unwrap();
+        let mut cfg = config(phone_dir.path(), "Phone");
+        cfg.platform = PlatformKind::Android;
+        let phone = UniSyncEngine::start(cfg).await.unwrap();
+        let mac = UniSyncEngine::start(config(mac_dir.path(), "Laptop")).await.unwrap();
+        let other = UniSyncEngine::start(config(other_dir.path(), "Other")).await.unwrap();
+        pair(&phone, &mac).await;
+        pair(&phone, &other).await;
+        let peer = mac.device_id();
+        let bytes = b"synthetic full scrolling screenshot";
+        let item = phone.capture_screenshot(bytes.to_vec(), "image/png".into(), false)
+            .await.unwrap().unwrap();
+        let file = phone_dir.path().join("full.png");
+        std::fs::write(&file, bytes).unwrap();
+        let offer = || phone.send_clip_files_to_peer(peer, vec![file.clone()], None, vec![item.id]);
+        phone.set_device_space_role(peer, DeviceSpaceRole::Personal).await.unwrap();
+        phone.storage.set_item_space(item.id, SpaceId::Work, false).unwrap();
+        assert!(offer().await.is_err());
+        assert!(mac.list_transfers().is_empty());
+        assert!(phone.list_transfers().is_empty());
+
+        phone.storage.set_item_space(item.id, SpaceId::Personal, false).unwrap();
+        let unrelated = phone_dir.path().join("unrelated.png");
+        std::fs::write(&unrelated, vec![0; bytes.len()]).unwrap();
+        assert!(phone.send_clip_files_to_peer(peer, vec![unrelated], None, vec![item.id])
+            .await.is_err());
+        assert!(phone.send_clip_files_to_peer(peer, vec![file.clone(), file.clone()], None, vec![item.id])
+            .await.is_err());
+        let missing = phone_dir.path().join("missing.png");
+        assert!(phone.send_clip_files_to_peer(peer, vec![file.clone(), missing], None, vec![item.id])
+            .await.is_err());
+        assert!(mac.list_transfers().is_empty());
+        let id = offer().await.unwrap().transfer_id;
+        assert_eq!(phone.transfers.source_items(id).unwrap(), vec![item.id]);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while mac.get_transfer(id).is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            mac.accept_transfer(id, None).await.unwrap();
+            while phone.get_transfer(id).unwrap().status != TransferStatus::Completed {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let received = mac.get_transfer(id).unwrap();
+        assert_eq!(received.status, TransferStatus::Completed);
+        assert_eq!(received.saved_paths.len(), 1);
+        assert_eq!(std::fs::read(&received.saved_paths[0]).unwrap(), bytes);
+        assert!(mac.storage.get_item(item.id).unwrap().is_none());
+        assert!(other.storage.get_item(item.id).unwrap().is_none());
+        assert!(other.list_transfers().is_empty());
+
+        // Losing access between offer and acceptance withdraws the transfer on both peers.
+        let withdrawn = offer().await.unwrap().transfer_id;
+        phone.storage.set_item_space(item.id, SpaceId::Work, false).unwrap();
+        mac.accept_transfer(withdrawn, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while mac.get_transfer(withdrawn).unwrap().status != TransferStatus::Cancelled {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(phone.get_transfer(withdrawn).unwrap().status, TransferStatus::Cancelled);
+        assert!(mac.get_transfer(withdrawn).unwrap().saved_paths.is_empty());
+        assert!(!phone.transfers.needs_outgoing_sources(withdrawn));
+        other.shutdown();
         mac.shutdown();
         phone.shutdown();
     }
@@ -8183,6 +8760,688 @@ mod transfer_recovery_tests {
 
         win.shutdown();
         mac.shutdown();
+    }
+
+    #[tokio::test]
+    async fn journaled_unseen_offer_recovers_on_reconnect_without_stranding_or_leaking_to_other_peers()
+    {
+        let phone_dir = tempdir().unwrap();
+        let mac_dir = tempdir().unwrap();
+        let other_dir = tempdir().unwrap();
+
+        let mut phone_cfg = config(phone_dir.path(), "AndroidPhone");
+        phone_cfg.platform = PlatformKind::Android;
+        let phone = UniSyncEngine::start(phone_cfg).await.unwrap();
+
+        let mut mac_cfg = config(mac_dir.path(), "MacBook");
+        mac_cfg.platform = PlatformKind::MacOs;
+        mac_cfg.auto_accept_file_transfers = false;
+        let mac = UniSyncEngine::start(mac_cfg).await.unwrap();
+
+        let mut other_cfg = config(other_dir.path(), "OtherDevice");
+        other_cfg.platform = PlatformKind::Windows;
+        other_cfg.auto_accept_file_transfers = true;
+        let other = UniSyncEngine::start(other_cfg).await.unwrap();
+
+        pair(&phone, &mac).await;
+        pair(&phone, &other).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !phone.connected_peers().await.iter().any(|(id, _)| *id == mac.device_id())
+                || !phone.connected_peers().await.iter().any(|(id, _)| *id == other.device_id())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("phone connected to both mac and other device");
+
+        // 1. Sender journals an outgoing image offer to Mac that Mac never received.
+        //    Recovery re-offers with the exact same transfer_id, preserves manual consent on Mac,
+        //    marks offer_confirmed once acknowledged, and never sends to OtherDevice.
+        let img1 = phone_dir.path().join("vacation.jpg");
+        std::fs::write(&img1, b"jpeg-photo-payload-1").unwrap();
+        let (entries1, sources1, total1) =
+            crate::transfer::collect_transfer_entries(std::slice::from_ref(&img1)).unwrap();
+        let id1 = Uuid::now_v7();
+        let now = now_unix_ms();
+        let snap1 = TransferSnapshot {
+            transfer_id: id1,
+            direction: TransferDirection::Outgoing,
+            peer_device_id: mac.device_id(),
+            peer_device_name: "MacBook".into(),
+            entries: entries1.clone(),
+            total_files: 1,
+            completed_files: 0,
+            total_bytes: total1,
+            transferred_bytes: 0,
+            bytes_per_sec: 0,
+            eta_secs: None,
+            current_file: None,
+            status: TransferStatus::Offered,
+            note: Some("vacation photo".into()),
+            save_dir: None,
+            saved_paths: Vec::new(),
+            error: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let (tx1, rx1) = oneshot::channel();
+        let (flag1, notify1) = phone
+            .transfers
+            .insert_outgoing_offer(snap1, sources1, tx1, Some("vacation photo".into()), vec![])
+            .unwrap();
+        assert!(mac.get_transfer(id1).is_none());
+
+        let worker1 = {
+            let eng = phone.clone();
+            let mac_id = mac.device_id();
+            tokio::spawn(async move {
+                eng.run_outgoing_transfer_worker(id1, mac_id, entries1, flag1, notify1, rx1, true)
+                    .await;
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !mac
+                .get_transfer(id1)
+                .is_some_and(|s| s.status == TransferStatus::Offered)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("mac should receive re-offered transfer in Offered state");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !phone.transfers.is_offer_confirmed(id1) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("sender should persist offer_confirmed after receiver ack");
+
+        assert_eq!(
+            mac.get_transfer(id1).unwrap().peer_device_id,
+            phone.device_id()
+        );
+        assert_eq!(
+            mac.get_transfer(id1).unwrap().note.as_deref(),
+            Some("vacation photo")
+        );
+        assert!(
+            other.list_transfers().is_empty(),
+            "re-offer must never fan out to other circle devices"
+        );
+
+        mac.accept_transfer(id1, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), worker1)
+            .await
+            .expect("worker1 completes")
+            .unwrap();
+        assert_eq!(
+            phone.get_transfer(id1).unwrap().status,
+            TransferStatus::Completed
+        );
+        let mac_done1 = mac.get_transfer(id1).unwrap();
+        assert_eq!(mac_done1.status, TransferStatus::Completed);
+        assert_eq!(mac_done1.saved_paths.len(), 1);
+        assert_eq!(
+            std::fs::read(&mac_done1.saved_paths[0]).unwrap(),
+            b"jpeg-photo-payload-1"
+        );
+        assert!(other.list_transfers().is_empty());
+
+        // 2. Practical connection interruption: live unconfirmed offer to Mac while QUIC link drops,
+        //    then Mac reconnects and auto-accepts; completes once with no duplicate copy and zero leaks.
+        mac.transfers.configure(true, None);
+        let img2 = phone_dir.path().join("burst.jpg");
+        std::fs::write(&img2, b"jpeg-photo-payload-2").unwrap();
+        let (entries2, sources2, total2) =
+            crate::transfer::collect_transfer_entries(std::slice::from_ref(&img2)).unwrap();
+        let id2 = Uuid::now_v7();
+        let now2 = now_unix_ms();
+        let snap2 = TransferSnapshot {
+            transfer_id: id2,
+            direction: TransferDirection::Outgoing,
+            peer_device_id: mac.device_id(),
+            peer_device_name: "MacBook".into(),
+            entries: entries2.clone(),
+            total_files: 1,
+            completed_files: 0,
+            total_bytes: total2,
+            transferred_bytes: 0,
+            bytes_per_sec: 0,
+            eta_secs: None,
+            current_file: None,
+            status: TransferStatus::Offered,
+            note: None,
+            save_dir: None,
+            saved_paths: Vec::new(),
+            error: None,
+            created_at_ms: now2,
+            updated_at_ms: now2,
+        };
+        let (tx2, rx2) = oneshot::channel();
+        let (flag2, notify2) = phone
+            .transfers
+            .insert_outgoing_offer(snap2, sources2, tx2, None, vec![])
+            .unwrap();
+
+        if let Some(link) = phone.peer_links.read().await.get(&mac.device_id()).cloned() {
+            if let Some(quic) = link.quic.as_ref() {
+                quic.close(0u32.into(), b"simulated wifi drop");
+            }
+        }
+        let worker2 = {
+            let eng = phone.clone();
+            let mac_id = mac.device_id();
+            tokio::spawn(async move {
+                eng.run_outgoing_transfer_worker(id2, mac_id, entries2, flag2, notify2, rx2, false)
+                    .await;
+            })
+        };
+
+        phone
+            .connect_peer_quic(mac.device_id(), mac.local_quic_addr())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), worker2)
+            .await
+            .expect("worker2 recovers on reconnect and completes")
+            .unwrap();
+        assert_eq!(
+            phone.get_transfer(id2).unwrap().status,
+            TransferStatus::Completed
+        );
+        let mac_done2 = mac.get_transfer(id2).unwrap();
+        assert_eq!(mac_done2.status, TransferStatus::Completed);
+        assert_eq!(mac_done2.saved_paths.len(), 1);
+        assert_eq!(
+            std::fs::read(&mac_done2.saved_paths[0]).unwrap(),
+            b"jpeg-photo-payload-2"
+        );
+        assert!(!mac_dir.path().join("downloads/burst (2).jpg").exists());
+        assert!(
+            other.list_transfers().is_empty(),
+            "other online device must never receive transfers intended for Mac"
+        );
+
+        other.shutdown();
+        mac.shutdown();
+        phone.shutdown();
+    }
+
+    #[tokio::test]
+    async fn duplicate_reoffer_is_idempotent_and_preserves_binding_consent_and_terminal_states() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let c_dir = tempdir().unwrap();
+
+        let a = UniSyncEngine::start(config(a_dir.path(), "Android"))
+            .await
+            .unwrap();
+        let mut b_cfg = config(b_dir.path(), "Mac");
+        b_cfg.auto_accept_file_transfers = false;
+        let b = UniSyncEngine::start(b_cfg).await.unwrap();
+        let c = UniSyncEngine::start(config(c_dir.path(), "ThirdPeer"))
+            .await
+            .unwrap();
+
+        pair(&a, &b).await;
+        pair(&a, &c).await;
+
+        let make_offer = |id, sender_id, name: &str, bytes: u64, unix_mode: Option<u32>| {
+            WireMessage::FileTransferOffer {
+                transfer_id: id,
+                sender_device_id: sender_id,
+                sender_device_name: "Sender".into(),
+                entries: vec![TransferFileEntry {
+                    file_index: 0,
+                    relative_path: name.into(),
+                    size_bytes: bytes,
+                    is_dir: false,
+                    unix_mode,
+                    mime_type: None,
+                }],
+                total_bytes: bytes,
+                note: None,
+                created_at_ms: now_unix_ms(),
+            }
+        };
+
+        let mut b_events = b.subscribe();
+
+        // 1. Duplicate offer while Offered: returns FileTransferAck(ok=true), emits zero extra
+        //    events, and does not auto-accept even if auto_accept is enabled afterward.
+        let id_offered = Uuid::now_v7();
+        let first_reply = b
+            .handle_trusted_message(a.device_id(), make_offer(id_offered, a.device_id(), "pic.png", 10, None))
+            .await;
+        assert!(matches!(
+            first_reply,
+            Some(WireMessage::FileTransferAck {
+                transfer_id,
+                file_index: None,
+                ok: true,
+                ..
+            }) if transfer_id == id_offered
+        ));
+        let ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(EngineEvent::FileTransferUpdated(s)) = b_events.recv().await {
+                    if s.transfer_id == id_offered {
+                        return s;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ev.status, TransferStatus::Offered);
+
+        b.transfers.configure(true, None);
+        let dup_reply = b
+            .handle_trusted_message(a.device_id(), make_offer(id_offered, a.device_id(), "pic.png", 10, None))
+            .await;
+        assert!(matches!(
+            dup_reply,
+            Some(WireMessage::FileTransferAck {
+                transfer_id,
+                file_index: None,
+                ok: true,
+                ..
+            }) if transfer_id == id_offered
+        ));
+        // Wrong peer sending a duplicate or oversized offer with a's transfer_id is silently ignored.
+        assert!(b
+            .handle_trusted_message(
+                c.device_id(),
+                make_offer(id_offered, c.device_id(), "evil.bin", u64::MAX, None),
+            )
+            .await
+            .is_none());
+        // Query from wrong peer leaks nothing; query(None) from original sender returns FileTransferAck.
+        assert!(b
+            .handle_trusted_message(
+                c.device_id(),
+                WireMessage::FileTransferQuery {
+                    transfer_id: id_offered,
+                    file_index: None,
+                },
+            )
+            .await
+            .is_none());
+        assert!(matches!(
+            b.handle_trusted_message(
+                a.device_id(),
+                WireMessage::FileTransferQuery {
+                    transfer_id: id_offered,
+                    file_index: None,
+                },
+            )
+            .await,
+            Some(WireMessage::FileTransferAck {
+                transfer_id,
+                file_index: None,
+                ok: true,
+                ..
+            }) if transfer_id == id_offered
+        ));
+        let unexpected = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if let Ok(EngineEvent::FileTransferUpdated(s)) = b_events.recv().await {
+                    if s.transfer_id == id_offered {
+                        return s;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            unexpected.is_err(),
+            "duplicate or wrong-peer offer must not emit extra UI events or auto-accept"
+        );
+        let offered_snap = b.get_transfer(id_offered).unwrap();
+        assert_eq!(offered_snap.status, TransferStatus::Offered);
+        assert_eq!(offered_snap.peer_device_id, a.device_id());
+
+        // 2. Duplicate offer while Transferring returns accepted=true without creating a second staging dir.
+        b.accept_transfer(id_offered, None).await.unwrap();
+        let part_before = b.transfers.partial_path(id_offered, 0).unwrap();
+        let dup_transferring = b
+            .handle_trusted_message(a.device_id(), make_offer(id_offered, a.device_id(), "pic.png", 10, None))
+            .await;
+        assert!(matches!(
+            dup_transferring,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: true,
+                ..
+            }) if transfer_id == id_offered
+        ));
+        assert_eq!(
+            b.transfers.partial_path(id_offered, 0).as_ref(),
+            Some(&part_before)
+        );
+
+        // 3. Duplicate offer while Declined / Cancelled returns accepted=false and stays terminal.
+        b.transfers.configure(false, None);
+        let id_declined = Uuid::now_v7();
+        b.handle_trusted_message(a.device_id(), make_offer(id_declined, a.device_id(), "d.png", 5, None))
+            .await;
+        b.decline_transfer(id_declined, Some("no thanks".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            b.handle_trusted_message(a.device_id(), make_offer(id_declined, a.device_id(), "d.png", 5, None))
+                .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: false,
+                ..
+            }) if transfer_id == id_declined
+        ));
+        assert_eq!(
+            b.get_transfer(id_declined).unwrap().status,
+            TransferStatus::Declined
+        );
+
+        let id_cancelled = Uuid::now_v7();
+        b.handle_trusted_message(a.device_id(), make_offer(id_cancelled, a.device_id(), "c.png", 5, None))
+            .await;
+        b.cancel_transfer(id_cancelled, Some("aborted".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            b.handle_trusted_message(a.device_id(), make_offer(id_cancelled, a.device_id(), "c.png", 5, None))
+                .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: false,
+                ..
+            }) if transfer_id == id_cancelled
+        ));
+        assert_eq!(
+            b.get_transfer(id_cancelled).unwrap().status,
+            TransferStatus::Cancelled
+        );
+
+        // 4. Out-of-order cancel before delayed offer prevents resurrection or auto-accept.
+        b.transfers.configure(true, None);
+        let id_early_cancel = Uuid::now_v7();
+        b.handle_trusted_message(
+            a.device_id(),
+            WireMessage::FileTransferCancel {
+                transfer_id: id_early_cancel,
+                reason: Some("sender cancelled".into()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            b.handle_trusted_message(
+                a.device_id(),
+                make_offer(id_early_cancel, a.device_id(), "late.png", 8, None),
+            )
+            .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: false,
+                ..
+            }) if transfer_id == id_early_cancel
+        ));
+        assert!(b.get_transfer(id_early_cancel).is_none());
+
+        // 5. Consent guard: executable/script re-offer never auto-accepts even with auto_accept=true.
+        let id_exec = Uuid::now_v7();
+        b.handle_trusted_message(
+            a.device_id(),
+            make_offer(id_exec, a.device_id(), "run.sh", 12, Some(0o755)),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            b.get_transfer(id_exec).unwrap().status,
+            TransferStatus::Offered
+        );
+
+        c.shutdown();
+        b.shutdown();
+        a.shutdown();
+    }
+
+    #[tokio::test]
+    async fn reoffer_never_resurrects_expired_declined_cancelled_or_completed_cleared_transfers() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let a = UniSyncEngine::start(config(a_dir.path(), "Android"))
+            .await
+            .unwrap();
+        let mut b_cfg = config(b_dir.path(), "Mac");
+        b_cfg.auto_accept_file_transfers = false;
+        let b = UniSyncEngine::start(b_cfg).await.unwrap();
+        pair(&a, &b).await;
+
+        let make_offer = |id, name: &str, bytes: u64| WireMessage::FileTransferOffer {
+            transfer_id: id,
+            sender_device_id: a.device_id(),
+            sender_device_name: "Android".into(),
+            entries: vec![TransferFileEntry {
+                file_index: 0,
+                relative_path: name.into(),
+                size_bytes: bytes,
+                is_dir: false,
+                unix_mode: None,
+                mime_type: None,
+            }],
+            total_bytes: bytes,
+            note: None,
+            created_at_ms: now_unix_ms(),
+        };
+
+        // 1. Declined + clear_finished -> late re-offer with auto_accept=true must NOT resurrect.
+        let id_declined = Uuid::now_v7();
+        b.handle_trusted_message(a.device_id(), make_offer(id_declined, "declined.jpg", 4))
+            .await;
+        b.decline_transfer(id_declined, Some("declined".into()))
+            .await
+            .unwrap();
+        b.clear_finished_transfers();
+        assert!(b.get_transfer(id_declined).is_none());
+        b.transfers.configure(true, None);
+        assert!(matches!(
+            b.handle_trusted_message(a.device_id(), make_offer(id_declined, "declined.jpg", 4))
+                .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: false,
+                ..
+            }) if transfer_id == id_declined
+        ));
+        assert!(b.get_transfer(id_declined).is_none());
+
+        // 2. Cancelled + clear_finished -> late re-offer must NOT resurrect.
+        b.transfers.configure(false, None);
+        let id_cancelled = Uuid::now_v7();
+        b.handle_trusted_message(a.device_id(), make_offer(id_cancelled, "cancelled.jpg", 4))
+            .await;
+        b.cancel_transfer(id_cancelled, Some("cancelled".into()))
+            .await
+            .unwrap();
+        b.clear_finished_transfers();
+        b.transfers.configure(true, None);
+        assert!(matches!(
+            b.handle_trusted_message(a.device_id(), make_offer(id_cancelled, "cancelled.jpg", 4))
+                .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: false,
+                ..
+            }) if transfer_id == id_cancelled
+        ));
+        assert!(b.get_transfer(id_cancelled).is_none());
+
+        // 3. Completed + clear_finished -> late re-offer and query report completed with ZERO duplicate copies.
+        let completed_src = a_dir.path().join("done.jpg");
+        std::fs::write(&completed_src, b"done-bytes").unwrap();
+        let sent = a
+            .send_files_to_peer(b.device_id(), vec![completed_src.clone()], None)
+            .await
+            .unwrap();
+        let id_completed = sent.transfer_id;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while a.get_transfer(id_completed).unwrap().status != TransferStatus::Completed
+                || b
+                    .get_transfer(id_completed)
+                    .is_none_or(|s| s.status != TransferStatus::Completed)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("completed transfer finishes");
+        b.clear_finished_transfers();
+        assert!(b.get_transfer(id_completed).is_none());
+        assert!(matches!(
+            b.handle_trusted_message(a.device_id(), make_offer(id_completed, "done.jpg", 10))
+                .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: true,
+                ..
+            }) if transfer_id == id_completed
+        ));
+        assert!(matches!(
+            b.handle_trusted_message(
+                a.device_id(),
+                WireMessage::FileTransferQuery {
+                    transfer_id: id_completed,
+                    file_index: Some(0),
+                },
+            )
+            .await,
+            Some(WireMessage::FileTransferCheckpoint {
+                transfer_id,
+                file_index: 0,
+                completed: true,
+                ..
+            }) if transfer_id == id_completed
+        ));
+        assert!(b.get_transfer(id_completed).is_none());
+        assert!(!b_dir.path().join("downloads/done (2).jpg").exists());
+
+        // 4. Expired incoming offer (both pruned and on-demand) -> late re-offer must NOT resurrect.
+        b.transfers.configure(false, None);
+        let id_expired_pruned = Uuid::now_v7();
+        b.handle_trusted_message(a.device_id(), make_offer(id_expired_pruned, "old1.jpg", 4))
+            .await;
+        b.transfers.backdate_offer_for_test(id_expired_pruned, 1);
+        b.transfers.prune_expired_incoming();
+        assert!(b.get_transfer(id_expired_pruned).is_none());
+        b.transfers.configure(true, None);
+        assert!(matches!(
+            b.handle_trusted_message(a.device_id(), make_offer(id_expired_pruned, "old1.jpg", 4))
+                .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: false,
+                ..
+            }) if transfer_id == id_expired_pruned
+        ));
+        assert!(b.get_transfer(id_expired_pruned).is_none());
+
+        b.transfers.configure(false, None);
+        let id_expired_live = Uuid::now_v7();
+        b.handle_trusted_message(a.device_id(), make_offer(id_expired_live, "old2.jpg", 4))
+            .await;
+        b.transfers.backdate_offer_for_test(id_expired_live, 1);
+        assert!(b.accept_transfer(id_expired_live, None).await.is_err());
+        assert!(matches!(
+            b.handle_trusted_message(
+                a.device_id(),
+                WireMessage::FileTransferQuery {
+                    transfer_id: id_expired_live,
+                    file_index: None,
+                },
+            )
+            .await,
+            Some(WireMessage::FileTransferResponse {
+                transfer_id,
+                accepted: false,
+                ..
+            }) if transfer_id == id_expired_live
+        ));
+        assert!(b.get_transfer(id_expired_live).is_none());
+
+        // 5. Sender-side prepare_reoffer guards: accepted, confirmed, wrong peer, expired, modified source.
+        let src_guard = a_dir.path().join("guard.jpg");
+        std::fs::write(&src_guard, b"guard-1").unwrap();
+        let (entries_g, sources_g, total_g) =
+            crate::transfer::collect_transfer_entries(std::slice::from_ref(&src_guard)).unwrap();
+        let id_guard = Uuid::now_v7();
+        let now = now_unix_ms();
+        let snap_g = TransferSnapshot {
+            transfer_id: id_guard,
+            direction: TransferDirection::Outgoing,
+            peer_device_id: b.device_id(),
+            peer_device_name: "Mac".into(),
+            entries: entries_g,
+            total_files: 1,
+            completed_files: 0,
+            total_bytes: total_g,
+            transferred_bytes: 0,
+            bytes_per_sec: 0,
+            eta_secs: None,
+            current_file: None,
+            status: TransferStatus::Offered,
+            note: None,
+            save_dir: None,
+            saved_paths: Vec::new(),
+            error: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let (tx_g, _rx_g) = oneshot::channel();
+        a.transfers
+            .insert_outgoing(snap_g, sources_g, tx_g)
+            .unwrap();
+        // Wrong peer is never allowed to trigger re-offer.
+        let fake_peer = DeviceId::from_ed25519_pub(&[9u8; 32]);
+        assert!(matches!(
+            a.transfers.prepare_reoffer(id_guard, fake_peer),
+            ReofferPlan::NotNeeded
+        ));
+        // Valid peer before confirmation is allowed.
+        assert!(matches!(
+            a.transfers.prepare_reoffer(id_guard, b.device_id()),
+            ReofferPlan::Send { .. }
+        ));
+        // Modified source file aborts re-offer.
+        std::fs::write(&src_guard, b"guard-modified-length").unwrap();
+        assert!(matches!(
+            a.transfers.prepare_reoffer(id_guard, b.device_id()),
+            ReofferPlan::Abort {
+                status: TransferStatus::Failed,
+                ..
+            }
+        ));
+        // Expired outgoing offer aborts re-offer.
+        a.transfers.backdate_offer_for_test(id_guard, 1);
+        assert!(matches!(
+            a.transfers.prepare_reoffer(id_guard, b.device_id()),
+            ReofferPlan::Abort {
+                status: TransferStatus::Failed,
+                ..
+            }
+        ));
+        // Once confirmed or accepted, re-offer is never needed.
+        a.transfers.mark_offer_confirmed(id_guard);
+        assert!(matches!(
+            a.transfers.prepare_reoffer(id_guard, b.device_id()),
+            ReofferPlan::NotNeeded
+        ));
+
+        b.shutdown();
+        a.shutdown();
     }
 }
 

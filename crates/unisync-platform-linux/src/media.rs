@@ -886,6 +886,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: pt,
             content_hash: [4u8; 32],
             representations: vec![PasteRepresentation {

@@ -424,6 +424,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: HlcTimestamp::new(1_733_500_000_000, 1, dev),
             updated_hlc: HlcTimestamp::new(1_733_500_000_000, 1, dev),
+            copied_hlc: None,
             primary_type: PasteType::Html,
             content_hash: *blake3::hash(b"<b>hello</b>").as_bytes(),
             representations: vec![

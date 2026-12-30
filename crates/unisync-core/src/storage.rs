@@ -142,7 +142,7 @@ pub struct ShelfSearchFilter {
 
 pub type ExtendedSearchFilter = ShelfSearchFilter;
 
-const HISTORY_CURSOR_VERSION: u8 = 1;
+const HISTORY_CURSOR_VERSION: u8 = 2;
 const MAX_ENCODED_CURSOR_LEN: usize = 512;
 
 /// Keyset pagination cursor for deterministic clipboard history paging.
@@ -154,8 +154,8 @@ pub struct HistoryCursor {
     pub v: u8,
     pub sort_order: SortOrder,
     pub is_pinned: bool,
-    pub updated_phys_ms: u64,
-    pub updated_logical: u32,
+    pub copied_phys_ms: u64,
+    pub copied_logical: u32,
     pub id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_otp_id: Option<Uuid>,
@@ -171,8 +171,8 @@ impl HistoryCursor {
             v: HISTORY_CURSOR_VERSION,
             sort_order,
             is_pinned: record.is_pinned,
-            updated_phys_ms: record.updated_hlc.physical_ms,
-            updated_logical: record.updated_hlc.logical,
+            copied_phys_ms: record.last_copied_hlc().physical_ms,
+            copied_logical: record.last_copied_hlc().logical,
             id: record.id,
             promoted_otp_id,
         }
@@ -185,8 +185,8 @@ impl HistoryCursor {
             v: HISTORY_CURSOR_VERSION,
             sort_order: SortOrder::ChronologicalOnly,
             is_pinned: true,
-            updated_phys_ms: i64::MAX as u64,
-            updated_logical: u32::MAX,
+            copied_phys_ms: i64::MAX as u64,
+            copied_logical: u32::MAX,
             id: Uuid::max(),
             promoted_otp_id: Some(promoted_otp_id),
         }
@@ -224,7 +224,7 @@ impl HistoryCursor {
                 self.v
             )));
         }
-        if self.updated_phys_ms > i64::MAX as u64 {
+        if self.copied_phys_ms > i64::MAX as u64 {
             return Err(StorageError::InvalidCursor(
                 "cursor timestamp out of range".into(),
             ));
@@ -252,20 +252,20 @@ impl HistoryCursor {
         match self.sort_order {
             SortOrder::PinnedFirst => (
                 record.is_pinned,
-                record.updated_hlc.physical_ms,
-                record.updated_hlc.logical,
+                record.last_copied_hlc().physical_ms,
+                record.last_copied_hlc().logical,
                 record.id,
             ) < (
                 self.is_pinned,
-                self.updated_phys_ms,
-                self.updated_logical,
+                self.copied_phys_ms,
+                self.copied_logical,
                 self.id,
             ),
             SortOrder::ChronologicalOnly => (
-                record.updated_hlc.physical_ms,
-                record.updated_hlc.logical,
+                record.last_copied_hlc().physical_ms,
+                record.last_copied_hlc().logical,
                 record.id,
-            ) < (self.updated_phys_ms, self.updated_logical, self.id),
+            ) < (self.copied_phys_ms, self.copied_logical, self.id),
         }
     }
 }
@@ -284,8 +284,8 @@ pub struct HistoryPage {
 }
 
 /// Canonical total-order comparator matching SQLite's `ORDER BY` for both `SortOrder` variants:
-/// - `PinnedFirst`: `(is_pinned DESC, updated_phys_ms DESC, updated_logical DESC, id DESC)`
-/// - `ChronologicalOnly`: `(updated_phys_ms DESC, updated_logical DESC, id DESC)`
+/// - `PinnedFirst`: `(is_pinned DESC, copied_phys_ms DESC, copied_logical DESC, id DESC)`
+/// - `ChronologicalOnly`: `(copied_phys_ms DESC, copied_logical DESC, id DESC)`
 pub fn compare_paste_records(
     a: &PasteRecord,
     b: &PasteRecord,
@@ -295,14 +295,14 @@ pub fn compare_paste_records(
         SortOrder::PinnedFirst => b
             .is_pinned
             .cmp(&a.is_pinned)
-            .then_with(|| b.updated_hlc.physical_ms.cmp(&a.updated_hlc.physical_ms))
-            .then_with(|| b.updated_hlc.logical.cmp(&a.updated_hlc.logical))
+            .then_with(|| b.last_copied_hlc().physical_ms.cmp(&a.last_copied_hlc().physical_ms))
+            .then_with(|| b.last_copied_hlc().logical.cmp(&a.last_copied_hlc().logical))
             .then_with(|| b.id.cmp(&a.id)),
         SortOrder::ChronologicalOnly => b
-            .updated_hlc
+            .last_copied_hlc()
             .physical_ms
-            .cmp(&a.updated_hlc.physical_ms)
-            .then_with(|| b.updated_hlc.logical.cmp(&a.updated_hlc.logical))
+            .cmp(&a.last_copied_hlc().physical_ms)
+            .then_with(|| b.last_copied_hlc().logical.cmp(&a.last_copied_hlc().logical))
             .then_with(|| b.id.cmp(&a.id)),
     }
 }
@@ -566,6 +566,8 @@ pub(crate) struct PasteSideIndex<'a> {
     pub component_sources: &'a [([u8; 32], PathBuf)],
     pub stored_media_bytes: Option<u64>,
     pub clipboard_image_capture: Option<ClipboardImageCapture>,
+    /// A delayed screenshot superseded by a more recent clipboard action.
+    pub history_only: bool,
     pub team_only: bool,
 }
 
@@ -959,7 +961,7 @@ impl Storage {
         storage.migrate_deleted_at_ms()?;
         storage.migrate_otp_columns()?;
         storage.migrate_space_columns()?;
-        storage.migrate_paste_indexes_id_tiebreak()?;
+        storage.migrate_paste_copy_time()?;
         storage.migrate_component_sources()?;
         storage.migrate_legacy_blob_access()?;
         storage.migrate_team_staging()?;
@@ -1107,12 +1109,6 @@ impl Storage {
                 [],
             )?;
         }
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_paste_otp
-                ON paste_items (is_otp, otp_normalized_code, updated_phys_ms DESC)
-                WHERE is_otp = 1",
-            [],
-        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1183,48 +1179,67 @@ impl Storage {
         Ok(())
     }
 
-    /// One-time idempotent migration recreating the 5 history ordering indexes with `id DESC`
-    /// immediately after `updated_logical DESC` so deterministic tie-breaking and keyset paging
-    /// preserve zero-`TEMP B-TREE` covering-index plans on upgraded databases.
-    fn migrate_paste_indexes_id_tiebreak(&self) -> Result<(), StorageError> {
+    fn migrate_paste_copy_time(&self) -> Result<(), StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let done: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM kv_config WHERE key='paste_indexes_id_tiebreak_v1')",
+            "SELECT EXISTS(SELECT 1 FROM kv_config WHERE key='paste_history_copy_time_v1')",
             [],
             |row| row.get(0),
         )?;
         if done {
             return Ok(());
         }
+        // Generated columns keep rows from older writers sortable by capture time.
+        // Indexing the columns also lets SQLite seek directly to a history cursor.
         tx.execute_batch(
             r#"
+            ALTER TABLE paste_items ADD COLUMN copy_override_phys_ms INTEGER;
+            ALTER TABLE paste_items ADD COLUMN copy_override_logical INTEGER;
+            ALTER TABLE paste_items ADD COLUMN copied_phys_ms INTEGER GENERATED ALWAYS AS
+                (COALESCE(copy_override_phys_ms, created_phys_ms)) VIRTUAL;
+            ALTER TABLE paste_items ADD COLUMN copied_logical INTEGER GENERATED ALWAYS AS
+                (COALESCE(copy_override_logical, created_logical)) VIRTUAL;
+
+            -- Dedup looks up a particular code. The shelf and feed need the
+            -- most recent codes across all values, in different sort orders.
+            DROP INDEX IF EXISTS idx_paste_otp;
+            CREATE INDEX idx_paste_otp
+                ON paste_items (otp_normalized_code, copied_phys_ms DESC, copied_logical DESC)
+                WHERE is_otp = 1;
+            CREATE INDEX idx_paste_otp_chrono
+                ON paste_items (copied_phys_ms DESC, copied_logical DESC, id DESC)
+                WHERE is_otp = 1;
+            CREATE INDEX idx_paste_otp_pinned
+                ON paste_items (is_pinned DESC, copied_phys_ms DESC, copied_logical DESC, id DESC)
+                WHERE is_otp = 1;
+
             DROP INDEX IF EXISTS idx_paste_updated;
             CREATE INDEX idx_paste_updated
-                ON paste_items (is_deleted, local_only_deleted, is_pinned DESC, updated_phys_ms DESC, updated_logical DESC, id DESC);
+                ON paste_items (is_deleted, local_only_deleted, is_pinned DESC, copied_phys_ms DESC, copied_logical DESC, id DESC);
 
             DROP INDEX IF EXISTS idx_paste_active_by_space_origin;
             CREATE INDEX idx_paste_active_by_space_origin
-                ON paste_items (is_deleted, local_only_deleted, space_id, origin_device_id, updated_phys_ms DESC, updated_logical DESC, id DESC, is_otp, expires_at_ms)
+                ON paste_items (is_deleted, local_only_deleted, space_id, origin_device_id, copied_phys_ms DESC, copied_logical DESC, id DESC, is_otp, expires_at_ms)
                 WHERE is_deleted = 0 AND local_only_deleted = 0;
 
             DROP INDEX IF EXISTS idx_paste_active_by_origin;
             CREATE INDEX idx_paste_active_by_origin
-                ON paste_items (is_deleted, local_only_deleted, origin_device_id, updated_phys_ms DESC, updated_logical DESC, id DESC, is_otp, expires_at_ms)
+                ON paste_items (is_deleted, local_only_deleted, origin_device_id, copied_phys_ms DESC, copied_logical DESC, id DESC, is_otp, expires_at_ms)
                 WHERE is_deleted = 0 AND local_only_deleted = 0;
 
             DROP INDEX IF EXISTS idx_paste_active_by_space;
             CREATE INDEX idx_paste_active_by_space
-                ON paste_items (is_deleted, local_only_deleted, space_id, updated_phys_ms DESC, updated_logical DESC, id DESC)
+                ON paste_items (is_deleted, local_only_deleted, space_id, copied_phys_ms DESC, copied_logical DESC, id DESC)
                 WHERE is_deleted = 0 AND local_only_deleted = 0;
 
             DROP INDEX IF EXISTS idx_paste_active_chrono;
             CREATE INDEX idx_paste_active_chrono
-                ON paste_items (is_deleted, local_only_deleted, updated_phys_ms DESC, updated_logical DESC, id DESC)
+                ON paste_items (is_deleted, local_only_deleted, copied_phys_ms DESC, copied_logical DESC, id DESC)
                 WHERE is_deleted = 0 AND local_only_deleted = 0;
 
             INSERT OR REPLACE INTO kv_config (key, value)
-                VALUES ('paste_indexes_id_tiebreak_v1', '1');
+                VALUES ('paste_history_copy_time_v1', '1'), ('paste_indexes_id_tiebreak_v1', '1');
             "#,
         )?;
         tx.commit()?;
@@ -2125,6 +2140,11 @@ impl Storage {
         record
             .validate_file_paths()
             .map_err(StorageError::UnsafePath)?;
+        if record.copied_hlc.as_deref().is_some_and(|&copied| {
+            copied < record.created_hlc || copied > record.updated_hlc || copied.physical_ms > i64::MAX as u64
+        }) {
+            return Err(StorageError::Replication("invalid clipboard copy time".into()));
+        }
 
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
@@ -2139,12 +2159,36 @@ impl Storage {
             .optional()?;
 
         if let Some(existing_raw) = existing_by_id {
-            let existing: PasteRecord = ciborium::from_reader(existing_raw.as_slice())
+            let mut existing: PasteRecord = ciborium::from_reader(existing_raw.as_slice())
                 .map_err(|e| StorageError::Cbor(e.to_string()))?;
-            if replica_state(&tx, record.id)?.is_some() || !replication::wins(record.updated_hlc, record, existing.updated_hlc, &existing)? {
+            if replica_state(&tx, record.id)?.is_some()
+                || record.origin_device_id != existing.origin_device_id
+                || record.created_hlc != existing.created_hlc
+            {
                 return Ok(InsertOutcome::IgnoredOlderThanExisting);
             }
-            let record = replication::apply_pending(&tx, record.clone())?;
+            if !replication::base_wins(record, &existing)? {
+                // A legacy history packet may carry copy evidence that a later
+                // edit dropped. Leave local files, pending mutations and tags intact.
+                let Some(copied) = record.copied_hlc.as_deref().copied().filter(|time| {
+                    *time > existing.last_copied_hlc() && !existing.is_deleted
+                }) else {
+                    return Ok(InsertOutcome::IgnoredOlderThanExisting);
+                };
+                existing.copied_hlc = Some(Box::new(copied));
+                let mut bytes = Vec::new();
+                ciborium::into_writer(&existing, &mut bytes)
+                    .map_err(|e| StorageError::Cbor(e.to_string()))?;
+                tx.execute(
+                    "UPDATE paste_items SET record_cbor = ?2, copy_override_phys_ms = ?3,
+                        copy_override_logical = ?4 WHERE id = ?1",
+                    params![record.id.to_string(), bytes, copied.physical_ms as i64, copied.logical],
+                )?;
+                tx.commit()?;
+                return Ok(InsertOutcome::PromotedExisting(existing));
+            }
+            let mut record = replication::apply_pending(&tx, record.clone())?;
+            record.copied_hlc = record.copied_hlc.max(existing.copied_hlc);
             write_paste_row_with_space(&tx, &record, local_ref_paths, space_override)?;
             write_side_index(&tx, record.id, extra)?;
             update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
@@ -2170,8 +2214,8 @@ impl Storage {
                            AND id NOT IN (SELECT item_id FROM team_staged_clips)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                            AND expires_at_ms > ?2
-                           AND updated_phys_ms >= ?3
-                         ORDER BY updated_phys_ms DESC, updated_logical DESC
+                           AND copied_phys_ms >= ?3
+                         ORDER BY copied_phys_ms DESC, copied_logical DESC
                          LIMIT 1",
                         params![
                             &incoming_otp.normalized_code,
@@ -2231,12 +2275,14 @@ impl Storage {
                         existing.source_app_name = record.source_app_name.clone();
                     }
                     existing.updated_hlc = next_hlc;
+                    existing.copied_hlc = Some(Box::new(next_hlc));
 
                     if let Some(mut state) = replica_state(&tx, existing.id)? {
                         state.base.otp_info = existing.otp_info.clone();
                         state.base.expires_at_ms = existing.expires_at_ms;
                         state.base.source_app_name = existing.source_app_name.clone();
                         state.base.updated_hlc = existing.updated_hlc;
+                        state.base.copied_hlc = existing.copied_hlc.clone();
                         replication::save_state(&tx, &state)?;
                         if is_local_capture && scope != SharingScope::Local {
                             replication::replace_live_offers(
@@ -2271,12 +2317,12 @@ impl Storage {
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?7
-                           AND updated_phys_ms BETWEEN ?3 AND ?4
+                           AND copied_phys_ms BETWEEN ?3 AND ?4
                            AND origin_device_id = ?5
                            AND id = (SELECT id FROM paste_items WHERE space_id = ?7
                                      AND is_deleted = 0 AND local_only_deleted = 0
                                      AND id NOT IN (SELECT item_id FROM team_staged_clips)
-                                     ORDER BY updated_phys_ms DESC, updated_logical DESC, id DESC LIMIT 1)
+                                     ORDER BY copied_phys_ms DESC, copied_logical DESC, id DESC LIMIT 1)
                            AND id NOT IN (SELECT item_id FROM team_staged_clips)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?6
                            AND (?6 = 0 OR EXISTS (
@@ -2299,8 +2345,9 @@ impl Storage {
                 if dup.is_some() {
                     return Ok(InsertOutcome::SuppressedDuplicateImage);
                 }
-                // Outside the ±5s burst window, promote an identical untagged/unpinned image within 24h
-                if record.tags.is_empty() {
+                // A late screenshot belongs at capture time. It must never move
+                // another copy of the same image to the top of history.
+                if !extra.history_only && record.tags.is_empty() {
                     let cutoff = record
                         .updated_hlc
                         .physical_ms
@@ -2311,7 +2358,7 @@ impl Storage {
                              WHERE content_hash = ?1 AND primary_type = ?2
                                AND is_deleted = 0 AND local_only_deleted = 0
                                AND space_id = ?6
-                               AND updated_phys_ms >= ?3
+                               AND copied_phys_ms >= ?3
                                AND received_bridge = 0 AND origin_device_id = ?4
                                AND id NOT IN (SELECT item_id FROM team_staged_clips)
                                AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
@@ -2319,7 +2366,7 @@ impl Storage {
                                    SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
                                      AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
                                ))
-                             ORDER BY updated_phys_ms DESC LIMIT 1",
+                             ORDER BY copied_phys_ms DESC LIMIT 1",
                             params![
                                 record.content_hash.as_slice(),
                                 record.primary_type.as_u8() as i64,
@@ -2347,6 +2394,7 @@ impl Storage {
                             )?;
                         }
                         promoted.updated_hlc = promotion_hlc;
+                        promoted.copied_hlc = Some(Box::new(promotion_hlc));
                         write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                         write_side_index(&tx, promoted.id, extra)?;
                         tx.execute("DELETE FROM clipboard_downloads WHERE item_id = ?1 AND kept_offline = 0", [promoted.id.to_string()])?;
@@ -2369,7 +2417,7 @@ impl Storage {
                         "SELECT id FROM paste_items
                          WHERE is_deleted = 0 AND local_only_deleted = 0 AND space_id = ?1
                            AND id NOT IN (SELECT item_id FROM team_staged_clips)
-                         ORDER BY updated_phys_ms DESC, updated_logical DESC
+                         ORDER BY copied_phys_ms DESC, copied_logical DESC
                          LIMIT 1",
                         params![target_space_i],
                         |r| r.get(0),
@@ -2382,7 +2430,7 @@ impl Storage {
                          WHERE content_hash = ?1 AND primary_type = ?2
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?6
-                           AND updated_phys_ms >= ?3
+                           AND copied_phys_ms >= ?3
                            AND received_bridge = 0 AND origin_device_id = ?4
                            AND id NOT IN (SELECT item_id FROM team_staged_clips)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
@@ -2390,7 +2438,7 @@ impl Storage {
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
                                  AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
                            ))
-                         ORDER BY updated_phys_ms DESC, updated_logical DESC",
+                         ORDER BY copied_phys_ms DESC, copied_logical DESC",
                     )?;
                     let rows = stmt.query_map(
                         params![
@@ -2417,7 +2465,7 @@ impl Storage {
                     let delta_ms = record
                         .updated_hlc
                         .physical_ms
-                        .abs_diff(existing.updated_hlc.physical_ms);
+                        .abs_diff(existing.last_copied_hlc().physical_ms);
                     if is_latest_head && delta_ms <= FILE_BURST_DUP_WINDOW_MS {
                         return Ok(InsertOutcome::SuppressedDuplicateFile);
                     }
@@ -2440,6 +2488,7 @@ impl Storage {
                         )?;
                     }
                     promoted.updated_hlc = promotion_hlc;
+                    promoted.copied_hlc = Some(Box::new(promotion_hlc));
                     write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                     write_side_index(&tx, promoted.id, extra)?;
                     tx.execute("DELETE FROM clipboard_downloads WHERE item_id = ?1 AND kept_offline = 0", [promoted.id.to_string()])?;
@@ -2447,8 +2496,11 @@ impl Storage {
                     tx.commit()?;
                     return Ok(InsertOutcome::PromotedExisting(promoted));
                 }
-            } else if record.tags.is_empty() {
-                // 24-hour non-file content dedup: promote existing untagged/unpinned row's timestamp
+            } else if record.tags.is_empty()
+                && !(record.otp_info.is_some() && record.expires_at_ms.is_some())
+            {
+                // Expiring codes were handled above. The general 24-hour text
+                // window must not promote an earlier code with a different TTL.
                 let cutoff = record
                     .updated_hlc
                     .physical_ms
@@ -2460,7 +2512,7 @@ impl Storage {
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?6
                            AND (expires_at_ms IS NULL) = ?7
-                           AND updated_phys_ms >= ?3
+                           AND copied_phys_ms >= ?3
                            AND received_bridge = 0 AND (origin_device_id = ?4 OR ?5 > 0)
                            AND id NOT IN (SELECT item_id FROM team_staged_clips)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
@@ -2468,7 +2520,7 @@ impl Storage {
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
                                  AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
                            ))
-                         ORDER BY updated_phys_ms DESC LIMIT 1",
+                         ORDER BY copied_phys_ms DESC LIMIT 1",
                         params![
                             record.content_hash.as_slice(),
                             record.primary_type.as_u8() as i64,
@@ -2491,6 +2543,7 @@ impl Storage {
                         replication::replace_live_offers(&tx, promoted.id, record.id, live_peers, browser_relay_key)?;
                     }
                     promoted.updated_hlc = promotion_hlc;
+                    promoted.copied_hlc = Some(Box::new(promotion_hlc));
                     write_paste_row_with_space(&tx, &promoted, local_ref_paths, space_override)?;
                     write_side_index(&tx, promoted.id, extra)?;
                     update_cursor(&tx, promoted.origin_device_id, promoted.updated_hlc)?;
@@ -2630,34 +2683,29 @@ impl Storage {
     pub fn latest_local_clipboard_copy(&self, local: DeviceId) -> Result<Option<HlcTimestamp>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(
-            "SELECT p.updated_phys_ms, p.updated_logical, p.created_phys_ms, p.created_logical,
-                    s.state_cbor, p.created_node_id = ?1
-             FROM paste_items p LEFT JOIN replica_state s ON s.item_id = p.id
+            "SELECT p.copied_phys_ms, p.copied_logical, p.record_cbor
+             FROM paste_items p
              WHERE p.is_deleted = 0 AND p.local_only_deleted = 0
                AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?2)
                AND p.id NOT IN (SELECT item_id FROM team_staged_clips)
-               AND (p.created_node_id = ?1 OR p.created_node_id != p.updated_node_id
-                    OR p.created_phys_ms != p.updated_phys_ms OR p.created_logical != p.updated_logical)
-             ORDER BY p.updated_phys_ms DESC, p.updated_logical DESC, p.id DESC",
+               AND (p.created_node_id = ?1 OR p.copy_override_phys_ms IS NOT NULL)
+             ORDER BY p.copied_phys_ms DESC, p.copied_logical DESC, p.id DESC",
         )?;
         let mut rows = stmt.query(params![local.to_hex(), now_unix_ms() as i64])?;
         let mut latest = None;
         while let Some(row) = rows.next()? {
-            let updated = HlcTimestamp::new(row.get::<_, i64>(0)?.max(0) as u64, row.get(1)?, local);
-            // A copy cannot be newer than its latest metadata revision.
-            if latest.is_some_and(|stamp| stamp >= updated) {
+            let newest = HlcTimestamp::new(row.get::<_, i64>(0)?.max(0) as u64, row.get(1)?, local);
+            if latest.is_some_and(|stamp| stamp >= newest) {
                 break;
             }
-            if row.get::<_, bool>(5)? {
-                let created = HlcTimestamp::new(row.get::<_, i64>(2)?.max(0) as u64, row.get(3)?, local);
-                latest = latest.max(Some(created));
-            }
-            if let Some(raw) = row.get::<_, Option<Vec<u8>>>(4)? {
-                let state: unisync_protocol::ReplicaState = ciborium::from_reader(raw.as_slice())
-                    .map_err(|e| StorageError::Cbor(e.to_string()))?;
-                if state.base.updated_hlc.node_id == local {
-                    latest = latest.max(Some(state.base.updated_hlc));
-                }
+            let raw: Vec<u8> = row.get(2)?;
+            let record: PasteRecord = ciborium::from_reader(raw.as_slice())
+                .map_err(|e| StorageError::Cbor(e.to_string()))?;
+            let copied = record.last_copied_hlc();
+            if copied.node_id == local {
+                latest = latest.max(Some(copied));
+            } else if record.created_hlc.node_id == local {
+                latest = latest.max(Some(record.created_hlc));
             }
         }
         Ok(latest)
@@ -3013,8 +3061,8 @@ impl Storage {
     /// Keyset-paginated clipboard history query returning a deterministic [`HistoryPage`]
     /// (`items`, `next_cursor`, `has_more`, and optional `total_count`).
     ///
-    /// Uses `(is_pinned DESC, updated_phys_ms DESC, updated_logical DESC, id DESC)` for
-    /// `SortOrder::PinnedFirst` and `(updated_phys_ms DESC, updated_logical DESC, id DESC)` for
+    /// Uses `(is_pinned DESC, copied_phys_ms DESC, copied_logical DESC, id DESC)` for
+    /// `SortOrder::PinnedFirst` and `(copied_phys_ms DESC, copied_logical DESC, id DESC)` for
     /// `SortOrder::ChronologicalOnly`, avoiding offset drift under concurrent inserts, promotions,
     /// deletions, and expirations.
     pub fn search_items_page(
@@ -3279,8 +3327,8 @@ impl Storage {
                 "SELECT
                     p.origin_device_id,
                     COUNT(*) AS total_clips,
-                    SUM(CASE WHEN p.updated_phys_ms >= ?1 THEN 1 ELSE 0 END) AS clips_24h,
-                    MAX(p.updated_phys_ms) AS last_clip_ms,
+                    SUM(CASE WHEN p.copied_phys_ms >= ?1 THEN 1 ELSE 0 END) AS clips_24h,
+                    MAX(p.copied_phys_ms) AS last_clip_ms,
                     MAX(CASE WHEN p.is_otp = 1 THEN 1 ELSE 0 END) AS has_active_otp
                  FROM paste_items p
                  WHERE p.is_deleted = 0
@@ -3316,8 +3364,8 @@ impl Storage {
                 "SELECT
                     p.origin_device_id,
                     COUNT(*) AS total_clips,
-                    SUM(CASE WHEN p.updated_phys_ms >= ?1 THEN 1 ELSE 0 END) AS clips_24h,
-                    MAX(p.updated_phys_ms) AS last_clip_ms,
+                    SUM(CASE WHEN p.copied_phys_ms >= ?1 THEN 1 ELSE 0 END) AS clips_24h,
+                    MAX(p.copied_phys_ms) AS last_clip_ms,
                     MAX(CASE WHEN p.is_otp = 1 THEN 1 ELSE 0 END) AS has_active_otp
                  FROM paste_items p
                  WHERE p.is_deleted = 0
@@ -3429,7 +3477,7 @@ impl Storage {
              WHERE is_deleted = 0 AND local_only_deleted = 0
                AND is_otp = 1
                AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
-             ORDER BY updated_phys_ms DESC, updated_logical DESC
+             ORDER BY copied_phys_ms DESC, copied_logical DESC, id DESC
              LIMIT 100",
         )?;
         let rows = stmt.query_map(params![now], |r| r.get::<_, Vec<u8>>(0))?;
@@ -3783,6 +3831,33 @@ impl Storage {
             params![item.to_string(), now_unix_ms() as i64],
             |row| row.get(0),
         )?)
+    }
+
+    /// An explicit file send can include a locally saved screenshot. Team drafts,
+    /// temporary received bridges and expired clips cannot be forwarded.
+    pub(crate) fn explicit_share_space(
+        &self,
+        item: Uuid,
+        platform: unisync_protocol::PlatformKind,
+    ) -> Result<Option<SpaceId>, StorageError> {
+        let row: Option<(u8, Option<i64>)> = self.conn.lock().expect("db lock").query_row(
+            "SELECT p.space_id, s.scope FROM paste_items p
+             LEFT JOIN replica_state s ON s.item_id = p.id
+             WHERE p.id = ?1 AND p.is_deleted = 0 AND p.local_only_deleted = 0
+               AND p.received_bridge = 0 AND p.is_otp = 0
+               AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?2)
+               AND NOT EXISTS (SELECT 1 FROM team_staged_clips t WHERE t.item_id = p.id)",
+            params![item.to_string(), now_unix_ms() as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        Ok(row.and_then(|(space, scope)| {
+            let allowed = match scope {
+                None | Some(0 | 2) => true,
+                Some(1) => unisync_protocol::SharingScope::NonApple.allows(platform),
+                _ => false,
+            };
+            SpaceId::from_u8(space).filter(|_| allowed)
+        }))
     }
 
     /// Returns true if the item is visible OR was deleted within the Undo grace window.
@@ -4307,7 +4382,7 @@ impl Storage {
              FROM paste_items p LEFT JOIN replica_state s ON s.item_id = p.id
              WHERE p.is_deleted = 0 AND p.local_only_deleted = 0 AND p.received_bridge = 0
                AND (p.is_pinned = 1 OR p.expires_at_ms IS NULL OR p.expires_at_ms > ?1)
-             ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC",
+             ORDER BY p.is_pinned DESC, p.copied_phys_ms DESC, p.copied_logical DESC, p.id DESC",
         )?;
         let rows = stmt.query_map(params![now], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u8>(1)?, r.get::<_, i64>(2)?)))?;
         let mut out = Vec::new();
@@ -4640,8 +4715,9 @@ pub(crate) fn write_paste_row_with_space(
             updated_phys_ms, updated_logical, updated_node_id,
             primary_type, content_hash, source_app_id, source_app_name,
             is_code_snippet, is_pinned, is_deleted, local_only_deleted,
-            deleted_at_ms, total_size_bytes, expires_at_ms, is_otp, otp_normalized_code, record_cbor, smart_lens
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+            deleted_at_ms, total_size_bytes, expires_at_ms, is_otp, otp_normalized_code, record_cbor, smart_lens,
+            copy_override_phys_ms, copy_override_logical
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
         ON CONFLICT(id) DO UPDATE SET
             origin_device_id = excluded.origin_device_id,
             created_phys_ms = excluded.created_phys_ms,
@@ -4654,6 +4730,8 @@ pub(crate) fn write_paste_row_with_space(
             updated_phys_ms = excluded.updated_phys_ms,
             updated_logical = excluded.updated_logical,
             updated_node_id = excluded.updated_node_id,
+            copy_override_phys_ms = excluded.copy_override_phys_ms,
+            copy_override_logical = excluded.copy_override_logical,
             content_hash = excluded.content_hash,
             is_pinned = excluded.is_pinned,
             is_deleted = excluded.is_deleted,
@@ -4691,6 +4769,8 @@ pub(crate) fn write_paste_row_with_space(
             otp_normalized_code,
             cbor,
             crate::smart::classify_smart_lens(rec).as_str(),
+            rec.copied_hlc.as_ref().map(|clock| clock.physical_ms as i64),
+            rec.copied_hlc.as_ref().map(|clock| clock.logical),
         ],
     )?;
 
@@ -4982,7 +5062,7 @@ fn query_top_active_otp_in_conn(
     origin_device_id: Option<DeviceId>,
 ) -> Result<Option<PasteRecord>, StorageError> {
     let mut otp_sql = String::from(
-        "SELECT record_cbor FROM paste_items INDEXED BY idx_paste_otp
+        "SELECT record_cbor FROM paste_items INDEXED BY idx_paste_otp_chrono
          WHERE is_deleted = 0 AND local_only_deleted = 0
            AND is_otp = 1
            AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)",
@@ -4996,7 +5076,7 @@ fn query_top_active_otp_in_conn(
         otp_sql.push_str(" AND origin_device_id = :origin_dev");
         otp_bindings.push((":origin_dev", dev.to_hex().into()));
     }
-    otp_sql.push_str(" ORDER BY updated_phys_ms DESC, updated_logical DESC, id DESC LIMIT 1");
+    otp_sql.push_str(" ORDER BY copied_phys_ms DESC, copied_logical DESC, id DESC LIMIT 1");
     let otp_refs: Vec<(&str, &dyn rusqlite::ToSql)> = otp_bindings
         .iter()
         .map(|(k, v)| (*k, v as &dyn rusqlite::ToSql))
@@ -5218,7 +5298,10 @@ fn build_search_base_clause(filter: &ShelfSearchFilter, now_ms: i64) -> SearchBa
         conditions.push("p.is_otp = 1".to_string());
         // Without statistics SQLite prefers the history sort index even when no codes exist.
         if joins.is_empty() {
-            joins.push_str("INDEXED BY idx_paste_otp ");
+            joins.push_str(match filter.sort_order {
+                SortOrder::PinnedFirst => "INDEXED BY idx_paste_otp_pinned ",
+                SortOrder::ChronologicalOnly => "INDEXED BY idx_paste_otp_chrono ",
+            });
         }
     }
 
@@ -5254,11 +5337,11 @@ fn append_sort_order_sql(sql: &mut String, sort_order: SortOrder) {
     match sort_order {
         SortOrder::PinnedFirst => {
             sql.push_str(
-                " ORDER BY p.is_pinned DESC, p.updated_phys_ms DESC, p.updated_logical DESC, p.id DESC",
+                " ORDER BY p.is_pinned DESC, p.copied_phys_ms DESC, p.copied_logical DESC, p.id DESC",
             );
         }
         SortOrder::ChronologicalOnly => {
-            sql.push_str(" ORDER BY p.updated_phys_ms DESC, p.updated_logical DESC, p.id DESC");
+            sql.push_str(" ORDER BY p.copied_phys_ms DESC, p.copied_logical DESC, p.id DESC");
         }
     }
 }
@@ -5298,26 +5381,26 @@ fn build_search_page_sql_and_bindings(
         match filter.sort_order {
             SortOrder::PinnedFirst => {
                 base.conditions.push(
-                    "(p.is_pinned, p.updated_phys_ms, p.updated_logical, p.id) < (:c_pinned, :c_phys, :c_log, :c_id)"
+                    "(p.is_pinned, p.copied_phys_ms, p.copied_logical, p.id) < (:c_pinned, :c_phys, :c_log, :c_id)"
                         .to_string(),
                 );
                 base.bindings
                     .push((":c_pinned", i64::from(c.is_pinned).into()));
                 base.bindings
-                    .push((":c_phys", (c.updated_phys_ms as i64).into()));
+                    .push((":c_phys", (c.copied_phys_ms as i64).into()));
                 base.bindings
-                    .push((":c_log", (c.updated_logical as i64).into()));
+                    .push((":c_log", (c.copied_logical as i64).into()));
                 base.bindings.push((":c_id", c.id.to_string().into()));
             }
             SortOrder::ChronologicalOnly => {
                 base.conditions.push(
-                    "(p.updated_phys_ms, p.updated_logical, p.id) < (:c_phys, :c_log, :c_id)"
+                    "(p.copied_phys_ms, p.copied_logical, p.id) < (:c_phys, :c_log, :c_id)"
                         .to_string(),
                 );
                 base.bindings
-                    .push((":c_phys", (c.updated_phys_ms as i64).into()));
+                    .push((":c_phys", (c.copied_phys_ms as i64).into()));
                 base.bindings
-                    .push((":c_log", (c.updated_logical as i64).into()));
+                    .push((":c_log", (c.copied_logical as i64).into()));
                 base.bindings.push((":c_id", c.id.to_string().into()));
             }
         }
@@ -5470,6 +5553,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: HlcTimestamp::new(phys_ms, logical, dev),
             updated_hlc: HlcTimestamp::new(phys_ms, logical, dev),
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: *blake3::hash(&bytes).as_bytes(),
             representations: vec![PasteRepresentation {
@@ -6508,6 +6592,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: HlcTimestamp::new(phys_ms, logical, dev),
             updated_hlc: HlcTimestamp::new(phys_ms, logical, dev),
+            copied_hlc: None,
             primary_type: PasteType::File,
             content_hash: hash,
             representations: vec![PasteRepresentation {
@@ -7125,6 +7210,7 @@ mod tests {
             origin_device_id: origin,
             created_hlc: HlcTimestamp::new(base_ms, 1, origin),
             updated_hlc: HlcTimestamp::new(base_ms, 1, origin),
+            copied_hlc: None,
             primary_type: PasteType::Image,
             content_hash: img_hash,
             representations: vec![PasteRepresentation {
@@ -7898,26 +7984,169 @@ mod tests {
     }
 
     #[test]
+    fn late_legacy_copy_time_preserves_the_last_edit_and_order() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let device = DeviceId([2; 16]);
+        let mut edited = make_text_record(device, "earliest capture", 10, 0);
+        edited.updated_hlc = HlcTimestamp::new(40, 0, device);
+        edited.tags = vec!["keep".into()];
+        storage.insert_or_merge_paste(&edited, &[], false).unwrap();
+        let recent = make_text_record(device, "later capture", 20, 0);
+        storage.insert_or_merge_paste(&recent, &[], false).unwrap();
+        assert_eq!(storage.search_items(&SearchFilter::default()).unwrap()[0].id, recent.id);
+
+        let mut late = edited.clone();
+        late.copied_hlc = Some(Box::new(HlcTimestamp::new(30, 0, device)));
+        storage.insert_or_merge_paste(&late, &[], false).unwrap();
+        let head = storage.search_items(&SearchFilter::default()).unwrap();
+        assert_eq!(head[0].id, edited.id);
+        assert_eq!(head[0].copied_hlc, late.copied_hlc);
+
+        late.tags.clear();
+        late.updated_hlc = HlcTimestamp::new(35, 0, device);
+        late.copied_hlc = Some(Box::new(late.updated_hlc));
+        storage.insert_or_merge_paste(&late, &[], false).unwrap();
+        edited.copied_hlc = late.copied_hlc;
+        assert_eq!(storage.get_item(edited.id).unwrap(), Some(edited));
+    }
+
+    #[test]
+    fn editing_an_old_code_does_not_reopen_its_dedup_window() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let mut code = make_text_record(origin, "482910", 100, 0);
+        code.expires_at_ms = Some(200_000);
+        code.otp_info = Some(unisync_protocol::OtpInfo {
+            code: "482910".into(), normalized_code: "482910".into(),
+            service_name: None, domain_hint: None, sender_label: None,
+            channel: unisync_protocol::OtpChannel::Sms, confidence: 95,
+            consumed_at_ms: None, badge_expires_at_ms: None,
+        });
+        storage.insert_scoped_paste(&code, &[], true, SharingScope::Local).unwrap();
+        storage.apply_mutation(&PasteMutation::SetTags {
+            item_id: code.id, tags: vec!["code".into()], hlc: HlcTimestamp::new(100_000, 0, origin),
+        }, false).unwrap();
+        code.id = Uuid::now_v7();
+        code.created_hlc = HlcTimestamp::new(100_001, 0, origin);
+        code.updated_hlc = code.created_hlc;
+        let result = storage.insert_scoped_paste(&code, &[], true, SharingScope::Local).unwrap();
+        assert!(matches!(result, InsertOutcome::Inserted(_)));
+    }
+
+    #[test]
+    fn history_copy_time_survives_metadata_undo_and_remote_revisions() {
+        let desktop = Storage::open_in_memory(&[1; 32]).unwrap();
+        let phone = Storage::open_in_memory(&[2; 32]).unwrap();
+        let desktop_circle = replication_circle(&desktop);
+        let phone_circle = replication_circle(&phone);
+        let android = DeviceId([2; 16]);
+        let mac = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        let old = make_text_record(mac, "sample older note", now - 86_400_000, 1);
+        let recent = make_text_record(mac, "sample recent note", now - 1000, 0);
+        for record in [&old, &recent] {
+            desktop.insert_scoped_paste(record, &[], true, SharingScope::Circle).unwrap();
+            let state = desktop.replica_for_delivery(desktop_circle, record.id).unwrap().unwrap();
+            phone.accept_replica(&state, None).unwrap();
+        }
+        let sync_to_desktop = || {
+            let state = phone.replica_for_delivery(phone_circle, old.id).unwrap().unwrap();
+            desktop.accept_replica(&state, None).unwrap().0.unwrap().0
+        };
+        let filter = ShelfSearchFilter {
+            query: Some("sample".into()),
+            limit: 1,
+            ..Default::default()
+        };
+        let head = desktop.search_items_page(&filter, None, true).unwrap();
+        assert_eq!(head.items[0].id, recent.id);
+        let cursor = head.next_cursor.unwrap();
+        let stamp = |logical| HlcTimestamp::new(now, logical, android);
+
+        phone.apply_mutation(&PasteMutation::SetPinned { item_id: old.id, pinned: true, hlc: stamp(1) }, false).unwrap();
+        let pinned = sync_to_desktop();
+        assert!(pinned.is_pinned);
+        assert_eq!(pinned.last_copied_hlc(), old.created_hlc);
+        assert_eq!(desktop.search_items_page(&filter, None, false).unwrap().items[0].id, old.id);
+
+        for mutation in [
+            PasteMutation::SetPinned { item_id: old.id, pinned: false, hlc: stamp(2) },
+            PasteMutation::SetTags { item_id: old.id, tags: vec!["edited".into()], hlc: stamp(3) },
+            PasteMutation::EditText { item_id: old.id, new_text: "sample edited note".into(), new_html: None, hlc: stamp(4) },
+            PasteMutation::Delete { item_id: old.id, hlc: stamp(5) },
+            PasteMutation::Restore { item_id: old.id, hlc: stamp(6) },
+        ] {
+            assert!(phone.apply_mutation(&mutation, false).unwrap());
+            let updated = sync_to_desktop();
+            assert_eq!(updated.updated_hlc, mutation.hlc());
+            assert_eq!(updated.last_copied_hlc(), old.created_hlc);
+        }
+        let tail = desktop.search_items_page(&filter, Some(&cursor), false).unwrap();
+        assert_eq!(tail.items[0].id, old.id);
+        assert_eq!(tail.items[0].plain_text_preview().as_deref(), Some("sample edited note"));
+        assert!(!tail.has_more);
+        assert_eq!(phone.latest_local_clipboard_copy(android).unwrap(), None);
+
+        let recopied = phone.promote_item(old.id, stamp(7)).unwrap().unwrap();
+        assert_eq!(recopied.last_copied_hlc(), stamp(7));
+        let copy_state = phone.replica_for_delivery(phone_circle, old.id).unwrap().unwrap();
+        let remote = sync_to_desktop();
+        assert_eq!(remote.created_hlc, old.created_hlc);
+        assert_eq!(remote.last_copied_hlc(), stamp(7));
+        assert_eq!(desktop.search_items_page(&filter, None, true).unwrap().items[0].id, old.id);
+        assert!(desktop.search_items_page(&filter, Some(&cursor), false).unwrap().items.is_empty());
+
+        // A later delete and undo must retain the recopy time, even if the replica
+        // arrives from an older peer that discarded the optional timestamp.
+        for mutation in [
+            PasteMutation::Delete { item_id: old.id, hlc: stamp(8) },
+            PasteMutation::Restore { item_id: old.id, hlc: stamp(9) },
+        ] {
+            assert!(phone.apply_mutation(&mutation, false).unwrap());
+            let mut state = phone.replica_for_delivery(phone_circle, old.id).unwrap().unwrap();
+            state.base.copied_hlc = None;
+            let remote = desktop.accept_replica(&state, None).unwrap().0.unwrap().0;
+            assert_eq!(remote.updated_hlc, mutation.hlc());
+            assert_eq!(remote.last_copied_hlc(), stamp(7));
+        }
+        assert_eq!(phone.latest_local_clipboard_copy(android).unwrap(), Some(stamp(7)));
+
+        // Copy evidence can arrive after a newer metadata revision.
+        let late_receiver = Storage::open_in_memory(&[3; 32]).unwrap();
+        replication_circle(&late_receiver);
+        let mut restored = phone.replica_for_delivery(phone_circle, old.id).unwrap().unwrap();
+        restored.base.copied_hlc = None;
+        let legacy = late_receiver.accept_replica(&restored, None).unwrap().0.unwrap().0;
+        assert_eq!(legacy.last_copied_hlc(), old.created_hlc);
+        let recovered = late_receiver.accept_replica(&copy_state, None).unwrap().0.unwrap().0;
+        assert_eq!(recovered.updated_hlc, stamp(9));
+        assert_eq!(recovered.last_copied_hlc(), stamp(7));
+    }
+
+    #[test]
     fn history_paging_explain_query_plan_and_index_migration() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("legacy_indexes.db");
         let key = [0x72u8; 32];
         let dev_a = DeviceId([0xAA; 16]);
         let now = now_unix_ms();
+        let rec = make_text_record(dev_a, "migrated row", now - 86_400_000, 1);
+        let edit_time = HlcTimestamp::new(now, 1, dev_a);
 
-        // 1. Create DB, then downgrade the 5 indexes to pre-migration definitions (without `id DESC`)
-        //    and clear the migration sentinel to verify idempotent upgrade on reopen.
+        // Recreate the history indexes and columns of a pre-copy-time database.
         {
             let storage = Storage::open(&db_path, &key).unwrap();
-            let rec = make_text_record(dev_a, "migrated row", now - 1_000, 1);
             storage
                 .insert_paste_in_space(&rec, SpaceId::Work, false, &[], true)
                 .unwrap();
+            storage.apply_mutation(&PasteMutation::SetTags {
+                item_id: rec.id, tags: vec!["updated".into()], hlc: edit_time,
+            }, false).unwrap();
             storage
                 .with_conn(|conn| {
                     conn.execute_batch(
                         r#"
-                        DELETE FROM kv_config WHERE key = 'paste_indexes_id_tiebreak_v1';
+                        DELETE FROM kv_config WHERE key = 'paste_history_copy_time_v1';
                         DROP INDEX IF EXISTS idx_paste_updated;
                         CREATE INDEX idx_paste_updated
                             ON paste_items (is_deleted, local_only_deleted, is_pinned DESC, updated_phys_ms DESC, updated_logical DESC);
@@ -7937,6 +8166,16 @@ mod tests {
                         CREATE INDEX idx_paste_active_by_space_origin
                             ON paste_items (is_deleted, local_only_deleted, space_id, origin_device_id, updated_phys_ms DESC, updated_logical DESC, is_otp, expires_at_ms)
                             WHERE is_deleted = 0 AND local_only_deleted = 0;
+                        DROP INDEX idx_paste_otp;
+                        DROP INDEX idx_paste_otp_chrono;
+                        DROP INDEX idx_paste_otp_pinned;
+                        CREATE INDEX idx_paste_otp
+                            ON paste_items (is_otp, otp_normalized_code, updated_phys_ms DESC)
+                            WHERE is_otp = 1;
+                        ALTER TABLE paste_items DROP COLUMN copied_phys_ms;
+                        ALTER TABLE paste_items DROP COLUMN copied_logical;
+                        ALTER TABLE paste_items DROP COLUMN copy_override_phys_ms;
+                        ALTER TABLE paste_items DROP COLUMN copy_override_logical;
                         "#,
                     )?;
                     Ok(())
@@ -7944,25 +8183,29 @@ mod tests {
                 .unwrap();
         }
 
-        // Reopen triggers `migrate_paste_indexes_id_tiebreak`
+        // Reopen upgrades the indexes and derives the copy time from the original capture.
         let storage = Storage::open(&db_path, &key).unwrap();
         let migrated: bool = storage
             .with_conn(|conn| {
                 Ok(conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM kv_config WHERE key='paste_indexes_id_tiebreak_v1')",
+                    "SELECT EXISTS(SELECT 1 FROM kv_config WHERE key='paste_history_copy_time_v1')",
                     [],
                     |r| r.get(0),
                 )?)
             })
             .unwrap();
         assert!(migrated, "migration sentinel must be persisted");
+        let migrated_record = storage.all_visible_items().unwrap().remove(0);
+        assert_eq!(migrated_record.id, rec.id);
+        assert_eq!(migrated_record.updated_hlc, edit_time);
+        assert_eq!(migrated_record.last_copied_hlc(), rec.created_hlc);
 
         let pinned_cursor = HistoryCursor {
             v: HISTORY_CURSOR_VERSION,
             sort_order: SortOrder::PinnedFirst,
             is_pinned: false,
-            updated_phys_ms: now,
-            updated_logical: 1,
+            copied_phys_ms: now,
+            copied_logical: 1,
             id: Uuid::now_v7(),
             promoted_otp_id: None,
         };
@@ -7970,8 +8213,8 @@ mod tests {
             v: HISTORY_CURSOR_VERSION,
             sort_order: SortOrder::ChronologicalOnly,
             is_pinned: false,
-            updated_phys_ms: now,
-            updated_logical: 1,
+            copied_phys_ms: now,
+            copied_logical: 1,
             id: Uuid::now_v7(),
             promoted_otp_id: None,
         };
@@ -8086,8 +8329,8 @@ mod tests {
                     v: 99,
                     sort_order: SortOrder::PinnedFirst,
                     is_pinned: false,
-                    updated_phys_ms: 1_000,
-                    updated_logical: 1,
+                    copied_phys_ms: 1_000,
+                    copied_logical: 1,
                     id: Uuid::now_v7(),
                     promoted_otp_id: None,
                 })
@@ -8098,8 +8341,8 @@ mod tests {
                     v: HISTORY_CURSOR_VERSION,
                     sort_order: SortOrder::PinnedFirst,
                     is_pinned: false,
-                    updated_phys_ms: u64::MAX,
-                    updated_logical: 1,
+                    copied_phys_ms: u64::MAX,
+                    copied_logical: 1,
                     id: Uuid::now_v7(),
                     promoted_otp_id: None,
                 })
@@ -8117,8 +8360,8 @@ mod tests {
             v: HISTORY_CURSOR_VERSION,
             sort_order: SortOrder::PinnedFirst,
             is_pinned: false,
-            updated_phys_ms: 10_000,
-            updated_logical: 2,
+            copied_phys_ms: 10_000,
+            copied_logical: 2,
             id: Uuid::now_v7(),
             promoted_otp_id: None,
         };
@@ -8138,11 +8381,13 @@ mod tests {
         let storage = Storage::open_in_memory(&[0x73; 32]).unwrap();
         for filter in [
             ShelfSearchFilter::default().with_active_otp_only(true).with_limit(1),
+            ShelfSearchFilter::default().with_active_otp_only(true).with_sort_order(SortOrder::ChronologicalOnly),
             ShelfSearchFilter::default().with_active_otp_only(true).with_space(SpaceId::Work)
                 .with_origin_device(DeviceId([0x33; 16])),
         ] {
             let plan = storage.explain_search_page_query_plan(&filter, None).unwrap();
-            assert!(plan.iter().any(|step| step.contains("idx_paste_otp")), "{plan:?}");
+            assert!(plan.iter().any(|step| step.contains("idx_paste_otp_")), "{plan:?}");
+            assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
             assert_eq!(storage.search_items_page(&filter, None, true).unwrap().total_count, Some(0));
         }
     }

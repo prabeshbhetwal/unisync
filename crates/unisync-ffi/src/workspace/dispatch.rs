@@ -382,6 +382,8 @@ fn clip_record_to_json(
         "total_size_bytes": rec.total_size_bytes,
         "created_ms": rec.created_hlc.physical_ms,
         "updated_ms": rec.updated_hlc.physical_ms,
+        "copied_ms": rec.last_copied_hlc().physical_ms,
+        "copied_logical": rec.last_copied_hlc().logical,
         "space_id": space_id_str(space_id),
         "blob_cached": blob_cached,
         "availability": availability,

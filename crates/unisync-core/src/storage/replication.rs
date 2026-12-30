@@ -115,6 +115,22 @@ pub(super) fn wins<T: Serialize>(
     Ok(incoming_hlc > existing_hlc)
 }
 
+/// Copy time merges independently of metadata. Omit it from the tie-break
+/// shared with peers that predate the field.
+pub(super) fn base_wins(
+    incoming: &PasteRecord,
+    existing: &PasteRecord,
+) -> Result<bool, StorageError> {
+    if incoming.updated_hlc != existing.updated_hlc {
+        return Ok(incoming.updated_hlc > existing.updated_hlc);
+    }
+    let mut incoming = incoming.clone();
+    let mut existing = existing.clone();
+    incoming.copied_hlc = None;
+    existing.copied_hlc = None;
+    wins(incoming.updated_hlc, &incoming, existing.updated_hlc, &existing)
+}
+
 pub(super) fn scope_value(scope: SharingScope) -> i64 {
     match scope {
         SharingScope::Local => 0,
@@ -363,6 +379,7 @@ fn retain_tombstone_mutations(state: &mut ReplicaState) {
 
 pub(super) fn promote_base(state: &mut ReplicaState, hlc: HlcTimestamp) -> Result<(), StorageError> {
     state.base.updated_hlc = hlc;
+    state.base.copied_hlc = Some(Box::new(hlc));
     merge_mutation(&mut state.mutations, &PasteMutation::Restore { item_id: state.base.id, hlc })?;
     Ok(())
 }
@@ -862,7 +879,7 @@ impl Storage {
         })
     }
 
-    /// Promotes an existing visible clipboard item's `updated_hlc` without creating a
+    /// Advances an existing visible clipboard item's copy time without creating a
     /// duplicate row, preserving pin, tags, edits, OCR, URL title, and attachment refs.
     pub fn promote_item(
         &self,
@@ -919,6 +936,7 @@ impl Storage {
         } else {
             let mut rec = existing;
             rec.updated_hlc = effective_hlc;
+            rec.copied_hlc = Some(Box::new(effective_hlc));
             rec
         };
 
@@ -959,6 +977,9 @@ impl Storage {
             || encode(&incoming.base)?.len() > MAX_BASE_BYTES
             || replica_revision(incoming).physical_ms > i64::MAX as u64
             || incoming.base.updated_hlc < incoming.base.created_hlc
+            || incoming.base.copied_hlc.as_deref().is_some_and(|&copied| {
+                copied < incoming.base.created_hlc || copied > incoming.base.updated_hlc
+            })
             || incoming.mutations.len() > 9
             || incoming
                 .mutations
@@ -1012,6 +1033,18 @@ impl Storage {
             tx.execute("DELETE FROM replica_evictions WHERE item_id = ?1", [&item])?;
         }
         let mut state = incoming.clone();
+        // Legacy replicas used the same Restore mutation for undo and re-copy.
+        // A live offer from the copying peer is evidence of a capture. A history
+        // revision carrying only Restore cannot establish a copy time.
+        if state.base.copied_hlc.is_none()
+            && live_from == Some(state.base.updated_hlc.node_id)
+            && state.base.updated_hlc > state.base.created_hlc
+            && state.mutations.iter().any(|m| {
+                matches!(m, PasteMutation::Restore { hlc, .. } if *hlc == state.base.updated_hlc)
+            })
+        {
+            state.base.copied_hlc = Some(Box::new(state.base.updated_hlc));
+        }
         let mut changed = true;
         if let Some(previous) = replica_state(&tx, incoming.base.id)? {
             let (current_circle, received_bridge): (bool, bool) = tx.query_row(
@@ -1036,6 +1069,7 @@ impl Storage {
             if bridged && !received_bridge {
                 return Ok((None, digest));
             }
+            let copied_hlc = state.base.copied_hlc.max(previous.base.copied_hlc.clone());
             state = previous.clone();
             for mutation in &incoming.mutations {
                 merge_mutation(&mut state.mutations, mutation)?;
@@ -1053,16 +1087,12 @@ impl Storage {
             {
                 !incoming_scrubbed
             } else {
-                wins(
-                incoming.base.updated_hlc,
-                &incoming.base,
-                state.base.updated_hlc,
-                &state.base,
-                )?
+                base_wins(&incoming.base, &state.base)?
             };
             if incoming_wins {
                 state.base = incoming.base.clone();
             }
+            state.base.copied_hlc = copied_hlc;
             if let Some(hlc) = restore.filter(|_| !is_scrubbed(&state.base)) {
                 state.base.updated_hlc = state.base.updated_hlc.max(hlc);
             }
@@ -1414,6 +1444,7 @@ mod local_clear_tests {
                 origin_device_id: author,
                 created_hlc: hlc,
                 updated_hlc: hlc,
+                copied_hlc: None,
                 primary_type: PasteType::Text,
                 content_hash: *blake3::hash(text.as_bytes()).as_bytes(),
                 representations: vec![PasteRepresentation {

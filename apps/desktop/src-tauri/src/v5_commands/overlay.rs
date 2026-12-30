@@ -380,15 +380,18 @@ pub async fn set_hotkey_prefs(
     Ok(saved)
 }
 
-fn extension_for_mime(mime: Option<&str>) -> &'static str {
-    match mime.unwrap_or("") {
+pub(crate) fn extension_for_image_mime(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
         "image/webp" => "webp",
         "image/gif" => "gif",
         "image/bmp" => "bmp",
         "image/tiff" => "tiff",
-        _ => "png",
-    }
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        _ => return None,
+    })
 }
 
 #[tauri::command]
@@ -448,7 +451,7 @@ pub async fn stage_items_for_drag(
                     .representations
                     .iter()
                     .find(|r| r.rep_type == PasteType::Image);
-                let ext = extension_for_mime(image_rep.map(|r| r.mime_type.as_str()));
+                let ext = image_rep.and_then(|r| extension_for_image_mime(&r.mime_type)).unwrap_or("png");
                 let filename = image_rep
                     .and_then(|r| r.blob_ref.as_ref())
                     .and_then(|b| b.file_name.clone())

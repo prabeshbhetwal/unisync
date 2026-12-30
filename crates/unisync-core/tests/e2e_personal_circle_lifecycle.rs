@@ -671,6 +671,7 @@ async fn three_node_revocation_epoch_key_rotation_and_immediate_rejection() {
         origin_device_id: c_id,
         created_hlc: spoofed_hlc,
         updated_hlc: spoofed_hlc,
+        copied_hlc: None,
         primary_type: PasteType::Text,
         content_hash: *blake3::hash(&spoofed_bytes).as_bytes(),
         representations: vec![PasteRepresentation {

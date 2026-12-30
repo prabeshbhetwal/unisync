@@ -294,6 +294,7 @@ mod tests {
             origin_device_id: d,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type,
             content_hash: [1; 32],
             representations: vec![PasteRepresentation {
@@ -328,6 +329,7 @@ mod tests {
             origin_device_id: d,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Image,
             content_hash: [2; 32],
             representations: vec![PasteRepresentation {
@@ -382,6 +384,7 @@ mod tests {
             origin_device_id: d,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::File,
             content_hash: [3; 32],
             representations: vec![PasteRepresentation {

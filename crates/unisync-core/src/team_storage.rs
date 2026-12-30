@@ -3278,6 +3278,7 @@ impl Storage {
                 origin_device_id: local_device_id,
                 created_hlc: hlc,
                 updated_hlc: hlc,
+                copied_hlc: None,
                 primary_type: payload.primary_type,
                 content_hash: payload.content_hash,
                 representations: payload.representations,

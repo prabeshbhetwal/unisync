@@ -414,6 +414,9 @@ pub struct PasteRecord {
     pub origin_device_id: DeviceId,
     pub created_hlc: HlcTimestamp,
     pub updated_hlc: HlcTimestamp,
+    /// Most recent clipboard capture when it differs from the initial copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_hlc: Option<Box<HlcTimestamp>>,
     pub primary_type: PasteType,
     /// BLAKE3-256 content hash over the canonical primary representation for deduplication & integrity.
     pub content_hash: [u8; 32],
@@ -438,6 +441,10 @@ pub struct PasteRecord {
 }
 
 impl PasteRecord {
+    pub fn last_copied_hlc(&self) -> HlcTimestamp {
+        self.copied_hlc.as_deref().copied().unwrap_or(self.created_hlc)
+    }
+
     /// Returns the best plain-text preview string for search indexing or UI cards.
     pub fn plain_text_preview(&self) -> Option<String> {
         // Prefer explicit Text or Url inline representation
@@ -570,6 +577,7 @@ fn blob_file_name_rejects_unsafe_paths_but_accepts_portable_metadata() {
         origin_device_id: DeviceId([1; 16]),
         created_hlc: HlcTimestamp::zero(DeviceId([1; 16])),
         updated_hlc: HlcTimestamp::zero(DeviceId([1; 16])),
+        copied_hlc: None,
         primary_type: PasteType::File,
         content_hash: [0; 32],
         representations: vec![PasteRepresentation {
@@ -920,6 +928,7 @@ mod otp_protocol_tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: *blake3::hash(b"482910").as_bytes(),
             representations: vec![PasteRepresentation {
@@ -1037,6 +1046,7 @@ mod otp_protocol_tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: *blake3::hash(b"work-note").as_bytes(),
             representations: vec![PasteRepresentation {

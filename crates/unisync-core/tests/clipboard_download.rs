@@ -6,7 +6,7 @@ use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 use unisync_core::{
     ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, EngineConfig, EngineEvent,
-    SearchFilter, UniSyncEngine,
+    SearchFilter, TransferStatus, UniSyncEngine,
 };
 use unisync_protocol::{PairingMode, PasteRecord, PasteType, PlatformKind};
 
@@ -382,6 +382,86 @@ async fn android_gallery_image_reaches_mac_history_and_live_clipboard_under_limi
         .is_none());
     phone.shutdown();
     mac.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
+    let (src, dst, other) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let phone = UniSyncEngine::start(config(src.path(), PlatformKind::Android))
+        .await
+        .unwrap();
+    let mac = UniSyncEngine::start(config(dst.path(), PlatformKind::MacOs))
+        .await
+        .unwrap();
+    let pc = UniSyncEngine::start(config(other.path(), PlatformKind::Windows))
+        .await
+        .unwrap();
+    pair(&phone, &mac).await;
+    pair(&phone, &pc).await;
+    mac.set_clipboard_download_policy(TEXT, false).unwrap();
+
+    // Exercise the original and its smaller inline preview independently. The
+    // large-file run also crosses the Android byte-array limit.
+    let mib = if std::env::var_os("UNISYNC_QA_LARGE_FILES").is_some() {
+        17
+    } else {
+        1
+    };
+    let mut original = vec![17; (mib * MIB) as usize];
+    original.extend_from_slice(b"last line of the scrolling screenshot");
+    let clip = phone
+        .capture_screenshot_with_preview(
+            original.clone(),
+            "image/png".into(),
+            false,
+            Some(b"preview".to_vec()),
+            || Ok(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let blob = clip.representations[0].blob_ref.as_ref().unwrap();
+    let path = phone
+        .pull_remote_blob_to_path(
+            clip.id,
+            blob.blob_hash,
+            blob.total_size_bytes,
+            None,
+            src.path().join("scroll.png"),
+        )
+        .await
+        .unwrap();
+    let mut paths = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let offer = phone
+            .send_clip_files_to_peer(mac.device_id(), vec![path.clone()], None, vec![clip.id])
+            .await
+            .unwrap();
+        let id = offer.transfer_id;
+        wait_for("offer at the selected Mac", || {
+            mac.get_transfer(id).is_some()
+        })
+        .await;
+        mac.accept_transfer(id, None).await.unwrap();
+        wait_for("receipts at both ends", || {
+            [phone.as_ref(), mac.as_ref()].iter().all(|engine| {
+                engine
+                    .get_transfer(id)
+                    .is_some_and(|t| t.status == TransferStatus::Completed)
+            })
+        })
+        .await;
+        let receipt = mac.get_transfer(id).unwrap();
+        assert_eq!(receipt.saved_paths.len(), 1);
+        assert!(paths.insert(receipt.saved_paths[0].clone()));
+        assert!(std::fs::read(&receipt.saved_paths[0]).unwrap() == original);
+        assert!(!has_history(&mac, &clip));
+        assert!(!has_history(&pc, &clip));
+        assert!(pc.list_transfers().is_empty());
+    }
+    pc.shutdown();
+    mac.shutdown();
+    phone.shutdown();
 }
 
 #[tokio::test]

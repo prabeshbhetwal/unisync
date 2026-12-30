@@ -816,9 +816,6 @@ pub(crate) trait EventPumpSink: Send + Sync {
     fn on_remote_paste_received(&self, record: PasteRecord);
     fn on_local_paste_captured(&self, record: PasteRecord);
     fn on_transfer_updated(&self, snap: TransferSnapshot);
-    fn on_live_transfer_updated(&self, snap: TransferSnapshot) {
-        self.on_transfer_updated(snap);
-    }
     fn team_batch(&self) -> &TeamOfferBatch;
     fn pending_team_offers(&self) -> Vec<TeamArrivalOfferSnapshot>;
     fn replay_team_offers(&self, ids: Vec<Uuid>) -> impl Future<Output = ()> + Send;
@@ -1063,10 +1060,8 @@ pub(crate) async fn run_engine_event_pump<S: EventPumpSink>(
             break;
         }
 
-        // Every Team offer already in the queue at snapshot start was inserted
-        // into the pending map before broadcast. The snapshot either handled it
-        // or found it resolved. Count every received event, including non-Team
-        // events, so newly queued arrivals are never hidden by this cutoff.
+        // The snapshot already covers buffered Team offers and transfer updates.
+        // Count every event so arrivals after the cutoff are still delivered.
         let covered_by_snapshot = buffered_before_snapshot > 0;
         buffered_before_snapshot = buffered_before_snapshot.saturating_sub(1);
         let mut mark_changed = false;
@@ -1133,10 +1128,15 @@ pub(crate) async fn run_engine_event_pump<S: EventPumpSink>(
                 sink.on_peer_discovery_changed();
             }
             Ok(EngineEvent::FileTransferUpdated(snap)) => {
+                if covered_by_snapshot {
+                    // An older queued offer must not roll back a completed transfer
+                    // or recreate a receipt the snapshot found already cleared.
+                    continue;
+                }
                 let decision =
                     tracker.note_transfer_updated(&snap, Instant::now(), transfer_throttle);
                 if decision.emit_transfer {
-                    sink.on_live_transfer_updated(snap);
+                    sink.on_transfer_updated(snap);
                 }
                 if decision.refresh_tray {
                     sink.on_refresh_tray();
@@ -1251,6 +1251,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: stamp,
             updated_hlc: stamp,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: [1u8; 32],
             representations: vec![PasteRepresentation {
@@ -1299,6 +1300,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: stamp,
             updated_hlc: stamp,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: [2u8; 32],
             representations: vec![PasteRepresentation {
@@ -1858,8 +1860,15 @@ mod tests {
         let shutting_down = Arc::new(AtomicBool::new(false));
 
         // Overflow the 4-slot channel BEFORE polling so `rx.recv()` is guaranteed to hit `Lagged`.
-        for _ in 0..16 {
+        for _ in 0..14 {
             let _ = tx.send(EngineEvent::PeerDiscoveryChanged);
+        }
+        // Still in the buffer when lag is detected. One transfer advanced in the
+        // snapshot, the other was cleared before the snapshot was collected.
+        for id in [xfer_id, Uuid::now_v7()] {
+            let _ = tx.send(EngineEvent::FileTransferUpdated(sample_transfer(
+                id, TransferStatus::Offered, 0, 0,
+            )));
         }
         drop(tx);
 

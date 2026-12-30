@@ -798,6 +798,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: *blake3::hash(&bytes).as_bytes(),
             representations: vec![PasteRepresentation {

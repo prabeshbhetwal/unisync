@@ -106,6 +106,14 @@ pub(crate) fn validate_local_path_in_roots(
 /// Removes stale staged directories older than `max_age` under `staging_root` so temporary
 /// materialized clipboard file bundles never grow unboundedly on disk.
 pub(crate) fn prune_stale_staging_dirs(staging_root: &Path, max_age: Duration) -> usize {
+    prune_stale_staging_dirs_if(staging_root, max_age, |_| true)
+}
+
+pub(crate) fn prune_stale_staging_dirs_if(
+    staging_root: &Path,
+    max_age: Duration,
+    can_remove: impl Fn(&Path) -> bool,
+) -> usize {
     let Ok(entries) = fs::read_dir(staging_root) else {
         return 0;
     };
@@ -113,6 +121,9 @@ pub(crate) fn prune_stale_staging_dirs(staging_root: &Path, max_age: Duration) -
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
+        if !can_remove(&path) {
+            continue;
+        }
         if entry.file_name() == "automatic-clipboard" {
             removed += unisync_desktop_clipboard::prune_stale_automatic_bundles(&path, max_age);
             continue;
@@ -459,6 +470,20 @@ mod tests {
         let rescued = clamp_window_to_monitors((2500, 200), (1040, 720), &[primary])
             .expect("off-screen window should be rescued");
         assert_eq!(rescued, ((1920 - 1040) / 2, (1080 - 720) / 2));
+    }
+
+    #[test]
+    fn transfer_cleanup_preserves_only_the_owned_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("active");
+        let done = dir.path().join("done");
+        for stage in [&active, &done] {
+            fs::create_dir(stage).unwrap();
+            fs::write(stage.join("screenshot.png"), b"synthetic").unwrap();
+        }
+        assert_eq!(prune_stale_staging_dirs_if(dir.path(), Duration::ZERO, |p| p != active), 1);
+        assert!(active.join("screenshot.png").exists());
+        assert!(!done.exists());
     }
 
     #[test]

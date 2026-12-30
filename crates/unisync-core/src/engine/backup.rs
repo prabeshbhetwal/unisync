@@ -262,6 +262,7 @@ impl UniSyncEngine {
             record.origin_device_id = self.device_id();
             record.created_hlc = hlc;
             record.updated_hlc = hlc;
+            record.copied_hlc = None;
             record.relay_seen = vec![self.device_id()];
             let original_expiry = record.expires_at_ms.take();
             if let Some(otp) = record.otp_info.as_mut() {

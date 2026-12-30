@@ -474,6 +474,9 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         "origin_device_name": origin_name,
         "created_ms": rec.created_hlc.physical_ms,
         "updated_ms": rec.updated_hlc.physical_ms,
+        "copied_ms": rec.last_copied_hlc().physical_ms,
+        "copied_logical": rec.last_copied_hlc().logical,
+        "copied_device_id": rec.last_copied_hlc().node_id.to_hex(),
         "updated_device_id": rec.updated_hlc.node_id.to_hex(),
         "primary_type": format!("{:?}", rec.primary_type),
         "preview_text": rec.plain_text_preview().unwrap_or_default(),
@@ -717,7 +720,7 @@ fn spawn_callback_thread(
                         // A queued clip can be hidden or edited before we deliver it.
                         workspace::require_visible(&engine, id).ok()?;
                         let mut record = engine.storage().visible_item(id).ok()??.0;
-                        if record.content_hash != content_hash {
+                        if record.content_hash != content_hash || record.last_copied_hlc() > copied {
                             return Some((IOS_EVENT_CHANGED, None, None));
                         }
                         // Loading the latest metadata must not turn an old copy into a new one.
@@ -1352,12 +1355,55 @@ pub mod core_bridge {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub(super) fn capture_screenshot(bytes: Vec<u8>, mime: String, share: bool) -> String {
+    pub(super) fn capture_screenshot(
+        bytes: Vec<u8>, mime: String, share: bool, history_at_ms: impl FnOnce() -> i64 + Send + 'static,
+    ) -> String {
         if bytes.is_empty() || bytes.len() > MAX_ANDROID_IMAGE_BYTES {
             return err_str("Invalid screenshot size");
         }
+        save_screenshot(bytes, mime, share, None, history_at_ms)
+    }
+
+    /// Import a large, already verified MediaStore revision without a full JVM byte array.
+    /// Use the screenshot policy, including local-only capture, even on the file path.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn capture_screenshot_file(
+        path: String,
+        mime: String,
+        share: bool,
+        preview: Option<Vec<u8>>,
+        history_at_ms: impl FnOnce() -> i64 + Send + 'static,
+    ) -> String {
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(path) else {
+            return err_str("Cannot open screenshot");
+        };
+        let len = match file.metadata() {
+            Ok(meta) if meta.is_file() && (1..=MAX_FFI_IMAGE_BYTES as u64).contains(&meta.len()) => meta.len(),
+            _ => return err_str("Invalid screenshot size"),
+        };
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(len as usize + 1).is_err()
+            || file.take(len + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() as u64 != len
+        {
+            return err_str("Could not read complete screenshot");
+        }
+        save_screenshot(bytes, mime, share, preview, history_at_ms)
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn save_screenshot(
+        bytes: Vec<u8>, mime: String, share: bool, preview: Option<Vec<u8>>,
+        history_at_ms: impl FnOnce() -> i64 + Send + 'static,
+    ) -> String {
+        let history_at_ms = move || match history_at_ms() {
+            ..0 => Err(unisync_core::EngineError::State("Screenshot capture was interrupted".into())),
+            0 => Ok(None),
+            ms => Ok(Some(ms as u64)),
+        };
         on_runtime(move |engine| async move {
-            match engine.capture_screenshot(bytes, mime, share).await {
+            match engine.capture_screenshot_with_preview(bytes, mime, share, preview, history_at_ms).await {
                 Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
                 Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
                 Err(e) => err_str(e.to_string()),
@@ -1725,21 +1771,37 @@ pub mod core_bridge {
     // Unlimited-Size Direct File Transfer (SendAnywhere / LocalSend)
     // -------------------------------------------------------------------------
 
+    // Raw file pickers pass an array. Stored clips keep their IDs alongside the
+    // staged paths so the engine can check Space access at the point of use.
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum TransferSources {
+        Files(Vec<PathBuf>),
+        Clips { paths: Vec<PathBuf>, item_ids: Vec<Uuid> },
+    }
+
     pub fn send_files(peer_id_hex: String, paths_json: String, note: Option<String>) -> String {
         let Ok(peer_id) = DeviceId::from_hex(peer_id_hex.trim()) else {
             return err_str("invalid peer device_id");
         };
-        let paths: Vec<String> = match serde_json::from_str(&paths_json) {
+        let sources: TransferSources = match serde_json::from_str(&paths_json) {
             Ok(v) => v,
             Err(e) => return err_str(format!("invalid paths json: {e}")),
         };
-        let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        match on_runtime(move |eng| async move { eng.send_files_to_peer(peer_id, pbs, note).await })
-        {
+        let (paths, clips) = match sources {
+            TransferSources::Files(paths) => (paths, None),
+            TransferSources::Clips { paths, item_ids } => (paths, Some(item_ids)),
+        };
+        let attempt_id = Uuid::now_v7();
+        match on_runtime(move |eng| async move {
+            eng.send_files_with_id(attempt_id, peer_id, paths, note, clips).await
+        }) {
             Ok(Ok(snap)) => ok_str(transfer_to_json(&snap)),
             Ok(Err(e)) => err_str(e.to_string()),
             // The worker may have persisted the offer before the runtime stopped.
-            Err(e) => serde_json::json!({"ok": false, "error": e, "unconfirmed": true}).to_string(),
+            Err(e) => serde_json::json!({
+                "ok": false, "error": e, "unconfirmed": true, "attempt_id": attempt_id,
+            }).to_string(),
         }
     }
 
@@ -3751,6 +3813,61 @@ mod android_jni {
         })).ok().flatten().unwrap_or(std::ptr::null_mut())
     }
 
+    // The import runs on a native worker. Hold the LongSupplier only until the
+    // post-I/O check, and fail closed if the JVM can no longer run that check.
+    fn screenshot_guard(env: &mut JNIEnv, guard: JObject) -> Option<impl FnOnce() -> i64 + Send + 'static> {
+        let vm = env.get_java_vm().ok()?;
+        let guard = env.new_global_ref(guard).ok()?;
+        Some(move || {
+            let Ok(mut env) = vm.attach_current_thread() else { return -1 };
+            match env.call_method(guard.as_obj(), "getAsLong", "()J", &[]).and_then(|v| v.j()) {
+                Ok(ms) => ms,
+                Err(_) => {
+                    clear_jni_exception(&mut env);
+                    -1
+                }
+            }
+        })
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCaptureScreenshotFile(
+        mut env: JNIEnv,
+        _class: JClass,
+        path: JString,
+        mime_type: JString,
+        share: jboolean,
+        thumbnail: JByteArray,
+        guard: JObject,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            let Some(history_at_ms) = screenshot_guard(&mut env, guard) else {
+                clear_jni_exception(&mut env);
+                return err_str("Could not check screenshot capture state");
+            };
+            let preview = if !thumbnail.is_null()
+                && env.get_array_length(&thumbnail).is_ok_and(|len| (1..=65536).contains(&len))
+            {
+                env.convert_byte_array(&thumbnail).ok()
+            } else {
+                None
+            };
+            // The sampled preview is optional. A failed JNI allocation must
+            // not prevent reading the path or saving the full original.
+            if preview.is_none() && !thumbnail.is_null() {
+                clear_jni_exception(&mut env);
+            }
+            core_bridge::capture_screenshot_file(
+                get_str(&mut env, path),
+                get_str(&mut env, mime_type),
+                share != 0,
+                preview,
+                history_at_ms,
+            )
+        });
+        ret_str(&mut env, resp)
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCaptureScreenshot(
         mut env: JNIEnv,
@@ -3758,17 +3875,24 @@ mod android_jni {
         bytes: JByteArray,
         mime_type: JString,
         share: jboolean,
+        guard: JObject,
     ) -> jstring {
         let resp = ffi_guard(|| {
+            let Some(history_at_ms) = screenshot_guard(&mut env, guard) else {
+                clear_jni_exception(&mut env);
+                return err_str("Could not check screenshot capture state");
+            };
             if bytes.is_null() || !env.get_array_length(&bytes).is_ok_and(|len| {
                 (1..=super::MAX_ANDROID_IMAGE_BYTES).contains(&(len as usize))
             }) {
+                clear_jni_exception(&mut env);
                 return err_str("Invalid screenshot size");
             }
             let Ok(raw) = env.convert_byte_array(bytes) else {
+                clear_jni_exception(&mut env);
                 return err_str("Could not read screenshot");
             };
-            core_bridge::capture_screenshot(raw, get_str(&mut env, mime_type), share != 0)
+            core_bridge::capture_screenshot(raw, get_str(&mut env, mime_type), share != 0, history_at_ms)
         });
         ret_str(&mut env, resp)
     }
@@ -4403,6 +4527,11 @@ mod clipboard_tests {
         assert_eq!(item["is_pinned"], true);
         assert_eq!(item["updated_ms"], clip.updated_hlc.physical_ms);
         assert_eq!(item["updated_logical"], clip.updated_hlc.logical);
+        assert_eq!(item["copied_ms"], clip.last_copied_hlc().physical_ms);
+        assert_eq!(item["copied_logical"], clip.last_copied_hlc().logical);
+        assert_eq!(item["copied_device_id"], clip.last_copied_hlc().node_id.to_hex());
+        assert!(runtime.block_on(engine.promote_item(clip.id)).unwrap().is_some());
+        tx.blocking_send(copy()).unwrap();
         assert!(runtime.block_on(engine.edit_text(clip.id, "Edited".into(), None)).unwrap());
         tx.blocking_send(copy()).unwrap();
         drop(tx);
@@ -5151,8 +5280,32 @@ mod clipboard_tests {
         ));
         assert_eq!(image_from_file["primary_type"], "Image");
         assert_eq!(image_from_file["mime_type"], "image/png");
-        let local = data(core_bridge::capture_screenshot(png.clone(), "image/png".into(), false));
+        let interrupted: serde_json::Value = serde_json::from_str(&core_bridge::capture_screenshot(
+            png.clone(), "image/png".into(), true, || -1,
+        )).unwrap();
+        assert_eq!(interrupted["ok"], false);
+        let local = data(core_bridge::capture_screenshot(png.clone(), "image/png".into(), false, || 0));
         assert_eq!(local["primary_type"], "Image");
+        let scroll_path = dir.path().join("scroll.png");
+        let mut long_scroll = png.clone();
+        long_scroll.resize(MAX_ANDROID_IMAGE_BYTES + 7, 0x22);
+        std::fs::write(&scroll_path, &long_scroll).unwrap();
+        let scroll = data(core_bridge::capture_screenshot_file(
+            scroll_path.to_str().unwrap().into(), "image/png".into(), false, Some(png.clone()), || 1_730_000_000_000,
+        ));
+        assert_eq!(scroll["copied_ms"], 1_730_000_000_000u64);
+        assert_eq!(scroll["total_size_bytes"], long_scroll.len());
+        assert_eq!(scroll["thumbnail_b64"], B64.encode(&png));
+        let original = dir.path().join("scroll-original.png");
+        data(core_bridge::pull_blob_to_file(
+            scroll["id"].as_str().unwrap().into(), original.to_str().unwrap().into(),
+        ));
+        assert_eq!(std::fs::read(original).unwrap(), long_scroll);
+        std::fs::File::create(&scroll_path).unwrap().set_len(MAX_FFI_IMAGE_BYTES as u64 + 1).unwrap();
+        let too_large: serde_json::Value = serde_json::from_str(&core_bridge::capture_screenshot_file(
+            scroll_path.to_str().unwrap().into(), "image/png".into(), false, None, || 0,
+        )).unwrap();
+        assert_eq!(too_large["ok"], false);
         let bundle = data(core_bridge::capture_files(vec![image_path.clone(), second_image_path], None, true));
         let bundle_id = bundle["id"].as_str().unwrap();
         let entry = bundle["file_entries"].as_array().unwrap().iter()
@@ -5551,6 +5704,14 @@ mod clipboard_tests {
             let runtime = guard.as_ref().unwrap();
             (runtime.engine.clone(), runtime.rt.handle().clone())
         };
+        let missing_receipt = serde_json::json!({
+            "item_id": id,
+            "device_id": engine.device_id().to_hex(),
+            "transfer_id": Uuid::now_v7(),
+        });
+        let rejected = request("workspace.sync", &missing_receipt.to_string());
+        assert_eq!(rejected["ok"], false);
+        assert!(rejected["error"].as_str().unwrap().contains("file transfer"));
         engine.set_spaces_enabled(true).unwrap();
         let share = serde_json::json!({"item_id": id, "ticket": captured["capture_ticket"], "tags": ["synthetic"]}).to_string();
         engine.set_active_space_scope(unisync_core::SpaceScope::Work).unwrap();
@@ -5636,6 +5797,16 @@ mod clipboard_tests {
         assert_eq!(before_arr[0]["id"], second_id);
         assert_eq!(before_arr[1]["id"], first_id);
 
+        data(core_bridge::set_pinned(first_id.clone(), true));
+        data(core_bridge::set_pinned(first_id.clone(), false));
+        data(core_bridge::delete_item(first_id.clone(), false));
+        data(core_bridge::restore_item(first_id.clone()));
+        let restored = data(core_bridge::search_items(None, false, 10));
+        assert_eq!(restored[0]["id"], second_id);
+        assert_eq!(restored[1]["id"], first_id);
+        assert_eq!(restored[1]["copied_ms"], before_arr[1]["copied_ms"]);
+        assert_eq!(restored[1]["copied_logical"], before_arr[1]["copied_logical"]);
+
         // Promote first clip via C-ABI unisync_ffi_promote_item
         let first_id_c = CString::new(first_id.as_str()).unwrap();
         let promoted = data(take(unsafe {
@@ -5644,6 +5815,7 @@ mod clipboard_tests {
         assert_eq!(promoted["promoted"], true);
         assert_eq!(promoted["item"]["id"], first_id);
         assert_eq!(promoted["item"]["updated_device_id"], self_device_id);
+        assert_eq!(promoted["item"]["copied_ms"], promoted["item"]["updated_ms"]);
         assert!(
             promoted["item"]["updated_ms"].as_u64().unwrap()
                 >= promoted["item"]["created_ms"].as_u64().unwrap()
