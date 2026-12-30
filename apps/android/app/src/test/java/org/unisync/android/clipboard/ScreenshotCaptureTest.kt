@@ -52,11 +52,12 @@ class ScreenshotCaptureTest {
                 uri: Uri, projection: Array<out String>?, selection: String?,
                 selectionArgs: Array<out String>?, sortOrder: String?
             ) = MatrixCursor(requireNotNull(projection)).apply {
-                // Pending files are invisible until the writer closes them.
+                // Insert after registration. The writer leaves the file pending past the first retry.
                 if (++queries == 1) {
                     taken = System.currentTimeMillis()
-                    return@apply
+                    requireNotNull(context).contentResolver.notifyChange(uri, null)
                 }
+                if (queries < 4) return@apply
                 val row = arrayOf<Any>(samsung.id, samsung.name, samsung.folder, taken / 1000, taken, 128L, 8L)
                 addRow(row.copyOf(columnCount))
             }
@@ -67,8 +68,8 @@ class ScreenshotCaptureTest {
         }, MediaStore.AUTHORITY)
         val watcher = launch { watchScreenshots(context) { true } }
         try {
-            assertEquals("42", withTimeoutOrNull(3_000) { opened.await() })
-            assertEquals(2, queries)
+            assertEquals("42", withTimeoutOrNull(8_000) { opened.await() })
+            assertEquals(4, queries)
         } finally {
             watcher.cancelAndJoin()
         }

@@ -5602,6 +5602,34 @@ mod tests {
     }
 
     #[test]
+    fn late_live_offers_only_coalesce_for_the_lagging_peer_and_keep_the_deadline() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("history.db"), &[1; 32]).unwrap();
+        let circle = replication_circle(&storage);
+        let from = DeviceId([1; 16]);
+        let slow = DeviceId([2; 16]);
+        let other = DeviceId([3; 16]);
+        let first = make_text_record(from, "first", 500, 0);
+        let last = make_text_record(from, "last", 501, 0);
+        for record in [&first, &last] {
+            storage.insert_paste_with_offers(record, &[], true, SharingScope::Circle, &[slow, other],
+                Some("relay")).unwrap();
+        }
+        let now = now_unix_ms() as i64;
+        let due = storage.due_live_offers(circle, slow, now, 8).unwrap();
+        assert_eq!(due.iter().map(|row| row.0).collect::<Vec<_>>(), [first.id, last.id]);
+        assert!(!storage.coalesce_late_live_offers(circle, slow, due[0].1, now).unwrap());
+        let late = due[0].1 - 3_000;
+        assert!(storage.coalesce_late_live_offers(circle, slow, due[0].1, late).unwrap());
+        assert_eq!(storage.due_live_offers(circle, slow, late, 8).unwrap(), &due[1..]);
+        assert_eq!(storage.due_live_offers(circle, other, late, 8).unwrap(), due);
+        assert!(storage.direct_history_replica(circle, slow, first.id, late).unwrap().is_some());
+        assert!(storage.direct_history_replica(circle, slow, last.id, late).unwrap().is_none());
+        assert_eq!(storage.claim_browser_offers(circle, "relay", from, late, 8).unwrap().len(), 2);
+        assert!(storage.due_live_offers(circle, slow, due[1].1, 8).unwrap().is_empty());
+    }
+
+    #[test]
     fn replication_live_history_race_lost_send_and_ack_survive_restart() {
         let dir = tempdir().unwrap();
         let sender_path = dir.path().join("sender.db");

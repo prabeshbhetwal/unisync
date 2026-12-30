@@ -86,20 +86,27 @@ internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
         if (Build.VERSION.SDK_INT >= 29) append(" AND ${Media.IS_PENDING} = 0")
         if (Build.VERSION.SDK_INT >= 30) append(" AND ${Media.IS_TRASHED} = 0")
     }
-    val changes = Channel<Unit>(Channel.CONFLATED)
+    // Recheck for up to 55 seconds, within the one-minute window for new screenshots.
+    val retryDelays = longArrayOf(1_000, 2_000, 4_000, 8_000, 15_000, 25_000)
+    val changes = Channel<Boolean>(Channel.CONFLATED)
     val observer = object : ContentObserver(null) {
-        override fun onChange(selfChange: Boolean) { changes.trySend(Unit) }
+        override fun onChange(selfChange: Boolean) { changes.trySend(true) }
     }
     try {
+        changes.trySend(false) // Scan once on unlock, without scheduling retries unless media changes.
         resolver.registerContentObserver(Media.EXTERNAL_CONTENT_URI, true, observer)
         if (images != Media.EXTERNAL_CONTENT_URI) resolver.registerContentObserver(images, true, observer)
-        changes.trySend(Unit)
-        var recheck = false
+        var retry = retryDelays.size
         while (true) {
             // A provider can announce insertion while the image is pending and never announce completion.
-            val change = if (recheck) withTimeoutOrNull(1_000) { changes.receive() } else changes.receive()
-            recheck = change != null
-            if (recheck) delay(200)
+            val wait = retryDelays.getOrNull(retry)
+            val changed = if (wait == null) changes.receive() else withTimeoutOrNull(wait) { changes.receive() }
+            if (changed == true) {
+                retry = 0
+                delay(200)
+            } else if (changed == null) {
+                retry++
+            }
             if (!active()) return
             val now = System.currentTimeMillis()
             val since = (maxOf(startedMs, now - 60_000) / 1000).toString()

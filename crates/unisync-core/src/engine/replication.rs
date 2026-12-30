@@ -555,12 +555,19 @@ impl UniSyncEngine {
         if !negotiated && !self.legacy_replica_peers.lock().expect("legacy replicas").contains(&peer) {
             return;
         }
-        while let Ok(due) = self.storage.due_live_offers(circle, peer, now_unix_ms() as i64, DIRECT_PAGE) {
+        'pages: while let Ok(due) = self.storage.due_live_offers(circle, peer, now_unix_ms() as i64, DIRECT_PAGE) {
             let full = due.len() == DIRECT_PAGE as usize;
             let mut progressed = false;
-            for item in due {
+            for (item, deadline) in due {
                 if link.is_closed() {
                     return;
+                }
+                // Only negotiated peers can receive superseded copies via history.
+                if negotiated && self.storage.coalesce_late_live_offers(
+                    circle, peer, deadline, now_unix_ms() as i64,
+                ).unwrap_or(false) {
+                    self.replica_wake.notify_one();
+                    continue 'pages;
                 }
                 progressed |= self.send_live_offer(&link, circle, item, !negotiated).await;
             }
@@ -1185,6 +1192,49 @@ mod offline_test;
 mod tests {
     use super::*;
     use crate::crypto::seal_relay_envelope;
+
+    #[tokio::test]
+    async fn slow_ack_backlog_delivers_newest_live_copy_and_keeps_all_history() {
+        use super::super::transfer_recovery_tests::{config, pair};
+        let dir = tempfile::tempdir().unwrap();
+        let sender = UniSyncEngine::start(config(&dir.path().join("send"), "Sender")).await.unwrap();
+        let receiver = UniSyncEngine::start(config(&dir.path().join("receive"), "Receiver")).await.unwrap();
+        pair(&sender, &receiver).await;
+        let peer = receiver.device_id();
+        sender.connect_peer_quic(peer, receiver.local_quic_addr()).await.unwrap();
+        let mut live = receiver.subscribe_urgent();
+        // Simulate a busy worker so a burst larger than one page accumulates without wall-clock sleeps.
+        sender.live_sends.lock().unwrap().insert(peer, false);
+        let mut ids = Vec::new();
+        for n in 0..DIRECT_PAGE + 8 {
+            ids.push(sender.capture_local_text(format!("Backlog {n}"), None, None, &ClipboardProbe::default())
+                .await.unwrap().unwrap().id);
+        }
+        // Earlier ACKs consumed nine seconds of the twelve-second live delivery window.
+        let changed = sender.storage.with_conn(|conn| {
+            Ok(conn.execute("UPDATE replica_live_offer SET expires_ms = ?1 WHERE peer_id = ?2",
+                rusqlite::params![now_unix_ms() as i64 + 3_000, peer.to_hex()])?)
+        }).unwrap();
+        assert_eq!(changed, ids.len());
+        sender.live_sends.lock().unwrap().remove(&peer);
+        sender.queue_live_replica(vec![peer]);
+        let newest = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let EngineEvent::RemotePasteReceived(record) = live.recv().await.unwrap() {
+                    break record.id;
+                }
+            }
+        }).await.expect("newest copy missed its live deadline");
+        assert_eq!(Some(&newest), ids.last());
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !ids.iter().all(|id| receiver.storage.visible_item(*id).unwrap().is_some()) {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        }).await.expect("superseded copies must reach history");
+        assert!(!matches!(live.try_recv(), Ok(EngineEvent::RemotePasteReceived(_))));
+        sender.shutdown();
+        receiver.shutdown();
+    }
 
     #[tokio::test]
     async fn replica_omits_badge_deadline_until_peer_supports_revisions() {
