@@ -110,14 +110,24 @@ describe("relay crypto and wire compatibility", () => {
     expect(opened?.text).toBe("Hello from UniSync Web");
     expect(opened?.kind).toBe("text");
 
-    // Promoted clip preserves distinct created (yesterday) and updated (today) timestamps over relay.
+    // A metadata update preserves capture time; a real recopy moves the clip.
     const now = Date.now();
     const yesterday = now - 24 * 60 * 60 * 1000;
-    const promoted = { ...original, created: yesterday, updated: now };
+    const edited = { ...original, created: yesterday, updated: now };
+    const openedEdited = await openClip(access, await sealClip(access, edited));
+    expect(clipTimestamp(openedEdited!)).toBe(yesterday);
+    expect(openedEdited?.updated).toBe(now);
+
+    const promoted = { ...edited, copied: now - 1 };
     const sealedPromoted = await sealClip(access, promoted);
     const openedPromoted = await openClip(access, sealedPromoted);
     expect(openedPromoted?.created).toBe(yesterday);
     expect(openedPromoted?.updated).toBe(now);
+    expect(clipTimestamp(openedPromoted!)).toBe(now - 1);
+    const invalid = { ...edited, copied: now + 1, promotedAt: now + 100 };
+    const recovered = await openClip(access, await sealClip(access, invalid));
+    expect(clipTimestamp(recovered!)).toBe(yesterday);
+    expect(recovered?.updated).toBe(now);
 
     // 70,000 4-byte emoji = 140,000 UTF-16 code units (< 200,000) but 280,000 UTF-8 bytes (> 200,000)
     const multiByte = clip("🚀".repeat(70_000), "text", "Browser");

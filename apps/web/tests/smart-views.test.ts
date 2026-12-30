@@ -11,6 +11,8 @@ import {
   deriveReceiptState,
   detectEntities,
   detectLocalOtp,
+  downloadName,
+  fileClip,
   formatOtpCode,
   formatOtpCountdown,
   formats,
@@ -25,6 +27,20 @@ import {
   stripTrackingParams,
 } from "../src/clips";
 import { openClip, sealClip, type Session } from "../src/relay";
+
+test("image actions distinguish metadata, relay thumbnails and original files", () => {
+  const remote = { ...clip("scan.png", "image"), name: "scan.png", lazy: true };
+  expect(getPrimaryQuickAction(remote)).toEqual({ id: "copy-plain", label: "Copy name" });
+  expect(downloadName(remote)).toBeUndefined();
+  for (const [type, ext] of [["image/jpeg", "jpg"], ["image/webp", "webp"], ["image/png", "png"]]) {
+    const preview = { ...remote, blob: new Blob(["preview"], { type }) };
+    expect(getPrimaryQuickAction(preview)).toEqual({ id: "copy", label: "Copy preview" });
+    expect(downloadName(preview)).toBe("scan-preview." + ext);
+  }
+  const full = fileClip(new Blob(["original"], { type: "image/png" }), "scan.png");
+  expect(getPrimaryQuickAction(full)).toEqual({ id: "copy", label: "Copy PNG" });
+  expect(downloadName(full)).toBe("scan.png");
+});
 
 async function makeSession(): Promise<Session> {
   return {
@@ -194,6 +210,18 @@ describe("OTP extraction, normalization, expiry, and hostname ranking", () => {
     ];
     const ranked = rankOtpsForHostname(list, "auth.github.com", now);
     expect(ranked.map((i) => i.id)).toEqual(["matching-github", "newer-other"]);
+  });
+
+  test("same-site codes follow real copies even after pin or undo changes a revision", () => {
+    const otpInfo = { code: "123456", normalizedCode: "123456", domainHint: "example.org",
+      channel: "sms" as const, confidence: 90 };
+    const ranked = rankOtpsForHostname([
+      { id: "edited", created: 10, updated: 90, otpInfo },
+      { id: "recent", created: 30, updated: 30, otpInfo },
+      { id: "copied", created_ms: 5, copied_ms: 40, updated_ms: 75, otpInfo },
+      { id: "promoted", created: 1, promotedAt: 50, otpInfo },
+    ], "example.org", 100);
+    expect(ranked.map((item) => item.id)).toEqual(["promoted", "copied", "recent", "edited"]);
   });
 });
 

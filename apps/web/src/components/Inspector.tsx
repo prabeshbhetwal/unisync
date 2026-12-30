@@ -26,6 +26,7 @@ import {
   download,
   formatOtpCountdown,
   formats,
+  getPrimaryQuickAction,
   plain,
   prettifyJson,
   resolveClipSpace,
@@ -82,6 +83,8 @@ export function Inspector({
   );
   const entities = useMemo(() => (item ? detectEntities(item) : []), [item]);
   const isOtp = Boolean(item?.otpInfo && !item?.otpDismissed);
+  const attachment = item.kind === "image" || item.kind === "file";
+  const downloadFile = item.kind === "file" && Boolean(item.blob);
   const space: ClipSpace = item ? resolveClipSpace(item) : "personal";
   const lens = item ? classifySmartLens(item) : "notes";
   const LensIcon = smartLensGlyphs[lens];
@@ -336,9 +339,9 @@ export function Inspector({
               <button
                 type="button"
                 className={cleanUrlInfo?.cleaned ? "btn" : "btn pri"}
-                disabled={(item.kind === "file" && !item.blob) || (item.textIsPreview && !isOtp)}
+                disabled={item.textIsPreview && !isOtp}
                 onClick={async () => {
-                  if (item.kind === "file") {
+                  if (downloadFile) {
                     download(item);
                     return;
                   }
@@ -352,21 +355,19 @@ export function Inspector({
                     (copiedKey === "main" ? " is-copied" : "")
                   }
                 >
-                  {item.kind === "file" ? (
-                      <DownloadIcon size={13} />
-                    ) : copiedKey === "main" ? (
+                  {downloadFile ? (
+                    <DownloadIcon size={13} />
+                  ) : copiedKey === "main" ? (
                     <CheckIcon size={13} />
                   ) : (
                     <CopyIcon size={13} />
                   )}
                 </span>
-                {item.kind === "file"
-                  ? "Download"
-                  : copiedKey === "main"
-                    ? "Copied"
+                {copiedKey === "main"
+                  ? "Copied"
                   : isOtp
                     ? "Copy code"
-                    : "Copy"}
+                    : attachment ? getPrimaryQuickAction(item).label : "Copy"}
               </button>
               {prettyJson && (
                 <button
@@ -383,13 +384,13 @@ export function Inspector({
                   Prettify JSON
                 </button>
               )}
-              {!isOtp && !item.textIsPreview && (
+              {!isOtp && !item.textIsPreview && (!attachment || item.blob) && (
                 <button
                   type="button"
                   className="btn"
                   onClick={() => copy(item, true)}
                 >
-                  Copy plain
+                  {attachment ? "Copy name" : "Copy plain"}
                 </button>
               )}
               {isOtp && burnOtp && (
@@ -428,14 +429,14 @@ export function Inspector({
             </div>
 
             <div className="actions">
-              {!item.textIsPreview && item.kind !== "file" && (!item.lazy || item.blob) && !isOtp && (
+              {!item.textIsPreview && item.kind !== "file" && (!attachment || item.blob) && !isOtp && (
                 <button
                   type="button"
                   className="btn sm"
                   onClick={() => download(item)}
                 >
                   <DownloadIcon size={12} />
-                  Download
+                  {item.lazy && item.kind === "image" ? "Download preview" : "Download"}
                 </button>
               )}
               <button
@@ -446,7 +447,7 @@ export function Inspector({
                 <PinIcon size={12} active={item.pinned} />
                 {item.pinned ? "Pinned" : "Pin"}
               </button>
-              {send && !item.lazy && !item.textIsPreview && (
+              {send && !item.lazy && (!attachment || item.blob) && !item.textIsPreview && (
                 <button
                   type="button"
                   className="btn sm"

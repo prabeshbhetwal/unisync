@@ -1702,6 +1702,80 @@ test("desktop images and files are marked as not copyable, and large lists are r
   assert.equal(clipboard.getPrimaryQuickAction(res.items[0]).label, "On desktop");
 });
 
+test("undo and unpin keep old clips at their original dates in a full vault", async () => {
+  const harness = createBackgroundHarness({ nativeHandler: () => null });
+  const items = Array.from({ length: 251 }, (_, index) => ({
+    id: String(index), text: "clip " + index, pinned: index === 0,
+    createdAt: index + 1, updatedAt: index + 1,
+  }));
+  await harness.sandbox.putEncryptedItems(items);
+  const unpinned = await harness.invoke({ type: "TOGGLE_PIN", id: "0" });
+  assert.equal(unpinned.items.at(-1)?.id, "0");
+  assert.equal(unpinned.items.at(-1)?.updatedAt, 1);
+  await harness.invoke({ type: "DELETE_ITEM", id: "0" });
+  const restored = await harness.invoke({ type: "UNDO", id: "0" });
+  assert.equal(restored.items.at(-1)?.id, "0");
+  assert.equal(restored.items.at(-1)?.updatedAt, 1);
+  const reopened = await harness.invoke({ type: "GET_STATE" });
+  assert.equal(reopened.items.length, 251);
+  assert.equal(reopened.items.at(-1)?.id, "0");
+  const captured = await harness.invoke({ type: "SAVE_CLIP", text: "new capture" });
+  assert.equal(captured.items.length, 250);
+  assert.equal(captured.items[0].text, "new capture");
+  assert.equal(captured.items.at(-1)?.id, "2");
+});
+
+test("metadata changes do not reorder desktop codes or vault items, but recopy does", async () => {
+  const harness = createBackgroundHarness({ nativeHandler: () => null });
+  const items = [
+    { id: "old", text: "old", createdAt: 10, copied_ms: 15, updatedAt: 90, tags: ["keep"] },
+    { id: "new", text: "new", createdAt: 30, updatedAt: 30 },
+    { id: "legacy", text: "legacy", createdAt: 5, updatedAt: 99 },
+  ];
+  await harness.sandbox.putEncryptedItems(items);
+  const initial = await harness.invoke({ type: "GET_STATE" });
+  assert.deepEqual(Array.from(initial.items, (i) => i.id), ["new", "old", "legacy"]);
+  const otp = { domain_hint: "example.org", code: "123456" };
+  const ranked = harness.sandbox.rankOtpItems(
+    items.map((i) => ({ ...i, updated_ms: i.updatedAt, otp_info: otp })), "example.org",
+  );
+  assert.deepEqual(Array.from(ranked, (i) => i.id), ["new", "old", "legacy"]);
+  const promoted = await harness.invoke({ type: "PROMOTE_ITEM", id: "old" });
+  assert.equal(promoted.items[0].id, "old");
+  assert.equal(promoted.items[0].createdAt, 10);
+  assert.ok(promoted.items[0].copiedAt > 30);
+  await harness.invoke({ type: "TOGGLE_PIN", id: "old" });
+  const recaptured = await harness.invoke({ type: "SAVE_CLIP", text: "old" });
+  assert.equal(recaptured.items[0].id, "old");
+  assert.equal(recaptured.items[0].pinned, true);
+  assert.deepEqual(Array.from(recaptured.items[0].tags), ["keep"]);
+  assert.ok(recaptured.items[0].copiedAt > promoted.items[0].copiedAt);
+});
+
+test("copy times stay separate from edit times in extension helpers and wire items", () => {
+  const { sandbox } = createBackgroundHarness({ nativeHandler: () => null });
+  const otpInfo = { normalizedCode: "123456", domainHint: "example.org" };
+  const clips = [
+    { id: "old", created: 10, updated: 90, otpInfo },
+    { id: "new", created: 5, copied: 20, updated: 30, otpInfo },
+  ];
+  assert.equal(clipboard.clipTimestamp(clips[0]), 10);
+  assert.equal(clipboard.rankOtpsForHostname(clips, "example.org")[0].id, "new");
+  const promoted = clipboard.promoteClipInList(clips, "old", 19);
+  assert.equal(promoted[0].id, "old");
+  assert.equal(clipboard.clipTimestamp(promoted[0]), 21);
+  assert.equal(promoted[0].updated, 90);
+  for (const normalize of [sandbox.normalizeWireClipItem, sandbox.normalizeWireOtpItem]) {
+    const raw = { ...clips[0], copied_ms: "invalid", copied_logical: "invalid" };
+    const legacy = normalize(raw);
+    assert.equal(legacy.copied_ms, 10);
+    assert.equal(legacy.copied_logical, 0);
+    const valid = normalize({ ...raw, copied_ms: 42, copied_logical: 7 });
+    assert.equal(valid.copied_ms, 42);
+    assert.equal(valid.copied_logical, 7);
+  }
+});
+
 test("an unreadable vault row survives later writes", async () => {
   const harness = createBackgroundHarness({ nativeHandler: () => null });
   await harness.invoke({ type: "SAVE_CLIP", text: "kept" });
