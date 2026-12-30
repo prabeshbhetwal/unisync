@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { formatSize, ImageViewer } from "./clips";
 import { ImageIcon } from "./icons";
@@ -34,30 +34,44 @@ export function FileImageGallery(props: Props) {
 }
 
 function Gallery({ item, inspect }: Props) {
+  const gallery = useRef<HTMLElement>(null);
+  const focusAfterPage = useRef(false);
   const [request, setRequest] = useState({ offset: 0 });
   const [loading, setLoading] = useState<number>();
   const [error, setError] = useState(false);
   const [viewer, setViewer] = useState<{ image: string; title: string }>();
-  const [page, setPage] = useState<Awaited<ReturnType<typeof api.fileImagePage>> & { offset: number }>();
-  const [pageFailed, setPageFailed] = useState(false);
+  const [page, setPage] = useState<Awaited<ReturnType<typeof api.fileImagePage>> & { request: typeof request }>();
+  const [failedRequest, setFailedRequest] = useState<typeof request>();
   const [downloaded, setDownloaded] = useState<number[]>([]);
   useEffect(() => {
     if (!item.manifest_spilled) return;
     let disposed = false;
-    setPageFailed(false);
+    setFailedRequest(undefined);
     void api.fileImagePage(item.id, request.offset, pageSize).then(
-      result => { if (!disposed) setPage({ ...result, offset: request.offset }); },
-      () => { if (!disposed) setPageFailed(true); },
+      result => { if (!disposed) setPage({ ...result, request }); },
+      () => { if (!disposed) setFailedRequest(request); },
     );
     return () => { disposed = true; };
   }, [item.id, item.manifest_spilled, item.blob_cached_locally, request]);
-  const start = item.manifest_spilled ? page?.offset ?? 0 : request.offset;
-  const changingPage = !pageFailed && request.offset !== start;
+  const start = item.manifest_spilled ? page?.request.offset ?? 0 : request.offset;
+  const pageFailed = failedRequest === request;
+  const changingPage = item.manifest_spilled && !pageFailed && page?.request !== request;
+  useLayoutEffect(() => {
+    if (!focusAfterPage.current || changingPage) return;
+    focusAfterPage.current = false;
+    if (document.activeElement === document.body || document.activeElement === gallery.current) {
+      gallery.current?.querySelector<HTMLButtonElement>(pageFailed ? "[role=alert] button" : ".file-images button")?.focus();
+    }
+  }, [request, changingPage, pageFailed]);
   const images = item.manifest_spilled ? page?.entries ?? [] : imageEntries(item);
   const total = page?.total ?? images.length;
   if (!total && !(pageFailed && item.blob_cached_locally)) return null;
   const visible = item.manifest_spilled ? images : images.slice(start, start + pageSize);
   function changePage(offset: number) {
+    if (gallery.current?.contains(document.activeElement)) {
+      focusAfterPage.current = true;
+      gallery.current.focus({ preventScroll: true });
+    }
     setError(false);
     setDownloaded([]);
     setRequest({ offset });
@@ -82,7 +96,7 @@ function Gallery({ item, inspect }: Props) {
   }
 
   return (
-    <section aria-label="Images in this clip">
+    <section ref={gallery} tabIndex={-1} aria-label="Images in this clip" aria-busy={changingPage}>
       <div className="file-images">
         {visible.map(({ index, relative_path: name, size_bytes }) => (
           <button type="button" key={index} title={name}

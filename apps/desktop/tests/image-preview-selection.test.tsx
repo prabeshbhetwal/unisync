@@ -1271,14 +1271,42 @@ test("a failed manifest page keeps the last images and allows retry without chan
     const item = makeWindowsFileScreenshotOnMac({ manifest_spilled: true, file_entries: [], blob_cached_locally: true });
     await withPreviewRoot(async render => {
       await render(<FileImageGallery item={item} />);
-      await act(async () => document.querySelector<HTMLButtonElement>(".file-image-pages button:last-child")!.click());
+      const next = document.querySelector<HTMLButtonElement>(".file-image-pages button:last-child")!;
+      next.focus();
+      await act(async () => next.click());
       expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-0.jpg");
       expect(document.querySelector(".file-image-pages [role=status]")?.textContent).toBe("1–6 of 7 images");
+      expect(document.activeElement).toBe(document.querySelector("[role=alert] button"));
       await act(async () => document.querySelector<HTMLButtonElement>("[role=alert] button")!.click());
       expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-6.jpg");
+      expect(document.activeElement?.getAttribute("title")).toBe("shot-6.jpg");
       expect(document.querySelector("[role=alert]")).toBeNull();
       await act(async () => document.querySelector<HTMLButtonElement>(".file-image-pages button:first-child")!.click());
       expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-0.jpg");
+    });
+  } finally {
+    page.mockRestore();
+  }
+});
+
+test("finishing an image page does not move focus back from another control", async () => {
+  spyGetImage(async () => PNG_A);
+  const later = Promise.withResolvers<Awaited<ReturnType<typeof api.fileImagePage>>>();
+  const page = spyOn(api, "fileImagePage").mockResolvedValueOnce({
+    total: 7, entries: [{ index: 0, relative_path: "one.jpg", size_bytes: 10 }],
+  }).mockReturnValueOnce(later.promise);
+  try {
+    const item = makeWindowsFileScreenshotOnMac({ manifest_spilled: true, file_entries: [] });
+    await withPreviewRoot(async render => {
+      await render(<><FileImageGallery item={item} /><button id="outside">Other action</button></>);
+      const next = document.querySelector<HTMLButtonElement>(".file-image-pages button:last-child")!;
+      next.focus();
+      await act(async () => next.click());
+      const other = document.getElementById("outside")!;
+      other.focus();
+      await act(async () => later.resolve({ total: 7, entries: [{ index: 6, relative_path: "last.jpg", size_bytes: 10 }] }));
+      expect(document.activeElement).toBe(other);
+      expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("last.jpg");
     });
   } finally {
     page.mockRestore();
