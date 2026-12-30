@@ -246,13 +246,13 @@ describe("Smart Actions, History & Spaces Helpers", () => {
     const now = new Date(2026, 6, 15, 14, 0, 0).getTime();
     const older = makeItem({ id: "old", updated_ms: now - 3600_000 });
     const pinned = makeItem({ id: "pin", is_pinned: true, updated_ms: now - 7200_000 });
-    const promoted = promoteClipInList([pinned, older], { ...older, updated_ms: now });
+    const promoted = promoteClipInList([pinned, older], { ...older, copied_ms: now, updated_ms: now });
     expect(promoted.map((r) => r.id)).toEqual(["pin", "old"]);
 
-    expect(historySectionFor({ is_pinned: true, updated_ms: now - 999_999_999 }, now)).toBe("Pinned");
-    expect(historySectionFor({ is_pinned: false, updated_ms: now - 10_000 }, now)).toBe("Today");
-    expect(historySectionFor({ is_pinned: false, updated_ms: now - 24 * 3600_000 }, now)).toBe("Yesterday");
-    expect(historySectionFor({ is_pinned: false, updated_ms: now - 5 * 24 * 3600_000 }, now)).toBe("Earlier");
+    expect(historySectionFor({ is_pinned: true, created_ms: now - 999_999_999 }, now)).toBe("Pinned");
+    expect(historySectionFor({ is_pinned: false, created_ms: now - 10_000 }, now)).toBe("Today");
+    expect(historySectionFor({ is_pinned: false, created_ms: now - 24 * 3600_000 }, now)).toBe("Yesterday");
+    expect(historySectionFor({ is_pinned: false, created_ms: now - 5 * 24 * 3600_000 }, now)).toBe("Earlier");
 
     // The Space is read from the clip and never guessed from the app it came from
     expect(resolveClipSpace(makeItem({ id: "sp-1", space_id: "work" }))).toBe("work");

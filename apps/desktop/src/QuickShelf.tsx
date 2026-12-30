@@ -40,8 +40,10 @@ import {
 import { ClipContextMenu } from "./ClipContextMenu";
 import { clipDisplayTitle, clipTypeLabel } from "./ClipRow";
 import { describeError } from "./errors";
+import { describeClipSend } from "./device-send";
 import { openClipFile } from "./file-actions";
 import { resolveClipSpace } from "./history";
+import { compareCopyRecency, lastCopiedMs } from "./types";
 import { useOtpMasking } from "./otp-mask";
 import { useOverlayMessage } from "./OverlayMessage";
 import { useModifierHeld } from "./useModifierHeld";
@@ -538,7 +540,7 @@ function VisibleQuickShelf({
       list = list.filter((it) => it.origin_device_id === activeTab);
     }
     list = list.filter((it) => clipMatchesType(it, typeFilter) && clipMatchesQuery(it, query));
-    const sorted = [...list].sort((a, b) => b.updated_ms - a.updated_ms);
+    const sorted = [...list].sort(compareCopyRecency);
 
     // CD-14: Active unexpired 2FA OTP auto-pins to Slot 1 in All & origin Device Tab
     if (activeTab === "all" || isDeviceTab) {
@@ -1931,23 +1933,16 @@ function VisibleQuickShelf({
     setDragTargetDevId(null);
   };
 
-  const syncSelection = async (ids: string[], device: DeviceTabDto) => {
-    if (device.is_self) return;
-    let confirmed = 0;
-    let failures = 0;
-    for (const id of ids) {
-      try {
-        if (await api.syncClipToPeer(id, device.device_id)) confirmed++;
-      } catch {
-        failures++;
-      }
+  const sendSelection = async (ids: string[], device: DeviceTabDto) => {
+    if (device.is_self || privacyVeil) return;
+    try {
+      const results = await api.sendClipsToPeer(ids, device.device_id);
+      const { title, detail } = describeClipSend(results, device.display_name);
+      showToast(title, { detail });
+      onRefresh?.();
+    } catch (error) {
+      failed(`Couldn't send to ${device.display_name}`)(error);
     }
-    const pending = ids.length - confirmed - failures;
-    const name = device.display_name;
-    if (failures) showToast(`Couldn't send ${failures} of ${ids.length} clips to ${name}`);
-    else if (pending) showToast(device.online ? `Waiting for ${name} to confirm ${pending} of ${ids.length}` : `${name} is offline. It gets ${pending === 1 ? "this clip" : `${pending} clips`} when it's back.`);
-    else showToast(ids.length === 1 ? `Sent to ${name}` : `Sent ${ids.length} clips to ${name}`);
-    onRefresh?.();
   };
 
   // Drag-onto-device-tab beam handler
@@ -1960,7 +1955,7 @@ function VisibleQuickShelf({
       try {
         const ids = JSON.parse(clipIdsRaw) as string[];
         if (Array.isArray(ids) && ids.length && ids.every(id => typeof id === "string")) {
-          void syncSelection(ids, targetDev);
+          void sendSelection(ids, targetDev);
         }
       } catch {
         // ignore parse error
@@ -2409,7 +2404,7 @@ function VisibleQuickShelf({
                   type="button"
                   className="dropdown-item"
                   onClick={() => {
-                    void syncSelection(selectedIds, ctxMenu.device);
+                    void sendSelection(selectedIds, ctxMenu.device);
                     setCtxMenu(null);
                   }}
                 >
@@ -3012,7 +3007,7 @@ function VisibleQuickShelf({
                           </span>
                           <span style={{ opacity: 0.4 }}>·</span>
                           <span style={{ color: "var(--ink-3)" }}>
-                            {formatTimeAgoShort(item.updated_ms, nowMs)}
+                            {formatTimeAgoShort(lastCopiedMs(item), nowMs)}
                           </span>
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
@@ -3044,7 +3039,7 @@ function VisibleQuickShelf({
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                           <span style={{ color: "var(--ink-3)" }}>
-                            {formatTimeAgoShort(item.updated_ms, nowMs)}
+                            {formatTimeAgoShort(lastCopiedMs(item), nowMs)}
                           </span>
                           {mark && <span className={`row-mark ${mark.kind}`} title={mark.label} role="img" aria-label={mark.label}>{mark.glyph}</span>}
                         </div>

@@ -7,7 +7,7 @@ import type { Root } from "react-dom/client";
 import { OnboardingFlow } from "../src/Onboarding";
 import { ConfirmModal, SettingsModal, type SettingsModalProps } from "../src/SettingsModal";
 import { recordShortcut } from "../src/shortcuts";
-import type { HotkeyPrefsDto, PeerDto, SpaceRoutingRuleDto } from "../src/types";
+import type { FileTransferDto, HotkeyPrefsDto, PeerDto, SpaceRoutingRuleDto } from "../src/types";
 
 const HOTKEYS: HotkeyPrefsDto = {
   preset: "standard",
@@ -106,6 +106,31 @@ const press = (init: Record<string, unknown>) => act(async () => {
   (document.activeElement ?? document.body).dispatchEvent(
     new win.KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }) as unknown as Event,
   );
+});
+
+test("opening or navigating to Transfers refreshes the list", async () => {
+  let refreshes = 0;
+  const onRefreshTransfers = async () => { refreshes++; };
+  await mount({ onRefreshTransfers });
+  expect(refreshes).toBe(0);
+  await click("Devices and transfers");
+  expect(refreshes).toBe(1);
+  await mount({ open: false, onRefreshTransfers });
+  await mount({ initialTab: "transfers", onRefreshTransfers });
+  expect(refreshes).toBe(2);
+});
+
+test("an interrupted incoming file can be cancelled without clearing its resume data by accident", async () => {
+  const incoming: FileTransferDto = {
+    transfer_id: "interrupted", direction: "incoming", status: "failed", peer_device_name: "Phone",
+    total_files: 1, total_bytes: 1200, transferred_bytes: 120, saved_paths: [], save_dir: "D:/Downloads",
+    peer_device_id: "a", entries: [], completed_files: 0, bytes_per_sec: 0, eta_secs: null,
+    current_file: null, note: null, error: "Offline", created_at_ms: 10, updated_at_ms: 20,
+  };
+  await mount({ initialTab: "transfers", transfers: [incoming] });
+  expect(document.body.textContent).not.toContain("Clear finished");
+  await click("Cancel");
+  expect(calls.some(c => c.command === "cancel_transfer" && c.args.transferId === "interrupted")).toBe(true);
 });
 
 test("a backup needs a long passphrase typed the same way twice", async () => {

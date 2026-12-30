@@ -197,6 +197,66 @@ test("closing the devices panel with Escape returns focus to its button", async 
   expect(document.activeElement).toBe(opener);
 });
 
+test("the inspector sends an image to the chosen paired device and reports a transfer start", async () => {
+  const previousStatus = replies.get_status;
+  const previousHistory = replies.search_items_page;
+  const photo = { ...clip, id: "photo", primary_type: "Image", mime_type: "image/png", blob_cached_locally: false };
+  replies.get_status = {
+    ...status,
+    peers: [{ device_id: "mac", device_name: "Mac", platform: "MacOs", is_self: false, connected: true, endpoints: [] }],
+  };
+  replies.search_items_page = { items: [photo], next_cursor: null, has_more: false, total_count: 1 };
+  replies.send_clips_to_peer = [{ status: "transfer_started" }];
+  try {
+    await mount(<App />);
+    const send = [...document.querySelectorAll<HTMLButtonElement>(".quick-beam-strip button")]
+      .find(button => button.textContent?.trim() === "Mac");
+    expect(send).toBeDefined();
+    await act(async () => send!.click());
+    expect(callsWithArgs.filter(call => call.command === "send_clips_to_peer")).toEqual([
+      { command: "send_clips_to_peer", args: { itemIds: [photo.id], deviceId: "mac" } },
+    ]);
+    expect(calls).not.toContain("sync_clip_to_peer");
+    expect(document.querySelector(".toast-host")?.textContent).toContain("Transfer started to Mac");
+  } finally {
+    replies.get_status = previousStatus;
+    replies.search_items_page = previousHistory;
+    delete replies.send_clips_to_peer;
+  }
+});
+
+test("Quick Shelf sends a mixed selection once and reports its partial result", async () => {
+  const previousStatus = replies.get_status;
+  const previousItems = replies.list_items;
+  const file = { ...clip, id: "attachment", primary_type: "File", file_name: "sample.pdf" };
+  replies.get_status = {
+    ...status,
+    peers: [{ device_id: "mac", device_name: "Mac", platform: "MacOs", is_self: false, connected: true, endpoints: [] }],
+  };
+  replies.list_items = [clip, file];
+  replies.send_clips_to_peer = [{ status: "failed", error: "Clip unavailable" }, { status: "transfer_started" }];
+  try {
+    await mount(<QuickOverlayHost />);
+    await act(() => emit("unisync://overlay-open", { mode: "shelf", privacy_veil: false }));
+    for (const item of [clip, file]) {
+      const card = document.querySelector(`[data-clip-id="${item.id}"]`)!;
+      await act(async () => card.dispatchEvent(new win.MouseEvent("click", { bubbles: true, shiftKey: true }) as unknown as Event));
+    }
+    const tab = document.querySelector(".qs-dev[title^='Mac']")!;
+    await act(async () => tab.dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event));
+    await clickButton("Send selection (2)");
+    expect(callsWithArgs.filter(call => call.command === "send_clips_to_peer")).toEqual([
+      { command: "send_clips_to_peer", args: { itemIds: [clip.id, file.id], deviceId: "mac" } },
+    ]);
+    expect(calls).not.toContain("sync_clip_to_peer");
+    expect(document.querySelector(".qs-message")?.textContent).toContain("1 clip queued for transfer · 1 clip failed");
+  } finally {
+    replies.get_status = previousStatus;
+    replies.list_items = previousItems;
+    delete replies.send_clips_to_peer;
+  }
+});
+
 test("main history search and content tabs send their active filters and clear correctly", async () => {
   await mount(<App />);
   const input = document.querySelector<HTMLInputElement>('[aria-label="Search clipboard history"]')!;
@@ -1314,10 +1374,12 @@ async function press(key: string, options: KeyboardEventInit = {}, target: Event
   await act(async () => { target.dispatchEvent(event); await Bun.sleep(5); });
   return event;
 }
+const lastCopy = Date.now();
 const clips = [
-  { ...clip, id: "newest", preview_text: "newest note", updated_ms: Date.now() },
-  { ...clip, id: "meeting", preview_text: "meeting notes", updated_ms: Date.now() - 1000 },
-  { ...clip, id: "older", preview_text: "\n\n  older meeting\nsecond line", updated_ms: Date.now() - 2000 },
+  { ...clip, id: "newest", preview_text: "newest note", copied_ms: lastCopy, updated_ms: lastCopy },
+  { ...clip, id: "meeting", preview_text: "meeting notes", copied_ms: lastCopy - 1000, updated_ms: lastCopy - 1000 },
+  // A recent pin/undo on the oldest match must not change which item Enter pastes.
+  { ...clip, id: "older", preview_text: "\n\n  older meeting\nsecond line", copied_ms: lastCopy - 2000, updated_ms: lastCopy + 1000 },
 ];
 async function openOverlay(mode: "shelf" | "stack", more: object = {}) {
   await mount(<QuickOverlayHost />);
@@ -1391,7 +1453,7 @@ for (const mode of ["shelf", "stack"] as const) {
       await press("ArrowDown");
       for (let i = 0; i < 100 && !calls.includes("search_items"); i++) await act(async () => { await Bun.sleep(5); });
       expect(calls).toContain("search_items");
-      await act(async () => { answer([{ ...clip, id: "archived", preview_text: "archived meeting", updated_ms: 1 }]); await Bun.sleep(5); });
+      await act(async () => { answer([{ ...clip, id: "archived", preview_text: "archived meeting", created_ms: 1, updated_ms: 1 }]); await Bun.sleep(5); });
       expect(document.body.textContent).toContain("archived meeting");
       await press("Enter");
       expect(pasted()).toEqual(["older"]);
@@ -1403,7 +1465,7 @@ for (const mode of ["shelf", "stack"] as const) {
   });
 
   test(`${mode}: the chosen clip keeps its place in view, and Enter does nothing once it is gone`, async () => {
-    const many = Array.from({ length: 8 }, (_, i) => ({ ...clip, id: `c${i}`, preview_text: `clip ${i}`, updated_ms: 1000 - i }));
+    const many = Array.from({ length: 8 }, (_, i) => ({ ...clip, id: `c${i}`, preview_text: `clip ${i}`, created_ms: 1000 - i, updated_ms: 1000 - i }));
     const arrive = (list: unknown[]) => act(async () => {
       replies.list_items = list;
       await emit("unisync://changed");
@@ -1415,7 +1477,7 @@ for (const mode of ["shelf", "stack"] as const) {
       await openOverlay(mode);
       for (let i = 0; i < 7; i++) await press("ArrowDown");
       // Newer clips push the chosen one past the last row.
-      const added = [1, 2, 3].map(i => ({ ...clip, id: `n${i}`, preview_text: `new ${i}`, updated_ms: 2000 + i }));
+      const added = [1, 2, 3].map(i => ({ ...clip, id: `n${i}`, preview_text: `new ${i}`, created_ms: 2000 + i, updated_ms: 2000 + i }));
       await arrive([...added, ...many]);
       expect(document.body.textContent).toContain("new 3");
       expect(document.body.textContent).toContain("clip 7");
@@ -1568,7 +1630,7 @@ test("a failed read keeps what an overlay already shows", async () => {
 });
 
 test("overlay search also finds clips beyond the recent ones", async () => {
-  replies.search_items = [{ ...clip, id: "ancient", preview_text: "ancient invoice", updated_ms: 1 }];
+  replies.search_items = [{ ...clip, id: "ancient", preview_text: "ancient invoice", created_ms: 1, updated_ms: 1 }];
   try {
     await openOverlay("stack");
     expect(document.body.textContent).not.toContain("ancient invoice");

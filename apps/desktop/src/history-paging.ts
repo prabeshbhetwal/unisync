@@ -1,4 +1,5 @@
 import type { SearchItemsPageParams } from "./api";
+import { compareCopyRecency } from "./types";
 import type { ClipKind, HistoryPageDto, PasteItemDto, SmartLens, SpaceId, SpaceScope } from "./types";
 
 export const PAGE_SIZE = 60;
@@ -125,13 +126,19 @@ export function createInitialHistoryPagingState(scopeKey: string): HistoryPaging
   };
 }
 
+function isNewerRevision(incoming: PasteItemDto, existing: PasteItemDto): boolean {
+  if (incoming.updated_ms !== existing.updated_ms) return incoming.updated_ms > existing.updated_ms;
+  const logical = (incoming.updated_logical ?? 0) - (existing.updated_logical ?? 0);
+  return logical > 0 || (logical === 0 && compareCopyRecency(incoming, existing) < 0);
+}
+
 export function dedupeRecordsById(records: readonly PasteItemDto[]): PasteItemDto[] {
   const indexById = new Map<string, number>();
   const out: PasteItemDto[] = [];
   for (const item of records) {
     const existingIdx = indexById.get(item.id);
     if (existingIdx !== undefined) {
-      if (item.updated_ms > out[existingIdx].updated_ms) {
+      if (isNewerRevision(item, out[existingIdx])) {
         out[existingIdx] = item;
       }
       continue;
@@ -163,7 +170,7 @@ export function appendHistoryPage(
   for (const incoming of page.items) {
     const existingIdx = indexById.get(incoming.id);
     if (existingIdx !== undefined) {
-      if (incoming.updated_ms > records[existingIdx].updated_ms) {
+      if (isNewerRevision(incoming, records[existingIdx])) {
         records[existingIdx] = incoming;
       }
       continue;
@@ -390,7 +397,7 @@ export function buildAnnotatedHistoryGroups(
   items: readonly PasteItemDto[],
   now: number,
   hasMore: boolean,
-  sectionFor: (item: Pick<PasteItemDto, "is_pinned" | "updated_ms">, now: number) => HistorySectionLabel,
+  sectionFor: (item: Pick<PasteItemDto, "is_pinned" | "copied_ms" | "created_ms">, now: number) => HistorySectionLabel,
 ): AnnotatedHistoryGroup[] {
   const order: readonly HistorySectionLabel[] = ["Pinned", "Today", "Yesterday", "Earlier"];
   const buckets = new Map<HistorySectionLabel, PasteItemDto[]>();

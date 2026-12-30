@@ -637,6 +637,9 @@ export interface PasteItemDto {
   origin_device_name: string;
   created_ms: number;
   updated_ms: number;
+  updated_logical?: number;
+  copied_ms?: number;
+  copied_logical?: number;
   primary_type: PasteType;
   preview_text: string;
   html_content: string | null;
@@ -670,6 +673,16 @@ export interface PasteItemDto {
   is_bridged?: boolean;
   bridged_expires_at_ms?: number | null;
   ocr_status?: "ready" | "pending" | "none";
+}
+
+export function lastCopiedMs(item: Pick<PasteItemDto, "copied_ms" | "created_ms">): number {
+  return item.copied_ms ?? item.created_ms;
+}
+
+export function compareCopyRecency(a: PasteItemDto, b: PasteItemDto): number {
+  return lastCopiedMs(b) - lastCopiedMs(a) ||
+    (b.copied_logical ?? 0) - (a.copied_logical ?? 0) ||
+    (b.id > a.id ? 1 : b.id < a.id ? -1 : 0);
 }
 
 export interface PeerDto {
@@ -762,6 +775,10 @@ export interface FileTransferDto {
   created_at_ms: number;
   updated_at_ms: number;
 }
+
+export type ClipSendResult =
+  | { status: "transfer_started" | "history_delivered" | "history_pending" }
+  | { status: "failed"; error: string };
 
 export interface UpdateCheckDto {
   current_version: string;
