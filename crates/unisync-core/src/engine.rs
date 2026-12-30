@@ -7617,6 +7617,10 @@ mod transfer_recovery_tests {
             records.push(phone.capture_manual_image(b"Image".to_vec(), "image/png".into(), None, None, None, &probe)
                 .await.unwrap().expect("repeat image share must open Team review"));
         }
+        let screenshot = || phone.capture_screenshot(b"Image".to_vec(), "image/png".into(), false);
+        let private = screenshot().await.unwrap().expect("a Team review is not a clipboard capture");
+        assert!(records.iter().all(|staged| staged.id != private.id));
+        assert!(screenshot().await.unwrap().is_none());
         for _ in 0..2 {
             records.push(phone.capture_manual_files(vec![path.clone()], &probe)
                 .await.unwrap().expect("repeat file share must open Team review"));
@@ -7635,6 +7639,8 @@ mod transfer_recovery_tests {
             assert!(phone.sync_clip_to_peer(record.id, personal.device_id()).await.is_err());
             assert!(personal.storage.visible_item(record.id).unwrap().is_none());
         }
+        assert_eq!(phone.storage.latest_local_clipboard_copy(phone.device_id()).unwrap(), Some(private.updated_hlc));
+        assert!(screenshot().await.unwrap().is_none(), "Team staging must not reset screenshot deduplication");
         personal.shutdown();
         phone.shutdown();
     }

@@ -584,6 +584,9 @@ fn write_side_index(
     extra: &PasteSideIndex<'_>,
 ) -> Result<(), StorageError> {
     let id_str = item_id.to_string();
+    if extra.team_only {
+        tx.execute("INSERT INTO team_staged_clips (item_id) VALUES (?1)", [&id_str])?;
+    }
     if let Some(bytes) = extra.stored_media_bytes {
         tx.execute("INSERT OR REPLACE INTO clipboard_media_size VALUES (?1, ?2)",
             params![&id_str, bytes.min(i64::MAX as u64) as i64])?;
@@ -735,6 +738,10 @@ impl Storage {
                 PRIMARY KEY(source_id, content_hash, space_id, scope)
             );
             CREATE INDEX IF NOT EXISTS idx_backup_restored_item ON backup_restore_sources(restored_id);
+            -- Team review items are visible in local history but are not clipboard events.
+            CREATE TABLE IF NOT EXISTS team_staged_clips (
+                item_id TEXT NOT NULL PRIMARY KEY REFERENCES paste_items(id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS clipboard_media_size (
                 item_id TEXT PRIMARY KEY REFERENCES paste_items(id) ON DELETE CASCADE,
                 stored_bytes INTEGER NOT NULL
@@ -2137,6 +2144,7 @@ impl Storage {
                          WHERE is_otp = 1 AND otp_normalized_code = ?1
                            AND is_deleted = 0 AND local_only_deleted = 0
                            AND space_id = ?4
+                           AND id NOT IN (SELECT item_id FROM team_staged_clips)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                            AND expires_at_ms > ?2
                            AND updated_phys_ms >= ?3
@@ -2244,7 +2252,9 @@ impl Storage {
                            AND origin_device_id = ?5
                            AND id = (SELECT id FROM paste_items WHERE space_id = ?7
                                      AND is_deleted = 0 AND local_only_deleted = 0
+                                     AND id NOT IN (SELECT item_id FROM team_staged_clips)
                                      ORDER BY updated_phys_ms DESC, updated_logical DESC, id DESC LIMIT 1)
+                           AND id NOT IN (SELECT item_id FROM team_staged_clips)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?6
                            AND (?6 = 0 OR EXISTS (
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2280,6 +2290,7 @@ impl Storage {
                                AND space_id = ?6
                                AND updated_phys_ms >= ?3
                                AND received_bridge = 0 AND origin_device_id = ?4
+                               AND id NOT IN (SELECT item_id FROM team_staged_clips)
                                AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                                AND (?5 = 0 OR EXISTS (
                                    SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2334,6 +2345,7 @@ impl Storage {
                     .query_row(
                         "SELECT id FROM paste_items
                          WHERE is_deleted = 0 AND local_only_deleted = 0 AND space_id = ?1
+                           AND id NOT IN (SELECT item_id FROM team_staged_clips)
                          ORDER BY updated_phys_ms DESC, updated_logical DESC
                          LIMIT 1",
                         params![target_space_i],
@@ -2349,6 +2361,7 @@ impl Storage {
                            AND space_id = ?6
                            AND updated_phys_ms >= ?3
                            AND received_bridge = 0 AND origin_device_id = ?4
+                           AND id NOT IN (SELECT item_id FROM team_staged_clips)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                            AND (?5 = 0 OR EXISTS (
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2426,6 +2439,7 @@ impl Storage {
                            AND (expires_at_ms IS NULL) = ?7
                            AND updated_phys_ms >= ?3
                            AND received_bridge = 0 AND (origin_device_id = ?4 OR ?5 > 0)
+                           AND id NOT IN (SELECT item_id FROM team_staged_clips)
                            AND COALESCE((SELECT scope FROM replica_state WHERE item_id = paste_items.id), 0) = ?5
                            AND (?5 = 0 OR EXISTS (
                                SELECT 1 FROM replica_state s WHERE s.item_id = paste_items.id
@@ -2598,6 +2612,7 @@ impl Storage {
              FROM paste_items p LEFT JOIN replica_state s ON s.item_id = p.id
              WHERE p.is_deleted = 0 AND p.local_only_deleted = 0
                AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?2)
+               AND p.id NOT IN (SELECT item_id FROM team_staged_clips)
                AND (p.created_node_id = ?1 OR p.created_node_id != p.updated_node_id
                     OR p.created_phys_ms != p.updated_phys_ms OR p.created_logical != p.updated_logical)
              ORDER BY p.updated_phys_ms DESC, p.updated_logical DESC, p.id DESC",
