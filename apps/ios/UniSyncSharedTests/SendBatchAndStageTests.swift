@@ -197,6 +197,18 @@ final class SendBatchAndStageTests: XCTestCase {
             return try XCTUnwrap(value.data)
         }
         let completed = try receipt(attempt, "mac", "completed")
+        var awaitingReceipt = batch
+        awaitingReceipt.reconcile(with: [], pairedPeerIds: [])
+        XCTAssertFalse(awaitingReceipt.recipients[0].isPaired)
+        XCTAssertEqual(awaitingReceipt.unconfirmedCount, 1)
+        awaitingReceipt.reconcile(with: [try receipt(attempt, "other", "failed")], pairedPeerIds: ["mac"])
+        XCTAssertTrue(awaitingReceipt.recipients[0].isPaired)
+        XCTAssertFalse(awaitingReceipt.recipients[0].isRetryEligible)
+        XCTAssertFalse(awaitingReceipt.canRetryPendingText(peerId: "mac"))
+        awaitingReceipt.reconcile(with: [completed], pairedPeerIds: ["mac"])
+        XCTAssertEqual(awaitingReceipt.unconfirmedCount, 0)
+        XCTAssertEqual(awaitingReceipt.retryableTextPeerIds, ["mac"])
+
         var fresh = CompanionTextRecovery([])
         XCTAssertEqual(fresh.changes(for: [batch]), entries)
         XCTAssertNil(fresh.changes(for: [batch]))
@@ -268,9 +280,14 @@ final class SendBatchAndStageTests: XCTestCase {
         XCTAssertEqual(result.failedPeerIds, ["mac"])
         XCTAssertEqual(result.unconfirmedCount, 1)
         let refreshed = result.reconciling(with: [], pairedPeerIds: ["mac"])
-        XCTAssertTrue(refreshed.isAllFailed)
-        XCTAssertEqual(Set(refreshed.failedPeerIds), ["mac", "pc"])
-        XCTAssertEqual(refreshed.unconfirmedCount, 0)
+        XCTAssertFalse(refreshed.isAllFailed)
+        XCTAssertEqual(refreshed.failedPeerIds, ["mac"])
+        XCTAssertEqual(refreshed.unconfirmedCount, 1)
+        XCTAssertTrue(refreshed.feedbackMessage.contains("Check active transfers"))
+        let rejoined = refreshed.reconciling(with: [], pairedPeerIds: ["mac", "pc"])
+        XCTAssertFalse(rejoined.batch.canRetry(peerId: "pc"))
+        XCTAssertEqual(rejoined.failedPeerIds, ["mac"])
+        XCTAssertEqual(rejoined.unconfirmedCount, 1)
     }
 
     func testNativeFileTransferAndOfferResponseBackwardCompatibleDecoding() throws {

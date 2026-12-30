@@ -652,6 +652,10 @@ public struct SendBatchState: Identifiable, Equatable, Sendable, Codable {
                let live = byId[transferId], live.direction == "outgoing",
                live.peer_device_id == recipients[index].peerId {
                 recipients[index].apply(live)
+            } else if recipients[index].phase.isUnconfirmed {
+                // Losing pairing says nothing about an outstanding native offer.
+                // Only its matching receipt can release the duplicate-send hold.
+                continue
             } else if let pairedPeerIds, !pairedPeerIds.contains(recipients[index].peerId),
                       (!recipients[index].phase.isTerminal || recipients[index].needsSources) {
                 let message = "That device is no longer paired."
@@ -852,7 +856,9 @@ public struct SendBatchOfferResult: Equatable, Sendable {
         var reconciled = batch
         reconciled.reconcile(with: transfers, pairedPeerIds: pairedPeerIds)
         let reconciledStarted = reconciled.recipients.filter { $0.isPaired && $0.hasConfirmedFileOffer }.count
-        let reconciledFailed = reconciled.recipients.filter { $0.phase.isRetryableFailure || !$0.isPaired }.map(\.peerId)
+        let reconciledFailed = reconciled.recipients.filter {
+            !$0.phase.isUnconfirmed && ($0.phase.isRetryableFailure || !$0.isPaired)
+        }.map(\.peerId)
         let reconciledUnconfirmed = reconciled.unconfirmedCount
         return SendBatchOfferResult(
             batch: reconciled,
