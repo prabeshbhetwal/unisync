@@ -2,12 +2,22 @@ package org.unisync.android.clipboard
 
 import android.Manifest
 import android.content.Context
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -30,6 +40,39 @@ class ScreenshotCaptureTest {
     private val samsung = ScreenshotRow(
         42, "Screenshot_20261230_164247_UniSync.jpg", "Screenshots", now / 1000, now, 259_400, 8
     )
+
+    @Test
+    fun screenshotPublishedAfterTheOnlyNotificationIsStillRead() = runBlocking {
+        val opened = CompletableDeferred<String?>()
+        var queries = 0
+        registerProvider(context, object : FixtureProvider() {
+            private var taken = 0L
+            override fun getType(uri: Uri) = "image/jpeg"
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?
+            ) = MatrixCursor(requireNotNull(projection)).apply {
+                // Pending files are invisible until the writer closes them.
+                if (++queries == 1) {
+                    taken = System.currentTimeMillis()
+                    return@apply
+                }
+                val row = arrayOf<Any>(samsung.id, samsung.name, samsung.folder, taken / 1000, taken, 128L, 8L)
+                addRow(row.copyOf(columnCount))
+            }
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
+                opened.complete(uri.lastPathSegment)
+                return null
+            }
+        }, MediaStore.AUTHORITY)
+        val watcher = launch { watchScreenshots(context) { true } }
+        try {
+            assertEquals("42", withTimeoutOrNull(3_000) { opened.await() })
+            assertEquals(2, queries)
+        } finally {
+            watcher.cancelAndJoin()
+        }
+    }
 
     @Test
     fun onlyNewCompletedScreenshotsAreImportedOnceEvenWithRepeatedNotifications() {

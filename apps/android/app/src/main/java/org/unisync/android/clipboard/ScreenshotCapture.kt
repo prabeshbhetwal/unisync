@@ -16,6 +16,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.DataInputStream
@@ -93,9 +94,12 @@ internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
         resolver.registerContentObserver(Media.EXTERNAL_CONTENT_URI, true, observer)
         if (images != Media.EXTERNAL_CONTENT_URI) resolver.registerContentObserver(images, true, observer)
         changes.trySend(Unit)
-        for (event in changes) {
-            // Samsung may notify once for insertion and again when the JPEG has been written.
-            delay(200)
+        var recheck = false
+        while (true) {
+            // A provider can announce insertion while the image is pending and never announce completion.
+            val change = if (recheck) withTimeoutOrNull(1_000) { changes.receive() } else changes.receive()
+            recheck = change != null
+            if (recheck) delay(200)
             if (!active()) return
             val now = System.currentTimeMillis()
             val since = (maxOf(startedMs, now - 60_000) / 1000).toString()
