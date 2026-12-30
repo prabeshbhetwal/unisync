@@ -19,11 +19,11 @@ Preview shared photos, choose how Android handles new screenshots and keep copyi
 - The desktop counts verification codes without reading every clip in history. The update guide waits until the window is visible.
 
 ### Fixed
-- A slow device could delay later copies. Changes to a clip’s pin or other details could make an older copy replace a newer one.
-- Mobile and browser extension copies could silently use a shortened preview when the full text was unavailable. Update the extension and desktop app together for long clips.
-- Team delivery on desktop shows partial results and failures when minimized. On iOS, refreshing keeps the draft and delivery receipts, and the app rechecks recipients and clips before sending.
-- Sharing from another Android app directly to a Team now prepares the clip on that phone without first syncing it to the user’s other devices.
-- Web Companion keeps newer edits when the same clip arrives again.
+- A slow device could delay later copies. When several copies queue up, UniSync now prioritizes the newest one for pasting and keeps earlier copies in history. Pinning or editing an old clip no longer makes it replace a newer copy.
+- Deleting a clip or clearing a used verification code could leave it on a device that confirmed delivery late.
+- Files on the clipboard now survive temporary file cleanup. A new image can replace the current one at the storage limit without losing the original if saving fails.
+- Mobile and browser extension copies could silently use a shortened text preview. Update the extension and desktop app together for long clips. Web Companion now keeps newer edits when a clip arrives again.
+- Android prepares new Team shares on the phone without first syncing them to personal devices. Desktop shows partial results and failures for minimized transfers. On iOS, refreshing keeps drafts and receipts, and the app rechecks recipients and clips before sending.
 
 ## [0.14.1] - 2026-12-29
 
