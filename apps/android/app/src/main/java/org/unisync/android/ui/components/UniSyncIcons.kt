@@ -8,6 +8,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.rounded.Add
@@ -148,6 +149,7 @@ object UniSyncIcons {
     val License: ImageVector get() = Icons.Rounded.Gavel
     val Warning: ImageVector get() = Icons.Rounded.Warning
     val OtpKey: ImageVector get() = Icons.Rounded.Key
+    val OtpKeyOutlined: ImageVector get() = Icons.Outlined.Key
     val Visibility: ImageVector get() = Icons.Rounded.Visibility
     val VisibilityOff: ImageVector get() = Icons.Rounded.VisibilityOff
     val Burn: ImageVector get() = Icons.Rounded.LocalFireDepartment

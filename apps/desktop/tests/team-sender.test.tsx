@@ -246,7 +246,7 @@ test("minimized deliveries still receive live updates and reopen on the latest r
   await click("Minimize");
   await render({ open: false });
   await update(batch(plans[0], "first", "AcceptedVerified"));
-  expect(minimize).toHaveBeenLastCalledWith({ batchId: "first", activeDevices: 0, totalDevices: 1, percent: 100 });
+  expect(minimize).toHaveBeenLastCalledWith("1 accepted");
   await render({ open: true, circles: [structuredClone(circle)], stagedItemIds: [clip.id] });
   expect(text()).toContain("Delivered");
   expect(plans).toHaveLength(1);
@@ -266,7 +266,7 @@ test("unexpected targets or missing verification cannot show successful delivery
   };
   await key("Enter");
   await expire();
-  expect(text()).toContain("Delivered, not confirmed");
+  expect(text()).toContain("Delivery unconfirmed");
   expect(text()).not.toContain("Accepted");
   expect(props.onBatchCreated).not.toHaveBeenCalled();
 });
@@ -314,7 +314,7 @@ test("failed and partial deliveries do not report full progress when minimized",
   await expire();
   expect(text()).toContain("1 partial · 1 failed");
   await click("Minimize");
-  expect(minimize).toHaveBeenLastCalledWith({ batchId: "mixed", activeDevices: 0, totalDevices: 2, percent: 25 });
+  expect(minimize).toHaveBeenLastCalledWith("1 partial · 1 failed");
 });
 
 test("a checked item sent to a specific device stays exclusive on retry", async () => {

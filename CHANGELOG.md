@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-30
+
+Preview shared photos, choose how Android handles new screenshots and keep copying while another device is slow to respond.
+
+### Added
+- In Android **Settings → Clipboard & sync rules**, add new screenshots to Clips, copy them on this phone or share them with paired devices. Each choice starts off. Automatic capture requires full photo access and runs while the phone is unlocked with background and automatic sync on.
+- View individual pictures in groups of shared files on desktop and Android. Click a desktop thumbnail for Fit or 100%. On Android, tap a picture to open it and choose Zoom.
+
+### Changed
+- Android selection actions now sit at the bottom of the screen. The floating navigation bar returns when you finish selecting. The controls support larger text and TalkBack.
+- The desktop counts verification codes without reading every clip in history. The update guide waits until the window is visible.
+
+### Fixed
+- A slow device could delay later copies. When several copies queue up, UniSync now prioritizes the newest one for pasting and keeps earlier copies in history. Pinning or editing an old clip no longer makes it replace a newer copy.
+- Deleting a clip or clearing a used verification code could leave it on a device that confirmed delivery late.
+- Files on the clipboard now survive temporary file cleanup. A new image can replace the current one at the storage limit without losing the original if saving fails.
+- Mobile and browser extension copies could silently use a shortened text preview. Update the extension and desktop app together for long clips. Web Companion now keeps newer edits when a clip arrives again.
+- Android prepares new Team shares on the phone without first syncing them to personal devices. Desktop shows partial results and failures for minimized transfers. On iOS, refreshing keeps drafts and receipts, and the app rechecks recipients and clips before sending.
+
 ## [0.14.1] - 2026-12-29
 
 A design and usability release for every app. The overall look stays the same, but text is easier to read, wording matches everywhere, and many controls that were cut off, hidden or misleading are fixed. It also contains the changes prepared for 0.14.0, which was not published.

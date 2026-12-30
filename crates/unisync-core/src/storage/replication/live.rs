@@ -108,10 +108,10 @@ impl Storage {
         peer: DeviceId,
         now: i64,
         limit: u32,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<(Uuid, i64)>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(
-            "SELECT o.item_id FROM replica_live_offer o
+            "SELECT o.item_id, o.expires_ms FROM replica_live_offer o
              JOIN replica_state s ON s.item_id = o.item_id
              WHERE o.peer_id = ?1 AND s.circle_id = ?2 AND o.expires_ms > ?3
                AND o.next_attempt_ms <= ?3 AND o.attempts < ?4
@@ -125,12 +125,42 @@ impl Storage {
                 MAX_LIVE_ATTEMPTS,
                 limit
             ],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
         )?;
         rows.map(|row| {
-            Uuid::parse_str(&row?).map_err(|error| StorageError::Corrupt(error.to_string()))
+            let (id, expires) = row?;
+            Ok((Uuid::parse_str(&id).map_err(|error| StorageError::Corrupt(error.to_string()))?, expires))
         })
         .collect()
+    }
+
+    /// Leave room for one in-flight exchange and one last attempt at the newest copy.
+    /// Only this peer's live notifications change. History, other peers and browser offers stay intact.
+    pub(crate) fn coalesce_late_live_offers(
+        &self, circle: CircleId, peer: DeviceId, deadline: i64, now: i64,
+    ) -> Result<bool, StorageError> {
+        if deadline.saturating_sub(now) > 2 * LIVE_RETRY_MS {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().expect("db lock");
+        let changed = conn.execute(
+            "DELETE FROM replica_live_offer
+             WHERE peer_id = ?1 AND expires_ms > ?3
+               AND EXISTS (SELECT 1 FROM replica_state s
+                           WHERE s.item_id = replica_live_offer.item_id AND s.circle_id = ?2)
+               AND capture_id < (
+                   SELECT MAX(o.capture_id) FROM replica_live_offer o
+                   JOIN replica_state s ON s.item_id = o.item_id
+                   JOIN paste_items p ON p.id = o.item_id
+                   WHERE o.peer_id = ?1 AND s.circle_id = ?2 AND o.expires_ms > ?3
+                     AND o.next_attempt_ms <= ?3 AND o.attempts < ?4
+                     AND p.is_deleted = 0 AND p.local_only_deleted = 0
+                     AND NOT EXISTS (SELECT 1 FROM replica_decline d WHERE d.item_id = s.item_id
+                         AND d.peer_id = o.peer_id AND d.digest = s.digest AND d.retry_ms > ?3)
+               )",
+            params![peer.to_hex(), circle.to_hex(), now, MAX_LIVE_ATTEMPTS],
+        )?;
+        Ok(changed > 0)
     }
 
     /// An explicit send may retry a claimed offer immediately, but may never
@@ -214,7 +244,7 @@ impl Storage {
             "DELETE FROM replica_live_offer WHERE peer_id = ?1 AND item_id = ?2 AND capture_id = ?3",
             params![peer.to_hex(), item.to_string(), capture],
         )?;
-        super::record_ack(&tx, peer, item, digest)?;
+        super::record_direct_ack(&tx, peer, item, digest)?;
         tx.commit()?;
         Ok(())
     }

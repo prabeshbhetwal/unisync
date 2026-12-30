@@ -23,41 +23,54 @@ static REMOTE_PULLS: Semaphore = Semaphore::const_new(2);
 pub(super) async fn load(
     engine: &Arc<UniSyncEngine>,
     record: PasteRecord,
-    cached_only: bool,
+    kind: Preview,
+    file_index: Option<usize>,
     on_pull: impl FnOnce(),
 ) -> Result<String, String> {
-    let image = record
-        .representations
-        .into_iter()
-        .find(|rep| rep.rep_type == PasteType::Image)
-        .ok_or("No image is available")?;
-    let size = image
-        .blob_ref
-        .as_ref()
-        .map(|b| b.total_size_bytes)
-        .or_else(|| image.inline_data.as_ref().map(|data| data.len() as u64))
+    let mut permit = PREVIEWS.acquire().await.map_err(|e| e.to_string())?;
+    let item_id = record.id;
+    let origin = record.origin_device_id;
+    let (source, inline) = if let Some(index) = file_index {
+        let local = engine.clone();
+        let component = tokio::task::spawn_blocking(move || local.file_component(&record, index))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or(INVALID)?;
+        (Some(component), None)
+    } else {
+        let image = record
+            .representations
+            .into_iter()
+            .find(|rep| rep.rep_type == PasteType::Image)
+            .ok_or("No image is available")?;
+        (
+            image.blob_ref.map(|b| (b.blob_hash, b.total_size_bytes)),
+            image.inline_data,
+        )
+    };
+    let size = source
+        .map(|(_, size)| size)
+        .or_else(|| inline.as_ref().map(|data| data.len() as u64))
         .ok_or("No image data is available")?;
     if size > MAX_SOURCE_BYTES as u64 {
         return Err(TOO_LARGE.into());
     }
-    let mut permit = PREVIEWS.acquire().await.map_err(|e| e.to_string())?;
-    let bytes = if let Some(blob) = image.blob_ref {
+    let bytes = if let Some((hash, _)) = source {
         let local = engine.clone();
-        let hash = blob.blob_hash;
         let cached = tokio::task::spawn_blocking(move || local.read_local_blob(hash, size))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         if let Some(bytes) = cached {
             bytes
-        } else if cached_only {
+        } else if !matches!(kind, Preview::Full) {
             return Err("Image is not downloaded on this device yet".into());
         } else {
             // A slow peer must never hold a slot needed by a local preview.
             drop(permit);
             let _transfer = REMOTE_PULLS.acquire().await.map_err(|e| e.to_string())?;
             let bytes = engine
-                .pull_remote_blob(record.id, hash, size, Some(record.origin_device_id))
+                .pull_remote_blob(item_id, hash, size, Some(origin))
                 .await
                 .map_err(|e| e.to_string())?;
             on_pull();
@@ -65,15 +78,10 @@ pub(super) async fn load(
             bytes
         }
     } else {
-        image.inline_data.ok_or("No image data is available")?
+        inline.ok_or("No image data is available")?
     };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let kind = if cached_only {
-            Preview::Cached
-        } else {
-            Preview::Full
-        };
         data_url(&bytes, kind).map_err(String::from)
     })
     .await
@@ -86,8 +94,10 @@ pub(super) fn thumbnail(bytes: &[u8]) -> Option<String> {
 }
 
 #[derive(Clone, Copy)]
-enum Preview {
+pub(super) enum Preview {
     Thumbnail,
+    Badge,
+    Tile,
     Cached,
     Full,
 }
@@ -197,11 +207,14 @@ fn data_url(bytes: &[u8], kind: Preview) -> Result<String, &'static str> {
     // Keep the small IPC budget for automatic previews, but allow larger local sources.
     let (max_input, max_edge, max_alloc) = match kind {
         Preview::Thumbnail => (MAX_THUMBNAIL_BYTES, 1024, 4 * 1024 * 1024),
-        Preview::Cached | Preview::Full => (MAX_SOURCE_BYTES, 16_384, 128 * 1024 * 1024),
+        Preview::Badge | Preview::Tile | Preview::Cached | Preview::Full => {
+            (MAX_SOURCE_BYTES, 16_384, 128 * 1024 * 1024)
+        }
     };
     // Leave room for PNG overhead even for incompressible RGBA previews.
     let (max_output, output_edge) = match kind {
-        Preview::Thumbnail => (MAX_THUMBNAIL_BYTES, 120),
+        Preview::Thumbnail | Preview::Badge => (MAX_THUMBNAIL_BYTES, 120),
+        Preview::Tile => (640 * 1024, 384),
         Preview::Cached => (MAX_CACHED_BYTES, 960),
         Preview::Full => (MAX_SOURCE_BYTES, max_edge),
     };
@@ -250,8 +263,9 @@ fn data_url(bytes: &[u8], kind: Preview) -> Result<String, &'static str> {
         limits.max_alloc = Some(remaining);
         decoder.set_limits(limits).map_err(image_error)?;
     }
-    let passthrough =
-        !matches!(format, ImageFormat::Tiff | ImageFormat::Bmp) && bytes.len() <= max_output;
+    let passthrough = !matches!(format, ImageFormat::Tiff | ImageFormat::Bmp)
+        && bytes.len() <= max_output
+        && width.max(height) <= output_edge;
     let orientation = if passthrough {
         None
     } else if format == ImageFormat::WebP {
@@ -501,6 +515,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spilled_bundle_pages_keep_original_indexes_and_load_the_selected_image() {
+        let (dir, engine) = test_engine("Gallery", PlatformKind::Windows).await;
+        let jpeg = fixture(ImageFormat::Jpeg);
+        let paths = (0..420)
+            .map(|index| {
+                let ext = if index % 2 == 0 { "txt" } else { "JPG" };
+                let path = dir.path().join(format!("{index:04}-{}.{ext}", "a".repeat(170)));
+                std::fs::write(&path, if index % 2 == 0 { &b"text"[..] } else { &jpeg }).unwrap();
+                path
+            })
+            .collect();
+        let record = engine
+            .capture_local_files(paths, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(record.representations.iter().any(|r| r.mime_type == unisync_core::SPILLED_MANIFEST_MIME));
+        let page = engine.file_image_page(&record, 204, usize::MAX).unwrap();
+        assert_eq!(page.total, 210);
+        assert_eq!(page.entries.len(), 6);
+        let last = &page.entries[5];
+        assert_eq!(last.index, 419);
+        assert!(last.relative_path.starts_with("0419-"));
+        assert!(engine.file_image_page(&record, 210, 6).unwrap().entries.is_empty());
+        assert_eq!(engine.file_image_page(&record, 0, usize::MAX).unwrap().entries.len(), 12);
+        let image = load(&engine, record, Preview::Tile, Some(last.index), || panic!("unexpected pull"))
+            .await
+            .unwrap();
+        assert_eq!(image, encode(ImageFormat::Jpeg, &jpeg));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn compressed_images_still_respect_preview_pixel_limits() {
+        let png = encode_png(DynamicImage::new_luma8(3840, 2160), MAX_CACHED_BYTES).unwrap();
+        assert!(png.len() < MAX_THUMBNAIL_BYTES);
+        for (preview, dims) in [(Preview::Cached, (960, 540)), (Preview::Tile, (384, 216)), (Preview::Badge, (120, 68))] {
+            assert_eq!(decode_png(&data_url(&png, preview).unwrap()).dimensions(), dims);
+        }
+        assert_eq!(data_url(&png, Preview::Full).unwrap(), encode(ImageFormat::Png, &png));
+    }
+
+    #[tokio::test]
+    async fn shared_images_open_individually_and_never_fetch_a_bundle_for_thumbnails() {
+        let (dir, phone) = test_engine("Phone", PlatformKind::Android).await;
+        let (_desktop_dir, desktop) = test_engine("Desktop", PlatformKind::MacOs).await;
+        let offer = phone
+            .start_pairing_acceptor(PairingMode::Pin6, 120)
+            .unwrap();
+        desktop
+            .pair_with_pin(phone.local_quic_addr(), &offer.pin6.unwrap())
+            .await
+            .unwrap();
+        desktop
+            .set_clipboard_download_policy(
+                ClipboardDownloadPolicy {
+                    mode: ClipboardDownloadMode::TextOnly,
+                    limit_bytes: 0,
+                },
+                false,
+            )
+            .unwrap();
+
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(800, 400)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let files = [
+            ("first.jpg", fixture(ImageFormat::Jpeg)),
+            ("not-an-image.png", b"plain text".to_vec()),
+            ("second.PNG", png.into_inner()),
+        ];
+        let paths = files
+            .iter()
+            .map(|(name, bytes)| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect();
+        let sent = phone
+            .capture_local_files(paths, &ClipboardProbe::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(record) = desktop.storage().get_item(sent.id).unwrap() {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("receive file metadata");
+        let manifest = &received.representations[0]
+            .blob_ref
+            .as_ref()
+            .unwrap()
+            .file_manifest;
+        let index = |name: &str| manifest.iter().position(|e| e.relative_path == name);
+        let first = index(files[0].0).unwrap();
+        let page = phone.file_image_page(&sent, 1, 1).unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].index, 1);
+        let second = index(files[2].0).unwrap();
+        let cached = |n| {
+            load(&desktop, received.clone(), Preview::Tile, Some(n), || {
+                panic!("automatic download")
+            })
+        };
+        assert!(cached(first).await.is_err());
+        assert!(cached(manifest.len()).await.is_err());
+        assert!(load(&phone, sent.clone(), Preview::Tile, index(files[1].0), || {})
+            .await
+            .is_err());
+        let full = load(&desktop, received.clone(), Preview::Full, Some(second), || {})
+            .await
+            .unwrap();
+        assert_eq!(full, encode(ImageFormat::Png, &files[2].1));
+        assert_eq!(
+            decode_png(&cached(second).await.unwrap()).dimensions(),
+            (384, 192)
+        );
+        assert!(cached(first).await.is_err());
+        assert_eq!(
+            load(&desktop, received.clone(), Preview::Full, Some(first), || {})
+                .await
+                .unwrap(),
+            encode(ImageFormat::Jpeg, &files[0].1)
+        );
+        assert!(cached(first).await.unwrap().starts_with("data:image/jpeg;"));
+        phone.shutdown();
+        desktop.shutdown();
+    }
+
+    #[tokio::test]
     async fn mac_to_windows_preview_preserves_local_and_received_images() {
         let (_mac_dir, mac) = test_engine("Preview sender", PlatformKind::MacOs).await;
         let (_win_dir, win) = test_engine("Preview receiver", PlatformKind::Windows).await;
@@ -547,7 +699,7 @@ mod tests {
             .expect("receive image metadata");
             let blob = received.representations[0].blob_ref.as_ref().unwrap();
             assert!(blob.file_name.as_deref().unwrap().ends_with(suffix));
-            let local = load(&mac, sent.clone(), true, || panic!("unexpected pull"))
+            let local = load(&mac, sent.clone(), Preview::Cached, None, || panic!("unexpected pull"))
                 .await
                 .unwrap();
             if format == ImageFormat::Jpeg {
@@ -555,31 +707,31 @@ mod tests {
             } else {
                 assert_eq!(decode_png(&local)[(1, 0)], Rgba([127, 128, 129, 64]));
             }
-            assert!(
-                load(&win, received.clone(), true, || panic!("unexpected pull"))
-                    .await
-                    .is_err()
-            );
+            assert!(load(&win, received.clone(), Preview::Cached, None, || panic!(
+                "unexpected pull"
+            ))
+            .await
+            .is_err());
             assert!(!win.bundle_available(blob));
             // Simulate a saturated transfer queue. A pending remote request must
             // release its local read permit before it waits for a transfer.
             let busy = REMOTE_PULLS.acquire_many(2).await.unwrap();
             tokio::select! {
                 biased;
-                _ = load(&win, received.clone(), false, || {}) => panic!("unexpected transfer"),
+                _ = load(&win, received.clone(), Preview::Full, None, || {}) => panic!("unexpected transfer"),
                 slots = tokio::time::timeout(Duration::from_secs(5), PREVIEWS.acquire_many(2)) => {
                     drop(slots.expect("local slots starved by remote pull").unwrap());
                 }
             }
             drop(busy);
             let mut notified = false;
-            let full = load(&win, received.clone(), false, || notified = true)
+            let full = load(&win, received.clone(), Preview::Full, None, || notified = true)
                 .await
                 .unwrap();
             assert!(notified);
             assert_eq!(full, local);
             assert_eq!(
-                load(&win, received.clone(), false, || panic!(
+                load(&win, received.clone(), Preview::Full, None, || panic!(
                     "cache hit notified"
                 ))
                 .await
@@ -587,9 +739,11 @@ mod tests {
                 full
             );
             assert_eq!(
-                load(&win, received.clone(), true, || panic!("unexpected pull"))
-                    .await
-                    .unwrap(),
+                load(&win, received.clone(), Preview::Cached, None, || panic!(
+                    "unexpected pull"
+                ))
+                .await
+                .unwrap(),
                 local
             );
             assert_eq!(win.blob_store().get_bytes(&blob.blob_hash).unwrap(), bytes);
@@ -608,7 +762,7 @@ mod tests {
                 let blob = legacy.representations[0].blob_ref.as_mut().unwrap();
                 blob.file_name = Some("image-1.png".into());
                 assert_eq!(
-                    load(&win, legacy, true, || panic!("unexpected pull"))
+                    load(&win, legacy, Preview::Cached, None, || panic!("unexpected pull"))
                         .await
                         .unwrap(),
                     local
@@ -622,7 +776,7 @@ mod tests {
             rep.inline_data = Some(bytes);
             rep.mime_type = "application/octet-stream".into();
             assert_eq!(
-                load(&win, inline, true, || panic!("unexpected pull"))
+                load(&win, inline, Preview::Cached, None, || panic!("unexpected pull"))
                     .await
                     .unwrap(),
                 local

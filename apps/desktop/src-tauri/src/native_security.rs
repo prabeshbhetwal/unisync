@@ -113,6 +113,10 @@ pub(crate) fn prune_stale_staging_dirs(staging_root: &Path, max_age: Duration) -
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
+        if entry.file_name() == "automatic-clipboard" {
+            removed += unisync_desktop_clipboard::prune_stale_automatic_bundles(&path, max_age);
+            continue;
+        }
         let latest = latest_entry_mtime(&path).unwrap_or(SystemTime::UNIX_EPOCH);
         let age = now.duration_since(latest).unwrap_or_default();
         if age >= max_age {
@@ -471,6 +475,32 @@ mod tests {
         // With zero threshold, stale entry is removed
         assert_eq!(prune_stale_staging_dirs(dir.path(), Duration::ZERO), 1);
         assert!(!fresh.exists());
+    }
+
+    #[tokio::test]
+    async fn staging_sweep_keeps_preparing_and_published_offers_until_replaced() {
+        use unisync_desktop_clipboard::stage_automatic_clipboard_files;
+        let (dir, engine) = crate::tests::test_engine("Staging", unisync_protocol::PlatformKind::MacOs).await;
+        let root = dir.path().join("staging");
+        let path = dir.path().join("sample.txt");
+        fs::write(&path, b"synthetic").unwrap();
+        let record = engine.capture_local_files(vec![path], &unisync_core::ClipboardProbe::default())
+            .await.unwrap().unwrap();
+        let first = stage_automatic_clipboard_files(&engine, &record, &root).await.unwrap();
+        let previous = first.paths()[0].clone();
+        first.mark_published();
+        drop(first);
+        let second = stage_automatic_clipboard_files(&engine, &record, &root).await.unwrap();
+        let current = second.paths()[0].clone();
+        assert_eq!(prune_stale_staging_dirs(&root, Duration::ZERO), 0);
+        assert!(previous.exists() && current.exists());
+        second.mark_published();
+        drop(second);
+        assert_eq!(prune_stale_staging_dirs(&root, Duration::from_secs(3600)), 0);
+        assert_eq!(prune_stale_staging_dirs(&root, Duration::ZERO), 1);
+        assert!(!previous.exists());
+        assert_eq!(fs::read(current).unwrap(), b"synthetic");
+        engine.shutdown();
     }
 
     #[tokio::test]

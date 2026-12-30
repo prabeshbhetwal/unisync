@@ -208,7 +208,9 @@ internal class ShareCaptureModel(
                 else -> null
             }
             val pending = if (problem == null) {
-                PendingShare(payload.attachments, payload.caption, payload.text.map { it.text }) { save(context, payload) }
+                PendingShare(payload.attachments, payload.caption, payload.text.map { it.text }) { teamOnly ->
+                    save(context, payload.copy(teamOnly = teamOnly))
+                }
             } else {
                 null
             }
@@ -228,7 +230,7 @@ internal class ShareCaptureModel(
             try {
                 val (result, details) = capture(context, payload)
                 check(result == CaptureResult.CAPTURED) { result.message }
-                details.also { saved.value = it }
+                details?.let { ShareBatch(it.records, payload.teamOnly) }.also { saved.value = it }
             } finally {
                 cancelShareProgressNotification(context)
             }

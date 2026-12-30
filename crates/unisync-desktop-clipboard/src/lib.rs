@@ -8,6 +8,50 @@ use unisync_core::{EngineEvent, ReliableEngineEvent, ReliableEventStream, UniSyn
 
 use unisync_protocol::{PasteRecord, PasteType, DEFAULT_MAX_INLINE_BYTES};
 
+/// Keep the original clipboard baseline while a background download finishes.
+/// Availability by itself must never turn an old history image into a live paste.
+pub async fn load_clipboard_image_blob(
+    engine: &Arc<UniSyncEngine>,
+    record: &PasteRecord,
+    blob: &unisync_protocol::BlobRef,
+    passive: bool,
+) -> Result<Vec<u8>, unisync_core::EngineError> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut arrivals = passive.then(|| engine.subscribe_reliable());
+    let (hash, size) = (blob.blob_hash, blob.total_size_bytes);
+    let error = match engine.pull_remote_blob(record.id, hash, size, Some(record.origin_device_id)).await {
+        Ok(bytes) => return Ok(bytes),
+        Err(error) => error,
+    };
+    let Some(events) = arrivals.as_mut() else { return Err(error) };
+    if !engine.can_auto_download_clipboard(record) {
+        return Err(error);
+    }
+    let wait = async {
+        while let Some(ReliableEngineEvent::Event(event)) = events.recv().await {
+            match *event {
+                EngineEvent::ClipboardDownloadAvailabilityChanged(id) if id == record.id => {
+                    let current = engine.downloaded_clipboard_image(id, record.updated_hlc)?;
+                    if current.content_hash != record.content_hash {
+                        return None;
+                    }
+                    let local = engine.clone();
+                    return tokio::task::spawn_blocking(move || local.read_local_blob(hash, size))
+                        .await.ok()?.ok()?;
+                }
+                EngineEvent::ClipboardDownloadPolicyChanged
+                | EngineEvent::SpacesChanged(_)
+                | EngineEvent::CircleUpdated { .. } => break,
+                EngineEvent::LocalPasteCaptured(next) | EngineEvent::RemotePasteReceived(next)
+                    if next.updated_hlc >= record.updated_hlc => break,
+                _ => {}
+            }
+        }
+        None
+    };
+    tokio::time::timeout_at(deadline, wait).await.ok().flatten().ok_or(error)
+}
+
 /// Keep the complete plain text when optional rich formats exceed the capture budget.
 pub fn fit_rich_text_to_capture_limit(
     plain: &str,
@@ -70,13 +114,13 @@ mod rich_text_tests {
             std::fs::write(dir.join("file"), b"abc").unwrap();
         }
 
-        evict_automatic_bundles(&automatic, std::slice::from_ref(&published), 6).unwrap();
+        evict_automatic_bundles(&automatic, std::slice::from_ref(&published), 6, None).unwrap();
         assert!(!older.exists());
         assert!(newer.exists());
         assert!(published.exists());
         assert!(manual.exists());
 
-        evict_automatic_bundles(&automatic, std::slice::from_ref(&published), 0).unwrap();
+        evict_automatic_bundles(&automatic, std::slice::from_ref(&published), 0, None).unwrap();
         assert!(!newer.exists());
         assert_eq!(std::fs::read(published.join("file")).unwrap(), b"abc");
     }
@@ -213,16 +257,11 @@ pub async fn stage_automatic_clipboard_files(
     let root = staging_root.join("automatic-clipboard");
     let cleanup_root = root.clone();
     tokio::task::spawn_blocking(move || {
-        let protected: Vec<_> = {
-            let retention = STAGING_RETENTION
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            retention.preparing.iter().chain(&retention.published).cloned().collect()
-        };
         evict_automatic_bundles(
             &cleanup_root,
-            &protected,
+            &protected_bundles(),
             AUTOMATIC_FILE_STAGING_LIMIT.saturating_sub(requested),
+            None,
         )
     })
     .await
@@ -244,10 +283,26 @@ pub async fn stage_automatic_clipboard_files(
     Ok(AutomaticStagedFiles { bundle, paths })
 }
 
-fn evict_automatic_bundles(root: &Path, protected: &[PathBuf], target: u64) -> std::io::Result<()> {
+fn protected_bundles() -> Vec<PathBuf> {
+    let retention = STAGING_RETENTION.lock().unwrap_or_else(|error| error.into_inner());
+    retention.preparing.iter().chain(&retention.published).cloned().collect()
+}
+
+/// The periodic desktop sweep must protect the same offers as budget eviction.
+pub fn prune_stale_automatic_bundles(root: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(_reservation) = AUTOMATIC_STAGING.try_lock() else { return 0 };
+    evict_automatic_bundles(root, &protected_bundles(), 0, Some(max_age)).unwrap_or_default()
+}
+
+fn evict_automatic_bundles(
+    root: &Path,
+    protected: &[PathBuf],
+    target: u64,
+    max_age: Option<std::time::Duration>,
+) -> std::io::Result<usize> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
     let resolved_root = root.canonicalize()?;
@@ -268,15 +323,20 @@ fn evict_automatic_bundles(root: &Path, protected: &[PathBuf], target: u64) -> s
             continue;
         }
         let path = entry.path();
-        let size = staged_file_bytes(path.clone())?;
+        let modified = entry.metadata()?.modified()?;
+        if max_age.is_some_and(|age| modified.elapsed().unwrap_or_default() < age) {
+            continue;
+        }
+        let size = if max_age.is_some() { 0 } else { staged_file_bytes(path.clone())? };
         used = used.saturating_add(size);
         if !protected.contains(&path) {
-            candidates.push((entry.metadata()?.modified()?, path, size));
+            candidates.push((modified, path, size));
         }
     }
     candidates.sort_unstable();
+    let mut removed = 0;
     for (_, path, size) in candidates {
-        if used <= target {
+        if max_age.is_none() && used <= target {
             break;
         }
         let Ok(resolved) = path.canonicalize() else {
@@ -287,9 +347,10 @@ fn evict_automatic_bundles(root: &Path, protected: &[PathBuf], target: u64) -> s
             && std::fs::remove_dir_all(resolved).is_ok()
         {
             used = used.saturating_sub(size);
+            removed += 1;
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn staged_file_bytes(root: PathBuf) -> std::io::Result<u64> {
@@ -448,6 +509,37 @@ mod tests {
         cfg.url_previews_enabled = false;
         let engine = UniSyncEngine::start(cfg).await.unwrap();
         (dir, engine)
+    }
+
+    #[tokio::test]
+    async fn late_image_download_only_recovers_a_still_current_live_copy() {
+        let (_dir, engine) = test_engine().await;
+        let bytes = b"synthetic image";
+        let image = engine.capture_local_image(
+            bytes.to_vec(), "image/png".into(), Some(2), Some(2), None, &ClipboardProbe::default(),
+        ).await.unwrap().unwrap();
+        let blob = image.representations[0].blob_ref.as_ref().unwrap();
+        engine.blob_store().delete_blob(&blob.blob_hash).unwrap();
+        assert!(load_clipboard_image_blob(&engine, &image, blob, false).await.is_err());
+        for superseded in [false, true] {
+            let pending = load_clipboard_image_blob(&engine, &image, blob, true);
+            tokio::pin!(pending);
+            assert!(tokio::time::timeout(Duration::from_millis(60), &mut pending).await.is_err());
+            if superseded {
+                engine.capture_local_text("Newer copy".into(), None, None, &ClipboardProbe::default())
+                    .await.unwrap().unwrap();
+            }
+            engine.blob_store().put_bytes(bytes).unwrap();
+            engine.keep_clipboard_item_offline(image.id).await.unwrap();
+            let recovered = tokio::time::timeout(Duration::from_secs(2), pending).await.unwrap();
+            if superseded {
+                assert!(recovered.is_err());
+            } else {
+                assert_eq!(recovered.unwrap(), bytes);
+            }
+            engine.blob_store().delete_blob(&blob.blob_hash).unwrap();
+        }
+        engine.shutdown();
     }
 
     #[tokio::test]

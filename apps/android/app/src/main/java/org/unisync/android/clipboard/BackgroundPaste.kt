@@ -16,6 +16,7 @@ import org.unisync.android.ui.theme.UniSyncPrefs
 internal const val BACKGROUND_PASTE_MAX_AGE_MS = 5 * 60 * 1_000L
 
 internal const val REMOTE_CLIP_REVISION = "org.unisync.android.clipboard.REMOTE_CLIP_REVISION"
+internal const val REMOTE_CLIP_LOGICAL = "org.unisync.android.clipboard.REMOTE_CLIP_LOGICAL"
 
 /** Newest copy made on this phone that UniSync has seen, including ones it must not capture. */
 internal object LastLocalCopy {
@@ -52,6 +53,7 @@ internal fun Context.writeRemoteClip(item: PasteItem, revision: Long) {
     clip.description.extras = PersistableBundle().apply {
         putBoolean(OWN_CLIP_EXTRA, true)
         putLong(REMOTE_CLIP_REVISION, revision)
+        putLong(REMOTE_CLIP_LOGICAL, item.updatedLogical)
     }
     RecentClipboardWrites.remember(this, clip)
     clipboardManager(this).setPrimaryClip(clip)

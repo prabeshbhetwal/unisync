@@ -212,6 +212,11 @@ impl LinuxRemoteRevisionGuard {
         }
     }
 
+    pub fn note_explicit_write(&mut self, hashes: Vec<[u8; 32]>, observed_at_ms: u64) {
+        self.note_self_write(hashes, None);
+        self.last_ignored_local_change_ms = self.last_ignored_local_change_ms.max(Some(observed_at_ms));
+    }
+
     fn is_unpolled_local_hash(&self, live_hash: [u8; 32]) -> bool {
         self.last_observed_hash.is_some_and(|known| known != live_hash)
             && !self.last_self_write_hashes.contains(&live_hash)
@@ -1161,8 +1166,11 @@ mod tests {
     fn explicit_clipboard_write_advances_local_revision() {
         let mut guard = LinuxRemoteRevisionGuard::new();
         let baseline = guard.local_generation();
-        guard.note_self_write(vec![[1; 32]], None);
+        guard.note_explicit_write(vec![[1; 32]], 2_000);
         assert_ne!(guard.local_generation(), baseline);
+        let peer = unisync_protocol::DeviceId([7; 16]);
+        assert!(guard.can_accept_remote_paste(Some([1; 32]), HlcTimestamp::new(1, 0, peer)).is_err());
+        assert!(guard.can_accept_remote_paste(Some([1; 32]), HlcTimestamp::new(2_001, 0, peer)).is_ok());
     }
     use crate::media::{fingerprint_files, fingerprint_image};
     use std::path::PathBuf;

@@ -942,6 +942,11 @@ impl MacosPollerState {
         self.pending_retry = None;
     }
 
+    pub fn record_explicit_write(&mut self, change_count: i64, observed_at_ms: u64) {
+        self.record_ignored_local(change_count, observed_at_ms);
+        self.last_self_write_change_count = Some(change_count);
+    }
+
     pub fn record_remote_applied(&mut self, change_count: i64, hlc: HlcTimestamp) {
         self.record_self_write(change_count);
         if self.last_applied_remote.is_none_or(|(_, prev)| hlc > prev) {
@@ -1588,8 +1593,9 @@ mod tests {
         assert!(poller.can_accept_remote_paste(11, remote).is_ok());
 
         // An explicit Copy from History is also a self-write, but it is a user action.
-        poller.record_self_write(12);
+        poller.record_explicit_write(12, 2_500);
         assert!(!poller.should_poll(12));
+        assert!(poller.can_accept_remote_paste(12, remote).is_err());
         assert_eq!(
             poller.can_commit_remote_paste(11, 12, remote),
             Err("local_pasteboard_changed_before_write")

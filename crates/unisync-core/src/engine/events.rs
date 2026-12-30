@@ -9,7 +9,7 @@ use tokio::sync::broadcast::{
     error::{RecvError, TryRecvError},
 };
 use tokio::sync::oneshot;
-use unisync_protocol::MAX_DEVICE_NAME_BYTES;
+use unisync_protocol::{HlcTimestamp, PasteType, MAX_DEVICE_NAME_BYTES};
 use uuid::Uuid;
 
 const REPLAY_SLOTS: usize = 16_384;
@@ -42,6 +42,7 @@ struct PasteKey {
     id: Uuid,
     revision: blake3::Hash,
     otp_origin: Option<String>,
+    live_hlc: Option<HlcTimestamp>,
 }
 
 impl PasteKey {
@@ -68,16 +69,22 @@ impl PasteKey {
             id: record.id,
             revision: Self::revision(record)?,
             otp_origin,
+            live_hlc: None,
         })
     }
 
     fn load(&self, storage: &Storage) -> Option<EngineEvent> {
-        let (record, _) = storage
-            .get_visible_item_with_space(self.id, now_unix_ms())
-            .ok()??;
+        let mut record = if let Some(live_hlc) = self.live_hlc {
+            let (record, _, current_hlc) = storage.get_visible_live_item(self.id, now_unix_ms()).ok()??;
+            if current_hlc != live_hlc { return None; }
+            record
+        } else {
+            storage.get_visible_item_with_space(self.id, now_unix_ms()).ok()??.0
+        };
         if record.id != self.id || Self::revision(&record)? != self.revision || record.is_deleted {
             return None;
         }
+        if let Some(live_hlc) = self.live_hlc { record.updated_hlc = live_hlc; }
         Some(match &self.otp_origin {
             Some(origin) => {
                 record.otp_info.as_ref()?;
@@ -162,6 +169,8 @@ pub(super) struct EngineEventBus {
     arrivals: Mutex<Cache>,
     receipts: Mutex<Cache>,
     updates: Mutex<Cache>,
+    // The desktop holds at most one pending live image retry.
+    live_image: Mutex<Option<(Uuid, HlcTimestamp, blake3::Hash)>>,
 }
 
 impl EngineEventBus {
@@ -174,6 +183,7 @@ impl EngineEventBus {
             arrivals: Mutex::new(Cache::new(REPLAY_SLOTS, 32 * MIB)),
             receipts: Mutex::new(Cache::new(REPLAY_SLOTS, 8 * MIB)),
             updates: Mutex::new(Cache::new(capacity, 16 * MIB)),
+            live_image: Mutex::new(None),
         }
     }
 
@@ -208,6 +218,36 @@ impl EngineEventBus {
     }
 
     pub(super) fn send(&self, event: EngineEvent) -> usize {
+        self.send_inner(event, None)
+    }
+
+    pub(super) fn send_live_paste(&self, mut record: PasteRecord, live_hlc: HlcTimestamp) -> usize {
+        if record.updated_hlc == live_hlc {
+            return self.send(EngineEvent::RemotePasteReceived(record));
+        }
+        // A pin, OCR result or title can be newer than the copy. Match the stored
+        // revision on replay, but only the original copy can win clipboard ordering.
+        let key = PasteKey::revision(&record).map(|revision| PasteKey {
+            id: record.id, revision, otp_origin: None, live_hlc: Some(live_hlc),
+        });
+        if record.primary_type == PasteType::Image {
+            let mut image = self.live_image.lock().unwrap_or_else(|e| e.into_inner());
+            if image.is_none_or(|(_, previous, _)| previous <= live_hlc) {
+                *image = key.as_ref().map(|key| (record.id, live_hlc, key.revision));
+            }
+        }
+        record.updated_hlc = live_hlc;
+        self.send_inner(EngineEvent::RemotePasteReceived(record), key)
+    }
+
+    pub(super) fn matches_live_image(&self, record: &PasteRecord, revision: HlcTimestamp) -> bool {
+        let saved = *self.live_image.lock().unwrap_or_else(|e| e.into_inner());
+        saved.is_some_and(|(id, hlc, hash)| {
+            id == record.id && hlc == revision && PasteKey::revision(record) == Some(hash)
+        })
+    }
+
+    fn send_inner(&self, event: EngineEvent, live_key: Option<PasteKey>) -> usize {
         let urgent = event.is_urgent();
         let lane = if urgent {
             &self.urgent
@@ -226,7 +266,7 @@ impl EngineEventBus {
         let bytes = retained_bytes(&event);
         let legacy = (self.broadcast.receiver_count() != 0).then(|| event.clone());
         let entry = Arc::new(Entry {
-            key: PasteKey::of(&event),
+            key: live_key.or_else(|| PasteKey::of(&event)),
             payload: Mutex::new(Some(Arc::new(event))),
         });
         {
@@ -595,6 +635,60 @@ mod tests {
             if matches!(*event, EngineEvent::PeerDiscoveryChanged))
         );
         assert!(reliable.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn live_paste_uses_copy_time_with_newer_metadata_on_hot_and_cold_delivery() {
+        use crate::engine::{transfer_recovery_tests::{config, pair}, UniSyncEngine};
+        use crate::ClipboardProbe;
+        use unisync_protocol::{HlcTimestamp, PasteMutation, ReplicaState, SharingScope};
+
+        let sender_dir = tempfile::tempdir().unwrap();
+        let receiver_dir = tempfile::tempdir().unwrap();
+        let sender = UniSyncEngine::start(config(sender_dir.path(), "Sender")).await.unwrap();
+        let receiver = UniSyncEngine::start(config(receiver_dir.path(), "Receiver")).await.unwrap();
+        pair(&sender, &receiver).await;
+        let local = receiver.capture_local_text("newer local".into(), None, None, &ClipboardProbe::default())
+            .await.unwrap().unwrap();
+        let mut base = local.clone();
+        base.id = Uuid::now_v7();
+        base.origin_device_id = sender.device_id();
+        base.created_hlc = HlcTimestamp::new(local.updated_hlc.physical_ms - 2, 0, sender.device_id());
+        base.updated_hlc = base.created_hlc;
+        let metadata_hlc = HlcTimestamp::new(local.updated_hlc.physical_ms + 2, 0, sender.device_id());
+        let state = ReplicaState {
+            scope: SharingScope::Circle,
+            mutations: vec![PasteMutation::SetPinned { item_id: base.id, pinned: true, hlc: metadata_hlc }],
+            base: base.clone(),
+        };
+        let mut hot = receiver.subscribe_urgent();
+        let mut cold = receiver.subscribe_urgent();
+        receiver.receive_replica_revision(sender.device_id(), state, true, None, None).unwrap();
+        let hot_record = match hot.recv().await.unwrap() {
+            EngineEvent::RemotePasteReceived(record) => record,
+            event => panic!("unexpected event: {event:?}"),
+        };
+        assert!(hot_record.is_pinned);
+        assert_eq!(hot_record.updated_hlc, base.updated_hlc);
+        assert!(hot_record.updated_hlc < local.updated_hlc, "newer local copy must win");
+        assert_eq!(receiver.storage.get_item(base.id).unwrap().unwrap().updated_hlc, metadata_hlc);
+
+        let entry = receiver.events.pastes.lock().unwrap().entries.front().unwrap().0.upgrade().unwrap();
+        entry.payload.lock().unwrap().take();
+        let cold_record = match cold.recv().await.unwrap() {
+            EngineEvent::RemotePasteReceived(record) => record,
+            event => panic!("unexpected event: {event:?}"),
+        };
+        assert_eq!(cold_record, hot_record);
+        let mut stale = receiver.subscribe_urgent();
+        let stored = receiver.storage.get_item(base.id).unwrap().unwrap();
+        receiver.events.send_live_paste(stored, base.updated_hlc);
+        receiver.set_pinned(base.id, false).await.unwrap();
+        let entry = receiver.events.pastes.lock().unwrap().entries.back().unwrap().0.upgrade().unwrap();
+        entry.payload.lock().unwrap().take();
+        assert!(matches!(stale.recv().await, Err(RecvError::Lagged(1))));
+        sender.shutdown();
+        receiver.shutdown();
     }
 
     #[tokio::test]

@@ -60,6 +60,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardFiles
+import org.unisync.android.clipboard.canReadNewScreenshots
+import org.unisync.android.clipboard.screenshotPermissions
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -387,7 +389,8 @@ fun SettingsScreen(
         }
 
         group("Clipboard & sync rules", "Automatic clipboard sync", "Put new copies on this phone's clipboard",
-            "Capture clipboard when UniSync opens", "Local-only deletes", "Scroll indicator", "Incoming copies") {
+            "Capture clipboard when UniSync opens", "Local-only deletes", "Scroll indicator", "Incoming copies",
+            "Screenshots", "Share screenshots", "Copy screenshots", "Photo access") {
             SettingsGroup("Clipboard & sync rules", UniSyncIcons.Clipboard) {
                 SettingRow(
                     title = "Automatic clipboard sync",
@@ -450,6 +453,8 @@ fun SettingsScreen(
                     checked = prefs.localOnlyDeletes,
                     onCheckedChange = prefs::updateLocalOnlyDeletes
                 )
+                SettingsDivider()
+                ScreenshotSettings(prefs)
                 SettingsDivider()
                 Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Scroll indicator", style = MaterialTheme.typography.labelLarge, color = c.text.primary)
@@ -796,6 +801,59 @@ fun SettingsScreen(
             Text("No settings match your search.", style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = { searchQuery = "" }) { Text("Clear search") }
         }
+    }
+}
+
+@Composable
+internal fun ScreenshotSettings(prefs: UniSyncPrefsState) {
+    val context = LocalContext.current
+    var denied by rememberSaveable { mutableStateOf(false) }
+    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        denied = !canReadNewScreenshots(context)
+        prefs.updateScreenshots(!denied)
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (canReadNewScreenshots(context)) {
+            denied = false
+        } else if (prefs.screenshots) {
+            prefs.updateScreenshots(false)
+            denied = true
+        }
+    }
+    SwitchRow(
+        title = "Add new screenshots to Clips",
+        subtitle = when {
+            !prefs.automaticClipboardSync -> "Paused while Automatic clipboard sync is off."
+            prefs.screenshots -> "Watches the Screenshots folder while this phone is unlocked and background sync is running."
+            else -> "Android requires full photo access. UniSync reads only new screenshots while this phone is unlocked."
+        },
+        checked = prefs.screenshots,
+        enabled = prefs.automaticClipboardSync || prefs.screenshots,
+        onCheckedChange = { enable ->
+            if (enable && !canReadNewScreenshots(context)) permissions.launch(screenshotPermissions)
+            else prefs.updateScreenshots(enable)
+        }
+    )
+    if (denied) {
+        SettingRow(
+            title = "Open photo permissions",
+            subtitle = "Selected photos exclude future screenshots. Allow all photos, then turn capture on here. You can also share a screenshot manually.",
+            onClick = { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
+        )
+    }
+    if (prefs.screenshots) {
+        SwitchRow(
+            title = "Copy screenshots on this phone",
+            subtitle = "Replace the phone clipboard with each new screenshot.",
+            checked = prefs.copyScreenshots, enabled = prefs.automaticClipboardSync,
+            onCheckedChange = prefs::updateCopyScreenshots
+        )
+        SwitchRow(
+            title = "Share screenshots with paired devices",
+            subtitle = "Sync new screenshots, including any private information they contain. Leave off to keep them on this phone.",
+            checked = prefs.shareScreenshots, enabled = prefs.automaticClipboardSync,
+            onCheckedChange = prefs::updateShareScreenshots
+        )
     }
 }
 

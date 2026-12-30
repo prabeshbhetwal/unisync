@@ -484,12 +484,22 @@ impl UniSyncEngine {
         item: Uuid,
         revision: HlcTimestamp,
     ) -> Option<PasteRecord> {
-        let (record, space) = self
+        let (mut record, space) = self
             .storage
             .get_visible_item_with_space(item, now_unix_ms())
             .ok()??;
+        if record.updated_hlc != revision {
+            let (current, current_space, live_hlc) = self.storage
+                .get_visible_live_item(item, now_unix_ms()).ok()??;
+            if current_space != space || live_hlc != revision
+                || !self.events.matches_live_image(&current, revision)
+            {
+                return None;
+            }
+            record = current;
+            record.updated_hlc = revision;
+        }
         if record.primary_type != PasteType::Image
-            || record.updated_hlc != revision
             || !crate::spaces::can_sync_space_to_peer(space, self.local_allowed_spaces())
             || !self.can_auto_download_clipboard(&record)
             || !self.bundle_available(attachment(&record)?.0)
@@ -752,6 +762,27 @@ impl UniSyncEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_image_metadata_keeps_copy_order_and_rejects_later_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = UniSyncEngine::start(super::super::transfer_recovery_tests::config(dir.path(), "image"))
+            .await.unwrap();
+        engine.set_clipboard_download_policy(ClipboardDownloadPolicy::UNLIMITED, false).unwrap();
+        let image = engine.capture_local_image(
+            b"synthetic image".to_vec(), "image/png".into(), None, None, None, &ClipboardProbe::default(),
+        ).await.unwrap().unwrap();
+        engine.set_pinned(image.id, true).await.unwrap();
+        let stored = engine.storage.get_item(image.id).unwrap().unwrap();
+        assert!(stored.updated_hlc > image.updated_hlc);
+        engine.events.send_live_paste(stored.clone(), image.updated_hlc);
+        let ready = engine.downloaded_clipboard_image(image.id, image.updated_hlc).unwrap();
+        assert!(ready.is_pinned);
+        assert_eq!(ready.updated_hlc, image.updated_hlc);
+        engine.set_pinned(image.id, false).await.unwrap();
+        assert!(engine.downloaded_clipboard_image(image.id, image.updated_hlc).is_none());
+        engine.shutdown();
+    }
 
     #[tokio::test]
     async fn peer_mutation_and_legacy_download_row_preserve_a_local_image_blob() {

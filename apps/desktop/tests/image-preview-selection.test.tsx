@@ -10,6 +10,8 @@ import {
   requestInlineImage,
 } from "../src/InlineImagePreview";
 import { QuickLookMagnifier } from "../src/ShelfPopover";
+import { FileImageGallery } from "../src/FileImageGallery";
+import { ClipRow } from "../src/ClipRow";
 import type { PasteItemDto } from "../src/types";
 
 // =============================================================================
@@ -1188,6 +1190,143 @@ async function withPreviewRoot(check: (render: (view: React.ReactNode) => Promis
     }
   }
 }
+
+test("history loads small local covers only for visible, non-sensitive image clips", async () => {
+  const read = spyGetImage(async () => PNG_A);
+  const item = makeWindowsFileScreenshotOnMac({
+    blob_cached_locally: true,
+    file_entries: ["notes.pdf", "shot.jpg"].map(relative_path => ({ relative_path, is_dir: false, size_bytes: 100 })),
+  });
+  await withPreviewRoot(async render => {
+    const row = (clip: PasteItemDto, sensitive = false) => (
+      <ClipRow key={clip.id} item={clip} sensitive={sensitive} title="Two files" detail="Phone" active={false}
+        checked={false} selecting={false} menuTarget={false} work={false} showSpace={false}
+        markKind={null} markGlyph="" markLabel="" position={1} total={1}
+        handlers={{ open() {}, copy() {}, toggle() {}, menu() {} }} />
+    );
+    await render(row(makeWindowsScreenshotOnMac()));
+    await render(row(item));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 220)); });
+    expect(read.mock.calls).toEqual([[item.id, true, 1, true]]);
+    expect(document.querySelector(".kind-badge img")?.getAttribute("src")).toBe(PNG_A);
+    await render(row({ ...item, thumbnail_data_url: PNG_B }, true));
+    expect(document.querySelector(".kind-badge img")).toBeNull();
+    await render(row({ ...item, blob_cached_locally: false }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 220)); });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+});
+
+test("a spilled manifest requests image pages and keeps their original file positions", async () => {
+  const read = spyGetImage(async () => PNG_A);
+  const page = spyOn(api, "fileImagePage").mockImplementation(async (_id, offset) => ({
+    total: 7, entries: [{ index: 90 + offset, relative_path: "shot.jpg", size_bytes: 100 }],
+  }));
+  try {
+    const item = makeWindowsFileScreenshotOnMac({ manifest_spilled: true, file_entries: [] });
+    await withPreviewRoot(async render => {
+      await render(<FileImageGallery item={item} />);
+      await act(async () => document.querySelector<HTMLButtonElement>(".file-image-pages button:last-child")!.click());
+      expect(page.mock.calls).toEqual([[item.id, 0, 6], [item.id, 6, 6]]);
+      expect(read.mock.calls).toEqual([[item.id, true, 90], [item.id, true, 96]]);
+    });
+  } finally {
+    page.mockRestore();
+  }
+});
+
+test("a mixed bundle preserves manifest indexes and opens only the chosen image", async () => {
+  const pending = createDeferred();
+  const read = spyGetImage().mockResolvedValueOnce(PNG_A).mockResolvedValueOnce(PNG_B).mockReturnValueOnce(pending.promise);
+  const item = makeWindowsFileScreenshotOnMac({
+    file_name: "4 files", blob_cached_locally: true,
+    file_entries: ["folder.jpg", "folder/a.JPG", "notes.pdf", "b.png"].map((relative_path, i) =>
+      ({ relative_path, is_dir: i === 0, size_bytes: 100 })),
+  });
+  await withPreviewRoot(async render => {
+    await render(<FileImageGallery item={item} />);
+    const tiles = [...document.querySelectorAll<HTMLButtonElement>(".file-images button")];
+    expect(tiles.map(t => t.title)).toEqual(["folder/a.JPG", "b.png"]);
+    expect(tiles.map(t => t.querySelector("img")?.src)).toEqual([PNG_A, PNG_B]);
+    expect(read.mock.calls).toEqual([[item.id, true, 1], [item.id, true, 3]]);
+    await act(async () => tiles[1].click());
+    expect(read.mock.calls.at(-1)).toEqual([item.id, false, 3]);
+    await render(<FileImageGallery item={makeWindowsFileScreenshotOnMac({ id: "other", file_entries: [], file_name: "note.txt" })} />);
+    await act(async () => pending.resolve(PNG_B));
+    expect(document.querySelector("img, [role=dialog]")).toBeNull();
+  });
+});
+
+test("a failed manifest page keeps the last images and allows retry without changing clips", async () => {
+  spyGetImage(async () => PNG_A);
+  let failOnce = true;
+  const page = spyOn(api, "fileImagePage").mockImplementation(async (_id, offset) => {
+    if (offset === 6 && failOnce) {
+      failOnce = false;
+      throw Error("temporary read error");
+    }
+    return { total: 7, entries: [{ index: offset, relative_path: `shot-${offset}.jpg`, size_bytes: 100 }] };
+  });
+  try {
+    const item = makeWindowsFileScreenshotOnMac({ manifest_spilled: true, file_entries: [], blob_cached_locally: true });
+    await withPreviewRoot(async render => {
+      await render(<FileImageGallery item={item} />);
+      const next = document.querySelector<HTMLButtonElement>(".file-image-pages button:last-child")!;
+      next.focus();
+      await act(async () => next.click());
+      expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-0.jpg");
+      expect(document.querySelector(".file-image-pages [role=status]")?.textContent).toBe("1–6 of 7 images");
+      expect(document.activeElement).toBe(document.querySelector("[role=alert] button"));
+      await act(async () => document.querySelector<HTMLButtonElement>("[role=alert] button")!.click());
+      expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-6.jpg");
+      expect(document.activeElement?.getAttribute("title")).toBe("shot-6.jpg");
+      expect(document.querySelector("[role=alert]")).toBeNull();
+      await act(async () => document.querySelector<HTMLButtonElement>(".file-image-pages button:first-child")!.click());
+      expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-0.jpg");
+    });
+  } finally {
+    page.mockRestore();
+  }
+});
+
+test("finishing an image page does not move focus back from another control", async () => {
+  spyGetImage(async () => PNG_A);
+  const later = Promise.withResolvers<Awaited<ReturnType<typeof api.fileImagePage>>>();
+  const page = spyOn(api, "fileImagePage").mockResolvedValueOnce({
+    total: 7, entries: [{ index: 0, relative_path: "one.jpg", size_bytes: 10 }],
+  }).mockReturnValueOnce(later.promise);
+  try {
+    const item = makeWindowsFileScreenshotOnMac({ manifest_spilled: true, file_entries: [] });
+    await withPreviewRoot(async render => {
+      await render(<><FileImageGallery item={item} /><button id="outside">Other action</button></>);
+      const next = document.querySelector<HTMLButtonElement>(".file-image-pages button:last-child")!;
+      next.focus();
+      await act(async () => next.click());
+      const other = document.getElementById("outside")!;
+      other.focus();
+      await act(async () => later.resolve({ total: 7, entries: [{ index: 6, relative_path: "last.jpg", size_bytes: 10 }] }));
+      expect(document.activeElement).toBe(other);
+      expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("last.jpg");
+    });
+  } finally {
+    page.mockRestore();
+  }
+});
+
+test("a large image selection only requests one page of local thumbnails", async () => {
+  const read = spyGetImage(async () => PNG_A);
+  const item = makeWindowsFileScreenshotOnMac({
+    file_entries: Array.from({ length: 1200 }, (_, index) =>
+      ({ relative_path: `${index}.jpg`, is_dir: false, size_bytes: 100 })),
+  });
+  await withPreviewRoot(async render => {
+    await render(<FileImageGallery item={item} />);
+    expect(read).toHaveBeenCalledTimes(6);
+    expect(read.mock.calls.every(args => args[1] === true)).toBe(true);
+    await act(async () => document.querySelector<HTMLButtonElement>(".file-image-pages button:last-child")!.click());
+    expect(read.mock.calls.at(-1)).toEqual([item.id, true, 11]);
+  });
+});
 
 test("mounted inline card loads A → B → A without Full Size and ignores stale responses", async () => {
   const first = createDeferred();

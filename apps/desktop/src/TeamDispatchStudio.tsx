@@ -140,28 +140,16 @@ function itemTitle(item: PasteItemDto): string {
   return item.preview_text.replace(/\s+/g, " ").trim().slice(0, 80) || item.primary_type;
 }
 
-function computeReceiptProgress(receipt: TeamDispatchBatchReceiptDto): {
-  activeDevices: number;
-  totalDevices: number;
-  percent: number;
-} {
-  const totalDevices = receipt.device_receipts.length;
-  let activeDevices = 0;
-  let progress = 0;
-  for (const r of receipt.device_receipts) {
-    if (!isTerminalState(r.state)) activeDevices += 1;
-    if (hasVerification(r)) {
-      progress += r.accepted_item_count / r.item_count;
-    } else if (r.state === "Streaming" && r.total_bytes > 0) {
-      // Reserve completion for the native verification receipt.
-      progress += Math.min(0.99, r.transferred_bytes / r.total_bytes);
-    }
-  }
-  return {
-    activeDevices,
-    totalDevices,
-    percent: totalDevices ? Math.floor(progress * 100 / totalDevices) : 0,
-  };
+function minimizedStatus(receipt: TeamDispatchBatchReceiptDto): string {
+  const devices = receipt.device_receipts;
+  const status = deliverySummary(receipt);
+  if (!devices.some(d => d.state === "Streaming")) return status;
+  const progress = devices.reduce((total, d) => {
+    if (hasVerification(d)) return total + d.accepted_item_count / d.item_count;
+    if (d.state !== "Streaming" || !d.total_bytes) return total;
+    return total + Math.min(0.99, d.transferred_bytes / d.total_bytes);
+  }, 0);
+  return `${status} · ${Math.floor(progress * 100 / devices.length)}%`;
 }
 
 /** The devices a person gets things on unless others are picked: those online, or else the first. */
@@ -339,7 +327,7 @@ function Sender({
   }, []);
 
   const updateBar = useEffectEvent((batch: TeamDispatchBatchReceiptDto) => {
-    onMinimizeToBar?.({ batchId: batch.batch_id, ...computeReceiptProgress(batch) });
+    onMinimizeToBar?.(minimizedStatus(batch));
   });
   useEffect(() => {
     if (!open && receipt) updateBar(receipt);
@@ -976,7 +964,7 @@ function Sender({
   const renderWireStateBadge = (dv: TeamDispatchDeviceReceiptDto) => {
     const pct =
       dv.total_bytes > 0
-        ? Math.min(100, Math.round((dv.transferred_bytes / dv.total_bytes) * 100))
+        ? Math.min(99, Math.round((dv.transferred_bytes / dv.total_bytes) * 100))
         : 0;
 
     switch (dv.state) {
@@ -1011,7 +999,7 @@ function Sender({
           </div>
         );
       case "AcceptedVerified":
-        if (!hasVerification(dv)) return <span style={{ color: "var(--sig-amber)" }}>Delivered, not confirmed</span>;
+        if (!hasVerification(dv)) return <span style={{ color: "var(--sig-amber)" }}>Delivery unconfirmed</span>;
         return (
           <span
             className="receipt-state-badge"
@@ -1333,11 +1321,7 @@ function Sender({
                       type="button"
                       className="btn sm"
                       onClick={() => {
-                        const summary = computeReceiptProgress(receipt);
-                        onMinimizeToBar({
-                          batchId: receipt.batch_id,
-                          ...summary,
-                        });
+                        onMinimizeToBar(minimizedStatus(receipt));
                         onClose();
                       }}
                     >

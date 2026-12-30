@@ -22,6 +22,7 @@ import {
 } from "./icons";
 import {
   classifySmartLens,
+  clipRevision,
   clipTimestamp,
   copyClip,
   countClipsBySpace,
@@ -40,6 +41,7 @@ import {
 import { isExample, loadClips, purge, removedIds, resetVault, sampleClips, saveClips } from "./vault";
 import {
   createRelaySyncController,
+  matchesTextPreview,
   receive,
   sameRelaySession,
   send,
@@ -247,13 +249,25 @@ export function createWorkspaceTransaction(deps: {
   };
 }
 
-function updateStoredClip(
+export function updateStoredClip(
   item: Clip, fields: Partial<Clip>, save: (items: Clip[]) => Promise<void>,
 ) {
   return async (latest: Clip[]) => {
     const found = latest.find((i) => i.id === item.id);
-    if (!found) return latest;
-    const updated = { ...found, ...fields };
+    if (!found) {
+      if (fields.text !== undefined) throw Error("The clip was deleted. Your draft is still open.");
+      return latest;
+    }
+    const edited = fields.text !== undefined && fields.text !== found.text;
+    const updated: Clip = {
+      ...found,
+      ...fields,
+      ...(edited ? {
+        updated: Math.max(Date.now(), clipRevision(found) + 1),
+        syncedViaRelay: false,
+        textIsPreview: undefined,
+      } : {}),
+    };
     await save([updated]);
     return latest.map((i) => (i.id === item.id ? updated : i));
   };
@@ -367,44 +381,54 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
   ) => {
     const isCurrent = () => isSessionActive(targetSession, targetGen) && checkInactivity() > 0;
     if (!isCurrent()) return;
-    const roundAddedIds: string[] = [];
-    const roundUpdatedIds: string[] = [];
+    const roundAddedIds = new Set<string>();
+    const roundUpdatedIds = new Set<string>();
 
     await deps.transaction(async (latest) => {
       if (!isCurrent()) return latest;
       const byId = new Map(latest.map((i) => [i.id, i]));
-      const toSave: Clip[] = [];
+      const toSave = new Map<string, Clip>();
       const gone = new Set(await deps.removedIds?.());
       for (const id of deleted) gone.add(id);
       const toPurge = deleted.filter((id) => byId.delete(id));
       if (deleted.length) await deps.purge?.(deleted);
-      for (const incoming of clips) {
+      for (const { previewOf, ...incoming } of clips) {
         if (gone.has(incoming.id)) continue;
         const existing = byId.get(incoming.id);
         if (!existing) {
           byId.set(incoming.id, incoming);
-          toSave.push(incoming);
-          roundAddedIds.push(incoming.id);
-        } else if (clipTimestamp(incoming) > clipTimestamp(existing)) {
+          toSave.set(incoming.id, incoming);
+          roundAddedIds.add(incoming.id);
+        } else if (clipRevision(incoming) > clipRevision(existing) ||
+          (existing.textIsPreview && !incoming.textIsPreview && clipRevision(incoming) === clipRevision(existing))) {
+          const applyText = incoming.kind !== "image" && incoming.kind !== "file" &&
+            existing.kind !== "image" && existing.kind !== "file" &&
+            !matchesTextPreview(existing, incoming, previewOf);
+          const textChanged = applyText && incoming.text !== existing.text;
           const merged: Clip = {
             ...existing,
-            updated: clipTimestamp(incoming),
+            ...(applyText ? {
+              kind: incoming.kind,
+              text: incoming.text,
+              textIsPreview: incoming.textIsPreview,
+            } : {}),
+            updated: clipRevision(incoming),
             pinned: incoming.pinned,
             tags: incoming.tags,
             space: resolveClipSpace(incoming),
             syncedViaRelay: true,
-            ...(incoming.otpInfo ? { otpInfo: incoming.otpInfo } : {}),
-            ...(incoming.expiresAtMs
+            ...(textChanged || incoming.otpInfo ? { otpInfo: incoming.otpInfo } : {}),
+            ...(textChanged || incoming.expiresAtMs
               ? { expiresAtMs: incoming.expiresAtMs }
               : {}),
           };
           byId.set(incoming.id, merged);
-          toSave.push(merged);
-          roundUpdatedIds.push(incoming.id);
+          toSave.set(incoming.id, merged);
+          if (!roundAddedIds.has(incoming.id)) roundUpdatedIds.add(incoming.id);
         }
       }
-      if (!toSave.length && !toPurge.length) return latest;
-      if (toSave.length) await deps.saveClips(toSave);
+      if (!toSave.size && !toPurge.length) return latest;
+      if (toSave.size) await deps.saveClips(Array.from(toSave.values()));
       return Array.from(byId.values());
     }, isCurrent);
 
@@ -420,7 +444,7 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
         ? { ...prev!, afterSeq: nextSeq }
         : prev,
     );
-    if (roundAddedIds.length || roundUpdatedIds.length) {
+    if (roundAddedIds.size || roundUpdatedIds.size) {
       deps.onClockBump((deps.now ?? Date.now)());
     }
 
@@ -445,8 +469,8 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
       }
       bucket.skipped += skipped;
     } else {
-      const added = roundAddedIds.length;
-      const updated = roundUpdatedIds.length;
+      const added = roundAddedIds.size;
+      const updated = roundUpdatedIds.size;
       if (added > 0 || updated > 0 || skipped > 0) {
         deps.notify(formatRelayReceiveNotice({ added, updated, skipped }));
       }
@@ -538,7 +562,11 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
           const ack = await sendFn(sessionForUpload, item);
           if (!isStillActive()) return;
           await deps.transaction(
-            updateStoredClip(item, { syncedViaRelay: true }, deps.saveClips),
+            async (latest) => {
+              const stored = latest.find((clip) => clip.id === item.id);
+              if (!stored || clipRevision(stored) !== clipRevision(item)) return latest;
+              return updateStoredClip(item, { syncedViaRelay: true }, deps.saveClips)(latest);
+            },
             isStillActive,
           );
           if (isStillActive())
@@ -1123,7 +1151,7 @@ export default function App() {
     });
   }
   async function copy(list: Clip[], plainOnly = false, startIndex = 0) {
-    if (copyBusy.current || !list.length) return;
+    if (copyBusy.current || !list.length) return false;
     copyBusy.current = true;
     setCopying(true);
     setPendingCopy(null);
@@ -1143,7 +1171,7 @@ export default function App() {
             notify(
               `Browser paused sequential copy at ${index + 1} of ${list.length}. Click "Copy next" when back in this tab.`,
             );
-            return;
+            return false;
           }
           throw err;
         }
@@ -1162,8 +1190,10 @@ export default function App() {
         );
       }
       setPendingCopy(null);
+      return true;
     } catch (e) {
       notify(String(e));
+      return false;
     } finally {
       copyBusy.current = false;
       setCopying(false);
@@ -1411,15 +1441,17 @@ export default function App() {
       item={current}
       relayConnected={Boolean(session)}
       change={(item) => {
-        if (!current) return;
         const changes: Partial<Clip> = {};
         if (item.text !== current.text) changes.text = item.text;
         if (item.pinned !== current.pinned) changes.pinned = item.pinned;
         if (item.tags !== current.tags) changes.tags = item.tags;
         if (item.space !== current.space) changes.space = item.space;
-        update(item, changes);
+        return transaction(updateStoredClip(item, changes, saveClips)).then(
+          () => true,
+          () => false,
+        );
       }}
-      copy={(i, p) => void copy([i], p)}
+      copy={(i, p) => copy([i], p)}
       promote={(i) => void promote(i)}
       remove={remove}
       burnOtp={burnOtp}

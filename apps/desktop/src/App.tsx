@@ -112,6 +112,7 @@ import { DeliveryDialog } from "./DeliveryDialog";
 import { describeError, isFailureTitle } from "./errors";
 import { opensAsProgram } from "./file-safety";
 import { InlineImagePreview } from "./InlineImagePreview";
+import { FileImageGallery } from "./FileImageGallery";
 import { useOtpMasking } from "./otp-mask";
 import { describeOtherDevices } from "./presence";
 import { clampPreview } from "./preview-text";
@@ -145,6 +146,7 @@ import { ToastHost, useToasts, type Notify, type Toast } from "./toasts";
 import { useVirtualRows, type VirtualEntry } from "./useVirtualRows";
 import { queuePasteNotice } from "./paste-queue";
 import { TeamDispatchStudio } from "./TeamDispatchStudio";
+import { deliverySummary } from "./team-sender";
 import { TeamInbox } from "./TeamInbox";
 import { listen } from "@tauri-apps/api/event";
 import { TeamCircleModal, TeamsArea } from "./TeamPopover";
@@ -516,12 +518,7 @@ export default function App() {
   const [dispatchStudioOpen, setDispatchStudioOpen] = useState(false);
   const [dispatchStagedIds, setDispatchStagedIds] = useState<string[]>([]);
   const [dispatchRecipientId, setDispatchRecipientId] = useState<string | null>(null);
-  const [minimizedBeam, setMinimizedBeam] = useState<{
-    batchId: string;
-    activeDevices: number;
-    totalDevices: number;
-    percent: number;
-  } | null>(null);
+  const [minimizedBeam, setMinimizedBeam] = useState<string | null>(null);
   const [veiledTeamOffers, setVeiledTeamOffers] = useState<TeamArrivalOfferDto[]>([]);
 
   // Privacy Veil & Hotkey Prefs
@@ -1473,11 +1470,11 @@ export default function App() {
 
   const activeOtpCount = useMemo(() => {
     const now = Date.now();
-    const fromItems = history.allItems.filter(
+    const fromItems = history.items.filter(
       it => Boolean(it.otp_info) && (!it.expires_at_ms || it.expires_at_ms > now),
     ).length;
     return Math.max(fromItems, history.summary?.active_otps ?? 0);
-  }, [history.allItems, history.summary?.active_otps]);
+  }, [history.items, history.summary?.active_otps]);
 
   const inboxItemCount = activity.offers.length;
   const editDraft = history.activeItem ? editDrafts[history.activeItem.id] ?? null : null;
@@ -3318,6 +3315,7 @@ export default function App() {
                         </div>
                       ) : kindOf(selectedItem) === "File" ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          <FileImageGallery item={selectedItem} />
                           <div className="pdf-folio">
                             <div
                               style={{
@@ -4043,9 +4041,7 @@ export default function App() {
               >
                 <TeamDiamondMark size={8} />
                 <span>
-                  {minimizedBeam.activeDevices > 0
-                    ? `Sending to ${minimizedBeam.activeDevices} of ${minimizedBeam.totalDevices} devices · ${minimizedBeam.percent}%`
-                    : minimizedBeam.percent >= 100 ? "Sent to team" : "Waiting for team devices"}
+                  Team · {minimizedBeam}
                 </span>
               </button>
             )}
@@ -4091,8 +4087,8 @@ export default function App() {
           }}
           onBatchCreated={(receipt: TeamDispatchBatchReceiptDto) => {
             notify(
-              `Sending to ${receipt.team_circle_name}`,
-              `${receipt.device_receipts.length} target ${receipt.device_receipts.length === 1 ? "device" : "devices"}`,
+              receipt.team_circle_name,
+              deliverySummary(receipt),
               { tone: "cyan" },
             );
             history.clearSelection();

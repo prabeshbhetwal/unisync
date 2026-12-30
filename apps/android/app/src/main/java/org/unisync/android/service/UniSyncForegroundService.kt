@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -52,6 +53,9 @@ import org.json.JSONObject
 import org.unisync.android.R
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
+import org.unisync.android.ui.state.previewIsWholeText
+import org.unisync.android.clipboard.canReadNewScreenshots
+import org.unisync.android.clipboard.watchScreenshots
 import org.unisync.android.clipboard.IncomingClipNotification
 import org.unisync.android.clipboard.IncomingPasteQueue
 import org.unisync.android.clipboard.SendStageManager
@@ -114,6 +118,30 @@ class UniSyncForegroundService : Service() {
     private val otpAlerts = Mutex()
     private val teamOffersGuard = Mutex()
     private var shizuku: ShizukuCapture? = null
+    private var screenshots: Job? = null
+
+    private fun canWatchScreenshots() = !destroyed.get() && screenInteractive &&
+        engineState.value == EngineState.READY && !isStoppedByUser(this) &&
+        UniSyncPrefs.screenshots(this) && UniSyncPrefs.automaticClipboardSync(this) &&
+        canReadNewScreenshots(this) && !isPhoneLocked(this)
+
+    @Synchronized
+    private fun refreshScreenshots(restart: Boolean = false) {
+        val enabled = canWatchScreenshots()
+        if (!enabled || restart) {
+            screenshots?.cancel()
+            screenshots = null
+        }
+        if (enabled && screenshots?.isActive != true) {
+            screenshots = scope.launch {
+                try {
+                    watchScreenshots(applicationContext, ::canWatchScreenshots)
+                } catch (_: SecurityException) {
+                    // Android can revoke photo access during registration.
+                }
+            }
+        }
+    }
 
     private fun refreshShizuku(requestPermission: Boolean = false) {
         if (destroyed.get()) return
@@ -144,6 +172,10 @@ class UniSyncForegroundService : Service() {
         }
         if (key == null || key == UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC || key == UniSyncPrefs.KEY_SHIZUKU_CAPTURE) {
             refreshShizuku()
+        }
+        when (key) {
+            null, UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC, UniSyncPrefs.KEY_SCREENSHOTS,
+            UniSyncPrefs.KEY_COPY_SCREENSHOTS, UniSyncPrefs.KEY_SHARE_SCREENSHOTS -> refreshScreenshots(restart = true)
         }
         if (key == UniSyncPrefs.KEY_DEVICE_NAME && mutableEngineState.value == EngineState.READY) {
             val clean = UniSyncPrefs.deviceName(this).trim()
@@ -244,10 +276,12 @@ class UniSyncForegroundService : Service() {
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive = false
+                    refreshScreenshots()
                     shizuku?.pauseForLock()
                     updateMulticastLock()
                 }
                 Intent.ACTION_USER_PRESENT -> {
+                    refreshScreenshots()
                     shizuku?.refresh()
                     refreshWifiState()
                     updateMulticastLock()
@@ -256,6 +290,7 @@ class UniSyncForegroundService : Service() {
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive = true
+                    refreshScreenshots()
                     shizuku?.refresh()
                     refreshWifiState()
                     powerLocks?.pulseSyncBurst(scope)
@@ -384,8 +419,10 @@ class UniSyncForegroundService : Service() {
                 UniSyncBridge.stateVersion
             ) { pending, access, state, _ ->
                 pending?.takeIf { state == EngineState.READY } to access
-            }.collectLatest { (pending, access) ->
-                if (pending == null) return@collectLatest
+            }.conflate().collect { (pending, access) ->
+                // Unrelated delivery events must not restart a slow text read. The queue
+                // checks again after the read in case a newer copy superseded this one.
+                if (pending == null || incomingPasteQueue.pending.value !== pending) return@collect
                 var hydratedItem = pending.item
                 var textComplete = true
                 incomingPasteQueue.processPending(
@@ -399,20 +436,23 @@ class UniSyncForegroundService : Service() {
                                     UniSyncBridge.visibleInWorkspace(pending.item.id)
                             }.getOrDefault(false)
                             if (allowed) {
-                                val previewBytes = pending.item.previewText.encodeToByteArray().size.toLong()
-                                if (pending.item.totalSizeBytes > previewBytes) {
+                                if (!pending.item.previewIsWholeText) {
                                     val full = runCatching { UniSyncBridge.itemText(pending.item.id) }.getOrNull()
                                     // Never paste only the start of a long clip; keep it queued instead.
-                                    textComplete = full != null
-                                    if (full != null) {
+                                    textComplete = full?.text != null
+                                    if (full?.text != null) {
                                         hydratedItem = pending.item.copy(
-                                            previewText = full.text ?: pending.item.previewText,
-                                            clipboardHtml = full.html ?: pending.item.clipboardHtml
+                                            previewText = full.text,
+                                            clipboardHtml = full.html
                                         )
                                     }
                                 }
                             }
-                            allowed
+                            allowed && engineState.value == EngineState.READY &&
+                                (pending.item.previewIsWholeText || runCatching {
+                                    UniSyncBridge.visibleInWorkspace(pending.item.id) &&
+                                        UniSyncBridge.clipboardDownloadPolicy().effective.allowsTextPaste
+                                }.getOrDefault(false))
                         }
                     },
                     canInspectClipboard = {
@@ -423,7 +463,7 @@ class UniSyncForegroundService : Service() {
                         textComplete && settleIncomingInBackground(entry, hydratedItem, mainHasClipboardFocus.get())
                     },
                     apply = { _, revision, allowEmpty ->
-                        runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty) }
+                        runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty && access == clipboardAccessVersion.value) }
                             .onFailure { if (!mainHasClipboardFocus.get()) IncomingClipNotification.post(this@UniSyncForegroundService, hydratedItem) }
                             .getOrThrow()
                     }
@@ -618,6 +658,7 @@ class UniSyncForegroundService : Service() {
                 mutableEngineState.compareAndSet(EngineState.STARTING, EngineState.READY)
                 launch(Dispatchers.IO) { org.unisync.android.ui.screens.MailCodes.resume(applicationContext) }
                 refreshShizuku()
+                refreshScreenshots()
                 // Initial network and resume callbacks can arrive before native startup.
                 scheduleConnectivityRefresh()
                 while (isActive) {

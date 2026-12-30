@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -68,8 +69,10 @@ import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.state.AttachmentRequest
+import org.unisync.android.ui.state.ClipImagePreview
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.absoluteTime
+import org.unisync.android.ui.state.canLoadImageOriginal
 import org.unisync.android.ui.state.cleanTrackingUrl
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
@@ -80,7 +83,10 @@ import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.maskOtpCode
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.raiseDownloadLimitLabel
-import org.unisync.android.ui.state.rememberFullImageBitmap
+import org.unisync.android.ui.state.hasImagePreview
+import org.unisync.android.ui.state.rememberClipImagePreview
+import org.unisync.android.ui.state.rememberImageFiles
+import org.unisync.android.ui.state.previewIsWholeText
 import org.unisync.android.ui.state.summarizeJsonLocally
 import org.unisync.android.ui.state.textStats
 import org.unisync.android.ui.theme.UniSyncCaption
@@ -165,8 +171,53 @@ private fun ExtractImageText(item: PasteItem, onExtracted: (String) -> Unit) {
 }
 
 @Composable
+private fun DetailImagePreview(item: PasteItem, preview: ClipImagePreview, onOpen: () -> Unit) {
+    val c = UniSyncTheme.colors
+    val shape = RoundedCornerShape(12.dp)
+    val checkerLight = c.surface.overlay
+    val checkerDark = c.surface.raised
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 180.dp, max = 320.dp)
+            .clip(shape)
+            .border(1.dp, c.border.subtle, shape),
+        contentAlignment = Alignment.Center
+    ) {
+        // 8 dp checkerboard canvas so transparent PNGs remain crisp in light & dark themes.
+        Canvas(Modifier.matchParentSize()) {
+            val cell = 8.dp.toPx()
+            val cols = (size.width / cell).toInt() + 1
+            val rows = (size.height / cell).toInt() + 1
+            for (r in 0 until rows) {
+                for (col in 0 until cols) {
+                    drawRect(
+                        color = if ((r + col) % 2 == 0) checkerLight else checkerDark,
+                        topLeft = Offset(col * cell, r * cell),
+                        size = Size(cell, cell)
+                    )
+                }
+            }
+        }
+        if (preview.bitmap != null) {
+            Image(
+                bitmap = preview.bitmap,
+                contentDescription = item.fileName ?: "Image preview",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().clickable(onClickLabel = "View full screen", onClick = onOpen)
+            )
+        } else if (preview.loading) {
+            CircularProgressIndicator(Modifier.size(24.dp))
+        } else {
+            Icon(UniSyncIcons.TypeImage, null, tint = c.contentType.image, modifier = Modifier.size(56.dp))
+        }
+    }
+}
+
+@Composable
 private fun DetailBody(
     item: PasteItem,
+    initialImage: Int,
     resolvedText: String,
     kind: ClipKind,
     editing: Boolean,
@@ -177,7 +228,6 @@ private fun DetailBody(
     maskCodes: Boolean
 ) {
     val c = UniSyncTheme.colors
-    val context = LocalContext.current
     val text = resolvedText
     if (editing) {
         OutlinedTextField(
@@ -238,64 +288,59 @@ private fun DetailBody(
             )
         }
 
-        ClipKind.IMAGE -> {
-            val fullImage = rememberFullImageBitmap(context, item)
+        ClipKind.IMAGE, ClipKind.FILE -> {
+            val imageClip = kind == ClipKind.IMAGE
+            var retry by remember(item.id) { mutableIntStateOf(0) }
+            var current by remember(item.id, initialImage) { mutableIntStateOf(initialImage) }
+            val page = rememberImageFiles(item, current, retry)
+            val displayed = if (page.files.isEmpty()) current else current.coerceIn(page.offset, page.offset + page.files.lastIndex)
+            val entry = page.files.getOrNull(displayed - page.offset)
+            val previewItem = if (entry != null && (page.total > 1 || item.manifestSpilled)) {
+                item.copy(fileName = entry.value, imageFiles = listOf(entry), thumbnailB64 = null)
+            } else item
+            val preview = if (previewItem.hasImagePreview) rememberClipImagePreview(previewItem, detail = true, retry = retry)
+                else ClipImagePreview()
+            val fullImage = preview.bitmap
             var viewing by remember(item.id) { mutableStateOf(false) }
-            val shape = RoundedCornerShape(12.dp)
-            val checkerLight = c.surface.overlay
-            val checkerDark = c.surface.raised
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 180.dp, max = 320.dp)
-                    .clip(shape)
-                    .border(1.dp, c.border.subtle, shape),
-                contentAlignment = Alignment.Center
-            ) {
-                // 8 dp checkerboard canvas so transparent PNGs remain crisp in light & dark themes.
-                Canvas(Modifier.matchParentSize()) {
-                    val cell = 8.dp.toPx()
-                    val cols = (size.width / cell).toInt() + 1
-                    val rows = (size.height / cell).toInt() + 1
-                    for (r in 0 until rows) {
-                        for (col in 0 until cols) {
-                            drawRect(
-                                color = if ((r + col) % 2 == 0) checkerLight else checkerDark,
-                                topLeft = Offset(col * cell, r * cell),
-                                size = Size(cell, cell)
-                            )
-                        }
-                    }
+            val openViewer = { onViewImage { viewing = true } }
+            if (imageClip || preview.loading || fullImage != null) {
+                DetailImagePreview(previewItem, preview, openViewer)
+            }
+            if (fullImage != null && viewing) {
+                ClipImageViewer(fullImage, previewItem.fileName) { viewing = false }
+            }
+            if (page.total > 1 && entry != null) {
+                Text(entry.value, style = MaterialTheme.typography.bodyMedium)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = { current = displayed - 1 }, enabled = displayed > 0 && current >= displayed) { Text("Previous") }
+                    Text("${displayed + 1} of ${page.total}", style = UniSyncCaption)
+                    TextButton(onClick = { current = displayed + 1 }, enabled = displayed + 1 < page.total && current <= displayed) { Text("Next") }
                 }
-                if (fullImage != null) {
-                    Image(
-                        bitmap = fullImage,
-                        contentDescription = item.fileName ?: "Image preview",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .heightIn(min = 180.dp, max = 320.dp)
-                            .clickable(onClickLabel = "View full screen") { onViewImage { viewing = true } }
-                    )
-                    if (viewing) {
-                        ClipImageViewer(fullImage, item.fileName) { viewing = false }
-                    }
-                } else {
-                    Icon(UniSyncIcons.TypeImage, null, tint = c.contentType.image, modifier = Modifier.size(56.dp))
-                }
+            }
+            if (page.failed) {
+                TextButton(onClick = { retry++ }) { Text("Couldn’t load images. Retry") }
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = listOfNotNull(item.fileName, formatBytes(item.totalSizeBytes)).joinToString(" · "),
-                    style = UniSyncCaption,
-                    color = c.text.secondary,
-                    modifier = Modifier.weight(1f)
-                )
+                if (imageClip) {
+                    Text(
+                        text = listOfNotNull(item.fileName, formatBytes(item.totalSizeBytes)).joinToString(" · "),
+                        style = UniSyncCaption,
+                        color = c.text.secondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    GlyphCircle(UniSyncIcons.TypeFile, tint = c.contentType.file, size = 48.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text(item.fileName ?: text, style = MaterialTheme.typography.titleSmall, color = c.text.primary)
+                        Text(formatBytes(item.totalSizeBytes), style = UniSyncCaption, color = c.text.tertiary)
+                    }
+                }
                 if (fullImage != null) {
-                    TextButton(onClick = { onViewImage { viewing = true } }) { Text("Zoom") }
+                    TextButton(onClick = openViewer) { Text("Zoom") }
                 }
                 if (item.blobCached) {
                     UniSyncPill("On device", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
@@ -303,6 +348,10 @@ private fun DetailBody(
                     UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
                 }
             }
+            if (fullImage == null && !preview.loading && previewItem.canLoadImageOriginal) {
+                TextButton(onClick = { retry++ }) { Text("Retry image preview") }
+            }
+            if (!imageClip) return
             var extractedText by remember(item.id, item.ocrText) { mutableStateOf<String?>(null) }
             val imageText = item.ocrText?.takeIf { it.isNotBlank() } ?: extractedText
             if (!imageText.isNullOrBlank()) {
@@ -327,21 +376,6 @@ private fun DetailBody(
                 }
             } else {
                 ExtractImageText(item) { extractedText = it }
-            }
-        }
-
-        ClipKind.FILE -> {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                GlyphCircle(UniSyncIcons.TypeFile, tint = c.contentType.file, size = 48.dp)
-                Column(Modifier.weight(1f)) {
-                    Text(item.fileName ?: text, style = MaterialTheme.typography.titleSmall, color = c.text.primary)
-                    Text(formatBytes(item.totalSizeBytes), style = UniSyncCaption, color = c.text.tertiary)
-                }
-                if (item.blobCached) {
-                    UniSyncPill("On device", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
-                } else {
-                    UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
-                }
             }
         }
 
@@ -446,6 +480,7 @@ fun ClipDetailSheet(
     onOpenReceipts: (() -> Unit)? = null,
     onCopyCleanUrl: (() -> Unit)? = null,
     onRaiseDownloadLimit: (() -> Unit)? = null,
+    initialImage: Int = 0,
     workspaceActions: @Composable () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
@@ -455,7 +490,7 @@ fun ClipDetailSheet(
     val edit = viewModel<ClipEditDraft>()
     val editing = editable && edit.isEditing(item.id)
     val needsFullText = remember(item.id, item.updatedMs) {
-        !item.isAttachment && item.totalSizeBytes > item.previewText.encodeToByteArray().size
+        !item.isAttachment && !item.previewIsWholeText
     }
     // Keyed on the clip only, so a pin or tag from another device doesn't close an edit.
     var fullTextReady by remember(item.id) { mutableStateOf(!needsFullText) }
@@ -538,6 +573,7 @@ fun ClipDetailSheet(
 
             DetailBody(
                 item = item,
+                initialImage = initialImage,
                 resolvedText = fullText,
                 kind = kind,
                 editing = editing,

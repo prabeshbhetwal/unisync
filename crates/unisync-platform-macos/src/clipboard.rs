@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use unisync_core::{
     evaluate_capture_policy, CaptureDecision, ClipboardDownloadMode, ClipboardProbe, EngineEvent,
-    PrivacyPolicyConfig, SearchFilter, UniSyncEngine,
+    PrivacyPolicyConfig, UniSyncEngine,
 };
 use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncEvents, ClipboardSyncSession};
 use unisync_protocol::{
@@ -131,6 +131,7 @@ pub fn probe_pasteboard() -> Result<PasteboardProbeResult, PlatformError> {
             advertised_formats: raw.advertised_formats,
             win_can_include_in_history: None,
             android_is_sensitive: false,
+            team_only: false,
             source_app_id: raw.source_app_id,
             source_app_name: raw.source_app_name,
         },
@@ -188,6 +189,7 @@ fn parse_snapshot_binary(data: &[u8]) -> Result<PasteboardSnapshot, PlatformErro
             advertised_formats,
             win_can_include_in_history: None,
             android_is_sensitive: false,
+            team_only: false,
             source_app_id: raw.source_app_id,
             source_app_name: raw.source_app_name,
         },
@@ -1023,18 +1025,8 @@ fn now_unix_ms() -> u64 {
 }
 
 fn seed_latest_local_hlc(engine: &UniSyncEngine, poller: &mut MacosPollerState) {
-    let self_id = engine.device_id();
-    let filter = SearchFilter {
-        limit: 25,
-        ..Default::default()
-    };
-    if let Ok(items) = engine.search(&filter) {
-        for rec in items {
-            if rec.origin_device_id == self_id {
-                poller.record_local_hlc(rec.updated_hlc);
-                break;
-            }
-        }
+    if let Ok(Some(clock)) = engine.storage().latest_local_clipboard_copy(engine.device_id()) {
+        poller.record_local_hlc(clock);
     }
 }
 
@@ -1199,7 +1191,7 @@ impl MacosClipboardService {
             )
             .await?
         };
-        lock_unpoisoned(&self.poller_state).record_self_write(change_count);
+        lock_unpoisoned(&self.poller_state).record_explicit_write(change_count, now_unix_ms());
         Ok(change_count)
     }
 

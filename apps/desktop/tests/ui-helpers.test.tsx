@@ -145,6 +145,10 @@ test("known failures say what to do and keep the original text", () => {
     message: "That PIN didn't work. Check the code on the other device and try again.", raw: "Error: Invalid PIN",
   });
   expect(describeError(new Error("something odd")).message).toBe("something odd");
+  const timeout = describeError("pairing via Direct(192.0.2.1:1234) timed out");
+  expect(timeout.message).toContain("Local Network");
+  expect(timeout.message).not.toContain("192.0.2.1");
+  expect(describeError("download timed out").message).not.toContain("Pairing");
   expect(describeError(undefined).message).toBe("Something went wrong. Try again.");
   expect(isFailureTitle("Couldn't copy")).toBe(true);
   expect(isFailureTitle("Copied")).toBe(false);

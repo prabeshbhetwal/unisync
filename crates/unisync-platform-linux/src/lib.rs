@@ -129,7 +129,7 @@ mod platform {
     use tokio::task::JoinHandle;
     use tracing::{debug, info, warn};
     use unisync_core::{
-        ClipboardDownloadMode, ClipboardProbe, EngineEvent, PrivacyPolicyConfig, SearchFilter,
+        ClipboardDownloadMode, ClipboardProbe, EngineEvent, PrivacyPolicyConfig,
         UniSyncEngine,
     };
     use unisync_desktop_clipboard::{
@@ -141,18 +141,8 @@ mod platform {
     const TORN_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
 
     fn seed_latest_local_hlc(engine: &UniSyncEngine, guard: &mut LinuxRemoteRevisionGuard) {
-        let self_id = engine.device_id();
-        let filter = SearchFilter {
-            limit: 25,
-            ..Default::default()
-        };
-        if let Ok(items) = engine.search(&filter) {
-            for rec in items {
-                if rec.origin_device_id == self_id {
-                    guard.note_local_capture(rec.updated_hlc);
-                    break;
-                }
-            }
+        if let Ok(Some(clock)) = engine.storage().latest_local_clipboard_copy(engine.device_id()) {
+            guard.note_local_capture(clock);
         }
     }
 
@@ -452,7 +442,7 @@ mod platform {
     }
 
     enum PreparedLinuxWrite {
-        Files(Vec<PathBuf>),
+        Files(Vec<PathBuf>, Option<unisync_desktop_clipboard::AutomaticStagedFiles>),
         Image(PreparedLinuxImageWrite),
         Text(PreparedLinuxTextWrite),
     }
@@ -463,7 +453,7 @@ mod platform {
     ) -> Result<(), LinuxPlatformError> {
         let mut targets: Vec<(String, Vec<u8>)> = Vec::new();
         match prepared {
-            PreparedLinuxWrite::Files(paths) => {
+            PreparedLinuxWrite::Files(paths, _) => {
                 targets.push(("text/uri-list".into(), format_uri_list(paths).into_bytes()));
                 targets.push((
                     "x-special/gnome-copied-files".into(),
@@ -503,7 +493,7 @@ mod platform {
 
     fn write_wayland_prepared(prepared: &PreparedLinuxWrite) -> Result<(), LinuxPlatformError> {
         match prepared {
-            PreparedLinuxWrite::Files(paths) => wayland_backend::write_wayland_formats(vec![
+            PreparedLinuxWrite::Files(paths, _) => wayland_backend::write_wayland_formats(vec![
                 ("text/uri-list", format_uri_list(paths).into_bytes()),
                 ("x-special/gnome-copied-files", format_gnome_copied_files(paths).into_bytes()),
             ]),
@@ -538,7 +528,7 @@ mod platform {
 
     fn fingerprints_for_prepared(prepared: &PreparedLinuxWrite) -> Vec<[u8; 32]> {
         match prepared {
-            PreparedLinuxWrite::Files(paths) => vec![fingerprint_files(paths)],
+            PreparedLinuxWrite::Files(paths, _) => vec![fingerprint_files(paths)],
             PreparedLinuxWrite::Image(img) => {
                 let mut hashes = vec![fingerprint_image(&img.primary_bytes)];
                 let png_hash = fingerprint_image(&img.png_bytes);
@@ -669,7 +659,7 @@ mod platform {
             ));
         }
         commit_explicit_write(generation, || {
-            apply_prepared_write_blocking(&PreparedLinuxWrite::Files(paths), origin_tag)
+            apply_prepared_write_blocking(&PreparedLinuxWrite::Files(paths, None), origin_tag)
         })
     }
 
@@ -699,6 +689,12 @@ mod platform {
                     ))
                 })?;
 
+            if is_passive_remote {
+                let files = unisync_desktop_clipboard::stage_automatic_clipboard_files(
+                    engine, record, staging_root,
+                ).await?;
+                return Ok(Some(PreparedLinuxWrite::Files(files.paths().to_vec(), Some(files))));
+            }
             let staging_dir = staging_root.join(record.id.to_string());
             let paths = engine.stage_file_bundle(record, &staging_dir).await?;
             if paths.is_empty() {
@@ -710,7 +706,7 @@ mod platform {
             for p in &paths {
                 engine.note_staged_remote_path(p);
             }
-            return Ok(Some(PreparedLinuxWrite::Files(paths)));
+            return Ok(Some(PreparedLinuxWrite::Files(paths, None)));
         }
 
         if !plain_text_only && record.primary_type == PasteType::Image {
@@ -728,14 +724,9 @@ mod platform {
             let raw_bytes = if let Some(inline) = &img_rep.inline_data {
                 inline.clone()
             } else if let Some(bref) = &img_rep.blob_ref {
-                engine
-                    .pull_remote_blob(
-                        record.id,
-                        bref.blob_hash,
-                        bref.total_size_bytes,
-                        Some(record.origin_device_id),
-                    )
-                    .await?
+                unisync_desktop_clipboard::load_clipboard_image_blob(
+                    engine, record, bref, is_passive_remote,
+                ).await?
             } else {
                 return Err(LinuxPlatformError::InvalidPayload(format!(
                     "image record {} has neither inline_data nor blob_ref",
@@ -1327,6 +1318,9 @@ mod platform {
                                                         return Ok(());
                                                     }
                                                     apply_prepared_write_blocking(&prepared, &origin)?;
+                                                    if let PreparedLinuxWrite::Files(_, Some(files)) = &prepared {
+                                                        files.mark_published();
+                                                    }
                                                     // Record materialization only AFTER the OS clipboard write succeeded.
                                                     commit_engine
                                                         .note_clipboard_materialized(&commit_record, false);
@@ -1507,7 +1501,7 @@ mod platform {
             let res = tokio::task::spawn_blocking(move || {
                 commit_explicit_write(generation, || {
                     apply_prepared_write_blocking(&prepared, &origin)?;
-                    lock_unpoisoned(&revision).note_self_write(written_hashes, None);
+                    lock_unpoisoned(&revision).note_explicit_write(written_hashes, unisync_core::now_unix_ms());
                     Ok(())
                 })
             })

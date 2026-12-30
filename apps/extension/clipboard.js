@@ -1258,6 +1258,25 @@ export async function copyClip(item, textOnly = false) {
         ]);
     return navigator.clipboard.writeText(plain(item));
 }
+
+export function needsDesktopText(item) {
+    return item.fromDesktop && !item.desktopOnly &&
+        (item.richOnDesktop || !Number.isSafeInteger(item.sizeBytes) ||
+            new TextEncoder().encode(item.text).length !== item.sizeBytes);
+}
+
+export async function copyDesktopText(item, request) {
+    let text = item.text;
+    if (needsDesktopText(item)) {
+        const reply = await request({ type: "NATIVE_GET_TEXT", item_id: item.id }).catch(() => null);
+        if (reply?.ok !== true || typeof reply.text !== "string") {
+            throw Error("Full text is unavailable in the browser. Copy this clip in UniSync Desktop or update UniSync Desktop and try again.");
+        }
+        text = reply.text;
+    }
+    await navigator.clipboard.writeText(text);
+}
+
 async function toPng(blob) {
     const bitmap = await createImageBitmap(blob);
     const canvas = document.createElement("canvas");
@@ -1549,6 +1568,9 @@ export function getPrimaryQuickAction(item) {
     }
     if (item.otpInfo && !item.otpDismissed) {
         return { id: "copy-burn-otp", label: "Copy and delete" };
+    }
+    if (needsDesktopText(item)) {
+        return { id: "copy-plain", label: "Copy full text" };
     }
     if (item.kind === "color") {
         return { id: "copy-hex", label: "Copy HEX" };

@@ -893,7 +893,8 @@ export const api = {
       offset: params.offset ?? 0,
     }),
 
-  historySummary: () => invoke<HistorySummary>("history_summary"),
+  historySummary: (originDeviceId: string | null, spaceId: SpaceId | null) =>
+    invoke<HistorySummary>("history_summary", { originDeviceId, spaceId }),
   setAppearance: (value: Appearance) => invoke<void>("set_appearance", { ...value }),
   setClipboardDownloadPolicy: (
     policy: ClipboardDownloadPolicy,
@@ -909,7 +910,11 @@ export const api = {
     invoke<boolean>("sync_clip_to_peer", { itemId, deviceId }),
   captureNow: () => invoke<boolean>("capture_now"),
   getItem: (itemId: string) => invoke<PasteItemDto>("get_item", { itemId }),
-  getImage: (itemId: string, cachedOnly = false) => invoke<string>("get_image", { itemId, cachedOnly }),
+  fileImagePage: (itemId: string, offset: number, limit: number) =>
+    invoke<{ entries: { index: number; relative_path: string; size_bytes: number }[]; total: number }>(
+      "file_image_page", { itemId, offset, limit }),
+  getImage: (itemId: string, cachedOnly = false, fileIndex?: number, badge = false) =>
+    invoke<string>("get_image", { itemId, cachedOnly, fileIndex, badge }),
   fileItemAction: (itemId: string, action: "open" | "download") =>
     invoke<string | null>("file_item_action", { itemId, action }),
   openLink: (itemId: string) => invoke<void>("open_link", { itemId }),

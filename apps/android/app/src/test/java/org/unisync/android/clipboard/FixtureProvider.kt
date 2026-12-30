@@ -8,15 +8,15 @@ import android.database.MatrixCursor
 import android.net.Uri
 import org.robolectric.shadows.ShadowContentResolver
 
-/** Serves [provider] at content://fixtures for one test. */
-internal fun registerProvider(context: Context, provider: ContentProvider) {
+/** Serves [provider] under a test-only content authority. */
+internal fun registerProvider(context: Context, provider: ContentProvider, name: String = "fixtures") {
     provider.attachInfo(context, ProviderInfo().apply {
-        authority = "fixtures"
+        authority = name
         packageName = context.packageName
         applicationInfo = context.applicationInfo
         exported = true
     })
-    ShadowContentResolver.registerProviderInternal("fixtures", provider)
+    ShadowContentResolver.registerProviderInternal(name, provider)
 }
 
 internal abstract class FixtureProvider : ContentProvider() {

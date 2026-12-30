@@ -1143,6 +1143,10 @@ final class TeamDispatchViewModel: ObservableObject {
     private var preselectOnRefresh = false
     private var refreshPending = false
     private var reviewedVersions: [String: String] = [:]
+    private var approvedVerdicts: [String: TeamDispatchShieldVerdict] = [:]
+    /// Which Spaces the app may show now (set by the view), and which ones `clips` was read under.
+    var clipAccess: WorkspaceSummary.Access?
+    private var loadedAccess: WorkspaceSummary.Access?
     private var confirmOverrideTask: Task<Void, Never>?
     private var screenTask: Task<Void, Never>?
     private var workspaceRevision = 0
@@ -1162,6 +1166,8 @@ final class TeamDispatchViewModel: ObservableObject {
     // Clips Pool
     @Published private(set) var clips: [TeamDispatchClip] = []
     @Published var loadingWorkspace = false
+    /// False from the start of a reload until it succeeds. The draft stays visible, but nothing can be sent.
+    @Published private(set) var workspaceVerified = false
     @Published var errorMessage: String?
     @Published var statusNotice: String?
     @Published var circleSwitchNotice: String?
@@ -1384,7 +1390,15 @@ final class TeamDispatchViewModel: ObservableObject {
         }.count
     }
 
+    private var unverifiedMessage: String? {
+        if workspaceVerified { return nil }
+        return loadingWorkspace
+            ? "Checking your team and clips…"
+            : "Refresh to check the team and clips before sending."
+    }
+
     var sendValidationMessage: String? {
+        if let unverifiedMessage { return unverifiedMessage }
         if activeTeam == nil {
             return "Create or join a team to send clips."
         }
@@ -1538,6 +1552,7 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     var splitValidationMessage: String? {
+        if let unverifiedMessage { return unverifiedMessage }
         if activeTeam == nil {
             return "Create or join a team to send clips."
         }
@@ -1592,12 +1607,16 @@ final class TeamDispatchViewModel: ObservableObject {
         await refreshAll()
     }
 
-    private func roster(_ team: TeamDispatchCircle?) -> [String: Set<String>] {
-        var result: [String: Set<String>] = [:]
-        for member in team?.members ?? [] {
-            result[member.id] = Set(member.devices.map(\.id))
-        }
-        return result
+    private var draftBasis: TeamDraftBasis {
+        TeamDraftBasis(
+            teamID: selectedTeamID,
+            roster: activeTeam.map { team in
+                Dictionary(team.members.map { ($0.id, Set($0.devices.map(\.id))) }, uniquingKeysWith: { $1 })
+            },
+            userID: localUserID,
+            deviceID: localDeviceID,
+            versions: reviewedVersions
+        )
     }
 
     func deferPoolRefresh() {
@@ -1613,24 +1632,24 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     func refreshAll() async {
-        // Hide stale previews and revoke approvals immediately. The request in
-        // flight already owns its arguments, so reload only after it returns.
-        clips = []
+        workspaceVerified = false
+        cancelPendingConfirmations()
+        // Previews from another Space must not stay on screen while the reload runs.
+        if clipAccess != loadedAccess { hideClips() }
+        // The request in flight already owns its arguments, so reload only after it returns.
         guard !sending, retryingDispatchIDs.isEmpty else {
-            invalidateClipReview()
             refreshPending = true
             return
         }
         refreshPending = false
-        if preselectOnRefresh { resetDraft() } else { invalidateResults() }
+        if preselectOnRefresh { resetDraft() }
         workspaceRevision += 1
         let revision = workspaceRevision
         let firstLoad = !hasLoadedOnce
         loadingWorkspace = true
         errorMessage = nil
-        let oldRoster = roster(activeTeam)
-        let oldUser = localUserID
-        let oldDevice = localDeviceID
+        let access = clipAccess
+        let oldBasis = draftBasis
         defer {
             if revision == workspaceRevision { loadingWorkspace = false }
         }
@@ -1661,28 +1680,23 @@ final class TeamDispatchViewModel: ObservableObject {
             localUserID = pool.localUserID
             localDeviceID = pool.localDeviceID
             clips = workspaceClips
+            loadedAccess = access
             missingInitialIDs = initialIDs.filter { !seen.contains($0) }
             let available = Set(clips.filter(\.readyForDispatch).map(\.id))
             let draftIDs = Set(sendSelectedClipIDs + splitStagedClipIDs + Array(splitRoutes.keys))
             let versions = clipByID.compactMapValues(\.reviewVersion)
-            let edited = draftIDs.contains { reviewedVersions[$0] != versions[$0] }
+            overriddenSecretIDs = overriddenSecretIDs.filter { reviewedVersions[$0] == versions[$0] }
             reviewedVersions = versions
             if firstLoad {
                 selectedTeamID = teams.first?.id
                 hasLoadedOnce = true
-            } else if selectedTeamID != nil && activeTeam == nil {
-                selectedTeamID = nil
-                resetDraft()
-                circleSwitchNotice = "This team is no longer available. Draft cleared. Choose a team to continue."
-            } else if oldRoster != roster(activeTeam) || oldUser != localUserID || oldDevice != localDeviceID {
-                resetDraft()
-                circleSwitchNotice = "Team devices changed. Draft cleared. Review recipients before sending."
-            } else if !draftIDs.isSubset(of: available) {
-                resetDraft()
-                circleSwitchNotice = "A clip is no longer available. Draft cleared. Review your selection."
-            } else if edited {
-                resetDraft()
-                circleSwitchNotice = "A selected clip changed. Review the updated clips and select them again."
+            } else {
+                let change = TeamDraftChange.between(oldBasis, draftBasis, draft: draftIDs, available: available)
+                if change == .teamGone { selectedTeamID = nil }
+                if change != .none {
+                    resetDraft(clearingResults: change.clearsResults)
+                    circleSwitchNotice = change.notice
+                }
             }
             if (firstLoad || preselectOnRefresh) && activeTeam != nil {
                 let valid = initialIDs.filter { available.contains($0) }
@@ -1695,6 +1709,7 @@ final class TeamDispatchViewModel: ObservableObject {
             }
             preselectOnRefresh = false
             initializeDefaultDeviceSelections()
+            workspaceVerified = true
             await runShieldScreenNow()
             guard revision == workspaceRevision else { return }
             await refreshReceipts(silent: true)
@@ -1702,15 +1717,16 @@ final class TeamDispatchViewModel: ObservableObject {
             await refreshHistory(silent: true)
         } catch {
             guard revision == workspaceRevision else { return }
-            selectedTeamID = nil
-            teams = []
-            clips = []
-            reviewedVersions = [:]
-            localUserID = nil
-            localDeviceID = nil
-            resetDraft()
-            errorMessage = "Could not verify the team and available clips. Refresh to try again."
+            // Keep the draft and the last receipts. `workspaceVerified` stays false, so nothing can be sent.
+            guard !(error is CancellationError), !Task.isCancelled else { return }
+            errorMessage = "Couldn’t check your team and clips. Refresh to try again."
         }
+    }
+
+    private func hideClips() {
+        clips = []
+        invalidateClipReview()
+        invalidateHistory()
     }
 
     private func invalidateClipReview() {
@@ -1721,6 +1737,9 @@ final class TeamDispatchViewModel: ObservableObject {
         verdictsByItemID = [:]
         screenedItemIDs = []
         overriddenSecretIDs = []
+    }
+
+    private func invalidateHistory() {
         historyRevision += 1
         loadingHistory = false
         historyEntries = []
@@ -1728,15 +1747,17 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     private func invalidateResults() {
-        invalidateClipReview()
+        invalidateHistory()
         receiptsRevision += 1
         loadingReceipts = false
         selectedBatchID = nil
         batches = []
+        historyAllTeams = false
     }
 
-    private func resetDraft() {
-        invalidateResults()
+    private func resetDraft(clearingResults: Bool = true) {
+        invalidateClipReview()
+        if clearingResults { invalidateResults() }
         statusNotice = nil
         errorMessage = nil
         sendSelectedClipIDs = []
@@ -1752,7 +1773,6 @@ final class TeamDispatchViewModel: ObservableObject {
         openOverlapClipID = nil
         sendSelectedDevicesByUser = [:]
         splitSelectedDevicesByUser = [:]
-        historyAllTeams = false
         showingPoolPicker = false
     }
 
@@ -1848,6 +1868,11 @@ final class TeamDispatchViewModel: ObservableObject {
             }
             verdictsByItemID = nextMap
             screenedItemIDs = Set(screenableIDs)
+            let approved = TeamDraftApproval.stillValid(overriddenSecretIDs, seen: approvedVerdicts, current: nextMap)
+            if overriddenSecretIDs.subtracting(approved).contains(where: { nextMap[$0]?.hasBlockingFinding == true }) {
+                statusNotice = "A sensitive clip changed. Review it again before sending."
+            }
+            overriddenSecretIDs = approved
             if quarantinedShieldClips.isEmpty {
                 shieldExpanded = false
             }
@@ -1859,7 +1884,8 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     func handleOverrideTap(for clipID: String) {
-        guard screenedItemIDs.contains(clipID), verdictsByItemID[clipID]?.hasBlockingFinding == true else { return }
+        guard screenedItemIDs.contains(clipID), let verdict = verdictsByItemID[clipID],
+              verdict.hasBlockingFinding else { return }
         guard shieldPolicy != .strict else {
             statusNotice = "Sensitive clips are set to Never send. Choose Ask me to send this one."
             return
@@ -1882,6 +1908,7 @@ final class TeamDispatchViewModel: ObservableObject {
         confirmOverrideTask = nil
         confirmOverrideID = nil
         overriddenSecretIDs.insert(clipID)
+        approvedVerdicts[clipID] = verdict
         // `effectiveTTLSecs` limits the send to 15 minutes while an override is active.
         // The chosen expiry stays, so it applies again when the override is removed.
         hapticSuccessTrigger += 1
@@ -2414,7 +2441,7 @@ final class TeamDispatchViewModel: ObservableObject {
     }
 
     func retryDispatch(_ dispatchID: String, ttlSecs: Int? = nil) async {
-        guard !sending, !loadingWorkspace, !retryingDispatchIDs.contains(dispatchID) else { return }
+        guard !sending, !loadingWorkspace, workspaceVerified, !retryingDispatchIDs.contains(dispatchID) else { return }
         let user = localUserID
         let device = localDeviceID
         retryingDispatchIDs.insert(dispatchID)
@@ -2499,7 +2526,7 @@ struct TeamDispatchView: View {
     }
 
     private func reviewSend(retry: Bool = false, _ send: @escaping @MainActor () async -> Void) {
-        guard pendingSend == nil, scenePhase == .active, !viewModel.loadingWorkspace,
+        guard pendingSend == nil, scenePhase == .active, !viewModel.loadingWorkspace, viewModel.workspaceVerified,
               !viewModel.sending, viewModel.retryingDispatchIDs.isEmpty else { return }
         let tab = viewModel.activeTab
         let scope = viewModel.sendRoutingScope
@@ -2522,7 +2549,7 @@ struct TeamDispatchView: View {
         let note = viewModel.sendNote
         let notes = viewModel.splitNotesByUser
         pendingSend = {
-            guard !viewModel.loadingWorkspace, viewModel.activeTab == tab,
+            guard !viewModel.loadingWorkspace, viewModel.workspaceVerified, viewModel.activeTab == tab,
                   viewModel.sendRoutingScope == scope, viewModel.sendOnlineOnly == onlineOnly,
                   viewModel.ttlOption == expiry, viewModel.shieldPolicy == policy, viewModel.targetSpace == space,
                   retry || (!viewModel.screeningShield && viewModel.screenedItemIDs == screened && viewModel.verdictsByItemID == findings),
@@ -2586,7 +2613,7 @@ struct TeamDispatchView: View {
         }
 
         let ready: Bool
-        let space: String?
+        let access: WorkspaceSummary.Access?
         let clips: [Clip]
         let codes: [Clip]
     }
@@ -2594,7 +2621,7 @@ struct TeamDispatchView: View {
     private var poolRevision: PoolRevision {
         PoolRevision(
             ready: store.nativeReady,
-            space: store.workspaceSummary?.spaceTitle,
+            access: store.workspaceSummary?.access,
             clips: store.items.map(PoolRevision.Clip.init),
             codes: store.activeOtps.map(PoolRevision.Clip.init)
         )
@@ -2735,6 +2762,7 @@ struct TeamDispatchView: View {
                 .presentationDragIndicator(.visible)
         }
         .task(id: poolRevision) {
+            viewModel.clipAccess = store.nativeReady ? store.workspaceSummary?.access : nil
             // Keep the reviewed draft in place. Native dispatch checks current
             // versions, safety findings and the roster when the timer ends.
             if pendingSend != nil { viewModel.deferPoolRefresh() }
@@ -2742,7 +2770,9 @@ struct TeamDispatchView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                Task { await viewModel.refreshAll() }
+                // Coming back from Control Centre must not reload under a running countdown.
+                if pendingSend != nil { viewModel.deferPoolRefresh() }
+                else { Task { await viewModel.refreshAll() } }
             }
             // Control Centre and alerts only make the app inactive. The countdown keeps running.
             else if phase == .background { cancelForLeaving() }
@@ -3244,7 +3274,13 @@ struct TeamDispatchView: View {
                     }
                 }
 
-                if viewModel.filteredSendPool.isEmpty {
+                if viewModel.clips.isEmpty && !viewModel.workspaceVerified {
+                    emptyHintView(
+                        symbol: "doc.on.clipboard",
+                        title: viewModel.loadingWorkspace ? "Loading clips…" : "Clips couldn’t be checked",
+                        subtitle: viewModel.loadingWorkspace ? "Checking your team and clips." : "Refresh to try again."
+                    )
+                } else if viewModel.filteredSendPool.isEmpty {
                     emptyHintView(
                         symbol: "doc.on.clipboard",
                         title: viewModel.clips.isEmpty ? "No clips available yet" : "No clips match this filter",
@@ -4125,7 +4161,7 @@ struct TeamDispatchView: View {
                     .background(UniSyncTokens.color("signal.teamSub", effectiveScheme), in: Capsule())
                     .overlay(Capsule().stroke(UniSyncTokens.color("signal.teamBdr", effectiveScheme), lineWidth: 1))
                     .buttonStyle(MinimumTargetButtonStyle())
-                    .disabled(isRetrying || viewModel.sending || viewModel.loadingWorkspace)
+                    .disabled(isRetrying || viewModel.sending || viewModel.loadingWorkspace || !viewModel.workspaceVerified)
                     .accessibilityIdentifier("dispatch.retry.\(dv.dispatchID)")
                 }
             }
@@ -4291,7 +4327,7 @@ struct TeamDispatchView: View {
                     .padding(.horizontal, 10)
                     .background(UniSyncTokens.color("signal.teamSub", effectiveScheme), in: Capsule())
                     .buttonStyle(MinimumTargetButtonStyle())
-                    .disabled(isRetrying || viewModel.sending || viewModel.loadingWorkspace)
+                    .disabled(isRetrying || viewModel.sending || viewModel.loadingWorkspace || !viewModel.workspaceVerified)
                 }
             }
 

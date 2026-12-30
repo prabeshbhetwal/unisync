@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha";
+import { blake3 } from "@noble/hashes/blake3";
 import { encode } from "cborg";
-import { clip, clipTimestamp, colorContrast, middleTruncate, promoteClipInList } from "../src/clips";
+import { createRelaySessionRuntime } from "../src/App";
+import { clip, clipTimestamp, colorContrast, middleTruncate, promoteClipInList, type Clip } from "../src/clips";
 import {
   endpoint,
   inspectUri,
@@ -121,6 +123,51 @@ describe("relay crypto and wire compatibility", () => {
     const multiByte = clip("🚀".repeat(70_000), "text", "Browser");
     expect(multiByte.text.length).toBeLessThan(200_000);
     await expect(sealClip(access, multiByte)).rejects.toThrow(/200 KB/);
+  });
+
+  test("a native re-copy keeps complete local text only if the preview matches the entire payload", async () => {
+    const access = await session();
+    const now = Date.now();
+    const text = "📋".repeat(25_000);
+    const bytes = new TextEncoder().encode(text);
+    const prefix = bytes.slice(0, 8192);
+    for (const [label, local, size, hash, keep] of [
+      ["same", text, bytes.length, blake3(bytes), true],
+      ["changed tail", text.slice(0, -2) + "🌍", bytes.length, blake3(bytes), false],
+      ["wrong size", text, bytes.length + 1, blake3(bytes), false],
+      ["missing hash", text, bytes.length, undefined, false],
+    ] as const) {
+      const incoming = await openClip(access, await sealRawRecord(access, {
+        id: new Uint8Array(16).fill(0x11),
+        created_hlc: { physical_ms: now }, updated_hlc: { physical_ms: now + 1 },
+        primary_type: "Text", is_pinned: true,
+        representations: [{
+          rep_type: "Text", inline_data: Array.from(prefix), size_bytes: size,
+          blob_ref: { total_size_bytes: size, ...(hash ? { blob_hash: Array.from(hash) } : {}) },
+        }],
+      }));
+      expect(incoming?.textIsPreview).toBe(true);
+      const original = { ...clip(local, "text", "Browser", false), id: incoming!.id, created: now, updated: now };
+      let saved: Clip[] = [original];
+      const runtime = createRelaySessionRuntime({
+        transaction: async work => { await work(saved); },
+        saveClips: async items => { saved = items; },
+        notify: () => {}, onSessionChange: () => {}, onSyncingChange: () => {}, onClockBump: () => {},
+        receiveImpl: async s => ({ clips: [incoming!], nextSeq: s.afterSeq + 1, skipped: 0, hasMore: false }),
+      });
+      runtime.connect(access);
+      const stop = runtime.startSync(false);
+      try {
+        await runtime.transfer();
+        expect(saved[0].updated).toBe(now + 1);
+        expect(saved[0].pinned).toBe(true);
+        expect(saved[0]).not.toHaveProperty("previewOf");
+        expect(Boolean(saved[0].textIsPreview), label).toBe(!keep);
+        expect(saved[0].text).toBe(keep ? text : new TextDecoder().decode(prefix));
+      } finally {
+        stop();
+      }
+    }
   });
 
   test("decodes native blob_ref Image thumbnail and File manifest clips instead of dropping them", async () => {

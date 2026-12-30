@@ -41,8 +41,8 @@ import { ReceiptGlyph } from "./ReceiptBadge";
 interface Props {
   item: Clip;
   relayConnected?: boolean;
-  change: (item: Clip) => void;
-  copy: (item: Clip, plain?: boolean) => void;
+  change: (item: Clip) => Promise<boolean>;
+  copy: (item: Clip, plain?: boolean) => Promise<boolean>;
   promote?: (item: Clip) => void;
   remove: (item: Clip) => void;
   burnOtp?: (item: Clip) => void;
@@ -66,6 +66,7 @@ export function Inspector({
   notify,
 }: Props) {
   const [editing, edit] = useState(false),
+    [saving, setSaving] = useState(false),
     [draft, setDraft] = useState(""),
     [tag, setTag] = useState(""),
     [tagHint, setTagHint] = useState(""),
@@ -124,10 +125,9 @@ export function Inspector({
     );
   }
 
-  function switchSpace(target: ClipSpace) {
+  async function switchSpace(target: ClipSpace) {
     if (!item || target === space) return;
-    change({ ...item, space: target });
-    notify(`Moved to ${spaceLabels[target]} Space`);
+    if (await change({ ...item, space: target })) notify(`Moved to ${spaceLabels[target]} Space`);
   }
 
   return (
@@ -218,7 +218,7 @@ export function Inspector({
             {editing ? (
               <div
                 onKeyDown={(e) => {
-                  if (e.key === "Escape") {
+                  if (e.key === "Escape" && !saving) {
                     e.stopPropagation();
                     edit(false);
                   }
@@ -227,6 +227,7 @@ export function Inspector({
                 <textarea
                   autoFocus
                   aria-label="Edit clip"
+                  disabled={saving}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                 />
@@ -234,9 +235,14 @@ export function Inspector({
                   <button
                     type="button"
                     className="btn pri"
-                    onClick={() => {
-                      change({ ...item, text: draft });
-                      edit(false);
+                    disabled={saving}
+                    onClick={async () => {
+                      setSaving(true);
+                      try {
+                        if (await change({ ...item, text: draft })) edit(false);
+                      } finally {
+                        setSaving(false);
+                      }
                     }}
                   >
                     <CheckIcon size={13} />
@@ -245,6 +251,7 @@ export function Inspector({
                   <button
                     type="button"
                     className="btn"
+                    disabled={saving}
                     onClick={() => edit(false)}
                   >
                     Cancel
@@ -259,9 +266,8 @@ export function Inspector({
               <ClipView
                 item={item}
                 detail
-                onCopyOtp={(clipItem) => {
-                  copy(clipItem);
-                  flashCopied("main");
+                onCopyOtp={async (clipItem) => {
+                  if (await copy(clipItem)) flashCopied("main");
                 }}
                 onBurnOtp={burnOtp}
                 onDismissOtp={dismissOtp}
@@ -272,6 +278,9 @@ export function Inspector({
             )}
           </div>
 
+          {item.textIsPreview && !isOtp && (
+            <p className="muted detail-note">Preview only. Copy the full text on the sending device.</p>
+          )}
           {item.lazy && (
             <p className="muted detail-note">
               {item.kind === "image"
@@ -300,7 +309,7 @@ export function Inspector({
 
           <div className="detail-actions">
             <div className="actions">
-              {cleanUrlInfo?.cleaned && (
+              {!item.textIsPreview && cleanUrlInfo?.cleaned && (
                 <button
                   type="button"
                   className="btn pri"
@@ -327,14 +336,13 @@ export function Inspector({
               <button
                 type="button"
                 className={cleanUrlInfo?.cleaned ? "btn" : "btn pri"}
-                disabled={item.kind === "file" && !item.blob}
-                onClick={() => {
+                disabled={(item.kind === "file" && !item.blob) || (item.textIsPreview && !isOtp)}
+                onClick={async () => {
                   if (item.kind === "file") {
                     download(item);
                     return;
                   }
-                  copy(item);
-                  flashCopied("main");
+                  if (await copy(item)) flashCopied("main");
                 }}
               >
                 <span
@@ -375,7 +383,7 @@ export function Inspector({
                   Prettify JSON
                 </button>
               )}
-              {!isOtp && (
+              {!isOtp && !item.textIsPreview && (
                 <button
                   type="button"
                   className="btn"
@@ -404,7 +412,7 @@ export function Inspector({
                   Not a code
                 </button>
               )}
-              {!isOtp && ["html", "text", "code"].includes(item.kind) && (
+              {!isOtp && !item.textIsPreview && ["html", "text", "code"].includes(item.kind) && (
                 <button
                   type="button"
                   className="btn"
@@ -420,7 +428,7 @@ export function Inspector({
             </div>
 
             <div className="actions">
-              {item.kind !== "file" && (!item.lazy || item.blob) && !isOtp && (
+              {!item.textIsPreview && item.kind !== "file" && (!item.lazy || item.blob) && !isOtp && (
                 <button
                   type="button"
                   className="btn sm"
@@ -438,11 +446,11 @@ export function Inspector({
                 <PinIcon size={12} active={item.pinned} />
                 {item.pinned ? "Pinned" : "Pin"}
               </button>
-              {send && !item.lazy && (
+              {send && !item.lazy && !item.textIsPreview && (
                 <button
                   type="button"
                   className="btn sm"
-                  disabled={syncing}
+                  disabled={syncing || editing}
                   onClick={() => send(item)}
                 >
                   <SendIcon size={12} />

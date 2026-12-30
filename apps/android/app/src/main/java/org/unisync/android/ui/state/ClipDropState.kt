@@ -74,6 +74,12 @@ class ClipDropState {
         selectedIds = ids.toSet()
     }
 
+    fun clearSelection() {
+        selectedIds = emptySet()
+        selectionArmed = true
+        endDrag()
+    }
+
     fun clear() {
         selectedIds = emptySet()
         selectionArmed = false

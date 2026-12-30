@@ -7,6 +7,8 @@ Material You dynamic color is intentionally **off** so the 6 accents look identi
 
 Open **Teams → Teams & members** to create a team or join one. **Team Inbox** keeps incoming items separate from clipboard history. Use **Send to Team** for a shared batch or **Split & Route** to choose a different destination for each clip. For files going to your own paired devices, open **Transfers** and select the recipients.
 
+When you share new content from another Android app directly to a Team, UniSync saves a copy on this phone for review. Only the selected Team recipients receive that send. A clip already synced to your personal devices keeps its existing sharing history.
+
 You’ll also find **Spaces**, **Quick Shelf** and **Copied Stack** on the Teams tab. Long-press the launcher icon to open Team Inbox, Quick Shelf or Copied Stack directly.
 
 Open an image in **Clipboard** and choose **Extract text**. Recognition runs locally using [Tesseract4Android](https://github.com/adaptech-cz/Tesseract4Android/tree/4.9.0) and its bundled [English model](https://github.com/tesseract-ocr/tessdata_fast/blob/87416418657359cb625c412a48b6e1d6d41c29bd/eng.traineddata). The result becomes searchable and follows the image’s existing sync settings. The app does not send images to an OCR service.
@@ -26,6 +28,21 @@ you keep a typing keyboard. Download limits apply after capture.
 
 Gallery can offer several versions of a photo. UniSync can use a JPEG offered for a HEIC
 photo. If only an unsupported format is available, UniSync keeps it as a file.
+
+## Add new screenshots automatically
+
+1. Turn on **Background sync** and **Automatic clipboard sync**.
+2. In **Settings → Clipboard & sync rules**, turn on **Add new screenshots to Clips**.
+   Android requires full photo access to detect future screenshots. If you prefer to
+   grant access to one screenshot at a time, use **Share → UniSync** in Gallery.
+3. Choose **Copy screenshots on this phone**, **Share screenshots with paired devices**,
+   both, or neither. Leaving both off saves new screenshots in Clips on this phone only.
+
+All three options start off. Capture watches the primary storage **Screenshots** folder
+while the phone is unlocked. It checks for newly saved files whose names begin with
+**Screenshot**, including Samsung JPEG and PNG files up to 16 MiB. It skips existing
+photos and pauses when background sync or automatic clipboard sync is off. Switching
+off capture resets both choices. A receiving device's download rules still apply.
 
 ## Background capture with Samsung Keyboard or another keyboard
 

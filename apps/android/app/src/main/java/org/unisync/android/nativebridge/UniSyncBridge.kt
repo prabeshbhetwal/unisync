@@ -16,8 +16,10 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.unisync.android.BuildConfig
+import org.unisync.android.clipboard.mimeForName
 import org.unisync.android.security.AndroidKeystoreVault
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.collections.IndexedValue
 
 data class PasteItem(
     val id: String,
@@ -47,7 +49,11 @@ data class PasteItem(
     val smartLens: SmartLens? = null,
     val detectedEntities: List<DetectedEntity> = emptyList(),
     val ackedPeerIds: List<String> = emptyList(),
-    val gatedPeerIds: List<String> = emptyList()
+    val gatedPeerIds: List<String> = emptyList(),
+    val imageFiles: List<IndexedValue<String>> = emptyList(),
+    val updatedLogical: Long = 0,
+    val textSpilled: Boolean? = null,
+    val manifestSpilled: Boolean = false
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
     val isOtp: Boolean get() = otpInfo != null
@@ -328,14 +334,17 @@ object UniSyncBridge {
         text: String,
         html: String,
         sourceApp: String,
-        isSensitive: Boolean
+        isSensitive: Boolean,
+        teamOnly: Boolean
     ): String
 
     private external fun nativeCaptureImage(bytes: ByteArray, mimeType: String, sourceApp: String): String
-    private external fun nativeCaptureImageFile(path: String, mimeType: String, sourceApp: String): String
-    private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String): String
+    private external fun nativeCaptureScreenshot(bytes: ByteArray, mimeType: String, share: Boolean): String
+    private external fun nativeCaptureImageFile(path: String, mimeType: String, sourceApp: String, teamOnly: Boolean): String
+    private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String, teamOnly: Boolean): String
     private external fun nativeCleanupClipboardImports(): String
     private external fun nativePullBlob(itemId: String, outPath: String): String
+    private external fun nativeReadCachedImageComponent(itemId: String, fileEntryIndex: Int, maxBytes: Long): ByteArray?
     private external fun nativeItemText(itemId: String): String
     private external fun nativeGetClipboardDownloadPolicy(): String
     private external fun nativeSetClipboardDownloadPolicy(mode: String, limitBytes: Long, applyToCircle: Boolean): String
@@ -548,10 +557,11 @@ object UniSyncBridge {
         text: String,
         html: String? = null,
         sourceApp: String = "Android",
-        isSensitive: Boolean = false
+        isSensitive: Boolean = false,
+        teamOnly: Boolean = false
     ): JSONObject {
         ensureLoaded()
-        val res = JSONObject(nativeCaptureText(text, html ?: "", sourceApp, isSensitive))
+        val res = JSONObject(nativeCaptureText(text, html ?: "", sourceApp, isSensitive, teamOnly))
         bumpStateVersion()
         return res
     }
@@ -563,16 +573,23 @@ object UniSyncBridge {
         return res
     }
 
-    fun captureImageFile(path: String, mimeType: String, sourceApp: String = "Android"): JSONObject {
+    fun captureImageFile(path: String, mimeType: String, sourceApp: String = "Android", teamOnly: Boolean = false): JSONObject {
         ensureLoaded()
-        val res = JSONObject(nativeCaptureImageFile(path, mimeType, sourceApp))
+        val res = JSONObject(nativeCaptureImageFile(path, mimeType, sourceApp, teamOnly))
         bumpStateVersion()
         return res
     }
 
-    fun captureFiles(paths: List<String>, sourceApp: String = "Android"): JSONObject {
+    internal fun captureScreenshot(bytes: ByteArray, mime: String, share: Boolean): JSONObject {
         ensureLoaded()
-        val res = JSONObject(nativeCaptureFiles(JSONArray(paths).toString(), sourceApp))
+        val result = JSONObject(nativeCaptureScreenshot(bytes, mime, share))
+        if (result.optBoolean("ok")) bumpStateVersion()
+        return result
+    }
+
+    fun captureFiles(paths: List<String>, sourceApp: String = "Android", teamOnly: Boolean = false): JSONObject {
+        ensureLoaded()
+        val res = JSONObject(nativeCaptureFiles(JSONArray(paths).toString(), sourceApp, teamOnly))
         bumpStateVersion()
         return res
     }
@@ -587,6 +604,10 @@ object UniSyncBridge {
         if (res.optBoolean("ok")) bumpStateVersion()
         return res
     }
+
+    /** Blocking local read for image previews. A missing component never starts a transfer. */
+    fun readCachedImageComponent(itemId: String, fileEntryIndex: Int?, maxBytes: Long): ByteArray? =
+        if (libraryLoaded) nativeReadCachedImageComponent(itemId, fileEntryIndex ?: -1, maxBytes) else null
 
     /** Hydrates full plain text, HTML, and base64 RTF (including >64 KiB spilled text blobs). */
     fun itemText(itemId: String): ItemText? {
@@ -1004,7 +1025,23 @@ object UniSyncBridge {
             smartLens = SmartLens.fromWire(o.optNonBlankString("smart_lens")),
             detectedEntities = parseDetectedEntities(o.optJSONArray("detected_entities")),
             ackedPeerIds = parseStringArray(o.optJSONArray("acked_peer_ids")).distinct(),
-            gatedPeerIds = parseStringArray(o.optJSONArray("gated_peer_ids")).distinct()
+            gatedPeerIds = parseStringArray(o.optJSONArray("gated_peer_ids")).distinct(),
+            imageFiles = imageFiles(o.optJSONArray("file_entries"), o.optNonBlankString("mime_type")),
+            updatedLogical = o.optLong("updated_logical"),
+            textSpilled = o.opt("text_spilled") as? Boolean,
+            manifestSpilled = o.optBoolean("manifest_spilled")
         )
+    }
+}
+
+internal fun imageFiles(entries: JSONArray?, itemMime: String?): List<IndexedValue<String>> {
+    if (entries == null) return emptyList()
+    val declaredImage = entries.length() == 1 && itemMime?.startsWith("image/") == true
+    return (0 until entries.length()).mapNotNull { index ->
+        val entry = entries.optJSONObject(index) ?: return@mapNotNull null
+        val path = entry.optString("relative_path")
+        if (!entry.optBoolean("is_dir") && (declaredImage || mimeForName(path).startsWith("image/"))) {
+            IndexedValue(index, path)
+        } else null
     }
 }

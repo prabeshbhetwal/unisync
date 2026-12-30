@@ -63,10 +63,10 @@ class ShareCaptureModelTest {
         settle { model.outcome.value != null }
     }
 
-    private fun save(): Result<ShareBatch?> {
+    private fun save(teamOnly: Boolean = false): Result<ShareBatch?> {
         val out = CompletableDeferred<Result<ShareBatch?>>()
         CoroutineScope(Dispatchers.Main).launch {
-            out.complete(runCatching { checkNotNull(model.outcome.value?.pending).save() })
+            out.complete(runCatching { checkNotNull(model.outcome.value?.pending).save(teamOnly) })
         }
         settle { out.isCompleted }
         @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -115,6 +115,15 @@ class ShareCaptureModelTest {
         assertTrue(captured.isEmpty())
         SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
         assertFalse(stage.stageDir.exists())
+    }
+
+    @Test
+    fun preparingATeamShareKeepsTheCaptureOnThisPhone() {
+        open(text)
+        val staged = checkNotNull(save(teamOnly = true).getOrThrow())
+        assertTrue(staged.teamOnly)
+        assertTrue(captured.single().teamOnly)
+        assertTrue(model.saved.value?.teamOnly == true)
     }
 
     @Test

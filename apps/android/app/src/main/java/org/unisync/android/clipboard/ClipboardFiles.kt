@@ -170,13 +170,20 @@ internal object RecentClipboardWrites {
     private fun digest(text: String) = computePayloadHash(emptyList(), listOf(ClipText(text)))
 
     fun remember(context: Context, clip: ClipData) {
-        if (!UniSyncPrefs.shizukuCapture(context)) return
-        val text = clip.getItemAt(0).text?.toString() ?: return
-        writes.put(digest(text), SystemClock.elapsedRealtime())
+        val now = SystemClock.elapsedRealtime()
+        writes.put("${clip.description.label.hashCode()}:${computeClipHash(clip)}", now)
+        if (UniSyncPrefs.shizukuCapture(context)) {
+            clip.getItemAt(0).text?.toString()?.let { writes.put(digest(it), now) }
+        }
     }
 
-    fun matches(text: String): Boolean {
-        val written = writes.get(digest(text)) ?: return false
+    fun matches(text: String): Boolean = recent(digest(text))
+
+    fun matches(clip: ClipData, payload: CapturePayload): Boolean =
+        recent("${clip.description.label.hashCode()}:${payload.contentHash}")
+
+    private fun recent(key: String): Boolean {
+        val written = writes.get(key) ?: return false
         return SystemClock.elapsedRealtime() - written in 0L..3_000L
     }
 }
@@ -244,7 +251,8 @@ internal fun Context.applyIncomingClipboard(
             ?.getLong(REMOTE_CLIP_REVISION)?.takeIf { it > 0 }
         when {
             previousRemote != null -> {
-                if (previousRemote >= revision) return
+                if (previousRemote > revision) return
+                if (previousRemote == revision && (current.extras?.getLong(REMOTE_CLIP_LOGICAL) ?: 0) > item.updatedLogical) return
             }
             current.timestamp > 0 -> {
                 if (current.timestamp >= revision) return

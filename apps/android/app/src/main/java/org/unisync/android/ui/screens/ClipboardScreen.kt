@@ -1,12 +1,14 @@
 package org.unisync.android.ui.screens
 
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,8 +33,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SwipeToDismissBox
@@ -42,7 +42,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
@@ -52,17 +51,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -83,13 +86,12 @@ import org.unisync.android.ui.components.UniSyncFilterChips
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncSearchField
+import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipActions
-import org.unisync.android.ui.state.copyTogether
 import org.unisync.android.ui.state.deleteTogether
 import org.unisync.android.ui.state.muteOtpSender
 import org.unisync.android.ui.state.otpSender
-import org.unisync.android.ui.state.pinTogether
 import org.unisync.android.ui.state.spokenSummary
 import org.unisync.android.ui.WorkspacePage
 import org.unisync.android.ui.SyncClipMenu
@@ -151,12 +153,14 @@ fun ClipboardScreen(
     dropState: ClipDropState = remember { ClipDropState() },
     edgeTimelineSide: EdgeTimelineSide = EdgeTimelineSide.RIGHT,
     onDrop: (DropTarget) -> Unit = {},
-    onPairDevice: () -> Unit = {}
+    onPairDevice: () -> Unit = {},
+    onRequestDelete: ((List<PasteItem>) -> Unit)? = null
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
-    val fabExpanded by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
+    val largeText = LocalDensity.current.fontScale >= 1.5f
     var detailId by rememberSaveable { mutableStateOf<String?>(null) }
+    var detailImage by rememberSaveable { mutableStateOf(0) }
     var receiptItemId by remember { mutableStateOf<String?>(null) }
     // PRO-86 Wave 2: in-app sharing reuses the compact bottom share sheet.
     val share = viewModel<InAppShare>()
@@ -186,41 +190,53 @@ fun ClipboardScreen(
     val sections = remember(items, nowMs / 60_000L) { buildSections(items, nowMs) }
 
     fun requestDelete(clips: List<PasteItem>) {
-        if (clips.any { it.isPinned }) {
+        if (onRequestDelete != null) {
+            onRequestDelete(clips)
+        } else if (clips.any { it.isPinned }) {
             confirmPinned = clips
         } else {
             actions.deleteTogether(clips)
             clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
+            if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
         }
     }
 
-    // PRO-86 Wave 2: selection stays calm in the dock until a drag reveals Drop & Queue targets.
+    // PRO-86 Wave 2: selection moves bulk actions to the floating bottom action dock; dragging reveals Drop & Queue.
     val selectionActive = dropState.selectionArmed || dropState.selectionActive
     val selectableIds = remember(items) { items.filterNot { it.isOtp }.map { it.id } }
     val selectedClips = items.filter { it.id in dropState.selectedIds }
 
+    LaunchedEffect(selectionActive) {
+        if (selectionActive) expandedId = null
+    }
+    BackHandler(enabled = !selectionActive && expandedId != null) {
+        expandedId = null
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(start = UniSyncSpacing.screen, end = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (selectionActive) {
-                    if (dropState.selectionActive) {
-                        val hidden = dropState.selectedIds.size - selectedClips.size
-                        Text(
-                            "${selectedClips.size} selected" + if (hidden > 0) " · $hidden hidden" else "",
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = c.text.secondary
-                        )
-                        TextButton(onClick = { dropState.selectAll(selectableIds) }) { Text("All") }
-                        TextButton(onClick = dropState::clear) { Text("Clear") }
-                    } else {
-                        Text("Select clips", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                    }
-                    TextButton(onClick = dropState::clear) { Text("Done", color = c.accent.fg) }
-                } else {
+            if (selectionActive) {
+                val summaryText = SelectionDockLogic.selectionSummary(selectedClips.size, dropState.selectedIds.size)
+                val showClear = SelectionDockLogic.showClearAction(
+                    visibleSelected = selectedClips.size,
+                    totalSelected = dropState.selectedIds.size,
+                    selectableCount = selectableIds.size
+                )
+                SelectionHeaderRow(
+                    summaryText = summaryText,
+                    hasSelection = dropState.selectionActive,
+                    showClear = showClear,
+                    canSelectAll = selectableIds.isNotEmpty(),
+                    largeText = largeText,
+                    onSelectAll = { dropState.selectAll(selectableIds) },
+                    onClearSelection = dropState::clearSelection,
+                    onDone = dropState::clear
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = UniSyncSpacing.screen, end = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     UniSyncSearchField(
                         value = query,
                         onValueChange = onQueryChange,
@@ -271,24 +287,13 @@ fun ClipboardScreen(
                             }
                         }
                     }
-                    TextButton(onClick = { dropState.selectionArmed = true }) { Text("Select") }
-                }
-            }
-            if (selectionActive) {
-                ClipSelectionBar(
-                    clips = selectedClips,
-                    peers = peers,
-                    onCopy = { actions.copyTogether(selectedClips) },
-                    onShare = { share.open(selectedClips) },
-                    onSetPinned = { actions.pinTogether(selectedClips, it) },
-                    onDelete = { requestDelete(selectedClips) },
-                    onSendTo = onDrop,
-                    onSendToTeam = {
-                        val ids = selectedClips.joinToString(",") { it.id }
-                        dropState.clear()
-                        onWorkspace(WorkspacePage.DISPATCH, ids)
+                    if (selectableIds.isNotEmpty()) {
+                        TextButton(
+                            onClick = { dropState.selectionArmed = true },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("Select") }
                     }
-                )
+                }
             }
             UniSyncFilterChips(
                 options = ClipFilter.contentFilters,
@@ -319,6 +324,7 @@ fun ClipboardScreen(
                     },
                     // Offered only when the engine has answered, so "none" is known and not assumed.
                     onPairDevice = onPairDevice.takeIf { status != null && peers.none { !it.isSelf } },
+                    onSyncClipboard = actions::captureNow,
                     onAddTile = { requestAddTile(context, actions) }
                 )
             } else {
@@ -329,8 +335,8 @@ fun ClipboardScreen(
                         start = UniSyncSpacing.screen,
                         end = UniSyncSpacing.screen,
                         top = 8.dp,
-                        // The scaffold reserves the dock. Leave room for Sync clipboard.
-                        bottom = 88.dp
+                        // Scaffold reserves the floating dock; keep comfortable bottom breathing room.
+                        bottom = 24.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
                 ) {
@@ -360,12 +366,25 @@ fun ClipboardScreen(
                                 }
                             )
                             val selectable = selectionActive && !item.isOtp
+                            val otpBlockedInSelection = selectionActive && item.isOtp
                             val selected = item.id in dropState.selectedIds
+                            val rowModifier = when {
+                                selectable -> Modifier
+                                    .clearAndSetSemantics { }
+                                    .focusProperties { canFocus = false }
+                                otpBlockedInSelection -> Modifier
+                                    .alpha(0.55f)
+                                    .clearAndSetSemantics {
+                                        contentDescription = "Verification code, not included in bulk selection"
+                                    }
+                                    .focusProperties { canFocus = false }
+                                else -> Modifier
+                            }
                             Box {
                             SwipeToDismissBox(
                                 state = dismissState,
-                                // While selecting, TalkBack reads the checkbox on top, not the card under it.
-                                modifier = if (selectable) Modifier.clearAndSetSemantics { } else Modifier,
+                                // While selecting, TalkBack and focus target only the selection row, not card buttons.
+                                modifier = rowModifier,
                                 gesturesEnabled = !selectionActive,
                                 backgroundContent = {
                                     val direction = dismissState.dismissDirection
@@ -414,7 +433,7 @@ fun ClipboardScreen(
                                 }
                             ) {
                                 val receiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
-                                val isExpanded = expandedId == item.id
+                                val isExpanded = !selectionActive && expandedId == item.id
                                 if (item.isOtp) {
                                     OtpClipCard(
                                         item = item,
@@ -443,7 +462,8 @@ fun ClipboardScreen(
                                         onTogglePin = { actions.togglePin(item) },
                                         onShare = { share.open(listOf(item)) },
                                         onDelete = { requestDelete(listOf(item)) },
-                                        onOpenDetail = { detailId = item.id },
+                                        onOpenDetail = { detailImage = 0; detailId = item.id },
+                                        onOpenImage = { position -> detailImage = position; detailId = item.id },
                                         onActivateEntity = { entity -> actions.activateEntity(entity, sourceItem = item) },
                                         receiptState = receiptState,
                                         onOpenReceipts = { receiptItemId = item.id },
@@ -457,20 +477,18 @@ fun ClipboardScreen(
                                         onCopyValue = { actions.copyValue(it, sourceItem = item) },
                                         onCopyCleanUrl = { actions.copyCleanUrl(item) },
                                         onOpenLink = { clean -> actions.openClipUrl(item, clean) },
-                                        onCopyFencedCode = { actions.copyFencedCode(item) }
+                                        onCopyFencedCode = { actions.copyFencedCode(item) },
+                                        selectionMode = selectable,
+                                        selected = selected
                                     )
                                 }
                             }
                             if (selectable) {
-                                // Selection veil: taps toggle selection; the dock stays calm until a drag starts.
+                                // Unified selection hit target: no card controls intercept taps or focus while selecting.
                                 Box(
                                     modifier = Modifier
                                         .matchParentSize()
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(
-                                            if (selected) c.accent.subtle
-                                            else c.surface.canvas.copy(alpha = 0.45f)
-                                        )
                                         .toggleable(
                                             value = selected,
                                             role = Role.Checkbox,
@@ -478,35 +496,19 @@ fun ClipboardScreen(
                                         )
                                         .semantics { contentDescription = item.spokenSummary() }
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopStart)
-                                        .padding(10.dp)
-                                        .size(24.dp)
-                                        .clip(CircleShape)
-                                        .background(if (selected) c.accent.solid else c.surface.floating)
-                                        .border(
-                                            1.dp,
-                                            if (selected) c.accent.solid else c.border.default,
-                                            CircleShape
-                                        ),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (selected) {
-                                        Icon(
-                                            UniSyncIcons.Check,
-                                            contentDescription = null,
-                                            tint = c.accent.onSolid,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                }
                                 if (selected) {
                                     ClipDragHandle(
                                         dropState, onDrop,
-                                        Modifier.align(Alignment.TopEnd).padding(6.dp)
+                                        Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 4.dp)
                                     )
                                 }
+                            } else if (otpBlockedInSelection) {
+                                // Absorb stray taps on verification codes during bulk selection without blocking list scroll.
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .pointerInput(item.id) { detectTapGestures { } }
+                                )
                             }
                             }
                         }
@@ -539,19 +541,6 @@ fun ClipboardScreen(
             listState = listState,
             side = edgeTimelineSide
         )
-
-        ExtendedFloatingActionButton(
-            onClick = actions::captureNow,
-            expanded = fabExpanded,
-            icon = { Icon(UniSyncIcons.Capture, contentDescription = "Sync clipboard") },
-            text = { Text("Sync clipboard", style = MaterialTheme.typography.labelLarge) },
-            containerColor = c.accent.solid,
-            contentColor = c.accent.onSolid,
-            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(start = UniSyncSpacing.screen, end = UniSyncSpacing.screen, bottom = 12.dp)
-        )
     }
 
     val detailItem = detailId?.let { id -> items.firstOrNull { it.id == id } }
@@ -559,6 +548,7 @@ fun ClipboardScreen(
         val detailReceiptState = computeDeliveryReceiptState(detailItem, peers, thisDeviceId)
         ClipDetailSheet(
             item = detailItem,
+            initialImage = detailImage,
             thisDeviceId = thisDeviceId,
             workspaceActions = {
                 SyncClipMenu(detailItem.id, peers, actions)
@@ -692,6 +682,7 @@ fun ClipboardScreen(
                         confirmPinned = emptyList()
                         actions.deleteTogether(clips)
                         clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
+                        if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
                 ) { Text("Delete") }
@@ -730,11 +721,90 @@ private fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Unit
 }
 
 @Composable
+private fun SelectionHeaderRow(
+    summaryText: String,
+    hasSelection: Boolean,
+    showClear: Boolean,
+    canSelectAll: Boolean,
+    largeText: Boolean,
+    onSelectAll: () -> Unit,
+    onClearSelection: () -> Unit,
+    onDone: () -> Unit
+) {
+    val c = UniSyncTheme.colors
+    if (largeText) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = UniSyncSpacing.screen, end = 8.dp, bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = summaryText,
+                modifier = Modifier.fillMaxWidth().announced(),
+                style = MaterialTheme.typography.titleSmall,
+                color = if (hasSelection) c.text.primary else c.text.secondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (showClear) {
+                    TextButton(onClick = onClearSelection, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Clear")
+                    }
+                } else if (canSelectAll) {
+                    TextButton(onClick = onSelectAll, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Select all")
+                    }
+                }
+                TextButton(onClick = onDone, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Done", color = c.accent.fg)
+                }
+            }
+        }
+    } else {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .padding(start = UniSyncSpacing.screen, end = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = summaryText,
+                modifier = Modifier.weight(1f).announced(),
+                style = MaterialTheme.typography.titleSmall,
+                color = if (hasSelection) c.text.primary else c.text.secondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (showClear) {
+                TextButton(onClick = onClearSelection, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Clear")
+                }
+            } else if (canSelectAll) {
+                TextButton(onClick = onSelectAll, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Select all")
+                }
+            }
+            TextButton(onClick = onDone, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Done", color = c.accent.fg)
+            }
+        }
+    }
+}
+
+@Composable
 private fun EmptyFeed(
     searching: Boolean,
     filter: ClipFilter,
     onClearFilters: () -> Unit,
     onPairDevice: (() -> Unit)?,
+    onSyncClipboard: () -> Unit,
     onAddTile: () -> Unit
 ) {
     val c = UniSyncTheme.colors
@@ -743,7 +813,7 @@ private fun EmptyFeed(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(start = 32.dp, end = 32.dp, top = 24.dp, bottom = 88.dp),
+            .padding(start = 32.dp, end = 32.dp, top = 24.dp, bottom = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -770,7 +840,7 @@ private fun EmptyFeed(
                 searching -> "Clear the filters to show all clips."
                 // Android 10 and later only let UniSync read a copy when the user asks for it.
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
-                    "Copy something, then tap the Sync clipboard tile in Quick Settings."
+                    "Copy something, then tap Sync clipboard above or use the Quick Settings tile."
                 else -> "Copy something and it will appear here, encrypted."
             },
             style = MaterialTheme.typography.bodySmall,
@@ -783,6 +853,11 @@ private fun EmptyFeed(
             }
         } else {
             Spacer(Modifier.height(16.dp))
+            if (!isCodes) {
+                TextButton(onClick = onSyncClipboard, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Sync clipboard", color = c.accent.fg)
+                }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !isCodes) {
                 TextButton(onClick = onAddTile, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text("Add tile", color = c.accent.fg)

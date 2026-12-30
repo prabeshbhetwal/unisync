@@ -59,8 +59,9 @@ class ClipBatchActionsTest {
     }
 
     @Test
-    fun aFileIsOnlyCopiedByItself() {
+    fun attachmentsCanBeCopiedTogetherButNotMixedWithText() {
         assertTrue(canCopyTogether(listOf(file)))
+        assertTrue(canCopyTogether(listOf(file, file.copy(id = "screenshot", primaryType = "Image"))))
         assertFalse(canCopyTogether(listOf(file, testClip("one"))))
         assertFalse(canCopyTogether(emptyList()))
     }

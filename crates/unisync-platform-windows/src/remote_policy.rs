@@ -182,8 +182,9 @@ impl WindowsRemoteRevisionState {
         }
     }
 
-    pub fn note_explicit_write(&mut self) {
+    pub fn note_explicit_write(&mut self, observed_at_ms: u64) {
         self.last_passive_remote_seq = None;
+        self.note_ignored_local_change(observed_at_ms);
     }
 
     pub fn latest_local_hlc(&self) -> Option<HlcTimestamp> {
@@ -513,8 +514,10 @@ mod tests {
         revision.note_remote_applied(a, Some(52));
         assert_eq!(revision.can_commit_remote_paste(51, 52, false, b), Ok(()));
         assert!(revision.can_commit_remote_paste(51, 53, false, b).is_err());
-        revision.note_explicit_write();
+        revision.note_explicit_write(2_002);
         assert!(revision.can_commit_remote_paste(51, 52, false, b).is_err());
+        assert!(revision.can_accept_remote_paste(53, Some(53), false, true, b).is_err());
+        assert!(revision.can_accept_remote_paste(53, Some(53), false, true, HlcTimestamp::new(2_003, 0, dev(2))).is_ok());
     }
 
     #[test]

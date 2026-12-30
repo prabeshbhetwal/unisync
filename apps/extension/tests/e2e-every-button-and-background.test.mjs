@@ -347,6 +347,56 @@ function createBackgroundHarness({
   };
 }
 
+test("desktop copy uses full UTF-8 text and refuses an unsupported host's preview", async () => {
+  const text = "é".repeat(50_000);
+  const preview = text.slice(0, 4096);
+  let desktopReply = { ok: true, data: { text } };
+  const harness = createBackgroundHarness({
+    nativeHandler(_host, msg) {
+      if (msg.op === "ping") return { ok: true, data: { desktop_active: true } };
+      if (msg.op === "list") {
+        return { ok: true, data: [
+          { id: "large", type: "Text", preview, size_bytes: 100_000 },
+          { id: "short", type: "Text", preview: "café", size_bytes: 5 },
+        ] };
+      }
+      if (msg.op === "get_text") return desktopReply;
+      throw Error(`Unexpected op: ${msg.op}`);
+    },
+  });
+  const writes = [];
+  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { writeText: async (value) => writes.push(value) } },
+  });
+  try {
+    const { items: [large, short] } = await harness.invoke({ type: "NATIVE_LIST" });
+    assert.equal(clipboard.getPrimaryQuickAction(large).label, "Copy full text");
+    assert.equal(harness.nativeCalls.some(({ msg }) => msg.op === "get_text"), false);
+    await clipboard.copyDesktopText(large, harness.invoke);
+    assert.deepEqual(writes, [text]);
+    assert.deepEqual(harness.nativeCalls.at(-1).msg, { op: "get_text", item_id: "large" });
+
+    desktopReply = { ok: false, error: "unsupported native-host op 'get_text'" };
+    await assert.rejects(clipboard.copyDesktopText(large, harness.invoke), /Copy this clip in UniSync Desktop/);
+    assert.deepEqual(writes, [text]);
+    const calls = harness.nativeCalls.length;
+    await clipboard.copyDesktopText(short, harness.invoke);
+    assert.deepEqual(writes, [text, "café"]);
+    assert.equal(harness.nativeCalls.length, calls);
+
+    const denied = await harness.invokeFrom({ url: "https://example.invalid" }, {
+      type: "NATIVE_GET_TEXT", item_id: "large",
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(harness.nativeCalls.length, calls);
+  } finally {
+    if (navigatorDescriptor) Object.defineProperty(globalThis, "navigator", navigatorDescriptor);
+    else delete globalThis.navigator;
+  }
+});
+
 test("manifest.json declares alarms permission for MV3 service worker wake", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(extDir, "manifest.json"), "utf8"));
   assert.equal(manifest.manifest_version, 3);

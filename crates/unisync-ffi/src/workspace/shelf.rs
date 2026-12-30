@@ -18,7 +18,7 @@ use unisync_core::{
 };
 use unisync_protocol::{
     ColorInfo, DeviceId, DispatchId, PasteRecord, PasteType, SmartLens, SpaceId, TeamCircleId,
-    UserId, DEFAULT_MAX_INLINE_BYTES,
+    UserId,
 };
 use uuid::Uuid;
 
@@ -1114,7 +1114,7 @@ fn shelf_clip_to_json(
     let clipboard_html = rec
         .representations
         .iter()
-        .find(|r| r.rep_type == PasteType::Html)
+        .find(|r| r.rep_type == PasteType::Html && r.blob_ref.is_none())
         .and_then(|r| r.inline_data.as_deref())
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .map(str::to_string);
@@ -1165,6 +1165,8 @@ fn shelf_clip_to_json(
         "total_size_bytes": rec.total_size_bytes,
         "file_name": blob_ref.and_then(|b| b.file_name.clone()),
         "file_entries": file_entries,
+        "manifest_spilled": rec.representations.iter().any(|r| r.mime_type == unisync_core::SPILLED_MANIFEST_MIME),
+        "text_spilled": crate::text_spilled(rec),
         "image_width": blob_ref.and_then(|b| b.image_width),
         "image_height": blob_ref.and_then(|b| b.image_height),
         "thumbnail_b64": blob_ref.and_then(|b| b.thumbnail_bytes.as_ref().map(|bytes| B64.encode(bytes))),
@@ -2282,42 +2284,7 @@ async fn handle_clip_copy(engine: Arc<UniSyncEngine>, args: Value) -> Result<Val
         .filter(|r| !r.is_deleted && r.expires_at_ms.is_none_or(|exp| exp > now))
         .ok_or_else(|| format!("clip {id} not found"))?;
 
-    // Hydrate spilled inline text/HTML representations cleanly.
-    let origin = Some(rec.origin_device_id);
-    for rep in &mut rec.representations {
-        if !matches!(
-            rep.rep_type,
-            PasteType::Text | PasteType::Url | PasteType::Color | PasteType::Html
-        ) {
-            continue;
-        }
-        let Some(bref) = rep.blob_ref.as_ref() else {
-            continue;
-        };
-        if rep.inline_data.is_some() {
-            continue;
-        }
-        // Rich HTML may be omitted if plain text is available, but never silently write a
-        // filename, truncated preview or empty string when the text fetch failed.
-        let required = matches!(
-            rep.rep_type,
-            PasteType::Text | PasteType::Url | PasteType::Color
-        );
-        if bref.total_size_bytes > DEFAULT_MAX_INLINE_BYTES as u64 {
-            if required {
-                return Err("Text is too large to copy from Quick Shelf.".into());
-            }
-            continue;
-        }
-        match engine.load_representation_bytes(id, rep, origin).await {
-            Ok(bytes) => rep.inline_data = Some(bytes),
-            Err(_) if required => {
-                return Err("The full clip is unavailable. Download it first.".into())
-            }
-            Err(_) => {}
-        }
-    }
-    require_visible(&engine, id)?;
+    super::load_clip_text(&engine, &mut rec, false).await?;
     let plain_text = rec.plain_text_preview().unwrap_or_default();
     let html = rec
         .representations
@@ -3398,6 +3365,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hidden["total_hits"], 0);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn copy_never_substitutes_an_inline_preview_for_long_text() {
+        let dir = tempdir().unwrap();
+        let engine = start_synthetic_engine(dir.path(), "Long text").await;
+        let text = "Spilled αβγ".repeat(8000);
+        let record = engine.capture_local_text(text.clone(), None, None, &probe("Editor"))
+            .await.unwrap().unwrap();
+        let blob = record.representations[0].blob_ref.as_ref().unwrap();
+        let copy = || handle(engine.clone(), "clip.copy", json!({"item_id": record.id}));
+        let copied = copy().await.unwrap();
+        assert_eq!(copied["text"].as_str().unwrap().len(), text.len());
+        assert_eq!(copied["text"], text);
+        engine.blob_store().delete_blob(&blob.blob_hash).unwrap();
+        assert!(copy().await.is_err());
         engine.shutdown();
     }
 

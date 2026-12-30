@@ -6,7 +6,7 @@ import org.unisync.android.nativebridge.UniSyncBridge
 
 /** The engine cuts the preview of a long clip, so the preview alone may be only its first part. */
 internal val PasteItem.previewIsWholeText: Boolean
-    get() = totalSizeBytes <= previewText.encodeToByteArray().size.toLong()
+    get() = textSpilled?.not() ?: (totalSizeBytes <= previewText.encodeToByteArray().size.toLong())
 
 /** The clip's type and first words, for TalkBack. A code is named, never read out. */
 internal fun PasteItem.spokenSummary(): String {
@@ -23,6 +23,5 @@ internal fun loadWholeText(
     load: (String) -> ItemText? = UniSyncBridge::itemText
 ): String? {
     if (item.previewIsWholeText) return item.previewText
-    val full = runCatching { load(item.id) }.getOrNull() ?: return null
-    return full.text ?: item.previewText
+    return runCatching { load(item.id)?.text }.getOrNull()
 }

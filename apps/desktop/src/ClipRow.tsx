@@ -1,6 +1,7 @@
 import { memo, type MouseEvent } from "react";
 import { fileName, imageDetails, kindOf, linkDetails } from "./clips";
 import { KindBadge, languageName } from "./KindBadge";
+import { imageEntries, Thumbnail } from "./FileImageGallery";
 import {
   CheckIcon,
   PinIcon,
@@ -77,6 +78,17 @@ export interface ClipRowProps {
   handlers: ClipRowHandlers;
 }
 
+function HistoryBadge({ item, sensitive }: Pick<ClipRowProps, "item" | "sensitive">) {
+  if (sensitive) return <KindBadge item={{ ...item, thumbnail_data_url: null }} />;
+  if (item.blob_cached_locally && !item.thumbnail_data_url) {
+    const index = item.primary_type === "File" ? imageEntries(item)[0]?.index : undefined;
+    if (item.primary_type === "Image" || index !== undefined) {
+      return <span className="kind-badge k-image"><Thumbnail id={item.id} index={index} badge /></span>;
+    }
+  }
+  return <KindBadge item={item} />;
+}
+
 /** One clip in the history list. Selecting a clip renders only the two rows that changed. */
 export const ClipRow = memo(function ClipRow({
   item, title, detail, active, checked, selecting, menuTarget, work, showSpace, sensitive,
@@ -112,7 +124,7 @@ export const ClipRow = memo(function ClipRow({
       >
         {checked && <CheckIcon size={12} aria-hidden="true" />}
       </button>
-      <KindBadge item={item} />
+      <HistoryBadge item={item} sensitive={sensitive} />
       <div className="row-copy">
         <div className="row-title">
           <span className="trunc">{title}</span>

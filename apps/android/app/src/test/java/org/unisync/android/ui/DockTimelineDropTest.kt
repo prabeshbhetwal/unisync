@@ -11,9 +11,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.unisync.android.nativebridge.PeerInfo
+import org.unisync.android.testClip
 import org.unisync.android.ui.components.DockNavigationLogic
 import org.unisync.android.ui.components.DockTab
 import org.unisync.android.ui.components.EdgeTimelineLogic
+import org.unisync.android.ui.screens.SelectionDockLogic
 import org.unisync.android.ui.state.ClipDropLogic
 import org.unisync.android.ui.state.ClipDropState
 import org.unisync.android.ui.state.ClipFilter
@@ -68,6 +71,75 @@ class DockTimelineDropTest {
     fun `reselecting the active tab is detected for scroll-to-top`() {
         assertTrue(DockNavigationLogic.isReselect(DockTab.CLIPS, DockTab.CLIPS))
         assertFalse(DockNavigationLogic.isReselect(DockTab.CLIPS, DockTab.CODES))
+    }
+
+    @Test
+    fun `dock uses distinct filled and outlined icons for every tab`() {
+        DockNavigationLogic.orderedTabs.forEach { tab ->
+            assertTrue(
+                "${tab.label} should use distinct selected/unselected icons",
+                tab.selectedIcon != tab.unselectedIcon
+            )
+        }
+    }
+
+    @Test
+    fun `navigation switches to side rail on landscape and tablets while bottom dock adapts to mode`() {
+        assertFalse(DockNavigationLogic.useNavigationRail(360f))
+        assertFalse(DockNavigationLogic.useNavigationRail(599f))
+        assertTrue(DockNavigationLogic.useNavigationRail(600f))
+        assertTrue(DockNavigationLogic.useNavigationRail(840f))
+
+        assertEquals(BottomDockMode.NAVIGATION, resolveBottomDockMode(dragging = false, selecting = false, useRail = false))
+        assertEquals(BottomDockMode.NONE, resolveBottomDockMode(dragging = false, selecting = false, useRail = true))
+        assertEquals(BottomDockMode.SELECTION, resolveBottomDockMode(dragging = false, selecting = true, useRail = false))
+        assertEquals(BottomDockMode.SELECTION, resolveBottomDockMode(dragging = false, selecting = true, useRail = true))
+        assertEquals(BottomDockMode.DROP_TARGETS, resolveBottomDockMode(dragging = true, selecting = true, useRail = false))
+        assertEquals(BottomDockMode.DROP_TARGETS, resolveBottomDockMode(dragging = true, selecting = true, useRail = true))
+    }
+
+    @Test
+    fun `equal slots apply when labels fit cleanly and horizontal scroll guards extreme narrow widths`() {
+        val normalWidths = listOf(28f, 35f, 54f, 46f, 30f)
+        assertTrue(DockNavigationLogic.useEqualSlotWeights(normalWidths, 12f, 37f, 379f))
+        assertFalse(DockNavigationLogic.needsHorizontalScroll(normalWidths, 1f, 8f, 20f, 296f))
+
+        val hugeWidths = listOf(110f, 120f, 160f, 140f, 110f)
+        assertFalse(DockNavigationLogic.useEqualSlotWeights(hugeWidths, 4f, 20f, 240f))
+        val minScale = DockNavigationLogic.labelScale(hugeWidths, 4f, 20f, 240f)
+        assertTrue(DockNavigationLogic.needsHorizontalScroll(hugeWidths, minScale, 4f, 20f, 240f))
+        assertEquals("7", DockNavigationLogic.badgeText(7))
+        assertEquals("99", DockNavigationLogic.badgeText(99))
+        assertEquals("99+", DockNavigationLogic.badgeText(142))
+    }
+
+    @Test
+    fun `selection dock helpers keep Clear distinct from Done and build overflow targets`() {
+        val a = testClip("first", id = "a").copy(isPinned = false)
+        val b = testClip("second", id = "b").copy(isPinned = true)
+
+        assertEquals("Select clips", SelectionDockLogic.selectionSummary(0, 0))
+        assertEquals("2 selected", SelectionDockLogic.selectionSummary(2, 2))
+        assertEquals("1 selected · 2 hidden", SelectionDockLogic.selectionSummary(1, 3))
+
+        assertFalse(SelectionDockLogic.showClearAction(visibleSelected = 0, totalSelected = 0, selectableCount = 3))
+        assertFalse(SelectionDockLogic.showClearAction(visibleSelected = 1, totalSelected = 1, selectableCount = 3))
+        assertTrue(SelectionDockLogic.showClearAction(visibleSelected = 3, totalSelected = 3, selectableCount = 3))
+        assertTrue(SelectionDockLogic.showClearAction(visibleSelected = 0, totalSelected = 2, selectableCount = 3))
+
+        assertEquals("Pin", SelectionDockLogic.pinActionLabel(listOf(a, b)))
+        assertEquals("Unpin", SelectionDockLogic.pinActionLabel(listOf(b)))
+        assertEquals("Pin selected clips", SelectionDockLogic.pinContentDescription(listOf(a)))
+        assertEquals("Unpin selected clips", SelectionDockLogic.pinContentDescription(listOf(b)))
+
+        val peers = listOf(
+            PeerInfo("self", "This Phone", "android", isSelf = true, connected = true, transportTier = "local"),
+            PeerInfo("mac", "Mac Studio", "macos", isSelf = false, connected = true, transportTier = "lan"),
+            PeerInfo("pc", "Office PC", "windows", isSelf = false, connected = false, transportTier = null)
+        )
+        val targets = SelectionDockLogic.buildMoreTargets(peers)
+        assertEquals(listOf("Mac Studio", "Office PC", "Paste Queue"), targets.map { it.label })
+        assertEquals(listOf(true, false, true), targets.map { ClipDropLogic.acceptsDrop(it) })
     }
 
     // ── Edge timeline ────────────────────────────────────────────────────
@@ -177,8 +249,12 @@ class DockTimelineDropTest {
         assertEquals(setOf("a", "b", "c"), state.selectedIds)
         state.toggle("b")
         assertEquals(setOf("a", "c"), state.selectedIds)
+        state.clearSelection()
+        assertFalse(state.selectionActive)
+        assertTrue(state.selectionArmed)
         state.clear()
         assertFalse(state.selectionActive)
+        assertFalse(state.selectionArmed)
         assertFalse(state.beginDrag()) // empty selection cannot start a drag
     }
 

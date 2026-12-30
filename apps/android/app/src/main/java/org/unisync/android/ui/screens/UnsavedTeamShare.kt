@@ -81,8 +81,8 @@ internal fun UnsavedTeamsDestination(
             )
         }
         Text(
-            "Nothing has been saved or sent yet. Sending saves this to UniSync, which also syncs it with your own " +
-                "devices, checks it for private details, and sends it to your team if nothing needs a look first.",
+            "UniSync saves a copy on this phone and checks it for private details before sending to the selected recipients. " +
+                "Your other paired devices won’t receive this copy.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.text.secondary
         )

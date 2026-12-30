@@ -18,14 +18,16 @@ export function imageSource(value: string | null) {
 let activeReads = 0;
 const waiting = new Set<() => void>();
 
-export function requestInlineImage(id: string, deliver: (source: string | null) => void) {
+export function requestInlineImage(id: string, deliver: (source: string | null) => void, fileIndex?: number, badge = false) {
   let cancelled = false;
   async function read() {
     waiting.delete(read);
     activeReads++;
     let source: string | null = null;
     try {
-      source = imageSource(await api.getImage(id, true));
+      const image = badge ? api.getImage(id, true, fileIndex, true)
+        : fileIndex === undefined ? api.getImage(id, true) : api.getImage(id, true, fileIndex);
+      source = imageSource(await image);
     } catch {
       // Missing or oversized images can still be opened explicitly or retried.
     } finally {
@@ -75,10 +77,14 @@ function useInlineImagePreview(item: PasteItemDto) {
 
 const imageStyle = { width: "100%", height: "100%", objectFit: "contain", display: "block" } as const;
 
-function CachedImage({ item }: { item: PasteItemDto }) {
+function CachedImage({ item, open }: { item: PasteItemDto; open: () => void }) {
   const preview = useInlineImagePreview(item);
   if (preview.source) {
-    return <img src={preview.source} alt={item.file_name || "Captured image"} style={imageStyle} onError={preview.onError} />;
+    return (
+      <button type="button" className="open-inline-image" onClick={open} aria-label={`Open ${item.file_name || "image"} at full size`}>
+        <img src={preview.source} alt={item.file_name || "Captured image"} style={imageStyle} onError={preview.onError} />
+      </button>
+    );
   }
   return (
     <div style={{ display: "grid", justifyItems: "center", gap: 8, fontSize: 12, color: "var(--ink-2)" }}>
@@ -151,14 +157,11 @@ function SelectedImage({ item, openRequested, onKeepOffline, onNotify, children 
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div className="detail-image-frame">
         {typeof viewer === "object" ? (
-          <img
-            src={viewer.image}
-            alt={item.file_name || "Captured image"}
-            style={imageStyle}
-            onError={() => setViewer("failed")}
-          />
+          <button type="button" className="open-inline-image" onClick={openViewer} aria-label={`Open ${item.file_name || "image"} at full size`}>
+            <img src={viewer.image} alt={item.file_name || "Captured image"} style={imageStyle} onError={() => setViewer("failed")} />
+          </button>
         ) : (
-          <CachedImage key={String(item.blob_cached_locally)} item={item} />
+          <CachedImage key={String(item.blob_cached_locally)} item={item} open={openViewer} />
         )}
         {children}
       </div>
