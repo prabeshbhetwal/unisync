@@ -244,7 +244,7 @@ impl Storage {
             "DELETE FROM replica_live_offer WHERE peer_id = ?1 AND item_id = ?2 AND capture_id = ?3",
             params![peer.to_hex(), item.to_string(), capture],
         )?;
-        super::record_ack(&tx, peer, item, digest)?;
+        super::record_direct_ack(&tx, peer, item, digest)?;
         tx.commit()?;
         Ok(())
     }

@@ -1,4 +1,4 @@
-use super::{decode, record_ack, Storage, StorageError};
+use super::{decode, record_direct_ack, Storage, StorageError};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use unisync_protocol::{CircleId, DeviceId, PasteRecord};
 use uuid::Uuid;
@@ -52,7 +52,7 @@ impl Storage {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Preserve `browser_relay_offer` for Web Companion even after native peers ACK.
-        record_ack(&tx, peer, item, digest)?;
+        record_direct_ack(&tx, peer, item, digest)?;
         tx.commit()?;
         Ok(())
     }

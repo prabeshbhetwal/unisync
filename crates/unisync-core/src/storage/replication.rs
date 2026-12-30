@@ -279,6 +279,23 @@ fn record_ack(
     Ok(())
 }
 
+fn record_direct_ack(
+    tx: &Transaction<'_>, peer: DeviceId, item: Uuid, digest: [u8; 32],
+) -> Result<(), StorageError> {
+    record_ack(tx, peer, item, digest)?;
+    if tx.changes() == 0 {
+        // Only a reply matched to our in-flight send proves prior delivery after a racing delete.
+        // Save it for tombstone routing without overwriting a newer receipt.
+        tx.execute(
+            "INSERT OR IGNORE INTO replica_ack (peer_id, item_id, digest)
+             SELECT ?1, item_id, ?3 FROM replica_state WHERE item_id = ?2 AND scope > 0
+               AND circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)",
+            params![peer.to_hex(), item.to_string(), digest.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn replica_state(
     tx: &Transaction<'_>,
     id: Uuid,

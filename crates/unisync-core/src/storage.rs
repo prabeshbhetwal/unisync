@@ -5602,6 +5602,44 @@ mod tests {
     }
 
     #[test]
+    fn late_direct_ack_allows_a_racing_delete_but_never_confirms_the_newer_revision() {
+        let sender = Storage::open_in_memory(&[1; 32]).unwrap();
+        let receiver = Storage::open_in_memory(&[2; 32]).unwrap();
+        let circle = replication_circle(&sender);
+        replication_circle(&receiver);
+        let origin = DeviceId([1; 16]);
+        let live = DeviceId([2; 16]);
+        let history = DeviceId([3; 16]);
+        let unseen = DeviceId([4; 16]);
+        let record = make_text_record(origin, "delivered before deletion", 500, 0);
+        sender.insert_paste_with_offers(&record, &[], true, SharingScope::Circle, &[live], None).unwrap();
+        let now = now_unix_ms() as i64;
+        let offer = sender.claim_live_offer(circle, live, PlatformKind::Linux, record.id, now).unwrap().unwrap();
+        let (_, ack) = receiver.accept_replica(&offer.state, Some(origin)).unwrap();
+        assert_eq!(ack, offer.digest);
+        sender.apply_mutation(&PasteMutation::Delete {
+            item_id: record.id, hlc: HlcTimestamp::new(501, 0, origin),
+        }, false).unwrap();
+        let pending = |peer| sender.pending_replicas(circle, peer, PlatformKind::Linux,
+            &ReplicaAudience::all(), "", 8).unwrap();
+        sender.acknowledge_replica(unseen, record.id, ack).unwrap();
+        assert!(pending(unseen).is_empty(), "an unsolicited stale ACK cannot establish delivery");
+        sender.finish_live_offer(live, record.id, &offer.capture_id, ack).unwrap();
+        sender.acknowledge_direct_replica(history, record.id, ack).unwrap();
+        assert!(sender.clipboard_delivery_acks(circle, record.id).unwrap().is_empty());
+        for peer in [live, history] {
+            assert_eq!(pending(peer).len(), 1, "a confirmed recipient still needs the delete");
+            let delete = sender.direct_history_replica(circle, peer, record.id, now).unwrap().unwrap();
+            let (_, newer) = receiver.accept_replica(&delete, None).unwrap();
+            assert!(receiver.get_item(record.id).unwrap().unwrap().is_deleted);
+            sender.acknowledge_direct_replica(peer, record.id, newer).unwrap();
+            sender.acknowledge_direct_replica(peer, record.id, ack).unwrap();
+            assert!(pending(peer).is_empty(), "older receipt must not replace the current one");
+        }
+        assert!(sender.direct_history_replica(circle, unseen, record.id, now).unwrap().is_none());
+    }
+
+    #[test]
     fn late_live_offers_only_coalesce_for_the_lagging_peer_and_keep_the_deadline() {
         let dir = tempdir().unwrap();
         let storage = Storage::open(dir.path().join("history.db"), &[1; 32]).unwrap();
