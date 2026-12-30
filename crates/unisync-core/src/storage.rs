@@ -962,6 +962,7 @@ impl Storage {
         storage.migrate_paste_indexes_id_tiebreak()?;
         storage.migrate_component_sources()?;
         storage.migrate_legacy_blob_access()?;
+        storage.migrate_team_staging()?;
         if version < SCHEMA_VERSION {
             let mut conn = storage.conn.lock().expect("db lock");
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1241,6 +1242,28 @@ impl Storage {
                 let _ = self.backfill_device_directory_from_snapshot(&snap);
             }
         }
+        Ok(())
+    }
+
+    fn migrate_team_staging(&self) -> Result<(), StorageError> {
+        if self.read_config("team_staged_clips_v1")?.is_some() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Older Team file staging recorded stored bytes but never created a personal
+        // replica. Regular captures (including private ones) always created a replica.
+        tx.execute(
+            "INSERT OR IGNORE INTO team_staged_clips (item_id)
+             SELECT m.item_id FROM clipboard_media_size m
+             JOIN paste_items p ON p.id = m.item_id
+             WHERE p.primary_type = ?1
+               AND NOT EXISTS (SELECT 1 FROM replica_state s WHERE s.item_id = m.item_id)
+               AND NOT EXISTS (SELECT 1 FROM backup_restore_sources b WHERE b.restored_id = m.item_id)",
+            [PasteType::File.as_u8()],
+        )?;
+        tx.execute("INSERT OR IGNORE INTO kv_config (key, value) VALUES ('team_staged_clips_v1', '1')", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -6457,6 +6480,35 @@ mod tests {
             relay_seen: vec![dev],
             otp_info: None,
         }
+    }
+
+    #[test]
+    fn upgrade_keeps_legacy_team_files_out_of_copy_history_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("upgrade.db");
+        let local = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        let private = make_file_record(local, "private.txt", b"private", false, now - 100, 0, None);
+        let staged = make_file_record(local, "team.txt", b"team", false, now, 0, None);
+        {
+            let storage = Storage::open(&db, &[12; 32]).unwrap();
+            for (record, captured) in [(&private, true), (&staged, false)] {
+                let extra = PasteSideIndex { stored_media_bytes: Some(record.total_size_bytes), ..Default::default() };
+                storage.insert_paste_inner(record, &[], &extra, captured, SharingScope::Local, &[], None, 0, None).unwrap();
+            }
+            storage.with_conn(|conn| {
+                conn.execute_batch("DROP TABLE team_staged_clips; DELETE FROM kv_config WHERE key='team_staged_clips_v1';")?;
+                Ok(())
+            }).unwrap();
+        }
+        let storage = Storage::open(&db, &[12; 32]).unwrap();
+        assert!(storage.visible_item(staged.id).unwrap().is_some());
+        assert_eq!(storage.latest_local_clipboard_copy(local).unwrap(), Some(private.created_hlc));
+        let copy = make_file_record(local, "team.txt", b"team", false, now + 1, 0, None);
+        assert!(matches!(storage.insert_or_merge_paste(&copy, &[], true).unwrap(), InsertOutcome::Inserted(_)));
+        drop(storage);
+        let reopened = Storage::open(&db, &[12; 32]).unwrap();
+        assert_eq!(reopened.latest_local_clipboard_copy(local).unwrap(), Some(copy.created_hlc));
     }
 
     #[test]
