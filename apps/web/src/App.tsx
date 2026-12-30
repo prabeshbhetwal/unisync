@@ -41,6 +41,7 @@ import {
 import { isExample, loadClips, purge, removedIds, resetVault, sampleClips, saveClips } from "./vault";
 import {
   createRelaySyncController,
+  matchesTextPreview,
   receive,
   sameRelaySession,
   send,
@@ -391,7 +392,7 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
       for (const id of deleted) gone.add(id);
       const toPurge = deleted.filter((id) => byId.delete(id));
       if (deleted.length) await deps.purge?.(deleted);
-      for (const incoming of clips) {
+      for (const { previewOf, ...incoming } of clips) {
         if (gone.has(incoming.id)) continue;
         const existing = byId.get(incoming.id);
         if (!existing) {
@@ -401,7 +402,8 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
         } else if (clipRevision(incoming) > clipRevision(existing) ||
           (existing.textIsPreview && !incoming.textIsPreview && clipRevision(incoming) === clipRevision(existing))) {
           const applyText = incoming.kind !== "image" && incoming.kind !== "file" &&
-            existing.kind !== "image" && existing.kind !== "file";
+            existing.kind !== "image" && existing.kind !== "file" &&
+            !matchesTextPreview(existing, incoming, previewOf);
           const textChanged = applyText && incoming.text !== existing.text;
           const merged: Clip = {
             ...existing,

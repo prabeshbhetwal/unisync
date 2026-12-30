@@ -345,11 +345,24 @@ function formatUuid(rawHex: string) {
     rawHex.slice(20),
   ].join("-");
 }
+
+type TextBlob = { size: number; hash: string };
+type ReceivedClip = Clip & { previewOf?: TextBlob };
+
+// Re-copying a long native clip can send only its prefix, even if this browser has all the bytes.
+export function matchesTextPreview(local: Clip, incoming: Clip, blob?: TextBlob) {
+  if (!blob || !incoming.textIsPreview || local.textIsPreview ||
+      (local.kind === "html") !== (incoming.kind === "html") ||
+      !local.text.startsWith(incoming.text)) return false;
+  const bytes = utf8.encode(local.text);
+  return bytes.length === blob.size && hex(blake3(bytes)) === blob.hash;
+}
+
 export async function openClip(
   session: Session,
   envelope: Envelope,
   onDelete?: (id: string) => void,
-): Promise<Clip | undefined> {
+): Promise<ReceivedClip | undefined> {
   if (
     envelope.epoch !== session.epoch ||
     hex(Uint8Array.from(envelope.circle_routing_tag)) !== session.tag
@@ -384,11 +397,18 @@ export async function openClip(
     (v: { rep_type: string }) => v.rep_type === "Text",
   );
   const textRepBytes = toByteArray(textRep?.inline_data);
-  const isPreview = (representation: typeof rep, bytes: Uint8Array) =>
-    Math.max(
+  const previewFields = (representation: typeof rep, bytes: Uint8Array) => {
+    const size = Math.max(
       Number(representation?.blob_ref?.total_size_bytes) || 0,
       Number(representation?.size_bytes) || 0,
-    ) > bytes.length;
+    );
+    if (size <= bytes.length) return { textIsPreview: false };
+    const hash = toByteArray(representation?.blob_ref?.blob_hash);
+    return {
+      textIsPreview: true,
+      ...(hash?.length === 32 ? { previewOf: { size, hash: hex(hash) } } : {}),
+    };
+  };
   const textFallback = textRepBytes ? new TextDecoder().decode(textRepBytes) : "";
   const source = "Circle · " + String(r.source_app_name || "Device");
   const space = normalizeClipSpace(spaced?.space_id ?? r.space_id ?? r.space);
@@ -471,7 +491,7 @@ export async function openClip(
   if (r.primary_type === "Rtf" && textRepBytes && textFallback) {
     return {
       ...clip(textFallback, classify(textFallback), source, false),
-      textIsPreview: isPreview(textRep, textRepBytes),
+      ...previewFields(textRep, textRepBytes),
       ...common,
     };
   }
@@ -507,8 +527,9 @@ export async function openClip(
   );
   return {
     ...item,
-    textIsPreview: isPreview(primaryInline ? rep : textRep, primaryBytes) ||
-      (r.primary_type === "Html" && !primaryInline),
+    ...(r.primary_type === "Html" && !primaryInline
+      ? { textIsPreview: true }
+      : previewFields(primaryInline ? rep : textRep, primaryBytes)),
     ...common,
   };
 }
@@ -527,7 +548,7 @@ export function sameRelaySession(
 }
 
 export interface ReceiveResult {
-  clips: Clip[];
+  clips: ReceivedClip[];
   skipped: number;
   nextSeq: number;
   hasMore: boolean;
@@ -536,7 +557,7 @@ export interface ReceiveResult {
 }
 
 export async function receive(session: Session): Promise<ReceiveResult> {
-  const clips: Clip[] = [];
+  const clips: ReceivedClip[] = [];
   let skipped = 0;
   let nextSeq = session.afterSeq ?? 0;
   let hasMore = false;
