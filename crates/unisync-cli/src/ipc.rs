@@ -124,6 +124,9 @@ pub enum IpcRequest {
     GetPaste {
         id: Option<String>,
     },
+    GetPasteText {
+        item_id: String,
+    },
     PullBlob {
         item_id: String,
         out_path: PathBuf,
@@ -1129,6 +1132,54 @@ async fn dispatch_ipc(
                     }))
                 }
                 None => err_resp("no clipboard item found"),
+            }
+        }
+        IpcRequest::GetPasteText { item_id } => {
+            let Ok(id) = Uuid::parse_str(&item_id) else {
+                return err_resp("invalid UUID");
+            };
+            let visible = || {
+                engine
+                    .storage()
+                    .is_clipboard_item_visible(id)
+                    .unwrap_or(false)
+                    && engine.item_in_active_space(id).unwrap_or(false)
+            };
+            if !visible() {
+                return err_resp("item not found");
+            }
+            let Ok(Some(record)) = engine.storage().get_item(id) else {
+                return err_resp("item not found");
+            };
+            if !is_hydratable_text_rep(record.primary_type) {
+                return err_resp("this clip needs UniSync Desktop");
+            }
+            let rep = [PasteType::Text, PasteType::Url, PasteType::Color]
+                .into_iter()
+                .find_map(|kind| record.representations.iter().find(|rep| rep.rep_type == kind));
+            let Some(rep) = rep else {
+                return err_resp("the clip has no plain text; open it in UniSync Desktop");
+            };
+            let expected = rep.blob_ref.as_ref().map_or(rep.size_bytes, |blob| {
+                rep.size_bytes.max(blob.total_size_bytes)
+            });
+            if expected >= crate::native_host::MAX_NATIVE_MESSAGE_BYTES as u64 {
+                return err_resp("the text is too large for the browser; copy it in UniSync Desktop");
+            }
+            let Ok(bytes) = engine
+                .load_representation_bytes(id, rep, Some(record.origin_device_id))
+                .await
+            else {
+                return err_resp("the full text is unavailable; open the clip in UniSync Desktop");
+            };
+            if !visible() {
+                return err_resp("item not found");
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) if text.len() as u64 == expected => {
+                    ok_json(serde_json::json!({ "text": text }))
+                }
+                _ => err_resp("the full text is unavailable; open the clip in UniSync Desktop"),
             }
         }
         IpcRequest::PullBlob {

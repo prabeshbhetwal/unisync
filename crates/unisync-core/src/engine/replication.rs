@@ -521,33 +521,53 @@ impl UniSyncEngine {
             .collect()
     }
 
-    pub(super) async fn publish_live_replica(self: &Arc<Self>, id: Uuid, peers: &[DeviceId]) {
-        let Ok((circle, _)) = self.circle_id_and_epoch() else {
-            return;
-        };
-        let links: Vec<(DeviceId, ActivePeerLink)> = {
-            let guard = self.peer_links.read().await;
-            peers
-                .iter()
-                .filter_map(|peer_id| guard.get(peer_id).cloned().map(|l| (*peer_id, l)))
-                .collect()
-        };
-        let mut fanout = JoinSet::new();
-        for (peer_id, link) in links {
+    // The receiver ignores older live clocks. Drain the durable outbox in capture
+    // order, with one worker per peer and one coalesced wakeup while it is busy.
+    pub(super) fn queue_live_replica(self: &Arc<Self>, peers: Vec<DeviceId>) {
+        for peer in peers {
+            if self.live_sends.lock().expect("live sends").insert(peer, true).is_some() {
+                continue;
+            }
             let engine = self.clone();
-            fanout.spawn(async move {
-                let negotiated = engine.negotiate_replica_hello(&link).await;
-                let legacy = engine
-                    .legacy_replica_peers
-                    .lock()
-                    .expect("legacy replicas")
-                    .contains(&peer_id);
-                if negotiated || legacy {
-                    engine.send_live_offer(&link, circle, id, !negotiated).await;
+            self.runtime.spawn(async move {
+                loop {
+                    {
+                        let mut workers = engine.live_sends.lock().expect("live sends");
+                        if workers.get(&peer) != Some(&true) {
+                            workers.remove(&peer);
+                            return;
+                        }
+                        workers.insert(peer, false);
+                    }
+                    engine.drain_live_offers(peer).await;
                 }
             });
         }
-        while fanout.join_next().await.is_some() {}
+    }
+
+    async fn drain_live_offers(&self, peer: DeviceId) {
+        let Some((circle, _)) = self.replica_peer(peer) else { return };
+        let Some(link) = self.peer_links.read().await.get(&peer).cloned() else { return };
+        if link.is_closed() {
+            return;
+        }
+        let negotiated = self.negotiate_replica_hello(&link).await;
+        if !negotiated && !self.legacy_replica_peers.lock().expect("legacy replicas").contains(&peer) {
+            return;
+        }
+        while let Ok(due) = self.storage.due_live_offers(circle, peer, now_unix_ms() as i64, DIRECT_PAGE) {
+            let full = due.len() == DIRECT_PAGE as usize;
+            let mut progressed = false;
+            for item in due {
+                if link.is_closed() {
+                    return;
+                }
+                progressed |= self.send_live_offer(&link, circle, item, !negotiated).await;
+            }
+            if !full || !progressed {
+                return;
+            }
+        }
     }
 
     pub(super) async fn deliver_replica_pages(self: &Arc<Self>) {
@@ -577,7 +597,7 @@ impl UniSyncEngine {
         while fanout.join_next().await.is_some() {}
     }
 
-    async fn deliver_replica_page(&self, peer_id: DeviceId) {
+    async fn deliver_replica_page(self: &Arc<Self>, peer_id: DeviceId) {
         let Some((circle, peer)) = self.replica_peer(peer_id) else {
             return;
         };
@@ -602,30 +622,10 @@ impl UniSyncEngine {
         let mut negotiated = false;
         let mut made_progress = false;
         let started = Instant::now();
-        if let Ok(due) =
-            self.storage
-                .due_live_offers(circle, peer_id, now_unix_ms() as i64, DIRECT_PAGE)
+        if self.storage.due_live_offers(circle, peer_id, now_unix_ms() as i64, 1)
+            .is_ok_and(|due| !due.is_empty())
         {
-            if !due.is_empty() {
-                if !self.negotiate_replica_hello(&link).await {
-                    return;
-                }
-                negotiated = true;
-                for item in due {
-                    if self.send_live_offer(&link, circle, item, false).await {
-                        made_progress = true;
-                    }
-                    if link.is_closed() {
-                        return;
-                    }
-                    if started.elapsed() >= std::time::Duration::from_secs(2) {
-                        if made_progress {
-                            self.replica_wake.notify_one();
-                        }
-                        return;
-                    }
-                }
-            }
+            self.queue_live_replica(vec![peer_id]);
         }
         let scan_revision = self.storage.replica_scan_revision().ok();
         if after.is_empty() && scan_revision.is_some_and(|revision| {
@@ -741,12 +741,11 @@ impl UniSyncEngine {
                 self.remove_clipboard_bridge(record.id);
             }
             self.maybe_emit_remote_otp_event(&record);
-            let event = if applied_live {
-                EngineEvent::RemotePasteReceived(record)
+            if applied_live {
+                self.events.send_live_paste(record, state.base.updated_hlc);
             } else {
-                EngineEvent::RemoteHistoryUpdated(record)
-            };
-            let _ = self.events.send(event);
+                let _ = self.events.send(EngineEvent::RemoteHistoryUpdated(record));
+            }
         }
         // The sender already has this revision. This also avoids echo on relays.
         self.storage.acknowledge_replica(from_peer, id, local_digest)?;

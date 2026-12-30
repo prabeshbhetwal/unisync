@@ -8,6 +8,7 @@
 //! Supported operations (`op` / `type` / `action` / `cmd`):
 //! - `ping`
 //! - `list` (`query?`, `smart_lens?`, `space?` (`"personal"` | `"work"` | `"all"`), `pinned_only?`, `limit?`)
+//! - `get_text` (`item_id`)
 //! - `copy` (`text`, `browser_profile_hint?`, `tab_domain?` / `domain?`, `space?` (`"personal"` | `"work"`))
 //! - `set_space` (`item_id`, `space` (`"personal"` | `"work"`))
 //! - `list_space_rules`
@@ -203,6 +204,12 @@ pub async fn handle_native_message(data_dir: &Path, msg: &Value) -> Value {
             )
             .await
         }
+        "get_text" => match extract_item_id(msg) {
+            Some(item_id) => {
+                forward_ipc(data_dir, req_id.clone(), IpcRequest::GetPasteText { item_id }).await
+            }
+            None => err_envelope(req_id.clone(), "missing required string field 'item_id'"),
+        },
         "copy" => match msg.get("text").and_then(Value::as_str) {
             Some(text) => {
                 let browser_profile_hint = msg
@@ -808,6 +815,66 @@ mod tests {
 
         drop(client_write);
         host_task.await.unwrap().unwrap();
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn get_text_returns_full_spilled_text_and_rejects_hidden_or_oversized_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(
+            dir.path().to_path_buf(),
+            "TextHost".into(),
+            PlatformKind::Linux,
+        );
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let _ipc = serve_owner_ipc(engine.clone(), dir.path()).await.unwrap();
+
+        let text = "é".repeat(50_000);
+        let clip = engine
+            .capture_local_text(
+                text.clone(),
+                None,
+                None,
+                &unisync_core::ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let id = clip.id.to_string();
+        let list = handle_native_message(dir.path(), &json!({ "op": "list" })).await;
+        assert_eq!(list["data"][0]["id"], id);
+        assert_eq!(list["data"][0]["preview"].as_str().unwrap().len(), 8192);
+        let request = json!({ "op": "get_text", "item_id": id });
+        let reply = fit_native_reply(handle_native_message(dir.path(), &request).await);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["data"]["text"].as_str(), Some(text.as_str()));
+        let deleted = handle_native_message(
+            dir.path(),
+            &json!({ "op": "delete", "item_id": id, "local_only": true }),
+        )
+        .await;
+        assert_eq!(deleted["ok"], true);
+        let deleted_text = handle_native_message(dir.path(), &request).await;
+        assert_eq!(deleted_text["ok"], false);
+
+        // Below the raw byte cap, but above it once the JSON frame escapes quotation marks.
+        let oversized = engine
+            .capture_local_text(
+                "\"".repeat(550_000),
+                None,
+                None,
+                &unisync_core::ClipboardProbe::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let request = json!({ "op": "get_text", "item_id": oversized.id.to_string() });
+        let reply = fit_native_reply(handle_native_message(dir.path(), &request).await);
+        assert_eq!(reply["ok"], false);
+        assert!(reply["data"].is_null());
         engine.shutdown();
     }
 

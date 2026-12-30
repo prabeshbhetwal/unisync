@@ -30,7 +30,9 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -117,6 +119,7 @@ import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.SmartLens
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.nativebridge.imageFiles
 import org.unisync.android.nativebridge.parseDetectedEntities
 import org.unisync.android.nativebridge.parseOtpInfo
 import org.unisync.android.nativebridge.parseStringArray
@@ -800,6 +803,8 @@ internal object QuickShelfCodec {
         val html = o.optCleanString("clipboard_html") ?: o.optCleanString("html_content")
         val thumb = stripDataUrlPrefix(o.optCleanString("thumbnail_b64") ?: o.optCleanString("thumbnail_data_url"))
         val updatedMs = o.optLong("updated_ms", 0L)
+        val fileEntries = o.optJSONArray("file_entries")
+        val mimeType = o.optCleanString("mime_type")
         val pasteItem = PasteItem(
             id = o.optString("id"),
             originDeviceId = normalizeHexId(o.optString("origin_device_id")),
@@ -815,7 +820,7 @@ internal object QuickShelfCodec {
             totalSizeBytes = o.optLong("total_size_bytes", 0L),
             fileName = o.optCleanString("file_name"),
             blobCached = blobCached,
-            mimeType = o.optCleanString("mime_type"),
+            mimeType = mimeType,
             clipboardHtml = html,
             createdMs = o.optLong("created_ms", updatedMs),
             keptOffline = o.optBoolean("kept_offline", false),
@@ -828,7 +833,10 @@ internal object QuickShelfCodec {
             smartLens = SmartLens.fromWire(o.optCleanString("smart_lens")),
             detectedEntities = parseDetectedEntities(o.optJSONArray("detected_entities")),
             ackedPeerIds = parseStringArray(o.optJSONArray("acked_peer_ids")).map(::normalizeHexId).distinct(),
-            gatedPeerIds = parseStringArray(o.optJSONArray("gated_peer_ids")).map(::normalizeHexId).distinct()
+            gatedPeerIds = parseStringArray(o.optJSONArray("gated_peer_ids")).map(::normalizeHexId).distinct(),
+            imageFiles = imageFiles(fileEntries, mimeType),
+            textSpilled = o.opt("text_spilled") as? Boolean,
+            manifestSpilled = o.optBoolean("manifest_spilled")
         )
         return ShelfClip(
             pasteItem = pasteItem,
@@ -836,7 +844,7 @@ internal object QuickShelfCodec {
             isBridged = o.optBoolean("is_bridged", false),
             bridgedExpiresAtMs = o.optNullableLong("bridged_expires_at_ms"),
             colorInfo = parseColorInfo(o.optJSONObject("color_info")),
-            fileEntries = parseFileEntries(o.optJSONArray("file_entries")),
+            fileEntries = parseFileEntries(fileEntries),
             imageWidth = o.optNullableInt("image_width"),
             imageHeight = o.optNullableInt("image_height"),
             sourceAppId = o.optCleanString("source_app_id")
@@ -2339,6 +2347,8 @@ internal fun QuickShelfContent(
         QuickShelfCodec.enforceSpacesVisibility(ui.queryResult?.items.orEmpty(), ui.spaces, nowMs)
     }
     val visibleIds = visibleClips.mapTo(mutableSetOf()) { it.id }
+    val selectedClips = visibleClips.filter { it.id in ui.selectedClipIds }
+    val selectedIds = selectedClips.map { it.id }
     val hasExpiringItems = visibleClips.any { it.isOtp || it.isBridged || it.pasteItem.expiresAtMs != null }
     LaunchedEffect(hasExpiringItems) {
         while (true) {
@@ -2350,9 +2360,10 @@ internal fun QuickShelfContent(
     // Sheet & dialog UI state
     var expandedClipId by remember { mutableStateOf<String?>(null) }
     var detailClipId by remember { mutableStateOf<String?>(null) }
+    var detailImage by remember { mutableStateOf(0) }
     var receiptClipId by remember { mutableStateOf<String?>(null) }
     var quickActionClip by remember { mutableStateOf<ShelfClip?>(null) }
-    var confirmDeletePinned by remember { mutableStateOf<ShelfClip?>(null) }
+    var confirmDeletePinned by remember { mutableStateOf<List<String>?>(null) }
     var showTabPrefsSheet by remember { mutableStateOf(false) }
     BackHandler(enabled = ui.selectedClipIds.isNotEmpty(), onBack = controller::clearSelection)
     var showOverflowSheet by remember { mutableStateOf(false) }
@@ -2384,7 +2395,7 @@ internal fun QuickShelfContent(
 
     fun requestDeleteClip(clip: ShelfClip) {
         if (clip.isPinned) {
-            confirmDeletePinned = clip
+            confirmDeletePinned = listOf(clip.id)
         } else {
             deleteClips(listOf(clip.id))
         }
@@ -2530,7 +2541,8 @@ internal fun QuickShelfContent(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
-                            .fillMaxSize()
+                            .weight(1f)
+                            .fillMaxWidth()
                             .imePadding(),
                         contentPadding = PaddingValues(
                             start = UniSyncSpacing.screen,
@@ -2550,37 +2562,6 @@ internal fun QuickShelfContent(
                             }
                         }
 
-
-                        // Multi-select batch actions bar
-                        val selectedClips = visibleClips.filter { it.id in ui.selectedClipIds }
-                        val selectedIds = selectedClips.map { it.id }
-                        if (selectedIds.isNotEmpty() && !ui.isTeamView) {
-                            item(key = "shelf-multiselect-bar") {
-                                val allPinned = selectedClips.isNotEmpty() && selectedClips.all { it.isPinned }
-                                MultiSelectActionBar(
-                                    count = selectedIds.size,
-                                    allPinned = allPinned,
-                                    spacesEnabled = ui.spaces.enabled && !ui.spaces.workSafe &&
-                                        selectedClips.none { it.isBridged && it.bridgedExpiresAtMs == null },
-                                    workSafe = ui.spaces.workSafe,
-                                    hasOnlinePeers = ui.resolvedTabs.allConfigurableTabs.any {
-                                        it.tabKind == ShelfTabKind.PERSONAL && !it.isSelf && it.online
-                                    },
-                                    onPinAll = {
-                                        scope.launch { controller.batchPinClips(selectedIds, !allPinned) }
-                                    },
-                                    onMoveWork = {
-                                        scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.WORK) }
-                                    },
-                                    onMovePersonal = {
-                                        scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.PERSONAL) }
-                                    },
-                                    onBeam = { beamTargetClipIds = selectedIds },
-                                    onDelete = { deleteClips(selectedIds) },
-                                    onClear = { controller.clearSelection() }
-                                )
-                            }
-                        }
 
                         // Live search hit counts + cross-device escape chip
                         if (ui.query.isNotBlank() && ui.queryResult != null && !ui.isTeamView) {
@@ -2694,6 +2675,7 @@ internal fun QuickShelfContent(
 
                                     SwipeToDismissBox(
                                         state = dismissState,
+                                        gesturesEnabled = selectedIds.isEmpty(),
                                         backgroundContent = {
                                             val direction = dismissState.dismissDirection
                                             val isPinSwipe = direction == SwipeToDismissBoxValue.StartToEnd
@@ -2746,7 +2728,7 @@ internal fun QuickShelfContent(
                                                 deviceTint = devTint,
                                                 spacesEnabled = ui.spaces.enabled,
                                                 isSelected = isSelected,
-                                                selectionMode = ui.selectedClipIds.isNotEmpty(),
+                                                selectionMode = selectedIds.isNotEmpty(),
                                                 nowMs = nowMs,
                                                 onToggleSelect = { controller.toggleSelectClip(clip.id) },
                                                 onOpenQuickActions = { quickActionClip = clip }
@@ -2793,7 +2775,10 @@ internal fun QuickShelfContent(
                                                     onTogglePin = { scope.launch { controller.togglePinClip(clip) } },
                                                     onShare = { actions.share(item) },
                                                     onDelete = { requestDeleteClip(clip) },
-                                                    onOpenDetail = { detailClipId = clip.id },
+                                                    onOpenDetail = { detailImage = 0; detailClipId = clip.id },
+                                                    onOpenImage = { position -> detailImage = position; detailClipId = clip.id },
+                                                    selectionMode = selectedIds.isNotEmpty(),
+                                                    selected = isSelected,
                                                     onActivateEntity = { entity ->
                                                         actions.activateEntity(entity, sourceItem = item)
                                                     },
@@ -2841,6 +2826,38 @@ internal fun QuickShelfContent(
                     }
                 }
             }
+            if (selectedIds.isNotEmpty()) {
+                Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
+                    .padding(horizontal = UniSyncSpacing.screen, vertical = 6.dp)) {
+                    val allPinned = selectedClips.all { it.isPinned }
+                    MultiSelectActionBar(
+                        count = selectedIds.size,
+                        allPinned = allPinned,
+                        spacesEnabled = ui.spaces.enabled && !ui.spaces.workSafe &&
+                            selectedClips.none { it.isBridged && it.bridgedExpiresAtMs == null },
+                        workSafe = ui.spaces.workSafe,
+                        hasOnlinePeers = ui.resolvedTabs.allConfigurableTabs.any {
+                            it.tabKind == ShelfTabKind.PERSONAL && !it.isSelf && it.online
+                        },
+                        onPinAll = {
+                            scope.launch { controller.batchPinClips(selectedIds, !allPinned) }
+                        },
+                        onMoveWork = {
+                            scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.WORK) }
+                        },
+                        onMovePersonal = {
+                            scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.PERSONAL) }
+                        },
+                        onBeam = { beamTargetClipIds = selectedIds },
+                        onDelete = {
+                            if (selectedClips.any { it.isPinned }) confirmDeletePinned = selectedIds
+                            else deleteClips(selectedIds)
+                        },
+                        onClear = { controller.clearSelection() }
+                    )
+
+                }
+            }
         }
     }
 
@@ -2853,6 +2870,7 @@ internal fun QuickShelfContent(
         val detailReceiptState = computeDeliveryReceiptState(item, peers, thisDeviceId)
         ClipDetailSheet(
             item = item,
+            initialImage = detailImage,
             thisDeviceId = thisDeviceId,
             onDismiss = { detailClipId = null },
             onCopy = {
@@ -2997,6 +3015,7 @@ internal fun QuickShelfContent(
             },
             onOpenDetail = {
                 quickActionClip = null
+                detailImage = 0
                 detailClipId = clip.id
             },
             onDelete = {
@@ -3219,23 +3238,23 @@ internal fun QuickShelfContent(
     }
 
     // 9. Confirm Delete Pinned Clip Dialog
-    confirmDeletePinned?.let { target -> visibleClips.firstOrNull { it.id == target.id } }?.let { pinned ->
+    confirmDeletePinned?.takeIf { ids -> ids.all { it in visibleIds } }?.let { ids ->
         AlertDialog(
             onDismissRequest = { confirmDeletePinned = null },
             containerColor = c.surface.floating,
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("Delete pinned clip?") },
+            title = { Text(if (ids.size == 1) "Delete pinned clip?" else "Delete ${ids.size} clips, including pinned clips?") },
             text = {
                 val where = if (actions.localOnlyDeletes) "this device" else "all your paired devices"
-                Text("It will disappear from $where. You can restore it right away with Undo.")
+                Text("This removes the selection from $where. You can restore it right away with Undo.")
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         confirmDeletePinned = null
-                        deleteClips(listOf(pinned.id))
+                        deleteClips(ids)
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
                 ) { Text("Delete") }
@@ -3877,8 +3896,9 @@ private fun ShelfClipMetaRibbon(
         Row(
             modifier = Modifier
                 .clip(CircleShape)
-                .clickable(role = Role.Checkbox, onClick = onToggleSelect)
-                .padding(horizontal = 6.dp, vertical = 2.dp),
+                .size(48.dp)
+                .toggleable(value = isSelected, role = Role.Checkbox, onValueChange = { onToggleSelect() })
+                .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -3886,11 +3906,12 @@ private fun ShelfClipMetaRibbon(
                 imageVector = if (isSelected) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
                 contentDescription = if (isSelected) "Deselect clip" else "Select clip",
                 tint = if (isSelected) c.accent.fg else if (selectionMode) c.text.secondary else c.text.tertiary,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(24.dp)
             )
         }
-        Row(
+        if (!selectionMode) Row(
             modifier = Modifier
+                .heightIn(min = 48.dp)
                 .clip(CircleShape)
                 .background(c.surface.overlay)
                 .border(1.dp, c.border.subtle, CircleShape)
@@ -3941,33 +3962,34 @@ private fun MultiSelectActionBar(
                     Text("Clear", color = c.accent.fg)
                 }
             }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(onClick = onPinAll, shape = CircleShape) {
+                OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onPinAll, shape = CircleShape) {
                     Icon(UniSyncIcons.Pin, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text(if (allPinned) "Unpin" else "Pin")
                 }
                 if (spacesEnabled) {
-                    OutlinedButton(onClick = onMoveWork, shape = CircleShape) {
+                    OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onMoveWork, shape = CircleShape) {
                         Text("→ Work")
                     }
                     if (!workSafe) {
-                        OutlinedButton(onClick = onMovePersonal, shape = CircleShape) {
+                        OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onMovePersonal, shape = CircleShape) {
                             Text("→ Personal")
                         }
                     }
                 }
                 if (hasOnlinePeers) {
-                    OutlinedButton(onClick = onBeam, shape = CircleShape) {
+                    OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onBeam, shape = CircleShape) {
                         Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Send")
                     }
                 }
                 OutlinedButton(
+                    modifier = Modifier.heightIn(min = 48.dp),
                     onClick = onDelete,
                     shape = CircleShape,
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = c.status.danger.fg)

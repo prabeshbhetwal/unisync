@@ -280,6 +280,44 @@ async fn a_batch_reaches_every_recipient_or_nobody() {
 }
 
 #[tokio::test]
+async fn an_offline_recipient_does_not_block_the_rest_of_a_batch() {
+    let dir = tempdir().unwrap();
+    let (host, offline, tid, code) = team_of_two(dir.path()).await;
+    let online = start(dir.path(), "Online").await;
+    online.join_team_circle_room_code(tid, host.local_quic_addr(), &code).await.unwrap();
+    let clip = copy_text(&host, "Team agenda").await;
+    let mut plan = plan_for(tid, &offline, &[clip.id], &[]);
+    plan.routes.extend(plan_for(tid, &online, &[clip.id], &[]).routes);
+    let offline_device = offline.device_id();
+    offline.shutdown();
+    drop(offline);
+
+    let sent = host.dispatch_team_batch(plan).await.unwrap();
+    let dispatch = |device| sent.device_receipts.iter()
+        .find(|r| r.recipient_device_id == device).unwrap().dispatch_id;
+    let offline_id = dispatch(offline_device);
+    let online_id = dispatch(online.device_id());
+    until("online offer arrives", || online.list_pending_team_offers().iter().any(|o| o.dispatch_id == online_id)).await;
+    online.respond_team_offer(online_id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    until("online delivery completes while the other recipient is offline", || {
+        host.storage.get_team_dispatch(online_id).unwrap().is_some_and(|d| d.status == TeamDispatchStatus::AcceptedVerified)
+            && host.storage.get_team_dispatch(offline_id).unwrap().is_some_and(|d| d.status == TeamDispatchStatus::QueuedOffline)
+    }).await;
+
+    let offline = start(dir.path(), "Guest").await;
+    until("offline offer arrives after restart", || offline.list_pending_team_offers().iter().any(|o| o.dispatch_id == offline_id)).await;
+    offline.respond_team_offer(offline_id, TeamOfferAction::AcceptAll, None, false).await.unwrap();
+    until("reconnected delivery completes", || {
+        host.storage.get_team_dispatch(offline_id).unwrap().is_some_and(|d| d.status == TeamDispatchStatus::AcceptedVerified)
+    }).await;
+    assert_eq!(online.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    assert_eq!(offline.list_team_inbox(Some(tid)).unwrap().len(), 1);
+    offline.shutdown();
+    online.shutdown();
+    host.shutdown();
+}
+
+#[tokio::test]
 async fn received_files_are_sealed_and_removed_with_their_item() {
     let dir = tempdir().unwrap();
     let (host, guest, tid, _) = team_of_two(dir.path()).await;

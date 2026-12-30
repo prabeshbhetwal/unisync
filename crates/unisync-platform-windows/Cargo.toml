@@ -7,7 +7,6 @@ description = "Native Win32 clipboard listener (WM_CLIPBOARDUPDATE), delayed CF_
 
 [dependencies]
 unisync-core = { path = "../unisync-core" }
-unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 unisync-protocol = { path = "../unisync-protocol" }
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "tiff"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -18,6 +17,7 @@ uuid = { version = "1.11", features = ["v7"] }
 hex = "0.4"
 
 [target.'cfg(windows)'.dependencies]
+unisync-desktop-clipboard = { path = "../unisync-desktop-clipboard" }
 windows = { version = "0.62", features = [
     "ApplicationModel",
     "Foundation",

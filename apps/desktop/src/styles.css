@@ -2045,6 +2045,45 @@ kbd {
   object-fit: contain;
   display: block;
 }
+.open-inline-image {
+  width: 100%;
+  height: 100%;
+  cursor: zoom-in;
+  border-radius: inherit;
+}
+.open-inline-image:focus-visible { outline-offset: -3px; }
+.file-images {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px;
+}
+.file-images button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  text-align: left;
+  gap: 6px;
+  min-width: 0;
+  padding: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-well);
+  border: 1px solid var(--rim);
+  border-radius: 12px;
+  cursor: zoom-in;
+}
+.file-images button:hover { border-color: var(--us-accent-ring); }
+.file-images button[aria-busy="true"] { cursor: progress; }
+.file-image-tile {
+  display: grid;
+  place-items: center;
+  grid-column: 1 / -1;
+  height: clamp(112px, 22vh, 228px);
+  color: var(--ink-2);
+}
+.file-image-tile img { width: 100%; height: inherit; object-fit: contain; border-radius: 6px; }
+.file-images button > span:last-child { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.file-image-pages { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 6px; font-size: 12px; }
 .ocr-lens-box {
   position: absolute;
   inset: 8px;

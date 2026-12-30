@@ -22,6 +22,7 @@ import {
   SearchIcon,
 } from "./icons";
 import { imageSource } from "./InlineImagePreview";
+import { FileImageGallery } from "./FileImageGallery";
 import { computeOtpCountdown } from "./smart";
 import type {
   ColorInfoDto,
@@ -534,6 +535,7 @@ function QuickLookMagnifierBody({
       const entries = item.file_entries || [];
       return (
         <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+          <FileImageGallery item={item} inspect={() => onInspectInMain(item.id)} />
           <div className="pdf-folio" style={{ padding: "10px 12px" }}>
             <span
               style={{

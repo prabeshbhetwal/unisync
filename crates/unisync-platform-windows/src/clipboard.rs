@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use unisync_core::{
     evaluate_capture_policy, CaptureDecision, ClipboardProbe, EngineEvent, PrivacyPolicyConfig,
-    SearchFilter, UniSyncEngine, ORIGIN_MARKER_WINDOWS,
+    UniSyncEngine, ORIGIN_MARKER_WINDOWS,
 };
 use unisync_desktop_clipboard::{AutomaticClipboardSync, ClipboardSyncSession};
 use unisync_protocol::{
@@ -396,18 +396,8 @@ fn now_unix_ms() -> u64 {
 }
 
 fn seed_latest_local_hlc(engine: &UniSyncEngine, rev: &mut WindowsRemoteRevisionState) {
-    let self_id = engine.device_id();
-    let filter = SearchFilter {
-        limit: 25,
-        ..Default::default()
-    };
-    if let Ok(items) = engine.search(&filter) {
-        for rec in items {
-            if rec.origin_device_id == self_id {
-                rev.note_local_capture(rec.updated_hlc);
-                break;
-            }
-        }
+    if let Ok(Some(clock)) = engine.storage().latest_local_clipboard_copy(engine.device_id()) {
+        rev.note_local_capture(clock);
     }
 }
 
@@ -2224,15 +2214,9 @@ async fn prepare_clipboard_write_async(
         let raw_bytes = if let Some(inline) = &img_rep.inline_data {
             inline.clone()
         } else if let Some(bref) = &img_rep.blob_ref {
-            state
-                .engine
-                .pull_remote_blob(
-                    rec.id,
-                    bref.blob_hash,
-                    bref.total_size_bytes,
-                    Some(rec.origin_device_id),
-                )
-                .await?
+            unisync_desktop_clipboard::load_clipboard_image_blob(
+                &state.engine, rec, bref, is_passive_remote,
+            ).await?
         } else {
             return Err(PlatformError::Other(format!(
                 "image record {} has neither inline_data nor blob_ref",
@@ -2313,7 +2297,7 @@ fn apply_prepared_write_now(
         )?;
         drop(clipboard);
         if passive_remote.is_none() {
-            lock_unpoisoned(&state.remote_revision).note_explicit_write();
+            lock_unpoisoned(&state.remote_revision).note_explicit_write(now_unix_ms());
         }
         let sequence = read_our_clipboard_sequence(hwnd, marker);
         if let Some(sequence) = sequence {

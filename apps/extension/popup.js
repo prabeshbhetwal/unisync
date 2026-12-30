@@ -7,6 +7,7 @@ import {
   colorContrast,
   colorCssVar,
   copyClip,
+  copyDesktopText,
   decodeJwtPreview,
   deriveReceiptState,
   detectEntities,
@@ -25,6 +26,7 @@ import {
   language,
   maskOtpCode,
   middleTruncate,
+  needsDesktopText,
   normalizeOtpInfo,
   normalizeSpace,
   normalizeSpaceFilter,
@@ -591,8 +593,12 @@ async function copy(item, plainOnly = false, forceBurn = undefined) {
     return;
   }
 
-  const blob = dataUrlToBlob(item.data);
-  await copyClip({ ...item, blob }, plainOnly);
+  if (item.fromDesktop) {
+    await copyDesktopText(item, sendRuntimeMessage);
+  } else {
+    const blob = dataUrlToBlob(item.data);
+    await copyClip({ ...item, blob }, plainOnly);
+  }
   cursor = item.id;
   if (!item.fromDesktop) {
     try {
@@ -1003,6 +1009,8 @@ function buildExpandedBody(item, receipt, now) {
       }),
       chipAction("Not a code", () => dismissOtp(item)),
     );
+  } else if (needsDesktopText(item)) {
+    acts.append(chipAction("Copy full text", () => copy(item, true), "primary-chip"));
   } else if (item.kind === "url") {
     const parsed = httpUrl(item.text);
     if (cleanUrlInfo?.cleaned) {

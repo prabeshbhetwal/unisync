@@ -27,6 +27,21 @@ you keep a typing keyboard. Download limits apply after capture.
 Gallery can offer several versions of a photo. UniSync can use a JPEG offered for a HEIC
 photo. If only an unsupported format is available, UniSync keeps it as a file.
 
+## Add new screenshots automatically
+
+1. Turn on **Background sync** and **Automatic clipboard sync**.
+2. In **Settings → Clipboard & sync rules**, turn on **Add new screenshots to Clips**.
+   Android requires full photo access to detect future screenshots. If you prefer to
+   grant access to one screenshot at a time, use **Share → UniSync** in Gallery.
+3. Choose **Copy screenshots on this phone**, **Share screenshots with paired devices**,
+   both, or neither. Leaving both off saves new screenshots in Clips on this phone only.
+
+All three options start off. Capture watches the primary storage **Screenshots** folder
+while the phone is unlocked. It checks for newly saved files whose names begin with
+**Screenshot**, including Samsung JPEG and PNG files up to 16 MiB. It skips existing
+photos and pauses when background sync or automatic clipboard sync is off. Switching
+off capture resets both choices. A receiving device's download rules still apply.
+
 ## Background capture with Samsung Keyboard or another keyboard
 
 Shizuku capture is off by default. It requires the primary user profile on Android 12

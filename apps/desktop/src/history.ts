@@ -1202,11 +1202,13 @@ export function useHistory({
     });
   }, [enabled, version, controller]);
 
+  const countSpace = spacesEnabled && activeSpace !== "both" ? activeSpace : null;
+  useEffect(() => setSummary(undefined), [countSpace, originDeviceId]);
   useEffect(() => {
     if (!enabled) return;
     let disposed = false;
     const timer = window.setTimeout(() => {
-      void api.historySummary().then(
+      void api.historySummary(originDeviceId, countSpace).then(
         value => { if (!disposed) { setSummary(value); setSummaryFailed(false); } },
         () => { if (!disposed) setSummaryFailed(true); },
       );
@@ -1215,7 +1217,7 @@ export function useHistory({
       disposed = true;
       window.clearTimeout(timer);
     };
-  }, [enabled, version, retryNonce]);
+  }, [enabled, version, retryNonce, originDeviceId, countSpace]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);

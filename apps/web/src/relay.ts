@@ -4,6 +4,7 @@ import { decode, encode } from "cborg";
 import {
   classify,
   clip,
+  clipRevision,
   fileClip,
   language,
   normalizeClipSpace,
@@ -194,6 +195,9 @@ export async function sealClip(session: Session, item: Clip) {
   if (item.lazy) {
     throw Error("On-demand attachments from native devices can’t be re-uploaded from the browser.");
   }
+  if (item.textIsPreview) {
+    throw Error("Open UniSync on the sending device to share the complete clip.");
+  }
   const type = {
     text: "Text",
     code: "Text",
@@ -226,7 +230,7 @@ export async function sealClip(session: Session, item: Clip) {
   const node = origin(),
     createdClock = { physical_ms: item.created, logical: 0, node_id: node },
     updatedClock = {
-      physical_ms: Math.max(item.created, item.updated ?? item.created),
+      physical_ms: Math.max(item.created, clipRevision(item)),
       logical: 0,
       node_id: node,
     };
@@ -380,6 +384,11 @@ export async function openClip(
     (v: { rep_type: string }) => v.rep_type === "Text",
   );
   const textRepBytes = toByteArray(textRep?.inline_data);
+  const isPreview = (representation: typeof rep, bytes: Uint8Array) =>
+    Math.max(
+      Number(representation?.blob_ref?.total_size_bytes) || 0,
+      Number(representation?.size_bytes) || 0,
+    ) > bytes.length;
   const textFallback = textRepBytes ? new TextDecoder().decode(textRepBytes) : "";
   const source = "Circle · " + String(r.source_app_name || "Device");
   const space = normalizeClipSpace(spaced?.space_id ?? r.space_id ?? r.space);
@@ -459,18 +468,21 @@ export async function openClip(
   }
 
   // RTF records from native devices: prefer the plain Text representation instead of raw RTF control words.
-  if (r.primary_type === "Rtf" && textFallback) {
+  if (r.primary_type === "Rtf" && textRepBytes && textFallback) {
     return {
       ...clip(textFallback, classify(textFallback), source, false),
+      textIsPreview: isPreview(textRep, textRepBytes),
       ...common,
     };
   }
 
-  const primaryBytes = toByteArray(rep?.inline_data) ?? textRepBytes;
+  const primaryInline = toByteArray(rep?.inline_data);
+  const primaryBytes = primaryInline ?? textRepBytes;
   if (!primaryBytes) {
     if (otpInfo) {
       return {
         ...clip(otpInfo.code, "text", source, false),
+        textIsPreview: true,
         ...common,
       };
     }
@@ -493,7 +505,12 @@ export async function openClip(
     source,
     false,
   );
-  return { ...item, ...common };
+  return {
+    ...item,
+    textIsPreview: isPreview(primaryInline ? rep : textRep, primaryBytes) ||
+      (r.primary_type === "Html" && !primaryInline),
+    ...common,
+  };
 }
 
 export function sameRelaySession(

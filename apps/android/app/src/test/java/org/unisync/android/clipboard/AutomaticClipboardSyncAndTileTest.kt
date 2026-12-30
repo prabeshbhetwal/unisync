@@ -400,6 +400,32 @@ class AutomaticClipboardSyncAndTileTest {
     }
 
     @Test
+    fun twoRemoteCopiesInOneMillisecondKeepTheLaterLogicalRevision() {
+        val queue = IncomingPasteQueue()
+        setLocalClipboard("Previous text", 10)
+        val first = textItem("a", "First", createdMs = 20)
+        val later = textItem("b", "Second", createdMs = 20).copy(updatedLogical = 1)
+        for (item in listOf(first, later)) {
+            val entry = requireNotNull(queue.onRemotePaste(item, 30, true, 1L))
+            context.applyIncomingClipboard(item, entry.revision, true)
+        }
+        assertEquals("Second", clipboard.primaryClip?.getItemAt(0)?.text)
+        assertNull(queue.onRemotePaste(first, 30, true, 1L))
+        assertNull(queue.onRemotePaste(later, 30, true, 1L))
+        assertNotNull(queue.onRemotePaste(later.copy(updatedLogical = 2), 30, true, 1L))
+    }
+
+    @Test
+    fun samsungStrippedMarkerDoesNotRecaptureAnAppWriteOrSuppressAnotherApp() {
+        val text = "Synthetic copied text"
+        context.writeTextClip("UniSync", text)
+        clipboard.setPrimaryClip(ClipData.newPlainText("UniSync", text))
+        assertEquals(CaptureResult.SKIPPED, ClipboardCapture.read(context).second)
+        clipboard.setPrimaryClip(ClipData.newPlainText("Notes", text))
+        assertEquals(text, ClipboardCapture.read(context).first?.text?.single()?.text)
+    }
+
+    @Test
     fun incomingPasteQueueAcceptsPromotedOlderRemoteClipAndRepeatedRecopies() {
         val queue = IncomingPasteQueue()
 

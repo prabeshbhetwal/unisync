@@ -244,6 +244,10 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         }
         public_ids.insert(id);
     }
+    let copied_code = capture(&sender, "Your verification code is 482910.".into(), &[]).await;
+    let code_revision = sender.storage.replica_for_delivery(circle, copied_code).unwrap().unwrap();
+    assert!(code_revision.base.otp_info.as_ref().unwrap().badge_expires_at_ms.is_some());
+    public_ids.insert(copied_code);
     let tombstone = capture(&sender, "offline delete".into(), &[]).await;
     public_ids.insert(tombstone);
     sender.set_clip_space(tombstone, SpaceId::Personal).await.unwrap();
@@ -305,9 +309,14 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
         receiver_ids
     );
     for entry in &uploaded.0 {
-        if let Ok(WireMessage::ReplicaPush { state, .. }) =
+        if let Ok(WireMessage::ReplicaPush { state, revision_digest, .. }) =
             open_relay_envelope(receiver_route, &receiver_key, &entry.envelope)
         {
+            if state.base.id == copied_code {
+                assert_eq!(state.base.otp_info.as_ref().unwrap().badge_expires_at_ms, None);
+                assert_eq!(revision_digest, replica_state_digest(&state));
+                assert_ne!(revision_digest, replica_state_digest(&code_revision));
+            }
             if scrubbed_ids.contains(&state.base.id) {
                 assert!(state.base.is_deleted && state.base.representations.is_empty());
                 assert_eq!(state.base.updated_hlc, state.base.created_hlc);
@@ -397,6 +406,7 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
             .as_deref(),
         Some("non-Apple record")
     );
+    assert!(receiver.storage.get_item(copied_code).unwrap().is_some());
     assert!(receiver.connected_peers().await.is_empty());
     let duplicate = receiver
         .storage
@@ -474,13 +484,14 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
                 32,
             )
             .unwrap()
-            .len()
     };
-    assert_eq!(pending(recipient, PlatformKind::Android), receiver_ids.len());
+    let initial_pending = pending(recipient, PlatformKind::Android);
+    assert_eq!(initial_pending.len(), receiver_ids.len());
+    assert!(initial_pending.iter().any(|(_, replica)| replica.base.id == copied_code));
     sender.configure_relay(Some(url.clone()), Some(TOKEN.into()));
     eventually(
         "sender reads reverse-mailbox acknowledgments after its restart",
-        || async { (pending(recipient, PlatformKind::Android) == 0).then_some(()) },
+        || async { pending(recipient, PlatformKind::Android).is_empty().then_some(()) },
     )
     .await;
     sender.storage.with_conn(|conn| {
@@ -490,9 +501,10 @@ async fn replication_native_mailbox_survives_relay_and_client_restarts() {
     sender.storage.run_gc(now_unix_ms(), u64::MAX, u64::MAX).unwrap();
     let scrubbed = sender.storage.replica_for_delivery(circle, tombstone).unwrap().unwrap();
     assert!(scrubbed.base.representations.is_empty());
-    assert_eq!(pending(recipient, PlatformKind::Android), 0);
+    assert!(pending(recipient, PlatformKind::Android).is_empty());
+    assert!(sender.storage.get_item(copied_code).unwrap().is_some());
     assert_eq!(
-        pending(apple_profile.device_id, PlatformKind::MacOs),
+        pending(apple_profile.device_id, PlatformKind::MacOs).len(),
         public_ids.len()
     );
     assert!(sender.connected_peers().await.is_empty());

@@ -50,6 +50,8 @@ mod workspace;
 
 /// Maximum image payload accepted across FFI in a single call (64 MiB).
 const MAX_FFI_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(any(target_os = "android", test))]
+const MAX_ANDROID_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum serialized secret vault payload accepted across FFI callbacks (64 KiB).
 const MAX_VAULT_BYTES: usize = 64 * 1024;
 /// Magic header distinguishing hardware-wrapped vault files from legacy plaintext CBOR files.
@@ -444,6 +446,12 @@ fn engine_info_json(engine: &UniSyncEngine, already_running: bool) -> serde_json
     info
 }
 
+fn text_spilled(rec: &PasteRecord) -> bool {
+    rec.representations.iter().any(|rep| {
+        rep.blob_ref.is_some() && matches!(rep.rep_type, PasteType::Text | PasteType::Color | PasteType::Url | PasteType::Html | PasteType::Rtf)
+    })
+}
+
 fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Value {
     let (confirmed, gated) = engine
         .clipboard_delivery_receipts(rec.id)
@@ -509,10 +517,13 @@ fn record_to_json(engine: &UniSyncEngine, rec: &PasteRecord) -> serde_json::Valu
         }
     }
     if platform == PlatformKind::Android {
+        json["updated_logical"] = rec.updated_hlc.logical.into();
+        json["text_spilled"] = text_spilled(rec).into();
+        json["manifest_spilled"] = rec.representations.iter().any(|r| r.mime_type == unisync_core::SPILLED_MANIFEST_MIME).into();
         if let Some(html) = rec
             .representations
             .iter()
-            .find(|r| r.rep_type == PasteType::Html)
+            .find(|r| r.rep_type == PasteType::Html && r.blob_ref.is_none())
             .and_then(|r| std::str::from_utf8(r.inline_data.as_deref()?).ok())
         {
             json["clipboard_html"] = serde_json::json!(html);
@@ -609,7 +620,7 @@ async fn ffi_presence(engine: &Arc<UniSyncEngine>) -> unisync_presence::Presence
 }
 
 enum CallbackDispatch {
-    RemotePaste(Uuid),
+    RemotePaste(Uuid, unisync_protocol::HlcTimestamp, [u8; 32]),
     Changed(u8),
 }
 
@@ -652,7 +663,7 @@ fn forward_events(
         while let Some(event) = rx.recv().await {
             let dispatch = match event {
                 ReliableEngineEvent::Event(event) => match *event {
-                    EngineEvent::RemotePasteReceived(rec) => CallbackDispatch::RemotePaste(rec.id),
+                    EngineEvent::RemotePasteReceived(rec) => CallbackDispatch::RemotePaste(rec.id, rec.updated_hlc, rec.content_hash),
                     EngineEvent::PairingCompleted { .. } => {
                         CallbackDispatch::Changed(IOS_EVENT_PAIRING_COMPLETED)
                     }
@@ -701,15 +712,17 @@ fn spawn_callback_thread(
                     )
                 };
                 let (kind, item_id, json) = match msg {
-                    CallbackDispatch::RemotePaste(id) => match catch_unwind(AssertUnwindSafe(|| {
+                    CallbackDispatch::RemotePaste(id, copied, content_hash) => match catch_unwind(AssertUnwindSafe(|| {
                         let engine = callback_engine.upgrade()?;
                         // A queued clip can be hidden or edited before we deliver it.
                         workspace::require_visible(&engine, id).ok()?;
+                        let mut record = engine.storage().visible_item(id).ok()??.0;
+                        if record.content_hash != content_hash {
+                            return Some((IOS_EVENT_CHANGED, None, None));
+                        }
+                        // Loading the latest metadata must not turn an old copy into a new one.
+                        record.updated_hlc = copied;
                         let json = if on_remote.is_some() {
-                            let record = engine.storage().get_item(id).ok()??;
-                            if record.is_deleted {
-                                return None;
-                            }
                             Some(record_to_json(&engine, &record).to_string())
                         } else {
                             None
@@ -1331,6 +1344,20 @@ pub mod core_bridge {
         capture_image_representations(bytes, mime_type, source_app, None, Vec::new())
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn capture_screenshot(bytes: Vec<u8>, mime: String, share: bool) -> String {
+        if bytes.is_empty() || bytes.len() > MAX_ANDROID_IMAGE_BYTES {
+            return err_str("Invalid screenshot size");
+        }
+        on_runtime(move |engine| async move {
+            match engine.capture_screenshot(bytes, mime, share).await {
+                Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
+                Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
+                Err(e) => err_str(e.to_string()),
+            }
+        }).unwrap_or_else(err_str)
+    }
+
     pub fn capture_image_file(
         path: String,
         mime_type: String,
@@ -1545,6 +1572,33 @@ pub mod core_bridge {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn cached_image_component(item_id: &str, index: i32, max_bytes: i64) -> Option<Vec<u8>> {
+        let id = Uuid::parse_str(item_id).ok()?;
+        let limit = usize::try_from(max_bytes).ok()?.min(MAX_ANDROID_IMAGE_BYTES);
+        with_engine(|engine| {
+            workspace::require_visible(engine, id).ok()?;
+            let rec = engine.storage().get_item(id).ok()??;
+            let (hash, size) = match rec.primary_type {
+                PasteType::Image if index == -1 => {
+                    let rep = rec.representations.iter().find(|r| r.rep_type == PasteType::Image)?;
+                    let Some(blob) = &rep.blob_ref else {
+                        return rep.inline_data.as_ref().filter(|data| data.len() <= limit).cloned();
+                    };
+                    (blob.blob_hash, blob.total_size_bytes)
+                }
+                PasteType::File if index >= -1 => engine.file_component(&rec, index.max(0) as usize)?,
+                _ => return None,
+            };
+            if size == 0 || size > limit as u64 {
+                return None;
+            }
+            let bytes = engine.read_local_blob(hash, size).ok()??;
+            workspace::require_visible(engine, id).ok()?;
+            Some(bytes)
+        }).ok()?
+    }
+
     /// Constant-RAM streaming blob pull directly to `out_path` (safe for multi-GB files on mobile).
     pub fn pull_blob_to_file(item_id: String, out_path: String) -> String {
         pull_blob(item_id, out_path, false)
@@ -1626,30 +1680,8 @@ pub mod core_bridge {
                 Ok(_) => return err_str("item not found"),
                 Err(error) => return err_str(error.to_string()),
             };
-            let origin = Some(rec.origin_device_id);
-            let (mut too_large, mut not_downloaded) = (false, false);
-            for rep in &mut rec.representations {
-                if !matches!(
-                    rep.rep_type,
-                    PasteType::Text
-                        | PasteType::Url
-                        | PasteType::Color
-                        | PasteType::Html
-                        | PasteType::Rtf
-                ) {
-                    continue;
-                }
-                let Some(bref) = rep.blob_ref.as_ref() else {
-                    continue;
-                };
-                if bref.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
-                    too_large = true;
-                    continue;
-                }
-                match engine.load_representation_bytes(id, rep, origin).await {
-                    Ok(bytes) => rep.inline_data = Some(bytes),
-                    Err(_) => not_downloaded = true,
-                }
+            if let Err(error) = workspace::load_clip_text(&engine, &mut rec, true).await {
+                return err_str(error);
             }
             let inline = |kind| {
                 rec.representations
@@ -1663,13 +1695,7 @@ pub mod core_bridge {
             let html = inline(PasteType::Html).and_then(|bytes| std::str::from_utf8(bytes).ok());
             let rtf = inline(PasteType::Rtf).map(|bytes| B64.encode(bytes));
             if plain.is_none() && html.is_none() && rtf.is_none() {
-                return err_str(if too_large {
-                    "This clip is too large to copy as text. Save it as a file instead."
-                } else if not_downloaded {
-                    "This clip could not be downloaded. Check the source device and try again."
-                } else {
-                    "item has no text representation"
-                });
+                return err_str("No complete text is available. Check the source device and try again.");
             }
             ok_str(serde_json::json!({ "text": plain, "html": html, "rtf_b64": rtf }))
         })
@@ -3276,7 +3302,7 @@ mod android_jni {
         VaultCipher, WrappedFileSecretVault,
     };
     use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-    use jni::sys::{jboolean, jint, jlong, jstring};
+    use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
     use jni::{JNIEnv, JavaVM};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -3683,6 +3709,43 @@ mod android_jni {
             let h = get_opt_str(&mut env, html);
             let src = get_opt_str(&mut env, source_app);
             core_bridge::capture_text(t, h, src, is_sensitive != 0)
+        });
+        ret_str(&mut env, resp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeReadCachedImageComponent(
+        mut env: JNIEnv,
+        _class: JClass,
+        item_id: JString,
+        index: jint,
+        max_bytes: jlong,
+    ) -> jbyteArray {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let id = get_str(&mut env, item_id);
+            let bytes = core_bridge::cached_image_component(&id, index, max_bytes)?;
+            env.byte_array_from_slice(&bytes).ok().map(|array| array.into_raw())
+        })).ok().flatten().unwrap_or(std::ptr::null_mut())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_unisync_android_nativebridge_UniSyncBridge_nativeCaptureScreenshot(
+        mut env: JNIEnv,
+        _class: JClass,
+        bytes: JByteArray,
+        mime_type: JString,
+        share: jboolean,
+    ) -> jstring {
+        let resp = ffi_guard(|| {
+            if bytes.is_null() || !env.get_array_length(&bytes).is_ok_and(|len| {
+                (1..=super::MAX_ANDROID_IMAGE_BYTES).contains(&(len as usize))
+            }) {
+                return err_str("Invalid screenshot size");
+            }
+            let Ok(raw) = env.convert_byte_array(bytes) else {
+                return err_str("Could not read screenshot");
+            };
+            core_bridge::capture_screenshot(raw, get_str(&mut env, mime_type), share != 0)
         });
         ret_str(&mut env, resp)
     }
@@ -4273,6 +4336,57 @@ mod clipboard_tests {
     static IOS_EVENTS: Mutex<Option<IosEventSender>> = Mutex::new(None);
 
     #[test]
+    fn queued_mobile_copy_keeps_its_original_clock_and_skips_edited_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            EngineConfig::default_for(dir.path().into(), "Mobile".into(), PlatformKind::Android);
+        config.bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        config.enable_mdns = false;
+        config.enable_iroh = false;
+        config.url_previews_enabled = false;
+        let runtime = Runtime::new().unwrap();
+        let engine = runtime.block_on(UniSyncEngine::start(config)).unwrap();
+        let clip = runtime
+            .block_on(engine.capture_local_text(
+                "Synthetic copy".into(),
+                None,
+                None,
+                &ClipboardProbe::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        let (output, received) = std::sync::mpsc::channel();
+        let callbacks = EventCallbacks {
+            on_remote_paste: Some(Arc::new(move |json| {
+                output.send(json).unwrap();
+            })),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let thread = spawn_callback_thread(
+            Arc::downgrade(&engine),
+            Arc::new(Mutex::new(callbacks)),
+            Arc::new(AtomicBool::new(false)),
+            rx,
+        )
+        .unwrap();
+        let copy = || CallbackDispatch::RemotePaste(clip.id, clip.updated_hlc, clip.content_hash);
+        assert!(runtime.block_on(engine.set_pinned(clip.id, true)).unwrap());
+        tx.blocking_send(copy()).unwrap();
+        let json = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        let item: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(item["is_pinned"], true);
+        assert_eq!(item["updated_ms"], clip.updated_hlc.physical_ms);
+        assert_eq!(item["updated_logical"], clip.updated_hlc.logical);
+        assert!(runtime.block_on(engine.edit_text(clip.id, "Edited".into(), None)).unwrap());
+        tx.blocking_send(copy()).unwrap();
+        drop(tx);
+        thread.join().unwrap();
+        assert!(received.try_recv().is_err(), "an edit became a new clipboard write");
+        engine.shutdown();
+    }
+
+    #[test]
     fn queued_clip_is_filtered_when_the_active_space_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut config =
@@ -4320,7 +4434,7 @@ mod clipboard_tests {
         tx.blocking_send(CallbackDispatch::Changed(IOS_EVENT_CHANGED))
             .unwrap();
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        tx.blocking_send(CallbackDispatch::RemotePaste(clip.id))
+        tx.blocking_send(CallbackDispatch::RemotePaste(clip.id, clip.updated_hlc, clip.content_hash))
             .unwrap();
         engine
             .set_active_space_scope(unisync_core::SpaceScope::Work)
@@ -4956,6 +5070,7 @@ mod clipboard_tests {
         ));
         assert_eq!(text["primary_type"], "Html");
         assert_eq!(text["clipboard_html"], "<b>Synthetic text</b>");
+        assert_eq!(text["text_spilled"], false);
         let link = data(core_bridge::capture_text(
             "https://example.test/synthetic".into(),
             None,
@@ -4963,6 +5078,16 @@ mod clipboard_tests {
             false,
         ));
         assert_eq!(link["primary_type"], "Url");
+
+        let long = "Long clipboard text ".repeat(5000);
+        let clip = data(core_bridge::capture_text(long.clone(), None, None, false));
+        let id = clip["id"].as_str().unwrap();
+        assert_eq!(clip["text_spilled"], true);
+        assert_eq!(data(core_bridge::item_text(id))["text"], long);
+        let record = engine.storage().get_item(id.parse().unwrap()).unwrap().unwrap();
+        let blob = record.representations[0].blob_ref.as_ref().unwrap();
+        engine.blob_store().delete_blob(&blob.blob_hash).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&core_bridge::item_text(id)).unwrap()["ok"], false);
 
         let png = B64
             .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
@@ -4974,6 +5099,10 @@ mod clipboard_tests {
         ));
         assert_eq!(image["primary_type"], "Image");
         assert_eq!(image["mime_type"], "image/png");
+        let id = image["id"].as_str().unwrap();
+        assert_eq!(core_bridge::cached_image_component(id, -1, 1000).as_ref(), Some(&png));
+        assert!(core_bridge::cached_image_component(id, -1, 8).is_none());
+        assert!(core_bridge::cached_image_component(id, 0, 1000).is_none());
         let image_path = dir.path().join("materialized.png");
         let image_download = data(core_bridge::pull_blob(
             image["id"].as_str().unwrap().into(),
@@ -4996,6 +5125,16 @@ mod clipboard_tests {
         ));
         assert_eq!(image_from_file["primary_type"], "Image");
         assert_eq!(image_from_file["mime_type"], "image/png");
+        let local = data(core_bridge::capture_screenshot(png.clone(), "image/png".into(), false));
+        assert_eq!(local["primary_type"], "Image");
+        let bundle = data(core_bridge::capture_files(vec![image_path.clone(), second_image_path], None, true));
+        let bundle_id = bundle["id"].as_str().unwrap();
+        let entry = bundle["file_entries"].as_array().unwrap().iter()
+            .position(|entry| entry["relative_path"] == "second.png").unwrap() as i32;
+        assert_eq!(core_bridge::cached_image_component(bundle_id, entry, 1000), Some(second_png));
+        assert!(core_bridge::cached_image_component(bundle_id, 2, 1000).is_none());
+        data(core_bridge::delete_item(bundle_id.into(), true));
+        assert!(core_bridge::cached_image_component(bundle_id, entry, 1000).is_none());
 
         let owned = imports.join("capture-14");
         std::fs::create_dir_all(&owned).unwrap();

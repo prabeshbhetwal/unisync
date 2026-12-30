@@ -1563,6 +1563,15 @@ async function dispatchAsync(msg) {
     };
   }
 
+  if (action === "NATIVE_GET_TEXT") {
+    if (typeof msg.item_id !== "string" || !msg.item_id) return { ok: false };
+    const { reply } = await nativeRequest({ op: "get_text", item_id: msg.item_id }, 3000);
+    if (reply?.ok === true && typeof reply.data?.text === "string") {
+      return { ok: true, text: reply.data.text };
+    }
+    return { ok: false };
+  }
+
   if (action === "NATIVE_LIST" || action === "native_list") {
     const payload = buildNativeListPayload({
       query: msg.query,
@@ -1679,6 +1688,7 @@ const ASYNC_ACTIONS = new Set([
   "PROBE_DESKTOP",
   "NATIVE_COPY",
   "native_copy",
+  "NATIVE_GET_TEXT",
   "NATIVE_LIST",
   "native_list",
   "get_space_settings",

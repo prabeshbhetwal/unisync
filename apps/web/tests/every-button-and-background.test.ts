@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { clip, fileClip, type Clip } from "../src/clips";
+import { clip, clipTimestamp, copyClip, fileClip, promoteClipInList, type Clip } from "../src/clips";
 import {
   createRelaySessionRuntime,
   createWorkspaceTransaction,
   formatRelayReceiveNotice,
+  updateStoredClip,
 } from "../src/App";
 import {
   createRelaySyncController,
@@ -723,6 +724,78 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
       },
     };
   }
+
+  test("uploads a saved same-ID edit explicitly and ignores stale and duplicate relay revisions", async () => {
+    const session = await makeSession();
+    const original = {
+      ...clip("Original text", "text", "Browser", false),
+      updated: undefined,
+      syncedViaRelay: true,
+    };
+    const sender = createMockWorkspace([original]);
+    const recipient = createMockWorkspace(promoteClipInList([original], original.id, Date.now() + 60_000));
+    let uploaded: Clip | undefined;
+    const senderRuntime = createRelaySessionRuntime({
+      ...sender.deps,
+      sendImpl: async (access, item) => {
+        uploaded = await openClip(access, await sealClip(access, item));
+      },
+    });
+    senderRuntime.connect(session);
+    await sender.deps.transaction(updateStoredClip(original, { text: "Edited text" }, sender.deps.saveClips));
+    const [edited] = sender.getVaultClips();
+    expect(edited.id).toBe(original.id);
+    expect(edited.created).toBe(original.created);
+    expect(edited.updated!).toBeGreaterThan(original.created);
+    expect(edited.syncedViaRelay).toBe(false);
+    expect(uploaded).toBeUndefined();
+
+    await senderRuntime.transfer(edited);
+    expect(uploaded?.text).toBe("Edited text");
+    expect(sender.getVaultClips()[0].syncedViaRelay).toBe(true);
+    const incoming = uploaded!;
+    const newer = { ...incoming, text: "Latest text", updated: incoming.updated! + 1 };
+    let next = [incoming, newer, { ...incoming, text: "Conflicting replay" }, original];
+    const recipientRuntime = createRelaySessionRuntime({
+      ...recipient.deps,
+      receiveImpl: async (access) => ({
+        clips: next,
+        nextSeq: access.afterSeq + 1,
+        skipped: 0,
+        hasMore: false,
+      }),
+    });
+    recipientRuntime.connect(session);
+    const cleanup = recipientRuntime.startSync(false);
+    try {
+      await recipientRuntime.transfer();
+      expect(recipient.getVaultClips()).toHaveLength(1);
+      const [received] = recipient.getVaultClips();
+      expect(received.text).toBe("Latest text");
+      expect(received.updated).toBe(newer.updated!);
+      expect(clipTimestamp(received)).toBe(received.promotedAt!);
+      expect(recipient.savedBatches[0]).toHaveLength(1);
+      expect(recipient.notices).toEqual(["1 clip updated"]);
+
+      next = [newer, original];
+      await recipientRuntime.transfer();
+      expect(recipient.savedBatches).toHaveLength(1);
+      expect(recipient.getVaultClips()[0].text).toBe("Latest text");
+
+      const complete = { ...newer, text: "Complete content", updated: newer.updated + 1 };
+      next = [{ ...complete, text: "Complete", textIsPreview: true }];
+      await recipientRuntime.transfer();
+      const [preview] = recipient.getVaultClips();
+      expect(preview.textIsPreview).toBe(true);
+      await expect(copyClip(preview)).rejects.toThrow("Only a preview");
+      next = [complete];
+      await recipientRuntime.transfer();
+      expect(recipient.getVaultClips()[0].text).toBe("Complete content");
+      expect(recipient.getVaultClips()[0].textIsPreview).toBeFalsy();
+    } finally {
+      cleanup();
+    }
+  });
 
   test("aggregates multi-round catch-up (2 + 1 = 3 clips) into a single toast across background sweeps and manual transfers", async () => {
     expect(formatRelayReceiveNotice({ added: 3, updated: 0, skipped: 0 })).toBe(

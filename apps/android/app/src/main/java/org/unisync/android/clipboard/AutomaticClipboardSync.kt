@@ -54,7 +54,14 @@ internal class IncomingPasteQueue {
         val newest = newestRemote
         if (newest != null) {
             if (revision < newest.revision) return null
-            if (item.id == newest.item.id && revision <= newest.revision) return null
+            if (revision == newest.revision) {
+                val prior = newest.item
+                val priorMs = maxOf(prior.updatedMs, prior.createdMs)
+                if (effectiveMs < priorMs) return null
+                if (effectiveMs == priorMs && (item.updatedLogical < prior.updatedLogical ||
+                    (item.id == prior.id && item.updatedLogical == prior.updatedLogical))
+                ) return null
+            }
         }
         val entry = PendingRemotePaste(item, revision, accessVersion, arrivedMs = nowMs)
         newestRemote = entry

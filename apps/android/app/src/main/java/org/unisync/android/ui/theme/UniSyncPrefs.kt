@@ -92,6 +92,9 @@ object UniSyncPrefs {
     const val KEY_GUIDE_VERSION = "onboarding.guideVersion"
     private const val KEY_SETUP_UNFINISHED = "setupUnfinished"
     const val KEY_AUTOMATIC_CLIPBOARD_SYNC = "automaticClipboardSync"
+    const val KEY_SCREENSHOTS = "saveNewScreenshots"
+    const val KEY_COPY_SCREENSHOTS = "copyNewScreenshots"
+    const val KEY_SHARE_SCREENSHOTS = "shareNewScreenshots"
     const val KEY_PASTE_INCOMING_CLIPS = "pasteIncomingClips"
     const val KEY_STOPPED_BY_USER = "stoppedByUser"
     const val KEY_REMOTE_ARRIVALS = "remoteArrivalBanners"
@@ -158,6 +161,10 @@ object UniSyncPrefs {
 
     fun automaticClipboardSync(context: Context): Boolean =
         prefs(context).getBoolean(KEY_AUTOMATIC_CLIPBOARD_SYNC, true)
+
+    fun screenshots(context: Context) = getBoolean(context, KEY_SCREENSHOTS, false)
+    fun copyScreenshots(context: Context) = getBoolean(context, KEY_COPY_SCREENSHOTS, false)
+    fun shareScreenshots(context: Context) = getBoolean(context, KEY_SHARE_SCREENSHOTS, false)
 
     /** Whether a new copy from another device replaces this phone's clipboard. */
     fun pasteIncomingClips(context: Context): Boolean =
@@ -361,6 +368,12 @@ class UniSyncPrefsState(private val appContext: Context) {
         private set
     var automaticClipboardSync by mutableStateOf(UniSyncPrefs.automaticClipboardSync(appContext))
         private set
+    var screenshots by mutableStateOf(UniSyncPrefs.screenshots(appContext))
+        private set
+    var copyScreenshots by mutableStateOf(UniSyncPrefs.copyScreenshots(appContext))
+        private set
+    var shareScreenshots by mutableStateOf(UniSyncPrefs.shareScreenshots(appContext))
+        private set
     var pasteIncomingClips by mutableStateOf(UniSyncPrefs.pasteIncomingClips(appContext))
         private set
     var shizukuCapture by mutableStateOf(UniSyncPrefs.shizukuCapture(appContext))
@@ -418,6 +431,25 @@ class UniSyncPrefsState(private val appContext: Context) {
     fun updateAutomaticClipboardSync(value: Boolean) {
         automaticClipboardSync = value
         UniSyncPrefs.setAutomaticClipboardSync(appContext, value)
+    }
+
+    fun updateScreenshots(value: Boolean) {
+        screenshots = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_SCREENSHOTS, value)
+        if (!value) {
+            updateCopyScreenshots(false)
+            updateShareScreenshots(false)
+        }
+    }
+
+    fun updateCopyScreenshots(value: Boolean) {
+        copyScreenshots = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_COPY_SCREENSHOTS, value)
+    }
+
+    fun updateShareScreenshots(value: Boolean) {
+        shareScreenshots = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_SHARE_SCREENSHOTS, value)
     }
 
     fun updatePasteIncomingClips(value: Boolean) {

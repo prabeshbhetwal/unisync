@@ -323,6 +323,7 @@ export const InlineClipRow = memo(function InlineClipRow({
           <button
             type="button"
             className="row-quick-act"
+            disabled={item.textIsPreview && !isOtp}
             aria-label={quickAction.label}
             title={quickAction.label}
             onClick={(e) => {
@@ -383,7 +384,9 @@ export const InlineClipRow = memo(function InlineClipRow({
                 className="inline-actions"
                 onClick={(e) => e.stopPropagation()}
               >
-                {isOtp ? (
+                {item.textIsPreview && !isOtp ? (
+                  <span>Preview only. Copy the full text on the sending device.</span>
+                ) : isOtp ? (
                   <>
                     <button
                       type="button"
@@ -682,7 +685,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                   <SlidersIcon size={12} />
                   Inspect
                 </button>
-                {onSendRelay && !item.lazy && (
+                {onSendRelay && !item.lazy && !item.textIsPreview && (
                   <button
                     type="button"
                     className="chip-act"

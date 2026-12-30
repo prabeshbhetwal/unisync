@@ -294,7 +294,7 @@ internal object ClipboardCapture {
             val clip = manager.primaryClip ?: return null to CaptureResult.EMPTY
             if (clip.description.shouldSkipCapture()) return null to CaptureResult.SKIPPED
             val payload = capturePayload(clip, timestamp = clip.description.timestamp)
-            if (payload.sensitive) return null to CaptureResult.SKIPPED
+            if (payload.sensitive || RecentClipboardWrites.matches(clip, payload)) return null to CaptureResult.SKIPPED
             if (payload.timestamp <= 0L && payload.contentHash.isNotEmpty()) {
                 ZeroTimestampTracker.observeIfNew(context, payload.contentHash)
                 if (alreadyCapturedPayload(context, payload)) {

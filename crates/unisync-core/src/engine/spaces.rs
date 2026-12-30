@@ -714,12 +714,7 @@ impl UniSyncEngine {
         let peers = self
             .live_replica_recipients_for_space(SharingScope::Circle, source_space, Some(&envelope))
             .await;
-        if !peers.is_empty() {
-            let eng = Arc::clone(self);
-            tokio::spawn(async move {
-                eng.publish_live_replica(item_id, &peers).await;
-            });
-        }
+        self.queue_live_replica(peers);
 
         let state = self.get_spaces_state();
         let _ = self.events.send(EngineEvent::SpacesChanged(state));

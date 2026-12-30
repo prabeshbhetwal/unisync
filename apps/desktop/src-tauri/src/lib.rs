@@ -1,6 +1,6 @@
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -448,6 +448,7 @@ pub(crate) struct PasteItemDto {
     total_size_bytes: u64,
     file_name: Option<String>,
     file_entries: Vec<FileEntryDto>,
+    manifest_spilled: bool,
     thumbnail_data_url: Option<String>,
     image_width: Option<u32>,
     image_height: Option<u32>,
@@ -3249,6 +3250,7 @@ fn record_to_dto_with_origin(
         total_size_bytes: rec.total_size_bytes,
         file_name,
         file_entries,
+        manifest_spilled: rec.representations.iter().any(|r| r.mime_type == unisync_core::SPILLED_MANIFEST_MIME),
         thumbnail_data_url,
         image_width: blob_ref.and_then(|blob| blob.image_width),
         image_height: blob_ref.and_then(|blob| blob.image_height),
@@ -3572,77 +3574,37 @@ async fn list_items(
     .await
 }
 
-fn clip_kind(record: &PasteRecord) -> &'static str {
-    match record.primary_type {
-        PasteType::Text if record.is_code_snippet => "Code",
-        PasteType::Text => "Text",
-        PasteType::Html | PasteType::Rtf => "Rich",
-        PasteType::Url => "Url",
-        PasteType::Image => "Image",
-        PasteType::File => "File",
-        PasteType::Color => "Color",
-    }
-}
-
 #[derive(Serialize)]
 struct HistorySummary {
-    counts: BTreeMap<&'static str, usize>,
-    smart_lens_counts: BTreeMap<String, usize>,
     active_otps: usize,
-    tags: Vec<(String, usize)>,
-    pinned: usize,
+}
+
+// Only the Codes chip uses this count. Let the indexed history query count
+// matching records and apply Work Safe and temporary bridge visibility.
+fn history_code_count(
+    engine: &UniSyncEngine,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+) -> Result<HistorySummary, String> {
+    let filter = build_shelf_search_filter(
+        None, None, None, None, None, false, origin_device_id, space_id, None, 1, 0,
+    )?.with_active_otp_only(true);
+    let page = engine.search_page(&filter, None, true).map_err(|err| err.to_string())?;
+    Ok(HistorySummary {
+        active_otps: page.total_count.ok_or("Code count unavailable")?,
+    })
 }
 
 #[tauri::command]
-async fn history_summary(state: State<'_, Arc<AppState>>) -> Result<HistorySummary, String> {
+async fn history_summary(
+    state: State<'_, Arc<AppState>>,
+    origin_device_id: Option<String>,
+    space_id: Option<String>,
+) -> Result<HistorySummary, String> {
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut summary = HistorySummary {
-            counts: BTreeMap::new(),
-            smart_lens_counts: SmartLens::ALL
-                .into_iter()
-                .map(|lens| (lens.as_str().to_string(), 0))
-                .collect(),
-            active_otps: 0,
-            tags: Vec::new(),
-            pinned: 0,
-        };
-        let mut tags = HashMap::new();
-        let filter = ShelfSearchFilter {
-            limit: 200,
-            ..Default::default()
-        };
-        let mut cursor = None;
-        loop {
-            let page = engine
-                .search_page(&filter, cursor.as_ref(), false)
-                .map_err(|err| err.to_string())?;
-            for record in page.items {
-                let lens = classify_smart_lens(&record);
-                *summary
-                    .smart_lens_counts
-                    .entry(lens.as_str().to_string())
-                    .or_default() += 1;
-                summary.active_otps += usize::from(lens == SmartLens::Codes);
-                *summary.counts.entry(clip_kind(&record)).or_default() += 1;
-                summary.pinned += usize::from(record.is_pinned);
-                for tag in record.tags {
-                    *tags.entry(tag).or_default() += 1;
-                }
-            }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
-            }
-        }
-        summary.tags = tags.into_iter().collect();
-        summary
-            .tags
-            .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        Ok(summary)
-    })
-    .await
-    .map_err(|err| err.to_string())?
+    tokio::task::spawn_blocking(move || history_code_count(&engine, origin_device_id, space_id))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -3653,18 +3615,52 @@ async fn get_item(state: State<'_, Arc<AppState>>, item_id: String) -> Result<Pa
         .map_err(|e| e.to_string())?
 }
 
+fn preview_record(state: &AppState, item_id: &str) -> Result<PasteRecord, String> {
+    let id = Uuid::parse_str(item_id).map_err(|e| e.to_string())?;
+    state.engine.storage().visible_item(id).map_err(|e| e.to_string())?
+        .filter(|(_, space)| !state.overlays.content_hidden()
+            && (!state.engine.get_spaces_state().work_safe || *space == SpaceId::Work))
+        .map(|(record, _)| record)
+        .ok_or_else(|| "Image unavailable".into())
+}
+
+#[tauri::command]
+async fn file_image_page(
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+    offset: usize,
+    limit: usize,
+) -> Result<unisync_core::FileImagePage, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let record = preview_record(&st, &item_id)?;
+        let page = st.engine.file_image_page(&record, offset, limit)?;
+        preview_record(&st, &item_id)?;
+        Ok(page)
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn get_image(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     item_id: String,
     cached_only: Option<bool>,
+    file_index: Option<usize>,
+    badge: Option<bool>,
 ) -> Result<String, String> {
-    let record = state.record(&item_id)?;
-    image_preview::load(&state.engine, record, cached_only.unwrap_or(false), || {
+    let record = preview_record(&state, &item_id)?;
+    let kind = match (badge.unwrap_or(false), cached_only.unwrap_or(false), file_index) {
+        (true, _, _) => image_preview::Preview::Badge,
+        (_, false, _) => image_preview::Preview::Full,
+        (_, true, Some(_)) => image_preview::Preview::Tile,
+        (_, true, None) => image_preview::Preview::Cached,
+    };
+    let image = image_preview::load(&state.engine, record, kind, file_index, || {
         let _ = app.emit("unisync://changed", ());
-    })
-    .await
+    }).await?;
+    preview_record(&state, &item_id)?;
+    Ok(image)
 }
 
 #[tauri::command]
@@ -8504,6 +8500,7 @@ pub fn run() {
             get_item,
             sync_clip_to_peer,
             get_image,
+            file_image_page,
             file_item_action,
             open_link,
             open_action_url,
@@ -9042,7 +9039,7 @@ mod tests {
             .find(|r| r.rep_type == PasteType::Image)
             .and_then(|r| r.blob_ref.clone())
             .expect("image blob ref");
-        let preview = |record| image_preview::load(&engine, record, true, || panic!("network pull"));
+        let preview = |record| image_preview::load(&engine, record, image_preview::Preview::Cached, None, || panic!("network pull"));
         let cached = preview(captured.clone()).await.unwrap();
         assert!(cached.starts_with("data:image/png;base64,"));
         assert!(engine
@@ -9104,6 +9101,9 @@ mod tests {
             .expect("capture otp")
             .expect("otp saved");
         assert_eq!(classify_smart_lens(&otp_rec), SmartLens::Codes);
+        assert_eq!(history_code_count(&engine, None, None).unwrap().active_otps, 1);
+        assert_eq!(history_code_count(&engine, None, Some("work".into())).unwrap().active_otps, 0);
+        assert_eq!(history_code_count(&engine, Some("ab".repeat(16)), None).unwrap().active_otps, 0);
         assert!(otp_rec.otp_info.is_some());
         assert!(otp_rec.expires_at_ms.is_some());
         let otp_entities = detect_entities(&otp_rec);
@@ -9137,6 +9137,7 @@ mod tests {
 
         assert!(engine.consume_otp(otp_rec.id, true).await.expect("burn otp"));
         assert!(engine.list_active_otps().expect("after burn").is_empty());
+        assert_eq!(history_code_count(&engine, None, None).unwrap().active_otps, 0);
 
         engine.shutdown();
     }

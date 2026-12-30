@@ -10,10 +10,14 @@ import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 
-/** Copies text clips as one text, one per line, in the order shown. */
+/** Preserve selection order and never publish a partial set of attachments. */
 internal fun ClipActions.copyTogether(items: List<PasteItem>) {
     val single = items.singleOrNull()
     if (single != null) return copy(single)
+    if (items.any { it.isAttachment }) {
+        if (items.all { it.isAttachment }) withAttachments(items) { performFileAction(it, FileAction.COPY) }
+        return
+    }
     scope.launch {
         val parts = items.map { hydrateText(it)?.first ?: return@launch }
         val ok = parts.isNotEmpty() && runCatching {

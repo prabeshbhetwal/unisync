@@ -467,7 +467,7 @@ export interface TeamDispatchStudioProps {
   circles: TeamCircleDto[];
   activeCircleId: string | null;
   workSafe: boolean;
-  onMinimizeToBar?: (summary: { batchId: string; activeDevices: number; totalDevices: number; percent: number } | null) => void;
+  onMinimizeToBar?: (summary: string | null) => void;
   onBatchCreated?: (receipt: TeamDispatchBatchReceiptDto) => void;
 }
 
@@ -600,11 +600,7 @@ export interface OtpExpiredEventDto {
 }
 
 export interface HistorySummary {
-  counts: Record<ClipKind, number>;
-  smart_lens_counts?: Record<SmartLens, number>;
-  active_otps?: number;
-  tags: [string, number][];
-  pinned: number;
+  active_otps: number;
 }
 
 export interface HistoryPageDto {
@@ -657,6 +653,7 @@ export interface PasteItemDto {
   total_size_bytes: number;
   file_name: string | null;
   file_entries: FileEntryDto[];
+  manifest_spilled?: boolean;
   thumbnail_data_url: string | null;
   image_width: number | null;
   image_height: number | null;

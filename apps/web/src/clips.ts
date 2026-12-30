@@ -188,6 +188,8 @@ export interface Clip {
   fileManifest?: FileManifestEntry[];
   created: number;
   updated?: number;
+  promotedAt?: number;
+  textIsPreview?: boolean;
   source: string;
   pinned: boolean;
   tags: string[];
@@ -1227,8 +1229,12 @@ export function clip(
   return base;
 }
 
-export function clipTimestamp(item: Pick<Clip, "created" | "updated">) {
+export function clipRevision(item: Pick<Clip, "created" | "updated">) {
   return item.updated ?? item.created;
+}
+
+export function clipTimestamp(item: Pick<Clip, "created" | "updated" | "promotedAt">) {
+  return Math.max(clipRevision(item), item.promotedAt ?? 0);
 }
 
 export function promoteClipInList(
@@ -1242,7 +1248,7 @@ export function promoteClipInList(
   const next = clips.map((item) => {
     if (item.id !== id) return item;
     matched = true;
-    return { ...item, updated: bumped };
+    return { ...item, promotedAt: bumped };
   });
   if (!matched) return [...clips];
   return next.sort(
@@ -1395,6 +1401,9 @@ export async function readClipboard(space: ClipSpace = "personal"): Promise<Clip
 export async function copyClip(item: Clip, textOnly = false) {
   if (item.otpInfo && !item.otpDismissed) {
     return navigator.clipboard.writeText(item.otpInfo.normalizedCode || item.otpInfo.code);
+  }
+  if (item.textIsPreview) {
+    throw Error("Only a preview is available. Copy the full clip on the sending device.");
   }
   if (!textOnly && item.blob) {
     if (item.kind === "image" && typeof ClipboardItem !== "undefined") {

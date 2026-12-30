@@ -61,18 +61,18 @@ class ClipActions internal constructor(
 
     internal suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
         if (!isVisible(item)) return null
-        if (item.previewIsWholeText && item.clipboardHtml == null) {
+        if (item.previewIsWholeText) {
             return item.previewText to item.clipboardHtml
         }
         val hydrated = withContext(Dispatchers.IO) {
             runCatching { UniSyncBridge.itemText(item.id) }.getOrNull()
         }
         if (!isVisible(item)) return null
-        if (hydrated == null) {
+        if (hydrated?.text == null) {
             message("Couldn’t load the complete clip")
             return null
         }
-        return (hydrated.text ?: item.previewText) to (hydrated.html ?: item.clipboardHtml)
+        return hydrated.text to hydrated.html
     }
 
     private fun promoteInBackground(item: PasteItem) {
@@ -356,12 +356,15 @@ class ClipActions internal constructor(
 
     fun save(item: PasteItem) = withAttachments(item) { performFileAction(it, FileAction.SAVE) }
 
-    private fun withAttachments(item: PasteItem, action: (List<LocalAttachment>) -> Unit) {
+    private fun withAttachments(item: PasteItem, action: (List<LocalAttachment>) -> Unit) =
+        withAttachments(listOf(item), action)
+
+    internal fun withAttachments(items: List<PasteItem>, action: (List<LocalAttachment>) -> Unit) {
         scope.launch {
-            if (!item.blobCached) message("Downloading from your devices…")
+            if (items.any { !it.blobCached }) message("Downloading from your devices…")
             try {
-                val files = ClipboardFiles.get(context, item)
-                if (isVisible(item)) action(files)
+                val files = items.flatMap { ClipboardFiles.get(context, it) }
+                if (items.all { isVisible(it) }) action(files)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

@@ -41,6 +41,35 @@ pub(crate) fn require_visible(engine: &UniSyncEngine, id: Uuid) -> Result<(), St
     }
 }
 
+/// Inline bytes alongside a blob are a search preview. Never paste them on a failed read.
+pub(crate) async fn load_clip_text(
+    engine: &Arc<UniSyncEngine>,
+    record: &mut unisync_protocol::PasteRecord,
+    include_rtf: bool,
+) -> Result<(), String> {
+    use unisync_protocol::PasteType::*;
+    for rep in &mut record.representations {
+        let required = matches!(rep.rep_type, Text | Url | Color);
+        if !required && rep.rep_type != Html && !(include_rtf && rep.rep_type == Rtf) {
+            continue;
+        }
+        let Some(blob) = &rep.blob_ref else { continue };
+        rep.inline_data = None;
+        if blob.total_size_bytes > unisync_protocol::DEFAULT_MAX_INLINE_BYTES as u64 {
+            if required {
+                return Err("This clip is too large to copy as text. Save it as a file instead.".into());
+            }
+            continue;
+        }
+        match engine.load_representation_bytes(record.id, rep, Some(record.origin_device_id)).await {
+            Ok(bytes) => rep.inline_data = Some(bytes),
+            Err(_) if required => return Err("This clip could not be downloaded. Check the source device and try again.".into()),
+            Err(_) => {}
+        }
+    }
+    require_visible(engine, record.id)
+}
+
 fn item_id(engine: &UniSyncEngine, args: &Value) -> Result<Uuid, String> {
     let id = args["item_id"]
         .as_str()
@@ -102,6 +131,18 @@ pub(crate) async fn request(
                     "offers": engine.list_pending_team_offers().len(),
                     "requests": engine.pending_team_nearby_joins().iter().filter(|join| join.incoming).count(),
                 }))
+            }
+            "imageFiles" => {
+                let id = item_id(&engine, &args)?;
+                let offset = args["offset"].as_u64().and_then(|v| usize::try_from(v).ok())
+                    .ok_or("Invalid image offset")?;
+                tokio::task::spawn_blocking(move || {
+                    let (record, _) = engine.storage().visible_item(id)
+                        .map_err(|e| e.to_string())?.ok_or("Clip unavailable")?;
+                    let page = engine.file_image_page(&record, offset, 12)?;
+                    require_visible(&engine, id)?;
+                    Ok(json!(page))
+                }).await.map_err(|e| e.to_string())?
             }
             "visible" => {
                 item_id(&engine, &args)?;

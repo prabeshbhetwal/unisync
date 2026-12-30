@@ -28,6 +28,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -69,12 +70,14 @@ import org.unisync.android.ui.state.decodeJwtLocally
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
 import org.unisync.android.ui.state.hasTrackingParams
+import org.unisync.android.ui.state.hasImagePreview
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.middleTruncate
 import org.unisync.android.ui.state.parseColorClip
 import org.unisync.android.ui.state.raiseDownloadLimitLabel
 import org.unisync.android.ui.state.relativeTime
-import org.unisync.android.ui.state.rememberThumbnailBitmap
+import org.unisync.android.ui.state.rememberClipImagePreview
+import org.unisync.android.ui.state.rememberImageFiles
 import org.unisync.android.ui.state.summarizeJsonLocally
 import org.unisync.android.ui.state.textStats
 import org.unisync.android.ui.state.urlDomain
@@ -141,7 +144,7 @@ fun ColorSwatch(color: Color, modifier: Modifier = Modifier, size: Dp = 28.dp) {
 }
 
 @Composable
-private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, onOpenLink: () -> Unit) {
+private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, selectionMode: Boolean, onOpenLink: () -> Unit, onImage: (Int) -> Unit) {
     val c = UniSyncTheme.colors
     val text = item.displayText()
     when (kind) {
@@ -214,7 +217,7 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, 
                         )
                     }
                 }
-                UniSyncIconButton(
+                if (!selectionMode) UniSyncIconButton(
                     icon = UniSyncIcons.Open,
                     contentDescription = "Open link in browser",
                     onClick = onOpenLink,
@@ -224,7 +227,7 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, 
         }
 
         ClipKind.IMAGE -> {
-            val thumb = rememberThumbnailBitmap(item.id, item.thumbnailB64)
+            val preview = rememberClipImagePreview(item)
             val shape = RoundedCornerShape(8.dp)
             Column(
                 modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = descriptionLabel },
@@ -239,12 +242,14 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, 
                         .border(1.dp, if (c.isDark) c.highlight else c.border.subtle, shape),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (thumb != null) {
+                    if (preview.bitmap != null) {
                         Image(
-                            bitmap = thumb,
+                            bitmap = preview.bitmap,
                             contentDescription = item.fileName ?: "Image preview",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize().then(
+                                if (selectionMode) Modifier else Modifier.clickable(onClickLabel = "View image") { onImage(0) }
+                            )
                         )
                         // Subtle 1 dp inset frame for crisp edge separation on dark obsidian cards.
                         Box(
@@ -252,6 +257,8 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, 
                                 .fillMaxSize()
                                 .border(1.dp, if (c.isDark) c.highlight else c.border.subtle, shape)
                         )
+                    } else if (preview.loading) {
+                        CircularProgressIndicator(Modifier.size(24.dp))
                     } else {
                         Icon(
                             UniSyncIcons.TypeImage,
@@ -292,7 +299,45 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, 
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                GlyphCircle(UniSyncIcons.TypeFile, tint = c.contentType.file)
+                val files = rememberImageFiles(item).files
+                if (item.hasImagePreview || files.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        repeat(files.size.coerceIn(1, 2)) { position ->
+                            val source = if (files.size > 1 || (item.manifestSpilled && files.isNotEmpty())) {
+                                val entry = files[position]
+                                item.copy(fileName = entry.value, imageFiles = listOf(entry), thumbnailB64 = null)
+                            } else item
+                            val preview = rememberClipImagePreview(source)
+                            Box(
+                                Modifier.size(if (files.size > 1) 56.dp else 64.dp)
+                                    .clip(RoundedCornerShape(8.dp)).background(c.surface.overlay)
+                                    .semantics {
+                                        if (!selectionMode && preview.bitmap == null) {
+                                            contentDescription = source.fileName ?: "Image"
+                                        }
+                                    }
+                                    .then(if (selectionMode) Modifier else Modifier.clickable(
+                                        onClickLabel = "View image",
+                                        onClick = { onImage(position) }
+                                    )),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                when {
+                                    preview.bitmap != null -> Image(
+                                        bitmap = preview.bitmap,
+                                        contentDescription = source.fileName?.let { "Image preview: $it" } ?: "Image preview",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    preview.loading -> CircularProgressIndicator(Modifier.size(22.dp))
+                                    else -> Icon(UniSyncIcons.TypeImage, null, tint = c.contentType.image)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    GlyphCircle(UniSyncIcons.TypeFile, tint = c.contentType.file)
+                }
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = middleTruncate(item.fileName ?: text, 34),
@@ -1008,11 +1053,15 @@ fun ClipCard(
     onRequestAttachment: (AttachmentRequest) -> Unit = {},
     onRaiseDownloadLimit: (() -> Unit)? = null,
     onCopyValue: (String) -> Unit = {},
-    onCopyCleanUrl: () -> Unit = onCopy
+    onCopyCleanUrl: () -> Unit = onCopy,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onOpenImage: (Int) -> Unit = { onOpenDetail() }
 ) {
     val c = UniSyncTheme.colors
     val kind = item.kind()
     val hasRichFormat = kind == ClipKind.RICH || item.clipboardHtml != null
+    val showExpanded = expanded && !selectionMode
     var plainMode by remember(item.id) { mutableStateOf(false) }
     val activeCopy = if (hasRichFormat && plainMode) onCopyPlain else onCopy
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
@@ -1020,7 +1069,7 @@ fun ClipCard(
     val summary = item.displayText().take(80)
     val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
     val chevronRotation by animateFloatAsState(
-        targetValue = if (expanded) 180f else 0f,
+        targetValue = if (showExpanded) 180f else 0f,
         animationSpec = if (animatorsEnabled) tween(180) else tween(0),
         label = "expand-chevron"
     )
@@ -1032,7 +1081,7 @@ fun ClipCard(
         if (item.isPinned) append(" Pinned.")
     }
     val accessibilityActions = buildList {
-        add(CustomAccessibilityAction(if (expanded) "Collapse" else "Expand actions") { onToggleExpand(); true })
+        add(CustomAccessibilityAction(if (showExpanded) "Collapse" else "Expand actions") { onToggleExpand(); true })
         add(CustomAccessibilityAction("Copy") { activeCopy(); true })
         add(CustomAccessibilityAction("Delivery receipts") { onOpenReceipts(); true })
         add(CustomAccessibilityAction("Details") { onOpenDetail(); true })
@@ -1057,17 +1106,45 @@ fun ClipCard(
         modifier = modifier
             .fillMaxWidth()
             .then(motionModifier)
-            .semantics { customActions = accessibilityActions },
-        containerColor = c.surface.raised,
-        borderColor = if (expanded) c.accent.border else c.border.subtle,
-        onClick = onToggleExpand,
-        onLongClick = onOpenDetail
+            .then(if (selectionMode) Modifier else Modifier.semantics { customActions = accessibilityActions }),
+        containerColor = if (selectionMode && selected) c.accent.subtle else c.surface.raised,
+        borderColor = when {
+            selectionMode && selected -> c.accent.border
+            showExpanded -> c.accent.border
+            else -> c.border.subtle
+        },
+        onClick = if (selectionMode) null else onToggleExpand,
+        onLongClick = if (selectionMode) null else onOpenDetail
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
+                modifier = if (selectionMode && selected) Modifier.heightIn(min = 34.dp).padding(end = 44.dp) else Modifier,
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                if (selectionMode) {
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) c.accent.solid else Color.Transparent)
+                            .border(
+                                1.5.dp,
+                                if (selected) c.accent.solid else c.border.control,
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (selected) {
+                            Icon(
+                                UniSyncIcons.Check,
+                                contentDescription = null,
+                                tint = c.accent.onSolid,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
                 Icon(kindIcon(kind), contentDescription = null, tint = kindTint(kind), modifier = Modifier.size(16.dp))
                 Text(
                     text = item.sourceAppName ?: kind.label,
@@ -1087,49 +1164,57 @@ fun ClipCard(
                     Icon(UniSyncIcons.Pin, contentDescription = "Pinned", tint = c.text.secondary, modifier = Modifier.size(14.dp))
                 }
                 Text(text = time, style = UniSyncCaption, color = c.text.tertiary)
-                DeliveryReceiptBadge(state = receiptState, onClick = onOpenReceipts)
-                Icon(
-                    imageVector = UniSyncIcons.Expand,
-                    contentDescription = if (expanded) "Collapse" else "Expand",
-                    tint = c.text.tertiary,
-                    modifier = Modifier
-                        .size(18.dp)
-                        .rotate(chevronRotation)
-                )
+                if (!selectionMode) {
+                    DeliveryReceiptBadge(state = receiptState, onClick = onOpenReceipts)
+                    Icon(
+                        imageVector = UniSyncIcons.Expand,
+                        contentDescription = if (showExpanded) "Collapse" else "Expand",
+                        tint = c.text.tertiary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .rotate(chevronRotation)
+                    )
+                }
             }
-            if (hasRichFormat) {
+            if (hasRichFormat && !selectionMode) {
                 RichFormatToggle(plainSelected = plainMode, onToggle = { plainMode = it })
             }
-            CardBody(item, kind, descriptionLabel = label, onOpenLink = { onOpenLink(false) })
-            SmartEntityChipsRow(
-                entities = item.detectedEntities,
-                onActivate = onActivateEntity
-            )
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(top = 4.dp)
-        ) {
-            Box(Modifier.weight(1f)) { CardPills(item, kind) }
-            if (!expanded && item.isAttachment && !item.blobCached) {
-                InlineActionChip(
-                    label = if (attachmentRequest != null) "Fetching…" else "Download",
-                    icon = UniSyncIcons.Lazy,
-                    tone = InlineChipTone.LIMIT,
-                    enabled = attachmentRequest == null,
-                    onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) }
+            CardBody(item, kind, label, selectionMode, onOpenLink = { onOpenLink(false) }, onImage = onOpenImage)
+            if (!selectionMode) {
+                SmartEntityChipsRow(
+                    entities = item.detectedEntities,
+                    onActivate = onActivateEntity
                 )
-            } else if (!expanded) {
-                UniSyncIconButton(
-                    icon = UniSyncIcons.Copy,
-                    contentDescription = if (hasRichFormat && plainMode) "Copy plain text" else "Copy",
-                    onClick = activeCopy
-                )
-                UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
             }
-            UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
         }
-        if (expanded) {
+        if (selectionMode) {
+            Box(modifier = Modifier.padding(top = 4.dp)) { CardPills(item, kind) }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(top = 4.dp)
+            ) {
+                Box(Modifier.weight(1f)) { CardPills(item, kind) }
+                if (!showExpanded && item.isAttachment && !item.blobCached) {
+                    InlineActionChip(
+                        label = if (attachmentRequest != null) "Fetching…" else "Download",
+                        icon = UniSyncIcons.Lazy,
+                        tone = InlineChipTone.LIMIT,
+                        enabled = attachmentRequest == null,
+                        onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) }
+                    )
+                } else if (!showExpanded) {
+                    UniSyncIconButton(
+                        icon = UniSyncIcons.Copy,
+                        contentDescription = if (hasRichFormat && plainMode) "Copy plain text" else "Copy",
+                        onClick = activeCopy
+                    )
+                    UniSyncIconButton(UniSyncIcons.Share, "Share", onShare)
+                }
+                UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
+            }
+        }
+        if (showExpanded) {
             InlineExpandedDrawer(
                 item = item,
                 kind = kind,

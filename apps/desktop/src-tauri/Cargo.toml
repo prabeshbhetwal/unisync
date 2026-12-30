@@ -1,6 +1,6 @@
 [package]
 name = "unisync-desktop"
-version = "0.14.1"
+version = "0.15.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "UniSync cross-platform E2EE universal clipboard & unlimited file sharing desktop application (Tauri 2)"
@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 unisync-core = { path = "../../../crates/unisync-core" }
+unisync-desktop-clipboard = { path = "../../../crates/unisync-desktop-clipboard" }
 unisync-cli = { path = "../../../crates/unisync-cli" }
 unisync-protocol = { path = "../../../crates/unisync-protocol" }
 unisync-plugins = { path = "../../../crates/unisync-plugins" }

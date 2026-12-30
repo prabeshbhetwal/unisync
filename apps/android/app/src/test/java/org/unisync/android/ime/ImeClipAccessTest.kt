@@ -105,6 +105,7 @@ class ImeClipAccessTest {
         val long = testClip("The first part").copy(totalSizeBytes = 100_000)
         assertEquals("The whole text", loadWholeText(long) { ItemText("The whole text", null, null) })
         assertNull(loadWholeText(long) { null })
+        assertNull(loadWholeText(long) { ItemText(null, "<b>Rich text only</b>", null) })
         assertNull(loadWholeText(long) { error("engine stopped") })
         assertEquals("Short", loadWholeText(testClip("Short")) { error("must not be loaded") })
     }
