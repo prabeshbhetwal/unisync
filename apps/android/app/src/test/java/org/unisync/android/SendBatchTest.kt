@@ -114,6 +114,33 @@ class SendBatchTest {
     }
 
     @Test
+    fun confirmedClearReleasesOnlyRetiredOwnersEvenBeforeTheFirstSnapshot() = runBlocking {
+        val batch = stage()
+        batch.offerToRecipients(listOf("a", "b"), listOf(laptop, pc), "") { id, _, _ -> accepted(id) }
+        SendStageManager.releaseCleared(setOf("a"))
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("b", "failed").copy(needsSources = true)))
+        assertTrue(batch.stageDir.exists())
+        assertFalse(SendStageManager.isPreparingSend())
+        SendStageManager.releaseCleared(setOf("b"))
+        assertFalse(batch.stageDir.exists())
+        assertFalse(SendStageManager.hasActiveStaging())
+    }
+
+    @Test
+    fun aClearDuringTheOfferIsRememberedUntilTheBatchBindsItsTransferId() = runBlocking {
+        val batch = stage()
+        batch.offerToRecipients(listOf("a"), listOf(laptop), "") { id, _, _ ->
+            assertTrue(SendStageManager.isPreparingSend())
+            SendStageManager.releaseCleared(setOf(id))
+            assertTrue(batch.stageDir.exists())
+            accepted(id)
+        }
+        assertFalse(batch.stageDir.exists())
+        assertFalse(SendStageManager.hasActiveStaging())
+    }
+
+    @Test
     fun aMissingOwnerIsReleasedOnlyAfterConfirmedRevocation() = runBlocking {
         val batch = stage()
         batch.offerToRecipients(listOf("a"), listOf(laptop), "") { _, _, _ -> accepted("one") }
@@ -130,8 +157,11 @@ class SendBatchTest {
         val batch = stage()
         val result = batch.offerToRecipients(listOf("a"), listOf(laptop), "") { _, _, _ ->
             JSONObject().put("ok", false).put("unconfirmed", true)
+                .put("attempt_id", "40000000-0000-7000-8000-000000000001")
         }
         assertEquals(1, result.unconfirmed)
+        assertEquals(setOf("a"), result.unconfirmedPeers)
+        assertTrue(result.startedPeers.isEmpty())
         assertTrue(result.failed.isEmpty())
         assertTrue(batch.stageDir.exists())
         SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("recovered", "offered")))
@@ -149,6 +179,8 @@ class SendBatchTest {
         }
         assertEquals(1, result.started)
         assertEquals(1, result.unconfirmed)
+        assertEquals(setOf("b"), result.startedPeers)
+        assertEquals(setOf("a"), result.unconfirmedPeers)
         assertTrue(result.failed.isEmpty())
         SendStageManager.cleanupCompletedTransfers(
             context, listOf(transfer("b", "completed"), transfer("recovered", "offered"))

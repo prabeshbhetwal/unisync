@@ -3,12 +3,12 @@ package org.unisync.android.ui.components
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -22,13 +22,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.unisync.android.ui.theme.UniSyncTheme
 
 /**
- * Horizontally scrolling single-select filter chips. The active chip is the only thing here
- * that uses the accent: `accent.subtle` fill, `accent.fg` label, `accent.border` outline.
+ * A single content filter and an independent, optional pinned-only toggle.
  */
 @Composable
 fun <T> UniSyncFilterChips(
@@ -51,7 +56,7 @@ fun <T> UniSyncFilterChips(
         val hidden = options.drop(visibleCount)
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             items(options.take(visibleCount)) { option ->
                 FilterChoice(label(option), option == selected) { onSelect(option) }
@@ -60,7 +65,15 @@ fun <T> UniSyncFilterChips(
                 var open by remember { mutableStateOf(false) }
                 val active = hidden.firstOrNull { it == selected }
                 Box {
-                    FilterChoice(active?.let { "More · ${label(it)}" } ?: "More", active != null) { open = true }
+                    FilterChoice(
+                        active?.let { "More · ${label(it)}" } ?: "More",
+                        active != null,
+                        modifier = Modifier.semantics {
+                            role = Role.Button
+                            stateDescription = if (open) "Expanded" else "Collapsed"
+                        },
+                        trailing = if (open) UniSyncIcons.ExpandUp else UniSyncIcons.Expand
+                    ) { open = true }
                     DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
                         hidden.forEach { option ->
                             DropdownMenuItem(
@@ -77,31 +90,51 @@ fun <T> UniSyncFilterChips(
                     }
                 }
             }
-            if (pinned != null) item { FilterChoice("Pinned", pinned, onTogglePinned) }
+            if (pinned != null) item {
+                FilterChoice("Pinned", pinned, leading = UniSyncIcons.Pin, onClick = onTogglePinned)
+            }
         }
     }
 }
 
 @Composable
-private fun FilterChoice(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun FilterChoice(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    leading: ImageVector? = null,
+    trailing: ImageVector? = null,
+    onClick: () -> Unit
+) {
     val c = UniSyncTheme.colors
+    val ink = if (selected) c.accent.onSolid else c.text.secondary
     FilterChip(
+        modifier = modifier,
         selected = selected,
         onClick = onClick,
-        modifier = Modifier.heightIn(min = 48.dp),
-        label = { Text(label, style = MaterialTheme.typography.labelLarge) },
-        shape = RoundedCornerShape(8.dp),
+        // Material reserves a 48 dp touch target around the smaller visible pill.
+        label = {
+            Text(
+                label, Modifier.padding(vertical = 7.dp),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+        },
+        leadingIcon = leading?.let { icon -> { Icon(icon, null, Modifier.size(16.dp), tint = ink) } },
+        trailingIcon = trailing?.let { icon -> { Icon(icon, null, Modifier.size(16.dp), tint = ink) } },
+        shape = CircleShape,
         colors = FilterChipDefaults.filterChipColors(
             containerColor = c.surface.overlay,
             labelColor = c.text.secondary,
-            selectedContainerColor = c.accent.subtle,
-            selectedLabelColor = c.accent.fg
+            selectedContainerColor = c.accent.solid,
+            selectedLabelColor = c.accent.onSolid
         ),
         border = FilterChipDefaults.filterChipBorder(
             enabled = true,
             selected = selected,
-            borderColor = c.border.default,
-            selectedBorderColor = c.accent.border
+            borderColor = c.border.subtle,
+            selectedBorderColor = c.accent.solid
         )
     )
 }

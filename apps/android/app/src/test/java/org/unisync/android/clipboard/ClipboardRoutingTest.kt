@@ -29,9 +29,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.Implementation
-import org.robolectric.annotation.Implements
-import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import org.unisync.android.nativebridge.ClipboardDownloadMode
 import org.unisync.android.nativebridge.PasteItem
@@ -520,23 +517,10 @@ class ClipboardRoutingTest {
         )
     }
 
-    // AndroidX Core 1.15 compares canonical paths with a literal '/' boundary.
-    // Normalize the host separator before the real FileProvider checks both paths.
-    @Implements(FileProvider::class, isInAndroidSdk = false)
-    class HostFileProvider {
-        companion object {
-            @JvmStatic
-            @Implementation
-            fun removeTrailingSlash(path: String): String = Shadow.directlyOn(
-                FileProvider::class.java, "removeTrailingSlash",
-                ReflectionHelpers.ClassParameter.from(String::class.java, path.replace(File.separatorChar, '/'))
-            )
-        }
-    }
-
     @Test
     @Config(shadows = [HostFileProvider::class])
     fun receivedMarkdownUsesNativeFileActions() = runBlocking {
+        attachFileProvider(context)
         val bytes = "# Synthetic test document\n".toByteArray()
         val file = receivedFilesDirectory(context).apply { mkdirs() }.resolve("README.md").apply { writeBytes(bytes) }
         val attachment = receivedAttachment(context, file.path)

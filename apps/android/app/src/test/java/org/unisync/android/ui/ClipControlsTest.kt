@@ -1,0 +1,165 @@
+package org.unisync.android.ui
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.unisync.android.nativebridge.PasteItem
+import org.unisync.android.ui.components.ClipActionGroup
+import org.unisync.android.ui.components.ClipActionRow
+import org.unisync.android.ui.components.ClipTool
+import org.unisync.android.ui.components.DetailImagePreview
+import org.unisync.android.ui.components.UniSyncFilterChips
+import org.unisync.android.ui.components.UniSyncIcons
+import org.unisync.android.ui.screens.buildSections
+import org.unisync.android.ui.state.ClipFilter
+import org.unisync.android.ui.state.ClipImagePreview
+import org.unisync.android.ui.theme.AccentName
+import org.unisync.android.ui.theme.ThemeMode
+import org.unisync.android.ui.theme.UniSyncTheme
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w411dp-h840dp-xxhdpi")
+class ClipControlsTest {
+    @get:Rule val compose = createComposeRule()
+
+    private val image = PasteItem(
+        "image", "phone", "Phone", 1_800_000_000_000L, "Image", "lake.png", null,
+        false, null, false, emptyList(), 2048, "lake.png", true
+    )
+
+    @Test
+    fun filterPillsFitThePhoneAndKeepThePinnedToggleIndependent() {
+        var selected by mutableStateOf(ClipFilter.ALL)
+        var pinned by mutableStateOf(false)
+        compose.setContent {
+            UniSyncTheme(themeMode = ThemeMode.DARK, accent = AccentName.INDIGO) {
+                UniSyncFilterChips(
+                    ClipFilter.contentFilters, selected, { it.label }, { selected = it },
+                    Modifier.width(411.dp), overflow = true, pinned = pinned, onTogglePinned = { pinned = !pinned }
+                )
+            }
+        }
+        for (name in listOf("All", "Codes", "Text", "More", "Pinned")) {
+            val chip = compose.onNodeWithText(name).assertIsDisplayed().assertHasClickAction()
+            assertTrue("$name should fit on screen", chip.getUnclippedBoundsInRoot().right <= 411.dp)
+        }
+        compose.onNodeWithText("Pinned").performClick()
+        compose.onNodeWithText("More")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed"))
+            .performClick()
+        compose.onNodeWithText("Images").performClick()
+        compose.runOnIdle {
+            assertEquals(ClipFilter.IMAGES, selected)
+            assertTrue(pinned)
+        }
+        compose.onNodeWithText("All").performClick()
+        compose.runOnIdle {
+            assertEquals(ClipFilter.ALL, selected)
+            assertTrue(pinned)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun zoomIsASingleFullPreviewActionOnlyWhenThereArePixels() {
+        var opens = 0
+        var preview by mutableStateOf(ClipImagePreview(loading = true))
+        compose.setContent {
+            UniSyncTheme(themeMode = ThemeMode.LIGHT, accent = AccentName.INDIGO) {
+                DetailImagePreview(image, preview) { opens++ }
+            }
+        }
+        compose.onAllNodes(hasClickAction()).assertCountEquals(0)
+        compose.runOnIdle { preview = ClipImagePreview() }
+        compose.onAllNodes(hasClickAction()).assertCountEquals(0)
+        compose.runOnIdle { preview = ClipImagePreview(ImageBitmap(8, 24)) }
+        compose.onAllNodes(hasClickAction()).assertCountEquals(1)
+        val button = compose.onNodeWithContentDescription("lake.png").assertHeightIsAtLeast(180.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        assertEquals("Zoom image", button.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        button.performClick()
+        assertEquals(1, opens)
+        compose.onAllNodesWithText("Zoom").assertCountEquals(0)
+    }
+
+    @Test
+    fun largeTextToolsAndRowsExposeOneButtonPerAction() {
+        val actions = mutableListOf<String>()
+        compose.setContent {
+            UniSyncTheme(themeMode = ThemeMode.DARK, accent = AccentName.INDIGO) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                    Column(Modifier.width(296.dp)) {
+                        Row(Modifier.height(IntrinsicSize.Min)) {
+                            ClipTool("Share", UniSyncIcons.Share) { actions += "Share" }
+                            ClipTool("Open", UniSyncIcons.Open) { actions += "Open" }
+                            ClipTool("Save as", UniSyncIcons.Save) { actions += "Save as" }
+                        }
+                        ClipActionGroup {
+                            ClipActionRow("Move to Work", UniSyncIcons.Next) { actions += "Move to Work" }
+                            ClipActionRow("Download now", UniSyncIcons.Lazy, enabled = false) {}
+                        }
+                    }
+                }
+            }
+        }
+        val expected = listOf("Share", "Open", "Save as", "Move to Work")
+        val heights = expected.take(3).map {
+            val bounds = compose.onNodeWithText(it).getUnclippedBoundsInRoot()
+            bounds.bottom - bounds.top
+        }
+        assertEquals(1, heights.distinct().size)
+        expected.forEach { label ->
+            compose.onNodeWithText(label).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)).performClick()
+        }
+        compose.onNodeWithText("Download now").assertIsNotEnabled()
+        assertEquals(expected, actions)
+    }
+
+    @Test
+    fun metadataChangesAndUndoKeepAnOlderClipOutOfTodayUntilCopied() {
+        val now = image.updatedMs
+        val old = image.copy(copiedMs = now - 3 * 86_400_000L)
+        fun title(clip: PasteItem) = buildSections(listOf(clip), now).single().title
+        assertEquals("Pinned", title(old.copy(isPinned = true)))
+        assertEquals("Earlier", title(old.copy(isPinned = false, updatedMs = now)))
+        assertEquals("Today", title(old.copy(copiedMs = now)))
+    }
+}

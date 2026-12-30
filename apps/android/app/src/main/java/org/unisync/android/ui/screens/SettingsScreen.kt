@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +51,9 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -67,6 +71,7 @@ import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.UpdateCheckInfo
 import org.unisync.android.service.BatteryOptimizationHelper
+import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.AccentPicker
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SegmentedControl
@@ -316,7 +321,7 @@ fun SettingsScreen(
             start = UniSyncSpacing.screen,
             end = UniSyncSpacing.screen,
             top = 8.dp,
-            bottom = 32.dp
+            bottom = LocalDockInset.current + 20.dp
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
@@ -837,21 +842,28 @@ internal fun ScreenshotSettings(prefs: UniSyncPrefsState) {
     if (denied) {
         SettingRow(
             title = "Open photo permissions",
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             subtitle = "Selected photos exclude future screenshots. Allow all photos, then turn capture on here. You can also share a screenshot manually.",
-            onClick = { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
+            onClick = {
+                runCatching {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                }.onFailure {
+                    Toast.makeText(context, "Open UniSync’s photo permissions in Android Settings.", Toast.LENGTH_LONG).show()
+                }
+            }
         )
     }
     if (prefs.screenshots) {
         SwitchRow(
             title = "Copy screenshots on this phone",
             subtitle = "Replace the phone clipboard with each new screenshot.",
-            checked = prefs.copyScreenshots, enabled = prefs.automaticClipboardSync,
+            checked = prefs.copyScreenshots, enabled = prefs.automaticClipboardSync || prefs.copyScreenshots,
             onCheckedChange = prefs::updateCopyScreenshots
         )
         SwitchRow(
             title = "Share screenshots with paired devices",
             subtitle = "Sync new screenshots, including any private information they contain. Leave off to keep them on this phone.",
-            checked = prefs.shareScreenshots, enabled = prefs.automaticClipboardSync,
+            checked = prefs.shareScreenshots, enabled = prefs.automaticClipboardSync || prefs.shareScreenshots,
             onCheckedChange = prefs::updateShareScreenshots
         )
     }

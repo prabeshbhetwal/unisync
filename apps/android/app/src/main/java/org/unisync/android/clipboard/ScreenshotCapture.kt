@@ -6,8 +6,11 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.MediaStore.Images.Media
 import androidx.core.content.ContextCompat
@@ -16,10 +19,30 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.theme.UniSyncPrefs
-import java.io.DataInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.OutputStream
+import java.io.RandomAccessFile
+import java.lang.OutOfMemoryError
+import java.security.MessageDigest
+import java.util.function.LongSupplier
+
+// Match the native file importer. Only images up to MAX_IMAGE_BYTES cross JNI as a byte array.
+internal const val MAX_SCREENSHOT_BYTES = 64L * 1024 * 1024
+private const val CAPTURE_WINDOW_MS = 180_000L
+private const val IDLE_SCAN_MS = 30_000L
+private const val MIN_SCAN_MS = 400L
+private const val SETTLE_MS = 2_000L
+// A tracked row gets enough time for its last scheduled read and one stable re-read.
+private const val FINAL_READ_GRACE_MS = SETTLE_MS + 4_000L
+private const val FIRST_PROBE_MS = 2_000L
+private const val SCAN_ROWS = 64
+private const val TRACKED_ROWS = 256
+private const val READS_PER_SCAN = 4
 
 internal val screenshotPermissions: Array<String>
     get() = when {
@@ -34,6 +57,17 @@ internal val screenshotPermissions: Array<String>
 internal fun canReadNewScreenshots(context: Context): Boolean =
     ContextCompat.checkSelfPermission(context, screenshotPermissions.first()) == PackageManager.PERMISSION_GRANTED
 
+/** A later photo grant must not silently re-enable copying or automatic sharing. */
+internal fun clearRevokedScreenshotAccess(context: Context) {
+    if (UniSyncPrefs.screenshots(context) && !canReadNewScreenshots(context)) {
+        UniSyncPrefs.prefs(context).edit()
+            .putBoolean(UniSyncPrefs.KEY_SCREENSHOTS, false)
+            .putBoolean(UniSyncPrefs.KEY_COPY_SCREENSHOTS, false)
+            .putBoolean(UniSyncPrefs.KEY_SHARE_SCREENSHOTS, false)
+            .apply()
+    }
+}
+
 internal data class ScreenshotRow(
     val id: Long,
     val name: String,
@@ -41,31 +75,57 @@ internal data class ScreenshotRow(
     val addedSeconds: Long,
     val takenMs: Long,
     val size: Long,
-    val generation: Long
-)
+    val generation: Long,
+    val modifiedGeneration: Long = 0L,
+    val modifiedSeconds: Long = 0L,
+    val pending: Boolean = false
+) {
+    val captureMs: Long get() = takenMs.takeIf { it > 0 } ?: addedSeconds * 1000
+    val ready: Boolean get() = !pending && size in 1..MAX_SCREENSHOT_BYTES
+}
 
 internal class ScreenshotWindow(private val startedMs: Long, private val generation: Long?) {
-    private val saved = mutableMapOf<Long, Long>()
+    fun earliest(now: Long, tracked: Boolean = false): Long =
+        maxOf(startedMs, now - CAPTURE_WINDOW_MS - if (tracked) FINAL_READ_GRACE_MS else 0L)
 
-    fun accepts(row: ScreenshotRow, now: Long): Boolean {
-        val earliest = maxOf(startedMs, now - 60_000)
-        saved.entries.removeAll { it.value < earliest / 1000 }
-        if (row.id in saved || row.size !in 1..MAX_IMAGE_BYTES || row.addedSeconds !in earliest / 1000..now / 1000) return false
-        if (generation != null && row.generation <= generation) return false
-        if (row.takenMs > 0 && row.takenMs !in earliest..now) return false
+    fun contains(row: ScreenshotRow, now: Long, tracked: Boolean = false): Boolean {
+        val earliest = earliest(now, tracked)
+        if (row.addedSeconds !in earliest / 1000..now / 1000) return false
+        val startingGeneration = generation?.takeIf { row.generation > 0 }
+        if (startingGeneration != null && row.generation <= startingGeneration) return false
+        // Some JPEG writers truncate EXIF time to a whole second. Trust a new
+        // insertion generation for that boundary, never a modified old row.
+        val rounded = startingGeneration != null && row.takenMs % 1000L == 0L
+        val lowerBound = if (rounded) earliest / 1000L * 1000L else earliest
+        if (row.takenMs > 0 && row.takenMs !in lowerBound..now) return false
         // Older providers only report whole seconds. Skip an ambiguous pre-opt-in row.
-        if (generation == null && row.takenMs <= 0 && row.addedSeconds <= startedMs / 1000) return false
+        if (startingGeneration == null && row.takenMs <= 0 && row.addedSeconds <= startedMs / 1000) return false
         return row.folder.equals("Screenshots", ignoreCase = true) &&
             row.name.startsWith("Screenshot", ignoreCase = true)
     }
 
-    fun saved(row: ScreenshotRow) {
-        saved[row.id] = row.addedSeconds
+    fun accepts(row: ScreenshotRow, now: Long, tracked: Boolean = false): Boolean =
+        row.ready && contains(row, now, tracked)
+}
+
+/** Coalesce wake-ups, but retain every changed row across a scan or a burst of notifications. */
+internal class ScreenshotChanges {
+    private val rows = linkedSetOf<Long>()
+
+    @Synchronized
+    fun add(id: Long) {
+        rows.add(id)
+        if (rows.size > TRACKED_ROWS) rows.remove(rows.first())
     }
+
+    @Synchronized
+    fun drain(): Set<Long> = rows.toSet().also { rows.clear() }
 }
 
 /** Observe finalized MediaStore images, independent of the keyboard and clipboard reader. */
 internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
+    currentCoroutineContext().ensureActive()
+    if (!active()) return
     val resolver = context.contentResolver
     // A preference change starts a fresh window. Never grant new permissions to an in-flight row.
     val share = UniSyncPrefs.shareScreenshots(context)
@@ -74,98 +134,426 @@ internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
     val generation = if (Build.VERSION.SDK_INT >= 30) runCatching {
         MediaStore.getGeneration(context, MediaStore.VOLUME_EXTERNAL_PRIMARY)
     }.getOrNull() else null
-    val window = ScreenshotWindow(startedMs, generation)
-    val images = if (Build.VERSION.SDK_INT >= 29) Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        else Media.EXTERNAL_CONTENT_URI
-    val columns = buildList {
-        addAll(listOf(Media._ID, Media.DISPLAY_NAME, Media.BUCKET_DISPLAY_NAME, Media.DATE_ADDED, Media.DATE_TAKEN, Media.SIZE))
-        if (generation != null) add(Media.GENERATION_ADDED)
-    }.toTypedArray()
-    val where = buildString {
-        append("${Media.DATE_ADDED} >= ? AND ${Media.DISPLAY_NAME} LIKE 'Screenshot%'")
-        if (Build.VERSION.SDK_INT >= 29) append(" AND ${Media.IS_PENDING} = 0")
-        if (Build.VERSION.SDK_INT >= 30) append(" AND ${Media.IS_TRASHED} = 0")
+    // The service serializes watchers. Remove an interrupted import after process death.
+    screenshotStage(context).listFiles()?.filter { it.isFile }?.forEach { it.delete() }
+    val watcher = ScreenshotWatcher(context, ScreenshotWindow(startedMs, generation), copy, share)
+    val eligible = {
+        active() && share == UniSyncPrefs.shareScreenshots(context) && copy == UniSyncPrefs.copyScreenshots(context)
     }
-    // Recheck for up to 55 seconds, within the one-minute window for new screenshots.
-    val retryDelays = longArrayOf(1_000, 2_000, 4_000, 8_000, 15_000, 25_000)
-    val changes = Channel<Boolean>(Channel.CONFLATED)
+    val changes = Channel<Unit>(Channel.CONFLATED)
+    val pending = ScreenshotChanges()
     val observer = object : ContentObserver(null) {
-        override fun onChange(selfChange: Boolean) { changes.trySend(true) }
+        override fun onChange(selfChange: Boolean) = onChange(selfChange, null)
+        override fun onChange(selfChange: Boolean, uri: Uri?) {
+            pending.add(uri?.lastPathSegment?.toLongOrNull() ?: 0L)
+            changes.trySend(Unit)
+        }
     }
+    var registered = false
     try {
-        changes.trySend(false) // Scan once on unlock, without scheduling retries unless media changes.
-        resolver.registerContentObserver(Media.EXTERNAL_CONTENT_URI, true, observer)
-        if (images != Media.EXTERNAL_CONTENT_URI) resolver.registerContentObserver(images, true, observer)
-        var retry = retryDelays.size
-        while (true) {
-            // A provider can announce insertion while the image is pending and never announce completion.
-            val wait = retryDelays.getOrNull(retry)
-            val changed = if (wait == null) changes.receive() else withTimeoutOrNull(wait) { changes.receive() }
-            if (changed == true) {
-                retry = 0
-                delay(200)
-            } else if (changed == null) {
-                retry++
-            }
-            if (!active()) return
-            val now = System.currentTimeMillis()
-            val since = (maxOf(startedMs, now - 60_000) / 1000).toString()
-            val rows = mutableListOf<ScreenshotRow>()
+        if (!eligible()) return
+        // Some providers only expose one collection for notifications. The bounded
+        // rescan still works if neither collection supports an observer.
+        for (collection in setOf(Media.EXTERNAL_CONTENT_URI, watcher.images)) {
             try {
-                resolver.query(images, columns, where, arrayOf(since), "${Media._ID} DESC")?.use { cursor ->
-                    while (rows.size < 64 && cursor.moveToNext()) {
-                        val row = ScreenshotRow(
-                            cursor.getLong(0), cursor.getString(1).orEmpty(), cursor.getString(2).orEmpty(),
-                            cursor.getLong(3), cursor.getLong(4), cursor.getLong(5),
-                            if (generation != null) cursor.getLong(6) else 0
-                        )
-                        if (window.accepts(row, now)) rows.add(row)
-                    }
-                }
-            } catch (_: SecurityException) {
-                return
-            } catch (_: RuntimeException) {
+                resolver.registerContentObserver(collection, true, observer)
+                registered = true
+            } catch (_: IllegalArgumentException) {
                 continue
-            }
-            for (row in rows.asReversed()) {
-                currentCoroutineContext().ensureActive()
-                if (!active()) return
-                val uri = ContentUris.withAppendedId(images, row.id)
-                try {
-                    val bytes = readScreenshot(context, uri, row.size) ?: continue
-                    val mime = desktopImageMime(bytes) ?: continue
-                    currentCoroutineContext().ensureActive()
-                    if (!active()) return
-                    val result = UniSyncBridge.captureScreenshot(bytes, mime, share && UniSyncPrefs.shareScreenshots(context))
-                    if (!result.optBoolean("ok")) continue
-                    window.saved(row)
-                    val id = result.optJSONObject("data")?.optString("id").orEmpty()
-                    currentCoroutineContext().ensureActive()
-                    if (copy && row == rows.first() && id.isNotBlank() && UniSyncPrefs.copyScreenshots(context) &&
-                        active() && UniSyncBridge.visibleInWorkspace(id) &&
-                        LastLocalCopy.atMs(context) <= (row.takenMs.takeIf { it > 0 } ?: row.addedSeconds * 1000)
-                    ) {
-                        context.writeOwnedClip(ClipData("Screenshot", arrayOf(mime), ClipData.Item(uri)))
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    // An image can disappear or its read grant can expire before the stream opens.
-                }
+            } catch (e: SecurityException) {
+                if (!eligible()) throw e
             }
         }
+        var quickRescans = 2
+        while (eligible()) {
+            val wait = watcher.scan(pending.drain(), eligible)
+            if (!eligible()) break
+            // Insertion can notify before the row becomes visible. Slow polls cover later silent changes.
+            val notified = withTimeoutOrNull(if (quickRescans > 0) minOf(wait, 1_000L) else wait) {
+                changes.receive()
+            }
+            quickRescans = if (notified != null) 2 else (quickRescans - 1).coerceAtLeast(0)
+            delay(MIN_SCAN_MS)
+        }
+    } catch (_: SecurityException) {
+        // Photo access can be revoked while the observer is registered.
     } finally {
-        resolver.unregisterContentObserver(observer)
         changes.close()
+        if (registered) runCatching { resolver.unregisterContentObserver(observer) }
+        clearRevokedScreenshotAccess(context)
     }
 }
 
-internal fun readScreenshot(context: Context, uri: Uri, size: Long): ByteArray? {
-    if (size !in 1..MAX_IMAGE_BYTES) return null
-    val stream = context.contentResolver.openInputStream(uri) ?: return null
-    return DataInputStream(stream).use { input ->
-        val bytes = ByteArray(size.toInt())
-        input.readFully(bytes)
-        bytes.takeIf { input.read() == -1 }
+private fun saveScreenshot(bytes: ByteArray, mime: String, share: Boolean, historyAtMs: LongSupplier): String? {
+    val result = UniSyncBridge.captureScreenshot(bytes, mime, share, historyAtMs)
+    return if (result.optBoolean("ok")) result.optJSONObject("data")?.optString("id").orEmpty() else null
+}
+
+private fun screenshotStage(context: Context) = File(context.cacheDir, "screenshot-import")
+
+private fun saveLargeScreenshot(
+    file: File, mime: String, share: Boolean, thumbnail: ByteArray?, historyAtMs: LongSupplier
+): String? {
+    val result = UniSyncBridge.captureScreenshotFile(file.absolutePath, mime, share, thumbnail, historyAtMs)
+    return if (result.optBoolean("ok")) result.optJSONObject("data")?.optString("id").orEmpty() else null
+}
+
+internal class ScreenshotWatcher(
+    private val context: Context,
+    private val window: ScreenshotWindow,
+    private val copy: Boolean,
+    private val share: Boolean,
+    private val save: (ByteArray, String, Boolean, LongSupplier) -> String? = ::saveScreenshot,
+    private val saveLarge: (File, String, Boolean, ByteArray?, LongSupplier) -> String? = ::saveLargeScreenshot,
+    private val preview: (File) -> ByteArray? = ::screenshotPreview,
+    private val visible: (String) -> Boolean = UniSyncBridge::visibleInWorkspace,
+    private val wallClock: () -> Long = System::currentTimeMillis,
+    private val elapsedClock: () -> Long = SystemClock::elapsedRealtime
+) {
+    private class Candidate(val original: ScreenshotRow) {
+        var row = original
+        var nextReadAt = 0L
+        var probeDelay = FIRST_PROBE_MS
+        var observed: ScreenshotProbe? = null
+        var saved: ByteArray? = null
+        var incomplete: ByteArray? = null
+
+        fun reset() {
+            observed = null
+            nextReadAt = 0L
+            probeDelay = FIRST_PROBE_MS
+        }
+
+        fun probeLater(now: Long) {
+            observed = null
+            nextReadAt = now + probeDelay
+            probeDelay = (probeDelay * 2).coerceAtMost(IDLE_SCAN_MS)
+        }
+    }
+
+    private val resolver = context.contentResolver
+    val images = if (Build.VERSION.SDK_INT >= 29) Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        else Media.EXTERNAL_CONTENT_URI
+    private val columns = buildList {
+        addAll(listOf(Media._ID, Media.DISPLAY_NAME, Media.BUCKET_DISPLAY_NAME, Media.DATE_ADDED,
+            Media.DATE_TAKEN, Media.SIZE, Media.DATE_MODIFIED))
+        if (Build.VERSION.SDK_INT >= 30) addAll(listOf(Media.GENERATION_ADDED, Media.GENERATION_MODIFIED))
+        if (Build.VERSION.SDK_INT >= 29) add(Media.IS_PENDING)
+    }.toTypedArray()
+    private val where = buildString {
+        append("${Media.DATE_ADDED} BETWEEN ? AND ? AND ${Media.DISPLAY_NAME} LIKE 'Screenshot%'")
+        if (Build.VERSION.SDK_INT >= 30) append(" AND ${Media.IS_TRASHED} = 0")
+    }
+    private val tracked = LinkedHashMap<Long, Candidate>(16, 0.75f, true)
+    private val captureOrder = compareBy(ScreenshotRow::captureMs, ScreenshotRow::generation, ScreenshotRow::id)
+    private var newest: ScreenshotRow? = null
+    private var ownCopyMs = 0L
+
+    private fun query(now: Long, id: Long? = null): List<ScreenshotRow>? {
+        val args = arrayOf((window.earliest(now, tracked = true) / 1000).toString(), (now / 1000).toString())
+        val rows = resolver.query(
+            images, columns, if (id == null) where else "$where AND ${Media._ID} = ?",
+            if (id == null) args else args + id.toString(), "${Media._ID} DESC"
+        )?.use { cursor ->
+            val addedGeneration = cursor.getColumnIndex(Media.GENERATION_ADDED)
+            val modifiedGeneration = cursor.getColumnIndex(Media.GENERATION_MODIFIED)
+            val pending = cursor.getColumnIndex(Media.IS_PENDING)
+            buildList {
+                while (size < SCAN_ROWS && cursor.moveToNext()) {
+                    add(ScreenshotRow(
+                        cursor.getLong(0), cursor.getString(1).orEmpty(), cursor.getString(2).orEmpty(),
+                        cursor.getLong(3), cursor.getLong(4), cursor.getLong(5),
+                        if (addedGeneration >= 0) cursor.getLong(addedGeneration) else 0L,
+                        if (modifiedGeneration >= 0) cursor.getLong(modifiedGeneration) else 0L,
+                        cursor.getLong(6), pending >= 0 && cursor.getInt(pending) != 0
+                    ))
+                }
+            }
+        }
+        return rows?.filter { (id == null || it.id == id) && window.contains(it, now, it.id in tracked) }
+    }
+
+    suspend fun scan(changedIds: Set<Long> = emptySet(), active: () -> Boolean): Long {
+        currentCoroutineContext().ensureActive()
+        if (!active()) return IDLE_SCAN_MS
+        val now = wallClock()
+        val rows = try {
+            query(now) ?: return IDLE_SCAN_MS
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: RuntimeException) {
+            return IDLE_SCAN_MS
+        }
+        val earliestSeconds = window.earliest(now, tracked = true) / 1000
+        tracked.entries.removeAll { it.value.row.addedSeconds < earliestSeconds }
+        val present = rows.map { row ->
+            val candidate = tracked.getOrPut(row.id) { Candidate(row) }
+            if (candidate.row != row) {
+                candidate.row = row
+                candidate.reset()
+            }
+            candidate
+        }
+        // A revision can change DATE_TAKEN. Keep its original position for clipboard ordering.
+        present.map(Candidate::original).maxWithOrNull(captureOrder)?.let { row ->
+            val previous = newest
+            if (previous == null || captureOrder.compare(row, previous) >= 0) newest = row
+        }
+        val ready = present.filter { it.row.ready }
+        // An OEM may update the bytes without touching any MediaStore column.
+        // A collection-wide notification is a hint for the most recent shot.
+        for (candidate in ready) {
+            if (candidate.observed != null) continue
+            if (candidate.row.id in changedIds || (0L in changedIds && candidate.row.id == newest?.id)) {
+                candidate.reset()
+            }
+        }
+        val readyIds = ready.mapTo(mutableSetOf()) { it.row.id }
+        for ((id, candidate) in tracked) {
+            if (id !in readyIds) candidate.reset()
+        }
+        val oldest = tracked.entries.iterator()
+        while (tracked.size > TRACKED_ROWS) {
+            oldest.next()
+            oldest.remove()
+        }
+        val due = ready.sortedWith(compareBy<Candidate> { it.nextReadAt }.thenBy { it.row.captureMs }.thenBy { it.row.id })
+        for (candidate in due.take(READS_PER_SCAN)) {
+            if (candidate.nextReadAt > elapsedClock()) break
+            currentCoroutineContext().ensureActive()
+            if (!active()) return IDLE_SCAN_MS
+            try {
+                capture(candidate, active)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                if (!active()) throw e
+                candidate.probeLater(elapsedClock())
+            } catch (_: Exception) {
+                // MediaStore metadata may lead or lag the underlying file during a write.
+                candidate.probeLater(elapsedClock())
+            }
+        }
+        val elapsed = elapsedClock()
+        val afterScan = wallClock()
+        val nextReadAt = ready.minOfOrNull { candidate ->
+            // Reserve one last probe at the deadline even if backoff would skip past it.
+            val remaining = candidate.original.captureMs + CAPTURE_WINDOW_MS - afterScan
+            if (candidate.observed == null && remaining > 0) {
+                candidate.nextReadAt = minOf(candidate.nextReadAt, elapsed + remaining)
+            }
+            candidate.nextReadAt
+        } ?: return IDLE_SCAN_MS
+        return (nextReadAt - elapsed).coerceIn(MIN_SCAN_MS, IDLE_SCAN_MS)
+    }
+
+    private fun isCurrent(candidate: Candidate): Boolean = synchronized(LastLocalCopy) {
+        val lastCopy = LastLocalCopy.atMs(context)
+        // A screenshot taken during the previous one's settle period can precede our own write.
+        // Never round a whole-second EXIF time forward over a more precise clipboard write.
+        val cutoff = candidate.original.captureMs
+        candidate.row.id == newest?.id && LastLocalCopy.incomingWriteMs <= cutoff &&
+            (lastCopy <= cutoff || lastCopy == ownCopyMs)
+    }
+
+    private suspend fun capture(candidate: Candidate, active: () -> Boolean) {
+        val row = candidate.row
+        if (!window.accepts(row, wallClock(), tracked = true)) {
+            candidate.probeLater(elapsedClock())
+            return
+        }
+        val uri = ContentUris.withAppendedId(images, row.id)
+        val observed = candidate.observed
+        if (observed == null) {
+            // Even when metadata stays unchanged, a scroll capture can replace the
+            // contents. Stream probes through a small buffer rather than allocating
+            // a full-size image for every previously imported row on each scan.
+            val probe = probeScreenshot(context, uri)
+            if (probe == null || candidate.saved?.contentEquals(probe.digest) == true ||
+                candidate.incomplete?.contentEquals(probe.digest) == true
+            ) {
+                candidate.probeLater(elapsedClock())
+            } else {
+                candidate.probeDelay = FIRST_PROBE_MS
+                candidate.observed = probe
+                candidate.nextReadAt = elapsedClock() + SETTLE_MS
+            }
+            return
+        }
+        // Large scroll captures go straight to an app-private temporary file.
+        // No full-size JVM byte array or decoded bitmap is needed for those images.
+        val stage = if (observed.size > MAX_IMAGE_BYTES) {
+            val dir = screenshotStage(context).apply { mkdirs() }
+            File.createTempFile("capture-", ".tmp", dir)
+        } else null
+        val mime: String
+        val id: String?
+        try {
+            val bytes = if (stage == null) readStableScreenshot(context, uri, observed) else null
+            val type = if (stage != null) {
+                val written = stage.outputStream().use { probeScreenshot(context, uri, it) }
+                if (written?.size != observed.size || !written.digest.contentEquals(observed.digest)) {
+                    candidate.reset()
+                    return
+                }
+                completeFileMime(stage)
+            } else bytes?.let { completeScreenshotMime(it) }
+            if (type == null) {
+                if (stage != null || bytes != null) candidate.incomplete = observed.digest
+                candidate.reset()
+                return
+            }
+            mime = type
+            currentCoroutineContext().ensureActive()
+            if (!active()) return
+            val thumb = try {
+                stage?.let(preview)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A vendor bitmap decoder may reject an otherwise complete image.
+                null
+            } catch (_: OutOfMemoryError) {
+                // The optional bitmap must not prevent importing the staged original.
+                null
+            }
+            // A provider can replace or mark the row pending while the stream is open.
+            if (query(wallClock(), row.id)?.firstOrNull() != row) {
+                candidate.probeLater(elapsedClock())
+                return
+            }
+            currentCoroutineContext().ensureActive()
+            if (!active() || !window.accepts(row, wallClock(), tracked = true)) return
+            // Native code consults this once, after copying and hashing the blob. A newer
+            // paste during I/O makes this history-only. Revoked access cancels the save.
+            val coroutine = currentCoroutineContext()
+            val historyAtMs = LongSupplier {
+                when {
+                    !coroutine.isActive || !active() -> -1L
+                    isCurrent(candidate) -> 0L
+                    else -> candidate.original.captureMs
+                }
+            }
+            id = if (stage != null) saveLarge(stage, mime, share, thumb, historyAtMs)
+                else save(checkNotNull(bytes), mime, share, historyAtMs)
+        } finally {
+            stage?.delete()
+        }
+        if (id != null) candidate.saved = observed.digest
+        candidate.probeLater(elapsedClock())
+
+        currentCoroutineContext().ensureActive()
+        // Some keyboards cache the old bitmap even if the URI stays the same.
+        if (!copy || row.id != newest?.id || id.isNullOrBlank() || !active() || !visible(id)) return
+        synchronized(LastLocalCopy) {
+            if (isCurrent(candidate) && active() && window.accepts(row, wallClock(), tracked = true)) {
+                context.writeOwnedClip(ClipData("Screenshot", arrayOf(mime), ClipData.Item(uri)))
+                ownCopyMs = LastLocalCopy.atMs(context)
+            }
+        }
+    }
+}
+
+private data class ScreenshotProbe(val size: Int, val digest: ByteArray)
+
+private suspend fun probeScreenshot(
+    context: Context, uri: Uri, output: OutputStream? = null
+): ScreenshotProbe? {
+    val coroutine = currentCoroutineContext()
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(64 * 1024)
+    var count = 0
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        while (true) {
+            coroutine.ensureActive()
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0 || count + read > MAX_SCREENSHOT_BYTES) return null
+            output?.write(buffer, 0, read)
+            digest.update(buffer, 0, read)
+            count += read
+        }
+    } ?: return null
+    return if (count == 0) null else ScreenshotProbe(count, digest.digest())
+}
+
+private suspend fun readStableScreenshot(context: Context, uri: Uri, probe: ScreenshotProbe): ByteArray? {
+    val coroutine = currentCoroutineContext()
+    // Use the probed length. MediaStore can lag behind both file growth and
+    // recompression, and accepting a prefix would truncate a scrolling image.
+    val bytes = ByteArray(probe.size)
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        var count = 0
+        while (count < bytes.size) {
+            coroutine.ensureActive()
+            val read = input.read(bytes, count, minOf(256 * 1024, bytes.size - count))
+            if (read <= 0) return null
+            count += read
+        }
+        if (input.read() != -1) return null
+    } ?: return null
+    return bytes.takeIf { MessageDigest.getInstance("SHA-256").digest(it).contentEquals(probe.digest) }
+}
+
+private fun completeFileMime(file: File): String? = RandomAccessFile(file, "r").use { source ->
+    val header = ByteArray(16).also(source::readFully)
+    source.seek(source.length() - 64 * 1024)
+    val tail = ByteArray(64 * 1024).also(source::readFully)
+    completeScreenshotMime(header, tail, source.length().toInt())
+}
+
+private fun completeScreenshotMime(
+    header: ByteArray, bytes: ByteArray = header, size: Int = bytes.size
+): String? {
+    // Some Android vendors use WebP. The RIFF length excludes the first eight bytes.
+    if (header.size >= 16 && header.decodeToString(0, 4) == "RIFF" && header.decodeToString(8, 12) == "WEBP") {
+        val length = (0..3).sumOf { (header[4 + it].toLong() and 255) shl (it * 8) }
+        return "image/webp".takeIf { length + 8 == size.toLong() }
+    }
+    val mime = desktopImageMime(header) ?: return null
+    // A screenshot writer can pause with a valid header but no end marker.
+    // Samsung may append extra metadata after JPEG's end-of-image marker.
+    return when (mime) {
+        "image/jpeg" -> mime.takeIf {
+            (bytes.lastIndex downTo maxOf(3, bytes.size - 64 * 1024)).any { i ->
+                bytes[i - 1] == 0xff.toByte() && bytes[i] == 0xd9.toByte()
+            }
+        }
+        "image/png" -> mime.takeIf {
+            size >= 20 && bytes.copyOfRange(bytes.size - 8, bytes.size)
+                .contentEquals(byteArrayOf(73, 69, 78, 68, -82, 66, 96, -126))
+        }
+        else -> mime
+    }
+}
+
+/** Oversize originals cannot use the byte-array preview API. Keep a small, bounded inline preview. */
+internal fun screenshotPreview(file: File): ByteArray? {
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.path, opts)
+    if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+    opts.inJustDecodeBounds = false
+    opts.inSampleSize = previewSampleSize(opts.outWidth, opts.outHeight, 1440, 4096)
+    var sampled = BitmapFactory.decodeFile(file.path, opts) ?: return null
+    try {
+        val output = ByteArrayOutputStream()
+        while (true) {
+            for (quality in listOf(85, 60, 35)) {
+                output.reset()
+                if (sampled.compress(Bitmap.CompressFormat.JPEG, quality, output) && output.size() <= 64 * 1024) {
+                    return output.toByteArray()
+                }
+            }
+            // Dense content can exceed the wire limit even at the lowest quality.
+            // Shrink only the preview. The staged original is sent byte-for-byte.
+            if (maxOf(sampled.width, sampled.height) <= 128) return null
+            val smaller = Bitmap.createScaledBitmap(
+                sampled, (sampled.width / 2).coerceAtLeast(1), (sampled.height / 2).coerceAtLeast(1), true
+            )
+            sampled.recycle()
+            sampled = smaller
+        }
+    } finally {
+        sampled.recycle()
     }
 }

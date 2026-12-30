@@ -837,7 +837,7 @@ class UniSyncImeService : InputMethodService() {
         val meta = buildString {
             append(kind.label)
             append("  ·  ").append(item.originDeviceName.ifBlank { "This phone" })
-            append("  ·  ").append(relativeTime(item.updatedMs, now))
+            append("  ·  ").append(relativeTime(item.copiedMs, now))
             if (item.isPinned) append("  ·  Pinned")
         }
         val metaRow = LinearLayout(this).apply {

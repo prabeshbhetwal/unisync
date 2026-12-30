@@ -40,9 +40,27 @@ photo. If only an unsupported format is available, UniSync keeps it as a file.
 
 All three options start off. Capture watches the primary storage **Screenshots** folder
 while the phone is unlocked. It checks for newly saved files whose names begin with
-**Screenshot**, including Samsung JPEG and PNG files up to 16 MiB. It skips existing
+**Screenshot**, including JPEG, PNG and WebP files up to 64 MiB. For images larger than
+16 MiB it saves the full file with a smaller preview for the phone. It skips existing
 photos and pauses when background sync or automatic clipboard sync is off. Switching
 off capture resets both choices. A receiving device's download rules still apply.
+
+For a scrolling screenshot, finish expanding the page and leave the phone unlocked
+while Android saves it. UniSync waits for the image to settle and watches for
+replacements for up to three minutes after capture. If the phone saves the first frame
+before you finish scrolling, both versions may appear. Tap the image or its magnifier
+to zoom in and check the full page.
+
+## Send original images to a paired device
+
+Open a clip and tap **Share**, or select several images and tap **Share**. Choose
+the receiving device in your Circle. On that device, open **Transfers** and accept
+the offer. Keep both apps connected until the transfer finishes. If a clip only
+has a preview on this phone, use **Download now** to get the original first.
+
+**Sync to device** sends a history entry and follows the receiving device’s download
+rules. **Share** sends the original files to the selected devices, including images
+that were saved only on this phone.
 
 ## Background capture with Samsung Keyboard or another keyboard
 

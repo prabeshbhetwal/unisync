@@ -296,7 +296,8 @@ internal data class DispatchClip(
     val ocrStatus: ClipOcrStatus,
     val isPinned: Boolean,
     val sourceAppName: String?,
-    val reviewVersion: String? = null
+    val reviewVersion: String? = null,
+    val copiedMs: Long = createdMs
 ) {
     val readyForDispatch: Boolean
         get() = blobCached && availability == ClipAvailability.LOCAL_CACHED
@@ -801,6 +802,7 @@ internal object TeamDispatchWireCodec {
                         totalSizeBytes = o.optLong("total_size_bytes", 0L),
                         createdMs = o.optLong("created_ms", 0L),
                         updatedMs = o.optLong("updated_ms", o.optLong("created_ms", 0L)),
+                        copiedMs = o.optLong("copied_ms", o.optLong("created_ms", o.optLong("updated_ms"))),
                         spaceId = DispatchTargetSpace.fromWire(o.optCleanString("space_id")),
                         blobCached = o.optBoolean("blob_cached", false),
                         availability = ClipAvailability.fromWire(o.optCleanString("availability")),
@@ -3832,7 +3834,7 @@ private fun DispatchClipRowCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 val sizeLabel = if (clip.totalSizeBytes > 0L) formatBytes(clip.totalSizeBytes) else clip.primaryType
-                val timePart = if (clip.updatedMs > 0L) " · ${relativeTime(clip.updatedMs)}" else ""
+                val timePart = if (clip.copiedMs > 0L) " · ${relativeTime(clip.copiedMs)}" else ""
                 Text(
                     text = "$sizeLabel · ${clip.originDeviceName}$timePart",
                     style = UniSyncCaption,

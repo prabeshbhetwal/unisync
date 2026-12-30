@@ -404,7 +404,7 @@ class AutomaticClipboardSyncAndTileTest {
         val queue = IncomingPasteQueue()
         setLocalClipboard("Previous text", 10)
         val first = textItem("a", "First", createdMs = 20)
-        val later = textItem("b", "Second", createdMs = 20).copy(updatedLogical = 1)
+        val later = textItem("b", "Second", createdMs = 20).copy(updatedLogical = 1, copiedLogical = 1)
         for (item in listOf(first, later)) {
             val entry = requireNotNull(queue.onRemotePaste(item, 30, true, 1L))
             context.applyIncomingClipboard(item, entry.revision, true)
@@ -412,7 +412,8 @@ class AutomaticClipboardSyncAndTileTest {
         assertEquals("Second", clipboard.primaryClip?.getItemAt(0)?.text)
         assertNull(queue.onRemotePaste(first, 30, true, 1L))
         assertNull(queue.onRemotePaste(later, 30, true, 1L))
-        assertNotNull(queue.onRemotePaste(later.copy(updatedLogical = 2), 30, true, 1L))
+        assertNull(queue.onRemotePaste(later.copy(updatedLogical = 2), 30, true, 1L))
+        assertNotNull(queue.onRemotePaste(later.copy(updatedLogical = 2, copiedLogical = 2), 30, true, 1L))
     }
 
     @Test
@@ -440,10 +441,15 @@ class AutomaticClipboardSyncAndTileTest {
         )
         assertEquals(30L, first.revision)
 
-        // Older clip A (created yesterday = 10) is re-copied on Mac -> arrives with updatedMs = 50.
+        // A metadata change on the old clip must not displace a newer pending paste.
+        val older = textItem("id-a", "Yesterday clip", createdMs = 10, updatedMs = 50)
+        assertNull(queue.onRemotePaste(older, 55, true, 1L))
+        assertEquals(first, queue.pending.value)
+
+        // Re-copy on the Mac advances the copy timestamp.
         val promoted = requireNotNull(
             queue.onRemotePaste(
-                item = textItem("id-a", "Yesterday clip", createdMs = 10, updatedMs = 50),
+                item = older.copy(copiedMs = 50),
                 nowMs = 55,
                 automaticSyncEnabled = true,
                 accessVersion = 1L
@@ -454,17 +460,17 @@ class AutomaticClipboardSyncAndTileTest {
 
         // Duplicate delivery of the exact same revision is ignored.
         val duplicate = queue.onRemotePaste(
-            item = textItem("id-a", "Yesterday clip", createdMs = 10, updatedMs = 50),
+            item = older.copy(copiedMs = 50),
             nowMs = 56,
             automaticSyncEnabled = true,
             accessVersion = 1L
         )
         assertNull(duplicate)
 
-        // Re-copying clip A a second time with a newer updatedMs = 60 IS accepted!
+        // A second genuine copy is accepted.
         val promotedAgain = requireNotNull(
             queue.onRemotePaste(
-                item = textItem("id-a", "Yesterday clip", createdMs = 10, updatedMs = 60),
+                item = older.copy(updatedMs = 60, copiedMs = 60),
                 nowMs = 65,
                 automaticSyncEnabled = true,
                 accessVersion = 1L
@@ -481,14 +487,17 @@ class AutomaticClipboardSyncAndTileTest {
         val today = textItem("today", "Today", createdMs = 300, updatedMs = 300)
         val yesterday = textItem("yesterday", "Yesterday", createdMs = 50, updatedMs = 50)
 
-        val bumpedYesterday = yesterday.copy(updatedMs = 400)
+        val restored = yesterday.copy(updatedMs = 400)
+        assertEquals(listOf("today", "yesterday"),
+            promotePasteItemInList(listOf(today, yesterday), restored).map { it.id })
+        val bumpedYesterday = yesterday.copy(updatedMs = 400, copiedMs = 400)
         val afterUnpinned = promotePasteItemInList(
             listOf(pinnedNew, pinnedOld, today, yesterday),
             bumpedYesterday
         )
         assertEquals(listOf("p-new", "p-old", "yesterday", "today"), afterUnpinned.map { it.id })
 
-        val bumpedPinned = pinnedOld.copy(updatedMs = 500)
+        val bumpedPinned = pinnedOld.copy(updatedMs = 500, copiedMs = 500)
         val afterPinned = promotePasteItemInList(afterUnpinned, bumpedPinned)
         assertEquals(listOf("p-old", "p-new", "yesterday", "today"), afterPinned.map { it.id })
     }

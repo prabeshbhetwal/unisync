@@ -7,7 +7,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.clipboard.SendStageManager
@@ -41,13 +45,21 @@ internal class SendFilesModel : ViewModel() {
 
     private suspend fun offer(context: Context, uris: List<Uri>, targets: List<String>, note: String): SendFeedback {
         notEnoughSpace(context, uris)?.let { return SendFeedback(false, it, null) }
-        val stage = runCatching { SendStageManager.stageUris(context, uris) }.getOrNull()
+        val coroutine = currentCoroutineContext()
+        val stage = try {
+            SendStageManager.stageUris(context, uris) { coroutine.ensureActive() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
         if (stage == null || stage.stagedPaths.isEmpty()) {
             return SendFeedback(false, "Couldn't read the selected files. Try picking them again.", null)
         }
         val paired = runCatching { UniSyncBridge.getStatus() }.getOrNull()?.peers
-        if (paired == null) {
+        if (paired == null || !coroutine.isActive) {
             SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
+            coroutine.ensureActive()
             return SendFeedback(false, "Couldn't check paired devices. Try again when sync is running.", null)
         }
         val result = stage.offerToRecipients(targets, paired, note)

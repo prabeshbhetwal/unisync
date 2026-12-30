@@ -14,7 +14,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
@@ -57,6 +60,8 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -76,6 +81,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -87,8 +93,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import org.unisync.android.clipboard.LocalAttachment
+import org.unisync.android.clipboard.canReadNewScreenshots
 import org.unisync.android.clipboard.saveAttachment
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
@@ -106,6 +112,10 @@ import org.unisync.android.ui.components.DropTargetsDock
 import org.unisync.android.ui.components.E2eeStatusChip
 import org.unisync.android.ui.components.FloatingDock
 import org.unisync.android.ui.components.FloatingNavRail
+import org.unisync.android.ui.components.LocalDockBackdrop
+import org.unisync.android.ui.components.LocalDockInset
+import org.unisync.android.ui.components.dockClearance
+import org.unisync.android.ui.components.rememberDockBackdrop
 import org.unisync.android.ui.components.UniSyncIconButton
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncMark
@@ -315,8 +325,11 @@ private fun MainScaffold(
     var fileChoices by remember { mutableStateOf<List<LocalAttachment>>(emptyList()) }
     var choiceAction by remember { mutableStateOf(FileAction.OPEN) }
     var showShelf by remember { mutableStateOf(false) }
-    val dropState = remember { ClipDropState() }
     val share = viewModel<InAppShare>()
+    val dropState = share.selection
+    DisposableEffect(dropState) {
+        onDispose { dropState.endDrag() }
+    }
     var confirmPinned by remember { mutableStateOf(emptyList<PasteItem>()) }
 
     val clipboardListState = rememberLazyListState()
@@ -594,6 +607,10 @@ private fun MainScaffold(
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (prefs.screenshots && (!canReadNewScreenshots(context) ||
+                !UniSyncPrefs.screenshots(context))) {
+            prefs.updateScreenshots(false)
+        }
         if (UniSyncForegroundService.resumeIfAllowed(context)) {
             scope.launch(Dispatchers.IO) {
                 if (UniSyncForegroundService.awaitEngine()) {
@@ -821,43 +838,33 @@ private fun MainScaffold(
     dropState.pendingConfirm?.let { target ->
         val count = selectedClips.size
         AlertDialog(
-            onDismissRequest = { dropState.cancelConfirm() },
+            onDismissRequest = { if (!share.sendingSelection) dropState.cancelConfirm() },
             containerColor = c.surface.floating,
             titleContentColor = c.text.primary,
             textContentColor = c.text.secondary,
             shape = RoundedCornerShape(16.dp),
             title = { Text("Send to ${target.label}?") },
-            text = { Text(if (count == 1) "Send 1 selected clip to ${target.label}." else "Send $count selected clips to ${target.label}.") },
+            text = {
+                Text(when {
+                    selectedClips.any { it.isAttachment } -> "Send the original files to ${target.label} through Transfers. Text clips sync to history."
+                    count == 1 -> "Send 1 selected clip to ${target.label}."
+                    else -> "Send $count selected clips to ${target.label}."
+                })
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    val ids = selectedClips.map { it.id }
-                    val confirmed = dropState.confirmSend()
-                    if (confirmed?.deviceId != null && ids.isNotEmpty()) {
-                        scope.launch {
-                            val sent = withContext(Dispatchers.IO) {
-                                ids.count { id ->
-                                    runCatching {
-                                        UniSyncBridge.workspace(
-                                            "workspace.sync",
-                                            JSONObject().put("item_id", id).put("device_id", confirmed.deviceId)
-                                        ).optBoolean("acknowledged", false)
-                                    }.getOrDefault(false)
-                                }
-                            }
-                            if (sent > 0) actions.confirmFeedback() else actions.rejectFeedback()
-                            actions.message(
-                                if (sent == ids.size) {
-                                    if (sent == 1) "Sent to ${confirmed.label}" else "Sent $sent clips to ${confirmed.label}"
-                                } else {
-                                    "Sent $sent of ${ids.size} clips to ${confirmed.label}"
-                                }
-                            )
-                        }
+                TextButton(enabled = !share.sendingSelection, onClick = {
+                    val peer = status?.peers?.firstOrNull { !it.isSelf && it.deviceId == target.deviceId }
+                    if (peer != null && selectedClips.isNotEmpty()) {
+                        share.sendSelection(context, selectedClips, peer)
+                    } else {
+                        dropState.cancelConfirm()
+                        actions.rejectFeedback()
+                        actions.message("The selection or device is no longer available.")
                     }
-                }) { Text("Send", color = c.accent.fg) }
+                }) { Text(if (share.sendingSelection) "Sending…" else "Send", color = c.accent.fg) }
             },
             dismissButton = {
-                TextButton(onClick = { dropState.cancelConfirm() }) { Text("Cancel") }
+                TextButton(enabled = !share.sendingSelection, onClick = { dropState.cancelConfirm() }) { Text("Cancel") }
             }
         )
     }
@@ -871,6 +878,8 @@ private fun MainScaffold(
         )
         val dockHorizontalPadding = if (maxWidth < 340.dp) 12.dp else UniSyncSpacing.screen
 
+        val overlayDock = page == null && !useRail && bottomDockMode != BottomDockMode.NONE
+        val backdrop = rememberDockBackdrop(overlayDock)
         Scaffold(
             containerColor = c.surface.canvas,
             topBar = {
@@ -917,31 +926,34 @@ private fun MainScaffold(
                                     .union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                                     .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
                             )
-                            .padding(horizontal = dockHorizontalPadding, vertical = 10.dp),
+                            .padding(horizontal = dockHorizontalPadding)
+                            .dockClearance(),
                         contentAlignment = Alignment.Center
                     ) {
-                        UniSyncBottomDock(
-                            mode = bottomDockMode,
-                            dockTab = dockTab,
-                            onDockSelected = { onDockSelected(it) },
-                            onOpenShelf = { showShelf = true },
-                            shelfBadge = summary.inbox + summary.requests,
-                            selectedClips = selectedClips,
-                            peers = status?.peers.orEmpty(),
-                            dropTargets = dropTargets,
-                            dropState = dropState,
-                            onCopySelected = { actions.copyTogether(selectedClips) },
-                            onShareSelected = { share.open(selectedClips) },
-                            onSetPinnedSelected = { actions.pinTogether(selectedClips, it) },
-                            onDeleteSelected = { requestDelete(selectedClips) },
-                            onSendSelectedTo = ::onDropTarget,
-                            onSendSelectedToTeam = {
-                                val ids = selectedClips.joinToString(",") { it.id }
-                                dropState.clear()
-                                sourceId = ids
-                                page = WorkspacePage.DISPATCH
-                            }
-                        )
+                        CompositionLocalProvider(LocalDockBackdrop provides backdrop) {
+                            UniSyncBottomDock(
+                                mode = bottomDockMode,
+                                dockTab = dockTab,
+                                onDockSelected = { onDockSelected(it) },
+                                onOpenShelf = { showShelf = true },
+                                shelfBadge = summary.inbox + summary.requests,
+                                selectedClips = selectedClips,
+                                peers = status?.peers.orEmpty(),
+                                dropTargets = dropTargets,
+                                dropState = dropState,
+                                onCopySelected = { actions.copyTogether(selectedClips) },
+                                onShareSelected = { share.open(selectedClips, fromSelection = true) },
+                                onSetPinnedSelected = { actions.pinTogether(selectedClips, it) },
+                                onDeleteSelected = { requestDelete(selectedClips) },
+                                onSendSelectedTo = ::onDropTarget,
+                                onSendSelectedToTeam = {
+                                    val ids = selectedClips.joinToString(",") { it.id }
+                                    dropState.clear()
+                                    sourceId = ids
+                                    page = WorkspacePage.DISPATCH
+                                }
+                            )
+                        }
                     }
                 }
             },
@@ -957,11 +969,21 @@ private fun MainScaffold(
                 }
             }
         ) { padding ->
+            // Let top-level lists scroll behind the capsule. Detail pages keep their own
+            // layout above it, and Scaffold still positions snackbars above every dock mode.
+            val direction = LocalLayoutDirection.current
+            val bodyPadding = if (overlayDock) PaddingValues(
+                start = padding.calculateStartPadding(direction),
+                end = padding.calculateEndPadding(direction),
+                top = padding.calculateTopPadding()
+            ) else padding
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(padding)
-                    .consumeWindowInsets(padding)
+                    .padding(bodyPadding)
+                    .consumeWindowInsets(bodyPadding)
+                    .then(backdrop?.source ?: Modifier)
+                    .background(c.surface.canvas)
             ) {
                 if (useRail) {
                     Box(
@@ -1008,81 +1030,84 @@ private fun MainScaffold(
                             label = "tab"
                         ) { current ->
                             // Drafts, choices and searches in a tab come back when the tab does.
-                            tabStates.SaveableStateProvider(current) { when (current) {
-                                AppTab.CLIPBOARD -> ClipboardScreen(
-                                    items = visibleItems,
-                                    status = status,
-                                    query = query,
-                                    onQueryChange = { query = it },
-                                    filter = filter,
-                                    onFilterChange = { filterOrdinal = it.ordinal },
-                                    pinnedOnly = pinnedOnly,
-                                    onTogglePinned = { pinnedOnly = !pinnedOnly },
-                                    selectedPeerId = peerId,
-                                    onPeerChange = { selectedPeerId = it },
-                                    loading = history.loading,
-                                    loadFailed = history.failed,
-                                    hasMore = history.hasMore,
-                                    onLoadMore = { scope.launch { history.load(append = history.hasMore && !history.failed) } },
-                                    pendingRemovalCount = pending.size,
-                                    pendingSecondsLeft = secondsLeft,
-                                    nowMs = nowMs,
-                                    actions = actions,
-                                    onUndoRemovals = PendingDeletes::undoAll,
-                                    otpConfig = otpConfig,
-                                    activeOtpCount = activeOtpCount,
-                                    onWorkspace = { target, id -> sourceId = id; page = target },
-                                    activeSpace = summary.space,
-                                    listState = clipboardListState,
-                                    dropState = dropState,
-                                    onDrop = ::onDropTarget,
-                                    onPairDevice = { openDevices(AppTab.CLIPBOARD) },
-                                    edgeTimelineSide = prefs.edgeTimelineSide,
-                                    onRequestDelete = ::requestDelete
-                                )
-                                AppTab.SEND -> SendFilesScreen(
-                                    prefs = prefs,
-                                    status = status,
-                                    actions = actions,
-                                    onPairDevice = { openDevices(AppTab.SEND) },
-                                    listState = sendListState
-                                )
-                                AppTab.CIRCLE -> CircleScreen(
-                                    status = status,
-                                    actions = actions,
-                                    active = tab == AppTab.CIRCLE,
-                                    openScanner = scannerRequested,
-                                    onScannerOpened = onConsumeScanner,
-                                    onBack = pairingReturn?.let { destination ->
-                                        { pairingReturn = null; onTabChange(destination) }
-                                    },
-                                    listState = circleListState
-                                )
-                                AppTab.TEAMS -> WorkspaceHome(summary, teamsListState) { page = it }
-                                AppTab.CAPTURE -> CaptureScreen(
-                                    prefs = prefs,
-                                    actions = actions,
-                                    listState = captureListState
-                                )
-                                AppTab.SETTINGS -> SettingsScreen(
-                                    prefs = prefs,
-                                    status = status,
-                                    actions = actions,
-                                    otpConfig = otpConfig,
-                                    onOtpConfigUpdated = { otpConfig = it },
-                                    onWorkspace = { page = it },
-                                    onCaptureSettings = { onTabChange(AppTab.CAPTURE) },
-                                    onOpenDevices = { openDevices(AppTab.SETTINGS) },
-                                    onOpenCodes = {
-                                        filterOrdinal = ClipFilter.CODES.ordinal
-                                        pinnedOnly = false
-                                        onTabChange(AppTab.CLIPBOARD)
-                                    },
-                                    initialUpdate = updateInfo,
-                                    onUpdateChecked = { updateInfo = it },
-                                    listState = settingsListState
-                                )
-                            } }
+                            val inset = if (overlayDock) padding.calculateBottomPadding() else 0.dp
+                            CompositionLocalProvider(LocalDockInset provides inset) {
+                                tabStates.SaveableStateProvider(current) { when (current) {
+                                    AppTab.CLIPBOARD -> ClipboardScreen(
+                                        items = visibleItems,
+                                        status = status,
+                                        query = query,
+                                        onQueryChange = { query = it },
+                                        filter = filter,
+                                        onFilterChange = { filterOrdinal = it.ordinal },
+                                        pinnedOnly = pinnedOnly,
+                                        onTogglePinned = { pinnedOnly = !pinnedOnly },
+                                        selectedPeerId = peerId,
+                                        onPeerChange = { selectedPeerId = it },
+                                        loading = history.loading,
+                                        loadFailed = history.failed,
+                                        hasMore = history.hasMore,
+                                        onLoadMore = { scope.launch { history.load(append = history.hasMore && !history.failed) } },
+                                        pendingRemovalCount = pending.size,
+                                        pendingSecondsLeft = secondsLeft,
+                                        nowMs = nowMs,
+                                        actions = actions,
+                                        onUndoRemovals = PendingDeletes::undoAll,
+                                        otpConfig = otpConfig,
+                                        activeOtpCount = activeOtpCount,
+                                        onWorkspace = { target, id -> sourceId = id; page = target },
+                                        activeSpace = summary.space,
+                                        listState = clipboardListState,
+                                        dropState = dropState,
+                                        onDrop = ::onDropTarget,
+                                        onPairDevice = { openDevices(AppTab.CLIPBOARD) },
+                                        edgeTimelineSide = prefs.edgeTimelineSide,
+                                        onRequestDelete = ::requestDelete
+                                    )
+                                    AppTab.SEND -> SendFilesScreen(
+                                        prefs = prefs,
+                                        status = status,
+                                        actions = actions,
+                                        onPairDevice = { openDevices(AppTab.SEND) },
+                                        listState = sendListState
+                                    )
+                                    AppTab.CIRCLE -> CircleScreen(
+                                        status = status,
+                                        actions = actions,
+                                        active = tab == AppTab.CIRCLE,
+                                        openScanner = scannerRequested,
+                                        onScannerOpened = onConsumeScanner,
+                                        onBack = pairingReturn?.let { destination ->
+                                            { pairingReturn = null; onTabChange(destination) }
+                                        },
+                                        listState = circleListState
+                                    )
+                                    AppTab.TEAMS -> WorkspaceHome(summary, teamsListState) { page = it }
+                                    AppTab.CAPTURE -> CaptureScreen(
+                                        prefs = prefs,
+                                        actions = actions,
+                                        listState = captureListState
+                                    )
+                                    AppTab.SETTINGS -> SettingsScreen(
+                                        prefs = prefs,
+                                        status = status,
+                                        actions = actions,
+                                        otpConfig = otpConfig,
+                                        onOtpConfigUpdated = { otpConfig = it },
+                                        onWorkspace = { page = it },
+                                        onCaptureSettings = { onTabChange(AppTab.CAPTURE) },
+                                        onOpenDevices = { openDevices(AppTab.SETTINGS) },
+                                        onOpenCodes = {
+                                            filterOrdinal = ClipFilter.CODES.ordinal
+                                            pinnedOnly = false
+                                            onTabChange(AppTab.CLIPBOARD)
+                                        },
+                                        initialUpdate = updateInfo,
+                                        onUpdateChecked = { updateInfo = it },
+                                        listState = settingsListState
+                                    )
+                                } }
+                            }
                         }
                     }
 

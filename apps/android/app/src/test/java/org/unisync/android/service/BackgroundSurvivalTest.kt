@@ -461,6 +461,8 @@ class BackgroundSurvivalTest {
             service.onTaskRemoved(Intent(Intent.ACTION_MAIN))
             val scheduled = shadowOf(alarmManager).scheduledAlarms
             assertEquals(1, scheduled.size)
+            // Robolectric 4.14 exposes the PendingIntent only through this field.
+            @Suppress("DEPRECATION")
             val alarmOp = requireNotNull(scheduled.single().operation)
             val alarmIntent = shadowOf(alarmOp).savedIntent
             assertEquals(ServiceRestartReceiver::class.java.name, alarmIntent.component?.className)

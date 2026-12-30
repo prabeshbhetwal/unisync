@@ -13,10 +13,13 @@ internal fun List<String>.toggleRecipient(id: String): List<String> =
     if (id in this) this - id else this + id
 
 internal data class SendBatchResult(
-    val started: Int,
+    val startedPeers: Set<String>,
     val failed: List<String>,
-    val unconfirmed: Int
-)
+    val unconfirmedPeers: Set<String>
+) {
+    val started: Int get() = startedPeers.size
+    val unconfirmed: Int get() = unconfirmedPeers.size
+}
 
 // A slow reconnect should not block a second device or exhaust the IO pool.
 private val sendDispatcher = Dispatchers.IO.limitedParallelism(3)
@@ -32,7 +35,8 @@ internal suspend fun StagedSendResult.offerToRecipients(
     val paired = peers.filterNot { it.isSelf }.associateBy { it.deviceId }
     val failures = mutableListOf<String>()
     val transfers = mutableMapOf<String, String>()
-    var unconfirmed = 0
+    val started = mutableSetOf<String>()
+    val unconfirmed = mutableSetOf<String>()
     try {
         val message = note.trim().ifBlank { null }
         val ids = requestedIds.distinct().sortedByDescending { paired[it]?.connected == true }
@@ -43,18 +47,22 @@ internal suspend fun StagedSendResult.offerToRecipients(
         }.awaitAll()
         for ((id, response) in ids.zip(responses)) {
             // An interrupted bridge can return an error after Rust persisted an offer.
-            // Wait for a successful idle snapshot before deleting any unidentified sources.
-            val transferId = response?.optJSONObject("data")?.optString("transfer_id")
+            // Its top-level attempt_id is not a transfer receipt. Keep the sources until idle.
+            val transferId = response?.optJSONObject("data")?.opt("transfer_id") as? String
             when {
                 id !in paired -> failures.add(id)
-                response == null || !response.has("ok") || response.optBoolean("unconfirmed") -> unconfirmed++
+                response == null || response.opt("ok") !is Boolean || response.optBoolean("unconfirmed") ->
+                    unconfirmed.add(id)
                 !response.optBoolean("ok") -> failures.add(id)
-                transferId.isNullOrBlank() || transferId == "null" -> unconfirmed++
-                else -> transfers[transferId] = id
+                transferId.isNullOrBlank() || transferId == "null" -> unconfirmed.add(id)
+                else -> {
+                    started.add(id)
+                    transfers[transferId] = id
+                }
             }
         }
-        SendBatchResult(transfers.size, failures, unconfirmed)
+        SendBatchResult(started, failures, unconfirmed)
     } finally {
-        SendStageManager.bindOrDiscard(stageDir, transfers, waitForIdle = unconfirmed > 0)
+        SendStageManager.bindOrDiscard(stageDir, transfers, waitForIdle = unconfirmed.isNotEmpty())
     }
 }

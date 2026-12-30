@@ -576,7 +576,7 @@ class EveryButtonAuditTest {
         val pinned = samplePasteItem(id = "p1", previewText = "Pinned", updatedMs = 1_000L, isPinned = true)
         val older = samplePasteItem(id = "c1", previewText = "Older", updatedMs = 2_000L)
         val newer = samplePasteItem(id = "c2", previewText = "Newer", updatedMs = 3_000L)
-        val promotedOlder = older.copy(updatedMs = 5_000L)
+        val promotedOlder = older.copy(updatedMs = 5_000L, copiedMs = 5_000L)
         val reordered = promotePasteItemInList(listOf(pinned, newer, older), promotedOlder)
         assertEquals(listOf("p1", "c1", "c2"), reordered.map { it.id })
     }

@@ -4,6 +4,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.ContentPaste
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Devices
@@ -53,6 +55,7 @@ import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.LocalOffer
 import androidx.compose.material.icons.rounded.LocalShipping
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.OfflinePin
@@ -77,6 +80,7 @@ import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.ui.graphics.vector.ImageVector
 
 /**
@@ -138,6 +142,10 @@ object UniSyncIcons {
     val ExpandUp: ImageVector get() = Icons.Rounded.ExpandLess
     val Expand: ImageVector get() = Icons.Rounded.ExpandMore
     val Open: ImageVector get() = Icons.AutoMirrored.Rounded.OpenInNew
+    val Next: ImageVector get() = Icons.AutoMirrored.Rounded.KeyboardArrowRight
+    val Zoom: ImageVector get() = Icons.Rounded.ZoomIn
+    val Save: ImageVector get() = Icons.Rounded.Download
+    val Stack: ImageVector get() = Icons.Rounded.Layers
     val Add: ImageVector get() = Icons.Rounded.Add
     val Link: ImageVector get() = Icons.Rounded.Link
     val Dark: ImageVector get() = Icons.Rounded.DarkMode

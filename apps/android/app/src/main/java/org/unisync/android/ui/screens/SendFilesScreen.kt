@@ -66,6 +66,7 @@ import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PeerAvatarCircle
 import org.unisync.android.ui.components.SettingRow
@@ -356,7 +357,7 @@ fun SendFilesScreen(
             start = UniSyncSpacing.screen,
             end = UniSyncSpacing.screen,
             top = 8.dp,
-            bottom = 32.dp
+            bottom = LocalDockInset.current + 20.dp
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {

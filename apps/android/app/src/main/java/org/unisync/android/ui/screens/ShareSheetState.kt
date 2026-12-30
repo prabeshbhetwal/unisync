@@ -6,6 +6,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONArray
 import org.json.JSONObject
+import org.unisync.android.nativebridge.PeerInfo
+import org.unisync.android.ui.state.PendingShare
+import org.unisync.android.ui.state.storedForCircle
 
 /**
  * PRO-86 Wave 2 — compact bottom share sheet state.
@@ -275,6 +278,8 @@ internal class ShareDraftState(caption: String = "") {
         taggedTickets = taggedTickets + ticket
     }
     var circleDeviceIds by mutableStateOf(setOf<String>())
+    var pendingCircleFileChosen by mutableStateOf(false)
+        private set
     var teamSelections by mutableStateOf(mapOf<String, TeamShareSelection>())
     var expandedTeamIds by mutableStateOf(setOf<String>())
     var undoDelaySecs by mutableIntStateOf(10)
@@ -353,6 +358,18 @@ internal class ShareDraftState(caption: String = "") {
 
     fun selectAllCircleDevices(deviceIds: List<String>) {
         circleDeviceIds = if (circleDeviceIds.containsAll(deviceIds)) emptySet() else deviceIds.toSet()
+    }
+
+    fun pendingCircleUsesFiles(
+        pending: PendingShare,
+        alreadyStored: Boolean,
+        targets: List<PeerInfo>,
+        peers: List<PeerInfo>
+    ): Boolean = pendingCircleFileChosen || pending.attachments.isNotEmpty() ||
+        (!alreadyStored && !pending.storedForCircle(targets, peers))
+
+    fun keepPendingCircleFileRoute() {
+        pendingCircleFileChosen = true
     }
 
     fun toggleWholeTeam(teamId: String) {

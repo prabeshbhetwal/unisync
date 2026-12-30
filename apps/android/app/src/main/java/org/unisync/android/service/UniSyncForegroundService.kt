@@ -55,6 +55,7 @@ import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.ui.state.previewIsWholeText
 import org.unisync.android.clipboard.canReadNewScreenshots
+import org.unisync.android.clipboard.clearRevokedScreenshotAccess
 import org.unisync.android.clipboard.watchScreenshots
 import org.unisync.android.clipboard.IncomingClipNotification
 import org.unisync.android.clipboard.IncomingPasteQueue
@@ -119,14 +120,18 @@ class UniSyncForegroundService : Service() {
     private val teamOffersGuard = Mutex()
     private var shizuku: ShizukuCapture? = null
     private var screenshots: Job? = null
+    private val screenshotObserver = Mutex()
 
     private fun canWatchScreenshots() = !destroyed.get() && screenInteractive &&
         engineState.value == EngineState.READY && !isStoppedByUser(this) &&
         UniSyncPrefs.screenshots(this) && UniSyncPrefs.automaticClipboardSync(this) &&
-        canReadNewScreenshots(this) && !isPhoneLocked(this)
+        getSystemService(PowerManager::class.java)?.isInteractive == true &&
+        canReadNewScreenshots(this) && !isPhoneLocked(this) &&
+        getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
 
     @Synchronized
     private fun refreshScreenshots(restart: Boolean = false) {
+        clearRevokedScreenshotAccess(this)
         val enabled = canWatchScreenshots()
         if (!enabled || restart) {
             screenshots?.cancel()
@@ -134,10 +139,13 @@ class UniSyncForegroundService : Service() {
         }
         if (enabled && screenshots?.isActive != true) {
             screenshots = scope.launch {
-                try {
-                    watchScreenshots(applicationContext, ::canWatchScreenshots)
-                } catch (_: SecurityException) {
-                    // Android can revoke photo access during registration.
+                // Let a cancelled watcher finish its provider call and unregister before restarting.
+                screenshotObserver.withLock {
+                    while (canWatchScreenshots()) {
+                        watchScreenshots(applicationContext, ::canWatchScreenshots)
+                        // A provider can reject observer registration transiently.
+                        if (canWatchScreenshots()) delay(5_000)
+                    }
                 }
             }
         }
@@ -281,6 +289,7 @@ class UniSyncForegroundService : Service() {
                     updateMulticastLock()
                 }
                 Intent.ACTION_USER_PRESENT -> {
+                    screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive == true
                     refreshScreenshots()
                     shizuku?.refresh()
                     refreshWifiState()
@@ -352,6 +361,10 @@ class UniSyncForegroundService : Service() {
         }
 
         UniSyncPrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener)
+
+        scope.launch(Dispatchers.Main.immediate) {
+            engineState.collect { refreshScreenshots() }
+        }
 
         scope.launch(Dispatchers.Main.immediate) {
             shizukuRequests.collect { refreshShizuku(permissionRequested.getAndSet(false)) }
@@ -534,10 +547,12 @@ class UniSyncForegroundService : Service() {
                     delay(150)
                     val transfers = SendStageManager.refreshTransfers(this@UniSyncForegroundService)
                     if (transfers == null) {
-                        powerLocks?.setDirectTransferActive(SendStageManager.hasActiveStaging())
+                        powerLocks?.setDirectTransferActive(SendStageManager.isPreparingSend())
                         return@collect
                     }
-                    val activeDirect = SendStageManager.hasActiveStaging() ||
+                    // A failed resumable send retains its originals while waiting
+                    // for reconnect, but does not need a CPU or Wi-Fi lock.
+                    val activeDirect = SendStageManager.isPreparingSend() ||
                         transfers.any { isActiveDirectTransferStatus(it.status) }
                     powerLocks?.setDirectTransferActive(activeDirect)
 
@@ -599,6 +614,7 @@ class UniSyncForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             setStoppedByUser(this, true)
+            refreshScreenshots()
             markStopped()
             cancelTaskRemovedRecovery(applicationContext)
             stopSelf(startId)
@@ -658,7 +674,6 @@ class UniSyncForegroundService : Service() {
                 mutableEngineState.compareAndSet(EngineState.STARTING, EngineState.READY)
                 launch(Dispatchers.IO) { org.unisync.android.ui.screens.MailCodes.resume(applicationContext) }
                 refreshShizuku()
-                refreshScreenshots()
                 // Initial network and resume callbacks can arrive before native startup.
                 scheduleConnectivityRefresh()
                 while (isActive) {
@@ -699,6 +714,7 @@ class UniSyncForegroundService : Service() {
 
     override fun onDestroy() {
         destroyed.set(true)
+        refreshScreenshots()
         if (networkCallbackRegistered) {
             runCatching {
                 getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
