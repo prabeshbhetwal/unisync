@@ -566,6 +566,7 @@ pub(crate) struct PasteSideIndex<'a> {
     pub component_sources: &'a [([u8; 32], PathBuf)],
     pub stored_media_bytes: Option<u64>,
     pub clipboard_image_capture: Option<ClipboardImageCapture>,
+    pub team_only: bool,
 }
 
 pub(crate) struct BackupRestoreRow {
@@ -1825,7 +1826,7 @@ impl Storage {
             manifest_hashes: local_blob_refs,
             component_sources: &[],
             stored_media_bytes: None,
-            clipboard_image_capture: None,
+            ..Default::default()
         };
         self.insert_paste_inner(
             rec,
@@ -2460,6 +2461,14 @@ impl Storage {
                     return Ok(InsertOutcome::PromotedExisting(promoted));
                 }
             }
+        }
+
+        // Team staging has no personal replica and cannot displace the user's current clipboard.
+        if extra.team_only && record.primary_type.is_media_or_file()
+            && !self.ensure_media_capacity(&tx, record.origin_device_id,
+                extra.stored_media_bytes.unwrap_or(record.total_size_bytes), None)?
+        {
+            return Err(StorageError::Replication("clipboard media storage is full; free space or raise the storage limit".into()));
         }
 
         // Persist the audience and initial revision in the same transaction.
@@ -4325,7 +4334,7 @@ impl Storage {
                 manifest_hashes: hashes,
                 component_sources: &[],
                 stored_media_bytes: record.primary_type.is_media_or_file().then_some(record.total_size_bytes),
-                clipboard_image_capture: None,
+                ..Default::default()
             })?;
             update_cursor(&tx, record.origin_device_id, record.updated_hlc)?;
             tx.execute("INSERT OR REPLACE INTO backup_restore_sources VALUES (?1, ?2, ?3, ?4, ?5)",

@@ -1320,7 +1320,7 @@ pub mod core_bridge {
         source_app: Option<String>,
         is_sensitive: bool,
         advertised_formats: Vec<String>,
-        local_only: bool,
+        team_only: bool,
     ) -> String {
         match on_runtime(move |engine| async move {
             let probe = ClipboardProbe {
@@ -1328,10 +1328,10 @@ pub mod core_bridge {
                 android_is_sensitive: is_sensitive,
                 source_app_name: source_app,
                 advertised_formats,
-                local_only,
+                team_only,
                 ..Default::default()
             };
-            let result = if local_only {
+            let result = if team_only {
                 engine.capture_manual_text(text, html, rtf, &probe).await
             } else {
                 engine.capture_local_text(text, html, rtf, &probe).await
@@ -1369,7 +1369,7 @@ pub mod core_bridge {
         path: String,
         mime_type: String,
         source_app: Option<String>,
-        local_only: bool,
+        team_only: bool,
     ) -> String {
         if path.trim().is_empty() {
             return err_str("image path must not be empty");
@@ -1387,7 +1387,7 @@ pub mod core_bridge {
             Ok(b) => b,
             Err(e) => return err_str(format!("cannot read image file: {e}")),
         };
-        capture_image_representations(bytes, mime_type, source_app, None, Vec::new(), local_only)
+        capture_image_representations(bytes, mime_type, source_app, None, Vec::new(), team_only)
     }
 
     pub(super) fn capture_image_representations(
@@ -1396,7 +1396,7 @@ pub mod core_bridge {
         source_app: Option<String>,
         thumbnail: Option<Vec<u8>>,
         advertised_formats: Vec<String>,
-        local_only: bool,
+        team_only: bool,
     ) -> String {
         if bytes.is_empty() || bytes.len() > MAX_FFI_IMAGE_BYTES {
             return err_str("Invalid image bytes.");
@@ -1406,10 +1406,10 @@ pub mod core_bridge {
                 platform: Some(engine.local_profile().platform),
                 source_app_name: source_app,
                 advertised_formats,
-                local_only,
+                team_only,
                 ..Default::default()
             };
-            let result = if local_only {
+            let result = if team_only {
                 engine.capture_manual_image(bytes, mime_type, None, None, thumbnail, &probe).await
             } else {
                 engine.capture_local_image(bytes, mime_type, None, None, thumbnail, &probe).await
@@ -1442,14 +1442,14 @@ pub mod core_bridge {
         source_app: Option<String>,
         report_retained: bool,
         advertised_formats: Vec<String>,
-        local_only: bool,
+        team_only: bool,
     ) -> String {
         match on_runtime(move |engine| async move {
             let probe = ClipboardProbe {
                 platform: Some(engine.local_profile().platform),
                 source_app_name: source_app,
                 advertised_formats,
-                local_only,
+                team_only,
                 ..Default::default()
             };
             let mut retained = Vec::new();
@@ -1462,7 +1462,7 @@ pub mod core_bridge {
                         .cloned(),
                 );
             }
-            let result = if local_only {
+            let result = if team_only {
                 engine.capture_manual_files(paths, &probe).await
             } else {
                 engine.capture_local_files(paths, &probe).await

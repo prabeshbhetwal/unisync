@@ -2363,7 +2363,7 @@ impl UniSyncEngine {
             .commit_and_broadcast_local_with_index(
                 rec,
                 &[],
-                &crate::storage::PasteSideIndex::default(),
+                &crate::storage::PasteSideIndex { team_only: probe.team_only, ..Default::default() },
                 decision,
                 Some(routing.space),
                 merge_codes,
@@ -2371,7 +2371,7 @@ impl UniSyncEngine {
             .await?;
         // Opt-in async URL <title> preview fetch (disabled by default for privacy)
         if let Some(ref saved) = saved_opt {
-            if saved.primary_type == PasteType::Url
+            if !probe.team_only && saved.primary_type == PasteType::Url
                 && saved.url_title.is_none()
                 && self.config.read().expect("cfg lock").url_previews_enabled
             {
@@ -2467,10 +2467,12 @@ impl UniSyncEngine {
         let probe = ClipboardProbe {
             platform: Some(PlatformKind::Android),
             source_app_name: Some("Screenshot".into()),
-            local_only: !share,
             ..Default::default()
         };
-        let decision = self.evaluate_capture(&probe, false);
+        let mut decision = self.evaluate_capture(&probe, false);
+        if !share && !matches!(decision, CaptureDecision::Ignore { .. }) {
+            decision = CaptureDecision::CaptureLocalOnly;
+        }
         self.capture_image_inner(bytes, mime_type, None, None, None, &probe, decision, None).await
     }
 
@@ -2492,6 +2494,7 @@ impl UniSyncEngine {
 
         let extra = crate::storage::PasteSideIndex {
             clipboard_image_capture,
+            team_only: probe.team_only,
             ..Default::default()
         };
         let size = raw_bytes.len() as u64;
@@ -2611,7 +2614,7 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, false, false).await
+        self.capture_files_inner(paths, probe, false).await
     }
 
     /// Explicitly captures user-selected local files even when automatic capture is paused,
@@ -2621,7 +2624,7 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, true, false).await
+        self.capture_files_inner(paths, probe, true).await
     }
 
     /// A Team file selection is local until the user sends it. Staging must
@@ -2630,7 +2633,8 @@ impl UniSyncEngine {
         self: &Arc<Self>,
         path: PathBuf,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(vec![path], &ClipboardProbe::default(), true, true).await
+        let probe = ClipboardProbe { team_only: true, ..Default::default() };
+        self.capture_files_inner(vec![path], &probe, true).await
     }
 
     async fn capture_files_inner(
@@ -2638,7 +2642,6 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
         manual: bool,
-        team_only: bool,
     ) -> Result<Option<PasteRecord>, EngineError> {
         let decision = self.evaluate_capture(probe, manual);
         if matches!(decision, CaptureDecision::Ignore { .. }) || paths.is_empty() {
@@ -2882,21 +2885,8 @@ impl UniSyncEngine {
             component_sources: spilled_components,
             stored_media_bytes: Some(bundle.stored_media_bytes),
             clipboard_image_capture: None,
+            team_only: probe.team_only,
         };
-        if team_only {
-            // This is an explicit attachment selection, not a clipboard capture.
-            // Give it its own ID without deduplication, clipboard events, or a
-            // replica revision that can later be replayed to personal peers.
-            let space = self.resolve_space_for_capture(&rec).space;
-            let inserted = self.storage.insert_paste_inner(
-                &rec, &bundle.local_refs, &extra, false, SharingScope::Local, &[], None,
-                self.otp_config().dedup_window_secs, Some((space, false)),
-            )?;
-            return Ok(match inserted {
-                InsertOutcome::Inserted(saved) => Some(saved),
-                _ => None,
-            });
-        }
         self.commit_and_broadcast_local_with_index(
             rec,
             &bundle.local_refs,
@@ -2917,6 +2907,17 @@ impl UniSyncEngine {
         explicit_space: Option<unisync_protocol::SpaceId>,
         merge_codes: bool,
     ) -> Result<Option<PasteRecord>, EngineError> {
+        if extra.team_only {
+            // Every explicit share needs its own review ID, even if the user just shared identical bytes.
+            let space = explicit_space.unwrap_or_else(|| self.resolve_space_for_capture(&rec).space);
+            let inserted = self.storage.insert_paste_inner(
+                &rec, local_refs, extra, false, SharingScope::Local, &[], None, 0, Some((space, false)),
+            )?;
+            return Ok(match inserted {
+                InsertOutcome::Inserted(saved) => Some(saved),
+                _ => None,
+            });
+        }
         if self
             .materialized_clipboard
             .lock()
@@ -7402,6 +7403,11 @@ mod transfer_recovery_tests {
         assert!(manual.to_string().contains("storage is full"));
         let screenshot = engine.capture_screenshot(vec![2; 60 * 1024], "image/png".into(), false).await;
         assert!(screenshot.unwrap_err().to_string().contains("storage is full"));
+        let team = ClipboardProbe { team_only: true, ..Default::default() };
+        let staged = engine.capture_manual_image(
+            vec![2; 60 * 1024], "image/png".into(), None, None, None, &team,
+        ).await;
+        assert!(staged.unwrap_err().to_string().contains("storage is full"));
         let _unrelated = engine.storage.protect_clipboard_read(ClipboardReadTarget::Blob([7; 32]));
         let current = capture(2).await.unwrap().unwrap();
         assert!(engine.storage.get_item(previous.id).unwrap().is_none());
@@ -7601,20 +7607,30 @@ mod transfer_recovery_tests {
         let probe = ClipboardProbe {
             platform: Some(PlatformKind::Android),
             source_app_name: Some("Android Share".into()),
-            local_only: true,
+            team_only: true,
             ..Default::default()
         };
         let path = dir.path().join("fixture.txt");
         std::fs::write(&path, b"private attachment").unwrap();
-        let records = [
-            phone.capture_manual_text("Private".into(), Some("<b>Private</b>".into()), None, &probe).await.unwrap().unwrap(),
-            phone.capture_manual_image(b"Image".to_vec(), "image/png".into(), None, None, None, &probe).await.unwrap().unwrap(),
-            phone.capture_manual_files(vec![path], &probe).await.unwrap().unwrap(),
-        ];
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            records.push(phone.capture_manual_image(b"Image".to_vec(), "image/png".into(), None, None, None, &probe)
+                .await.unwrap().expect("repeat image share must open Team review"));
+        }
+        for _ in 0..2 {
+            records.push(phone.capture_manual_files(vec![path.clone()], &probe)
+                .await.unwrap().expect("repeat file share must open Team review"));
+        }
+        for _ in 0..2 {
+            records.push(phone.capture_manual_text("Private".into(), Some("<b>Private</b>".into()), None, &probe)
+                .await.unwrap().expect("repeat rich text share must open Team review"));
+        }
+        assert_eq!(records.iter().map(|r| r.id).collect::<HashSet<_>>().len(), 6);
         let ignored = ClipboardProbe { android_is_sensitive: true, ..probe.clone() };
         assert!(phone.capture_manual_text("Excluded".into(), None, None, &ignored).await.unwrap().is_none());
         for record in records {
             assert!(phone.storage.visible_item(record.id).unwrap().is_some());
+            assert!(phone.set_tags(record.id, vec!["team".into()]).await.unwrap());
             assert_eq!(phone.storage.item_replication_scope(record.id).unwrap(), None);
             assert!(phone.sync_clip_to_peer(record.id, personal.device_id()).await.is_err());
             assert!(personal.storage.visible_item(record.id).unwrap().is_none());

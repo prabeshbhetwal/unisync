@@ -17,7 +17,7 @@ pub struct ClipboardProbe {
     /// On Android: `ClipDescription.EXTRA_IS_SENSITIVE == true`.
     pub android_is_sensitive: bool,
     /// Explicit staging for a destination outside the personal Circle.
-    pub local_only: bool,
+    pub team_only: bool,
     pub source_app_id: Option<String>,
     pub source_app_name: Option<String>,
 }
@@ -123,7 +123,7 @@ pub fn evaluate_capture_policy(
         }
     }
 
-    if probe.local_only {
+    if probe.team_only {
         return CaptureDecision::CaptureLocalOnly;
     }
 
