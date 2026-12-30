@@ -51,25 +51,32 @@ class ClipImagePreviewTest {
             .put("id", "spilled").put("primary_type", "File").put("blob_cached", true)
             .put("manifest_spilled", true)).pasteItem
         val position = mutableIntStateOf(0)
+        val retry = mutableIntStateOf(0)
+        val failed = java.util.concurrent.atomic.AtomicBoolean()
         val reads = java.util.concurrent.CopyOnWriteArrayList<Int>()
         val displayed = AtomicInteger(-1)
         UniSyncBridge.workspaceInvokerForTesting = { operation, raw ->
             check(operation == "workspace.imageFiles")
             val offset = JSONObject(raw).getInt("offset")
             reads += offset
+            if (offset == 12 && reads.size == 2) error("temporary read failure")
             """{"ok":true,"data":{"total":13,"entries":[{"index":${offset + 4},"relative_path":"image.jpg"}]}}"""
         }
         try {
             compose.setContent {
-                val page = rememberImageFiles(item, position.intValue)
+                val page = rememberImageFiles(item, position.intValue, retry.intValue)
                 displayed.set(page.files.firstOrNull()?.index ?: -1)
+                failed.set(page.failed)
             }
             compose.waitUntil(5_000) { displayed.get() == 4 }
             compose.runOnIdle { position.intValue = 12 }
             compose.waitForIdle()
-            compose.waitUntil(5_000) { reads.size == 2 }
+            compose.waitUntil(5_000) { failed.get() }
+            assertEquals(4, displayed.get())
+            compose.runOnIdle { retry.intValue++ }
+            compose.waitForIdle()
             compose.waitUntil(5_000) { displayed.get() == 16 }
-            assertEquals(listOf(0, 12), reads.toList())
+            assertEquals(listOf(0, 12, 12), reads.toList())
         } finally {
             UniSyncBridge.resetTestingHooks()
         }

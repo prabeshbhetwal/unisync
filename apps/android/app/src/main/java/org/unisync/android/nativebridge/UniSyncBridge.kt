@@ -334,13 +334,14 @@ object UniSyncBridge {
         text: String,
         html: String,
         sourceApp: String,
-        isSensitive: Boolean
+        isSensitive: Boolean,
+        teamOnly: Boolean
     ): String
 
     private external fun nativeCaptureImage(bytes: ByteArray, mimeType: String, sourceApp: String): String
     private external fun nativeCaptureScreenshot(bytes: ByteArray, mimeType: String, share: Boolean): String
-    private external fun nativeCaptureImageFile(path: String, mimeType: String, sourceApp: String): String
-    private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String): String
+    private external fun nativeCaptureImageFile(path: String, mimeType: String, sourceApp: String, teamOnly: Boolean): String
+    private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String, teamOnly: Boolean): String
     private external fun nativeCleanupClipboardImports(): String
     private external fun nativePullBlob(itemId: String, outPath: String): String
     private external fun nativeReadCachedImageComponent(itemId: String, fileEntryIndex: Int, maxBytes: Long): ByteArray?
@@ -556,10 +557,11 @@ object UniSyncBridge {
         text: String,
         html: String? = null,
         sourceApp: String = "Android",
-        isSensitive: Boolean = false
+        isSensitive: Boolean = false,
+        teamOnly: Boolean = false
     ): JSONObject {
         ensureLoaded()
-        val res = JSONObject(nativeCaptureText(text, html ?: "", sourceApp, isSensitive))
+        val res = JSONObject(nativeCaptureText(text, html ?: "", sourceApp, isSensitive, teamOnly))
         bumpStateVersion()
         return res
     }
@@ -571,9 +573,9 @@ object UniSyncBridge {
         return res
     }
 
-    fun captureImageFile(path: String, mimeType: String, sourceApp: String = "Android"): JSONObject {
+    fun captureImageFile(path: String, mimeType: String, sourceApp: String = "Android", teamOnly: Boolean = false): JSONObject {
         ensureLoaded()
-        val res = JSONObject(nativeCaptureImageFile(path, mimeType, sourceApp))
+        val res = JSONObject(nativeCaptureImageFile(path, mimeType, sourceApp, teamOnly))
         bumpStateVersion()
         return res
     }
@@ -585,9 +587,9 @@ object UniSyncBridge {
         return result
     }
 
-    fun captureFiles(paths: List<String>, sourceApp: String = "Android"): JSONObject {
+    fun captureFiles(paths: List<String>, sourceApp: String = "Android", teamOnly: Boolean = false): JSONObject {
         ensureLoaded()
-        val res = JSONObject(nativeCaptureFiles(JSONArray(paths).toString(), sourceApp))
+        val res = JSONObject(nativeCaptureFiles(JSONArray(paths).toString(), sourceApp, teamOnly))
         bumpStateVersion()
         return res
     }

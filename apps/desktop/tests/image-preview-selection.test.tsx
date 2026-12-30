@@ -1257,6 +1257,34 @@ test("a mixed bundle preserves manifest indexes and opens only the chosen image"
   });
 });
 
+test("a failed manifest page keeps the last images and allows retry without changing clips", async () => {
+  spyGetImage(async () => PNG_A);
+  let failOnce = true;
+  const page = spyOn(api, "fileImagePage").mockImplementation(async (_id, offset) => {
+    if (offset === 6 && failOnce) {
+      failOnce = false;
+      throw Error("temporary read error");
+    }
+    return { total: 7, entries: [{ index: offset, relative_path: `shot-${offset}.jpg`, size_bytes: 100 }] };
+  });
+  try {
+    const item = makeWindowsFileScreenshotOnMac({ manifest_spilled: true, file_entries: [], blob_cached_locally: true });
+    await withPreviewRoot(async render => {
+      await render(<FileImageGallery item={item} />);
+      await act(async () => document.querySelector<HTMLButtonElement>(".file-image-pages button:last-child")!.click());
+      expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-0.jpg");
+      expect(document.querySelector(".file-image-pages [role=status]")?.textContent).toBe("1–6 of 7 images");
+      await act(async () => document.querySelector<HTMLButtonElement>("[role=alert] button")!.click());
+      expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-6.jpg");
+      expect(document.querySelector("[role=alert]")).toBeNull();
+      await act(async () => document.querySelector<HTMLButtonElement>(".file-image-pages button:first-child")!.click());
+      expect(document.querySelector(".file-images button")?.getAttribute("title")).toBe("shot-0.jpg");
+    });
+  } finally {
+    page.mockRestore();
+  }
+});
+
 test("a large image selection only requests one page of local thumbnails", async () => {
   const read = spyGetImage(async () => PNG_A);
   const item = makeWindowsFileScreenshotOnMac({

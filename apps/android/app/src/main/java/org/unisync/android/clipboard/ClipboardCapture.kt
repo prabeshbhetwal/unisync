@@ -39,7 +39,8 @@ internal data class CapturePayload(
     val fromShare: Boolean = false,
     val contentHash: String = "",
     /** Text that came with [attachments]. */
-    val caption: String = ""
+    val caption: String = "",
+    val teamOnly: Boolean = false
 )
 
 internal enum class CaptureResult(val message: String) {
@@ -225,7 +226,7 @@ internal fun Intent.sharePayload(): CapturePayload {
 /** The record and its ticket always belong to the same capture request. */
 internal data class ShareCaptureDetails(val item: PasteItem, val ticket: String?)
 
-internal class ShareBatch(val records: List<ShareCaptureDetails>) {
+internal class ShareBatch(val records: List<ShareCaptureDetails>, val teamOnly: Boolean = false) {
     init { require(records.isNotEmpty()) }
 
     val itemIds = records.map { it.item.id }
@@ -359,12 +360,12 @@ internal object ClipboardCapture {
                 var capturedImageHash = imageHash
                 val outcome = try {
                     when {
-                        preparedImage != null -> captureImage(preparedImage, source, payload.fromShare)
+                        preparedImage != null -> captureImage(preparedImage, source, payload)
                         payload.attachments.isNotEmpty() -> captureAttachments(context, payload, source, canCapture) {
                             capturedImageHash = it
                         }
                         else -> engineResult(
-                            payload.text.map { UniSyncBridge.captureText(it.text, it.html, source) },
+                            payload.text.map { UniSyncBridge.captureText(it.text, it.html, source, teamOnly = payload.teamOnly) },
                             recordShare = payload.fromShare
                         )
                     }
@@ -380,10 +381,10 @@ internal object ClipboardCapture {
             }
         }
 
-    private fun captureImage(image: LocalAttachment, source: String, recordShare: Boolean): CaptureOutcome =
+    private fun captureImage(image: LocalAttachment, source: String, payload: CapturePayload): CaptureOutcome =
         engineResult(
-            listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source)),
-            recordShare = recordShare
+            listOf(UniSyncBridge.captureImageFile(image.file.absolutePath, image.mimeType, source, payload.teamOnly)),
+            recordShare = payload.fromShare
         )
 
     private fun captureAttachments(
@@ -424,12 +425,12 @@ internal object ClipboardCapture {
                 }
                 // Pass staged file path straight to Rust (`nativeCaptureImageFile`) to avoid
                 // allocating a duplicate multi-megabyte ByteArray on the JVM heap.
-                return captureImage(image, source, recordShare = payload.fromShare)
+                return captureImage(image, source, payload)
             }
             // If JNI fails after committing, let maintenance check the persisted
             // source paths before it removes anything from this stage.
             canDiscardStaging = false
-            val response = UniSyncBridge.captureFiles(staged.map { it.file.absolutePath }, source)
+            val response = UniSyncBridge.captureFiles(staged.map { it.file.absolutePath }, source, payload.teamOnly)
             val paths = response.optJSONObject("data")?.optJSONArray("retained_paths")
             if (paths != null) {
                 for (i in 0 until paths.length()) retained += paths.getString(i)

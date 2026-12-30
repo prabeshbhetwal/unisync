@@ -288,8 +288,8 @@ private fun SharePayload(
         }
     }
 
-    suspend fun saved(): ShareBatch {
-        val target = batch ?: checkNotNull(pending?.save?.invoke()) {
+    suspend fun saved(teamOnly: Boolean = false): ShareBatch {
+        val target = batch ?: checkNotNull(pending?.save?.invoke(teamOnly)) {
             "Added to UniSync. Send verification codes one at a time from the app."
         }
         repository.saveTags(target, state)
@@ -355,8 +355,11 @@ private fun SharePayload(
             }
 
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val destinations = if (pending != null) ShareDestination.entries
-                    else listOf(ShareDestination.CIRCLE, ShareDestination.TEAMS)
+                val destinations = when {
+                    batch?.teamOnly == true -> listOf(ShareDestination.TEAMS)
+                    pending != null -> ShareDestination.entries
+                    else -> listOf(ShareDestination.CIRCLE, ShareDestination.TEAMS)
+                }
                 destinations.forEach { destination ->
                     val selected = state.destination == destination
                     FilterChip(
@@ -460,7 +463,7 @@ private fun SharePayload(
                         state.beginSend()
                         state.sendAfterReview = true
                         draft.scope.launch {
-                            val failure = runCatching { saved() }.exceptionOrNull()?.message
+                            val failure = runCatching { saved(teamOnly = true) }.exceptionOrNull()?.message
                             if (failure != null) state.sendAfterReview = false
                             state.stop(failure)
                         }

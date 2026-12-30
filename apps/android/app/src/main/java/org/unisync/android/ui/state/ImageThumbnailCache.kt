@@ -129,16 +129,17 @@ internal data class ClipImagePreview(val bitmap: ImageBitmap? = null, val loadin
 internal data class ImageFilePage(
     val files: List<IndexedValue<String>>,
     val total: Int = files.size,
-    val offset: Int = 0
+    val offset: Int = 0,
+    val failed: Boolean = false
 )
 
 @Composable
 internal fun rememberImageFiles(item: PasteItem, position: Int = 0, retry: Int = 0): ImageFilePage {
     if (!item.manifestSpilled || !item.blobCached) return ImageFilePage(item.imageFiles)
     val offset = position / 12 * 12
-    val page = remember(item.id, offset, retry) { mutableStateOf(ImageFilePage(emptyList())) }
-    LaunchedEffect(page) {
-        page.value = withContext(ImageThumbnailCache.previewIo) {
+    val page = remember(item.id) { mutableStateOf(ImageFilePage(emptyList())) }
+    LaunchedEffect(page, offset, retry) {
+        val result = withContext(ImageThumbnailCache.previewIo) {
             try {
                 val result = UniSyncBridge.workspace("workspace.imageFiles", JSONObject()
                     .put("item_id", item.id).put("offset", offset))
@@ -151,9 +152,10 @@ internal fun rememberImageFiles(item: PasteItem, position: Int = 0, retry: Int =
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                ImageFilePage(emptyList())
+                null
             }
         }
+        page.value = result ?: page.value.copy(failed = true)
     }
     return page.value
 }

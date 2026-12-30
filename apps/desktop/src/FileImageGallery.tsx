@@ -34,39 +34,46 @@ export function FileImageGallery(props: Props) {
 }
 
 function Gallery({ item, inspect }: Props) {
-  const [start, setStart] = useState(0);
+  const [request, setRequest] = useState({ offset: 0 });
   const [loading, setLoading] = useState<number>();
   const [error, setError] = useState(false);
   const [viewer, setViewer] = useState<{ image: string; title: string }>();
-  const [page, setPage] = useState<Awaited<ReturnType<typeof api.fileImagePage>>>();
+  const [page, setPage] = useState<Awaited<ReturnType<typeof api.fileImagePage>> & { offset: number }>();
+  const [pageFailed, setPageFailed] = useState(false);
+  const [downloaded, setDownloaded] = useState<number[]>([]);
   useEffect(() => {
     if (!item.manifest_spilled) return;
     let disposed = false;
-    void api.fileImagePage(item.id, start, pageSize).then(
-      result => { if (!disposed) setPage(result); },
-      () => { if (!disposed) setPage(undefined); },
+    setPageFailed(false);
+    void api.fileImagePage(item.id, request.offset, pageSize).then(
+      result => { if (!disposed) setPage({ ...result, offset: request.offset }); },
+      () => { if (!disposed) setPageFailed(true); },
     );
     return () => { disposed = true; };
-  }, [item.id, item.manifest_spilled, item.blob_cached_locally, start]);
+  }, [item.id, item.manifest_spilled, item.blob_cached_locally, request]);
+  const start = item.manifest_spilled ? page?.offset ?? 0 : request.offset;
+  const changingPage = !pageFailed && request.offset !== start;
   const images = item.manifest_spilled ? page?.entries ?? [] : imageEntries(item);
   const total = page?.total ?? images.length;
-  if (!total) return null;
+  if (!total && !(pageFailed && item.blob_cached_locally)) return null;
   const visible = item.manifest_spilled ? images : images.slice(start, start + pageSize);
   function changePage(offset: number) {
     setError(false);
-    setPage(undefined);
-    setStart(offset);
+    setDownloaded([]);
+    setRequest({ offset });
   }
 
   async function open(index: number, title: string) {
     if (inspect) return inspect();
-    if (loading !== undefined) return;
+    if (loading !== undefined || changingPage) return;
     setLoading(index);
     setError(false);
     try {
       const image = imageSource(await api.getImage(item.id, false, index));
-      if (image) setViewer({ image, title });
-      else setError(true);
+      if (image) {
+        setViewer({ image, title });
+        if (!item.blob_cached_locally && !downloaded.includes(index)) setDownloaded([...downloaded, index]);
+      } else setError(true);
     } catch {
       setError(true);
     } finally {
@@ -80,10 +87,10 @@ function Gallery({ item, inspect }: Props) {
         {visible.map(({ index, relative_path: name, size_bytes }) => (
           <button type="button" key={index} title={name}
             aria-label={`${inspect ? "Inspect" : "Open"} ${name}`}
-            aria-busy={loading === index} aria-disabled={loading !== undefined}
+            aria-busy={loading === index} aria-disabled={loading !== undefined || changingPage}
             onClick={() => void open(index, name)}>
             <span className="file-image-tile">
-              <Thumbnail key={String(item.blob_cached_locally)} id={item.id} index={index} />
+              <Thumbnail key={String(item.blob_cached_locally || downloaded.includes(index))} id={item.id} index={index} />
             </span>
             <span className="trunc">{name}</span>
             <span>{loading === index ? "Opening…" : formatSize(size_bytes)}</span>
@@ -92,13 +99,16 @@ function Gallery({ item, inspect }: Props) {
       </div>
       {total > pageSize && (
         <div className="file-image-pages">
-          <button type="button" className="btn xs" disabled={!start || loading !== undefined}
+          <button type="button" className="btn xs" disabled={!start || loading !== undefined || changingPage}
             onClick={() => changePage(start - pageSize)}>Previous</button>
-          <span role="status">{start + 1}–{Math.min(start + pageSize, total)} of {total} images</span>
-          <button type="button" className="btn xs" disabled={start + pageSize >= total || loading !== undefined}
+          <span role="status">{changingPage ? "Loading images…" : `${start + 1}–${Math.min(start + pageSize, total)} of ${total} images`}</span>
+          <button type="button" className="btn xs" disabled={start + pageSize >= total || loading !== undefined || changingPage}
             onClick={() => changePage(start + pageSize)}>Next</button>
         </div>
       )}
+      {pageFailed && <small role="alert">Couldn’t load this page.{" "}
+        <button type="button" className="btn xs" onClick={() => changePage(request.offset)}>Retry</button>
+      </small>}
       {error && <small role="alert">Couldn’t preview this image. Try again or download the files.</small>}
       {viewer && <ImageViewer {...viewer} onClose={() => setViewer(undefined)} />}
     </section>

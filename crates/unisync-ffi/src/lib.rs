@@ -1302,7 +1302,7 @@ pub mod core_bridge {
         source_app: Option<String>,
         is_sensitive: bool,
     ) -> String {
-        capture_text_representations(text, html, None, source_app, is_sensitive, Vec::new())
+        capture_text_representations(text, html, None, source_app, is_sensitive, Vec::new(), false)
     }
 
     fn capture_result(engine: &Arc<UniSyncEngine>, rec: &PasteRecord) -> serde_json::Value {
@@ -1320,6 +1320,7 @@ pub mod core_bridge {
         source_app: Option<String>,
         is_sensitive: bool,
         advertised_formats: Vec<String>,
+        local_only: bool,
     ) -> String {
         match on_runtime(move |engine| async move {
             let probe = ClipboardProbe {
@@ -1327,9 +1328,15 @@ pub mod core_bridge {
                 android_is_sensitive: is_sensitive,
                 source_app_name: source_app,
                 advertised_formats,
+                local_only,
                 ..Default::default()
             };
-            match engine.capture_local_text(text, html, rtf, &probe).await {
+            let result = if local_only {
+                engine.capture_manual_text(text, html, rtf, &probe).await
+            } else {
+                engine.capture_local_text(text, html, rtf, &probe).await
+            };
+            match result {
                 Ok(Some(rec)) => ok_str(capture_result(&engine, &rec)),
                 Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
                 Err(e) => err_str(e.to_string()),
@@ -1341,7 +1348,7 @@ pub mod core_bridge {
     }
 
     pub fn capture_image(bytes: Vec<u8>, mime_type: String, source_app: Option<String>) -> String {
-        capture_image_representations(bytes, mime_type, source_app, None, Vec::new())
+        capture_image_representations(bytes, mime_type, source_app, None, Vec::new(), false)
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -1362,6 +1369,7 @@ pub mod core_bridge {
         path: String,
         mime_type: String,
         source_app: Option<String>,
+        local_only: bool,
     ) -> String {
         if path.trim().is_empty() {
             return err_str("image path must not be empty");
@@ -1379,7 +1387,7 @@ pub mod core_bridge {
             Ok(b) => b,
             Err(e) => return err_str(format!("cannot read image file: {e}")),
         };
-        capture_image(bytes, mime_type, source_app)
+        capture_image_representations(bytes, mime_type, source_app, None, Vec::new(), local_only)
     }
 
     pub(super) fn capture_image_representations(
@@ -1388,6 +1396,7 @@ pub mod core_bridge {
         source_app: Option<String>,
         thumbnail: Option<Vec<u8>>,
         advertised_formats: Vec<String>,
+        local_only: bool,
     ) -> String {
         if bytes.is_empty() || bytes.len() > MAX_FFI_IMAGE_BYTES {
             return err_str("Invalid image bytes.");
@@ -1397,12 +1406,15 @@ pub mod core_bridge {
                 platform: Some(engine.local_profile().platform),
                 source_app_name: source_app,
                 advertised_formats,
+                local_only,
                 ..Default::default()
             };
-            match engine
-                .capture_local_image(bytes, mime_type, None, None, thumbnail, &probe)
-                .await
-            {
+            let result = if local_only {
+                engine.capture_manual_image(bytes, mime_type, None, None, thumbnail, &probe).await
+            } else {
+                engine.capture_local_image(bytes, mime_type, None, None, thumbnail, &probe).await
+            };
+            match result {
                 Ok(Some(rec)) => ok_str(capture_result(&engine, &rec)),
                 Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
                 Err(e) => err_str(e.to_string()),
@@ -1422,7 +1434,7 @@ pub mod core_bridge {
         source_app: Option<String>,
         report_retained: bool,
     ) -> String {
-        capture_files_with_formats(paths, source_app, report_retained, Vec::new())
+        capture_files_with_formats(paths, source_app, report_retained, Vec::new(), false)
     }
 
     pub(super) fn capture_files_with_formats(
@@ -1430,12 +1442,14 @@ pub mod core_bridge {
         source_app: Option<String>,
         report_retained: bool,
         advertised_formats: Vec<String>,
+        local_only: bool,
     ) -> String {
         match on_runtime(move |engine| async move {
             let probe = ClipboardProbe {
                 platform: Some(engine.local_profile().platform),
                 source_app_name: source_app,
                 advertised_formats,
+                local_only,
                 ..Default::default()
             };
             let mut retained = Vec::new();
@@ -1448,7 +1462,12 @@ pub mod core_bridge {
                         .cloned(),
                 );
             }
-            match engine.capture_local_files(paths, &probe).await {
+            let result = if local_only {
+                engine.capture_manual_files(paths, &probe).await
+            } else {
+                engine.capture_local_files(paths, &probe).await
+            };
+            match result {
                 Ok(Some(rec)) => {
                     let mut result = capture_result(&engine, &rec);
                     if report_retained {
@@ -2655,6 +2674,7 @@ pub unsafe extern "C" fn unisync_ffi_capture_ios_text(input_json: *const c_char)
             Some("iOS".into()),
             false,
             input.formats,
+            false,
         )
     }))
 }
@@ -2692,6 +2712,7 @@ pub unsafe extern "C" fn unisync_ffi_capture_ios_image(
             Some("iOS".into()),
             thumbnail,
             input.formats,
+            false,
         )
     }))
 }
@@ -2716,6 +2737,7 @@ pub unsafe extern "C" fn unisync_ffi_capture_ios_files(input_json: *const c_char
             Some("iOS".into()),
             false,
             input.formats,
+            false,
         )
     }))
 }
@@ -3703,12 +3725,13 @@ mod android_jni {
         html: JString,
         source_app: JString,
         is_sensitive: jboolean,
+        team_only: jboolean,
     ) -> jstring {
         let resp = ffi_guard(|| {
             let t = get_str(&mut env, text);
             let h = get_opt_str(&mut env, html);
             let src = get_opt_str(&mut env, source_app);
-            core_bridge::capture_text(t, h, src, is_sensitive != 0)
+            core_bridge::capture_text_representations(t, h, None, src, is_sensitive != 0, Vec::new(), team_only != 0)
         });
         ret_str(&mut env, resp)
     }
@@ -3793,12 +3816,13 @@ mod android_jni {
         path: JString,
         mime_type: JString,
         source_app: JString,
+        team_only: jboolean,
     ) -> jstring {
         let resp = ffi_guard(|| {
             let p = get_str(&mut env, path);
             let mime = get_str(&mut env, mime_type);
             let src = get_opt_str(&mut env, source_app);
-            core_bridge::capture_image_file(p, mime, src)
+            core_bridge::capture_image_file(p, mime, src, team_only != 0)
         });
         ret_str(&mut env, resp)
     }
@@ -3809,6 +3833,7 @@ mod android_jni {
         _class: JClass,
         paths_json: JString,
         source_app: JString,
+        team_only: jboolean,
     ) -> jstring {
         let resp = ffi_guard(|| {
             let paths_json = get_str(&mut env, paths_json);
@@ -3817,7 +3842,7 @@ mod android_jni {
                 Ok(paths) => paths,
                 Err(e) => return err_str(e.to_string()),
             };
-            core_bridge::capture_files(paths, src, true)
+            core_bridge::capture_files_with_formats(paths, src, true, Vec::new(), team_only != 0)
         });
         ret_str(&mut env, resp)
     }
@@ -5122,6 +5147,7 @@ mod clipboard_tests {
             second_image_path.to_str().unwrap().into(),
             "image/png".into(),
             Some("Android".into()),
+            false,
         ));
         assert_eq!(image_from_file["primary_type"], "Image");
         assert_eq!(image_from_file["mime_type"], "image/png");

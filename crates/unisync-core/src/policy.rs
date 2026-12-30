@@ -16,6 +16,8 @@ pub struct ClipboardProbe {
     pub win_can_include_in_history: Option<u32>,
     /// On Android: `ClipDescription.EXTRA_IS_SENSITIVE == true`.
     pub android_is_sensitive: bool,
+    /// Explicit staging for a destination outside the personal Circle.
+    pub local_only: bool,
     pub source_app_id: Option<String>,
     pub source_app_name: Option<String>,
 }
@@ -119,6 +121,10 @@ pub fn evaluate_capture_policy(
                 };
             }
         }
+    }
+
+    if probe.local_only {
+        return CaptureDecision::CaptureLocalOnly;
     }
 
     // 4. Remote desktop / Apple Universal Clipboard loop-avoidance rules

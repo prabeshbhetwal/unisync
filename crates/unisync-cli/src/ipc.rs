@@ -674,7 +674,8 @@ pub async fn add_clipboard_text(
         ..Default::default()
     };
     let saved = if sync_to_circle {
-        engine.capture_local_text(text, None, None, &probe).await
+        engine.capture_local_text_with_hints(text, &probe, None, None, None)
+            .await.map(|saved| saved.map(|(record, _)| record))
     } else {
         engine.capture_private_text(text, &probe).await
     };
@@ -1011,7 +1012,7 @@ async fn dispatch_ipc(
         }
         IpcRequest::CopyFiles { paths } => {
             match engine
-                .capture_local_files(
+                .add_files_to_history(
                     paths,
                     &ClipboardProbe {
                         source_app_name: Some("unisync-cli".into()),
@@ -2431,6 +2432,33 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&fresh).unwrap(), text);
         // Only the two files remain: the temporary folder is gone.
         assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn adding_history_from_mcp_or_cli_retains_the_os_clipboard_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EngineConfig::default_for(dir.path().into(), "History".into(), PlatformKind::Linux);
+        cfg.bind_addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.enable_mdns = false;
+        cfg.enable_iroh = false;
+        cfg.max_storage_bytes = 100 * 1024;
+        let engine = UniSyncEngine::start(cfg).await.unwrap();
+        let probe = ClipboardProbe::default();
+        let current = engine.capture_local_image(
+            vec![1; 60 * 1024], "image/png".into(), None, None, None, &probe,
+        ).await.unwrap().unwrap();
+        let import = || engine.capture_manual_image(
+            vec![2; 60 * 1024], "image/png".into(), None, None, None, &probe,
+        );
+        add_clipboard_text(&engine, "Synthetic note".into(), vec![], true).await.unwrap();
+        assert!(import().await.unwrap_err().to_string().contains("storage is full"));
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, b"file").unwrap();
+        let result = dispatch_ipc_local(engine.clone(), IpcRequest::CopyFiles { paths: vec![path] }).await;
+        assert!(result.ok);
+        assert!(import().await.unwrap_err().to_string().contains("storage is full"));
+        assert!(engine.storage().visible_item(current.id).unwrap().is_some());
         engine.shutdown();
     }
 

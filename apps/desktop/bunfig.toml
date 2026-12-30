@@ -1,2 +1,5 @@
+[loader]
+".png" = "file"
+
 [test]
 preload = ["./tests/setup.ts"]

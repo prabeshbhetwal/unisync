@@ -2467,12 +2467,10 @@ impl UniSyncEngine {
         let probe = ClipboardProbe {
             platform: Some(PlatformKind::Android),
             source_app_name: Some("Screenshot".into()),
+            local_only: !share,
             ..Default::default()
         };
-        let mut decision = self.evaluate_capture(&probe, false);
-        if !share && !matches!(decision, CaptureDecision::Ignore { .. }) {
-            decision = CaptureDecision::CaptureLocalOnly;
-        }
+        let decision = self.evaluate_capture(&probe, false);
         self.capture_image_inner(bytes, mime_type, None, None, None, &probe, decision, None).await
     }
 
@@ -2600,11 +2598,20 @@ impl UniSyncEngine {
         paths: Vec<PathBuf>,
         probe: &ClipboardProbe,
     ) -> Result<Option<PasteRecord>, EngineError> {
-        self.capture_files_inner(paths, probe, false, false).await.inspect(|saved| {
+        self.add_files_to_history(paths, probe).await.inspect(|saved| {
             if let Some(record) = saved {
                 self.storage.note_current_clipboard(record.id);
             }
         })
+    }
+
+    /// An import can sync to other devices without replacing this device's OS clipboard.
+    pub async fn add_files_to_history(
+        self: &Arc<Self>,
+        paths: Vec<PathBuf>,
+        probe: &ClipboardProbe,
+    ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_files_inner(paths, probe, false, false).await
     }
 
     /// Explicitly captures user-selected local files even when automatic capture is paused,
@@ -7338,6 +7345,34 @@ mod transfer_recovery_tests {
     }
 
     #[tokio::test]
+    async fn restart_remembers_a_local_recopy_of_another_devices_clip() {
+        let source_dir = tempdir().unwrap();
+        let dest_dir = tempdir().unwrap();
+        let sender = UniSyncEngine::start(config(source_dir.path(), "Sender")).await.unwrap();
+        let receiver = UniSyncEngine::start(config(dest_dir.path(), "Receiver")).await.unwrap();
+        pair(&sender, &receiver).await;
+        let probe = ClipboardProbe::default();
+        let incoming = sender.capture_local_text("Remote note".into(), None, None, &probe).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while receiver.storage.visible_item(incoming.id).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let local = receiver.capture_local_text("Local note".into(), None, None, &probe).await.unwrap().unwrap();
+        receiver.set_pinned(incoming.id, true).await.unwrap();
+        assert_eq!(receiver.storage.latest_local_clipboard_copy(receiver.device_id()).unwrap(), Some(local.updated_hlc));
+        let copied = receiver.promote_item(incoming.id).await.unwrap().unwrap();
+        assert_eq!(copied.origin_device_id, sender.device_id());
+        assert_eq!(copied.updated_hlc.node_id, receiver.device_id());
+        receiver.shutdown();
+        sender.shutdown();
+        drop(receiver);
+        let restarted = UniSyncEngine::start(config(dest_dir.path(), "Receiver")).await.unwrap();
+        assert_eq!(restarted.storage.latest_local_clipboard_copy(restarted.device_id()).unwrap(), Some(copied.updated_hlc));
+        restarted.shutdown();
+    }
+
+    #[tokio::test]
     async fn replacing_clipboard_image_can_reclaim_unprotected_previous_image() {
         let dir = tempdir().unwrap();
         let mut cfg = config(dir.path(), "image replacement");
@@ -7552,6 +7587,40 @@ mod transfer_recovery_tests {
         resume.send(result).unwrap();
         tokio::task::spawn_blocking(move || peer.join().unwrap()).await.unwrap();
         sender.shutdown();
+    }
+
+    #[tokio::test]
+    async fn preparing_a_team_share_keeps_text_images_and_files_off_the_personal_circle() {
+        let dir = tempdir().unwrap();
+        let personal_dir = tempdir().unwrap();
+        let mut cfg = config(dir.path(), "Phone");
+        cfg.platform = PlatformKind::Android;
+        let phone = UniSyncEngine::start(cfg).await.unwrap();
+        let personal = UniSyncEngine::start(config(personal_dir.path(), "Personal")).await.unwrap();
+        pair(&phone, &personal).await;
+        let probe = ClipboardProbe {
+            platform: Some(PlatformKind::Android),
+            source_app_name: Some("Android Share".into()),
+            local_only: true,
+            ..Default::default()
+        };
+        let path = dir.path().join("fixture.txt");
+        std::fs::write(&path, b"private attachment").unwrap();
+        let records = [
+            phone.capture_manual_text("Private".into(), Some("<b>Private</b>".into()), None, &probe).await.unwrap().unwrap(),
+            phone.capture_manual_image(b"Image".to_vec(), "image/png".into(), None, None, None, &probe).await.unwrap().unwrap(),
+            phone.capture_manual_files(vec![path], &probe).await.unwrap().unwrap(),
+        ];
+        let ignored = ClipboardProbe { android_is_sensitive: true, ..probe.clone() };
+        assert!(phone.capture_manual_text("Excluded".into(), None, None, &ignored).await.unwrap().is_none());
+        for record in records {
+            assert!(phone.storage.visible_item(record.id).unwrap().is_some());
+            assert_eq!(phone.storage.item_replication_scope(record.id).unwrap(), None);
+            assert!(phone.sync_clip_to_peer(record.id, personal.device_id()).await.is_err());
+            assert!(personal.storage.visible_item(record.id).unwrap().is_none());
+        }
+        personal.shutdown();
+        phone.shutdown();
     }
 
     #[tokio::test]

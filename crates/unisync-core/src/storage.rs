@@ -2584,10 +2584,13 @@ impl Storage {
     pub fn latest_local_clipboard_copy(&self, local: DeviceId) -> Result<Option<HlcTimestamp>, StorageError> {
         let conn = self.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(
-            "SELECT p.updated_phys_ms, p.updated_logical, p.created_phys_ms, p.created_logical, s.state_cbor
+            "SELECT p.updated_phys_ms, p.updated_logical, p.created_phys_ms, p.created_logical,
+                    s.state_cbor, p.created_node_id = ?1
              FROM paste_items p LEFT JOIN replica_state s ON s.item_id = p.id
-             WHERE p.origin_device_id = ?1 AND p.is_deleted = 0 AND p.local_only_deleted = 0
+             WHERE p.is_deleted = 0 AND p.local_only_deleted = 0
                AND (p.expires_at_ms IS NULL OR p.expires_at_ms > ?2)
+               AND (p.created_node_id = ?1 OR p.created_node_id != p.updated_node_id
+                    OR p.created_phys_ms != p.updated_phys_ms OR p.created_logical != p.updated_logical)
              ORDER BY p.updated_phys_ms DESC, p.updated_logical DESC, p.id DESC",
         )?;
         let mut rows = stmt.query(params![local.to_hex(), now_unix_ms() as i64])?;
@@ -2598,15 +2601,17 @@ impl Storage {
             if latest.is_some_and(|stamp| stamp >= updated) {
                 break;
             }
-            let mut copied = HlcTimestamp::new(row.get::<_, i64>(2)?.max(0) as u64, row.get(3)?, local);
+            if row.get::<_, bool>(5)? {
+                let created = HlcTimestamp::new(row.get::<_, i64>(2)?.max(0) as u64, row.get(3)?, local);
+                latest = latest.max(Some(created));
+            }
             if let Some(raw) = row.get::<_, Option<Vec<u8>>>(4)? {
                 let state: unisync_protocol::ReplicaState = ciborium::from_reader(raw.as_slice())
                     .map_err(|e| StorageError::Cbor(e.to_string()))?;
                 if state.base.updated_hlc.node_id == local {
-                    copied = copied.max(state.base.updated_hlc);
+                    latest = latest.max(Some(state.base.updated_hlc));
                 }
             }
-            latest = latest.max(Some(copied));
         }
         Ok(latest)
     }

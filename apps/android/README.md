@@ -7,6 +7,8 @@ Material You dynamic color is intentionally **off** so the 6 accents look identi
 
 Open **Teams → Teams & members** to create a team or join one. **Team Inbox** keeps incoming items separate from clipboard history. Use **Send to Team** for a shared batch or **Split & Route** to choose a different destination for each clip. For files going to your own paired devices, open **Transfers** and select the recipients.
 
+When you share new content from another Android app directly to a Team, UniSync saves a copy on this phone for review. Only the selected Team recipients receive that send. A clip already synced to your personal devices keeps its existing sharing history.
+
 You’ll also find **Spaces**, **Quick Shelf** and **Copied Stack** on the Teams tab. Long-press the launcher icon to open Team Inbox, Quick Shelf or Copied Stack directly.
 
 Open an image in **Clipboard** and choose **Extract text**. Recognition runs locally using [Tesseract4Android](https://github.com/adaptech-cz/Tesseract4Android/tree/4.9.0) and its bundled [English model](https://github.com/tesseract-ocr/tessdata_fast/blob/87416418657359cb625c412a48b6e1d6d41c29bd/eng.traineddata). The result becomes searchable and follows the image’s existing sync settings. The app does not send images to an OCR service.

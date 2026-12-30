@@ -22,6 +22,7 @@ Preview shared photos, choose how Android handles new screenshots and keep copyi
 - A slow device could delay later copies. Changes to a clip’s pin or other details could make an older copy replace a newer one.
 - Mobile and browser extension copies could silently use a shortened preview when the full text was unavailable. Update the extension and desktop app together for long clips.
 - Team delivery on desktop shows partial results and failures when minimized. On iOS, refreshing keeps the draft and delivery receipts, and the app rechecks recipients and clips before sending.
+- Sharing from another Android app directly to a Team now prepares the clip on that phone without first syncing it to the user’s other devices.
 - Web Companion keeps newer edits when the same clip arrives again.
 
 ## [0.14.1] - 2026-12-29

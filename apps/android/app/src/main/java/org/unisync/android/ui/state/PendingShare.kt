@@ -21,7 +21,7 @@ internal class PendingShare(
     val attachments: List<Uri>,
     val caption: String,
     val texts: List<String> = emptyList(),
-    val save: suspend () -> ShareBatch?
+    val save: suspend (teamOnly: Boolean) -> ShareBatch?
 )
 
 /**

@@ -293,7 +293,8 @@ private fun DetailBody(
             var retry by remember(item.id) { mutableIntStateOf(0) }
             var current by remember(item.id, initialImage) { mutableIntStateOf(initialImage) }
             val page = rememberImageFiles(item, current, retry)
-            val entry = page.files.getOrNull(current - page.offset)
+            val displayed = if (page.files.isEmpty()) current else current.coerceIn(page.offset, page.offset + page.files.lastIndex)
+            val entry = page.files.getOrNull(displayed - page.offset)
             val previewItem = if (entry != null && (page.total > 1 || item.manifestSpilled)) {
                 item.copy(fileName = entry.value, imageFiles = listOf(entry), thumbnailB64 = null)
             } else item
@@ -312,10 +313,13 @@ private fun DetailBody(
                 Text(entry.value, style = MaterialTheme.typography.bodyMedium)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = { current-- }, enabled = current > 0) { Text("Previous") }
-                    Text("${current + 1} of ${page.total}", style = UniSyncCaption)
-                    TextButton(onClick = { current++ }, enabled = current + 1 < page.total) { Text("Next") }
+                    TextButton(onClick = { current = displayed - 1 }, enabled = displayed > 0 && current >= displayed) { Text("Previous") }
+                    Text("${displayed + 1} of ${page.total}", style = UniSyncCaption)
+                    TextButton(onClick = { current = displayed + 1 }, enabled = displayed + 1 < page.total && current <= displayed) { Text("Next") }
                 }
+            }
+            if (page.failed) {
+                TextButton(onClick = { retry++ }) { Text("Couldn’t load images. Retry") }
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,

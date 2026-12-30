@@ -1707,6 +1707,7 @@ fn read_clipboard_snapshot(
         advertised_formats: advertised,
         win_can_include_in_history: win_can_include,
         android_is_sensitive: false,
+        local_only: false,
         source_app_id: source_app_name.clone(),
         source_app_name,
     };

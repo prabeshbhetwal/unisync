@@ -11,6 +11,8 @@ const KNOWN: readonly [RegExp, string][] = [
   [/accessibility/i, "UniSync needs Accessibility permission to paste for you. Turn it on in System Settings, then try again."],
   [/no space left|disk (is )?full|not enough (disk )?space|os error 112/i, "This disk is full. Free some space and try again."],
   [/database (is )?(locked|busy)|sqlite.?busy/i, "UniSync is busy saving. Wait a moment and try again."],
+  [/pairing via Direct\(.*\) timed out/i,
+    "Pairing timed out. Check that both devices are awake and on the same network. On a Mac, check UniSync in System Settings → Privacy & Security → Local Network."],
   [/timed? ?out|deadline.*elapsed/i, "It took too long to answer. Check that the other device is awake and online, then try again."],
   [/connection (refused|reset|closed|lost|aborted)|not connected|unreachable|no route to host|os error (10060|10061|111|113)/i,
     "The other device can't be reached. Check that it's on and online, then try again."],
