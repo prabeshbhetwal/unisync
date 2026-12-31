@@ -1008,6 +1008,9 @@ impl Storage {
                 migrate_clipboard_expiry(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_paste_undo ON paste_items (id) WHERE is_deleted = 1;",
+            )?;
             tx.commit()?;
         }
         storage.reconcile_legacy_search_rows()?;
@@ -5683,6 +5686,123 @@ mod tests {
         assert!(paths.contains(&shared.canonicalize().unwrap().join(&attachment)));
         assert!(paths.contains(&external));
         assert_eq!(storage.rebase_clipboard_profile_paths(&legacy, &shared).unwrap(), 0);
+    }
+
+    #[test]
+    fn lost_receipt_delete_repair_preserves_undo_and_never_sends_the_payload() {
+        use unisync_protocol::{ReplicaDeleteNotice, SpaceId, WireMessage, SPACE_MASK_DUAL};
+        let sender = Storage::open_in_memory(&[1; 32]).unwrap();
+        let receiver = Storage::open_in_memory(&[2; 32]).unwrap();
+        let unseen = Storage::open_in_memory(&[3; 32]).unwrap();
+        let circle = replication_circle(&sender);
+        replication_circle(&receiver);
+        replication_circle(&unseen);
+        let origin = DeviceId([1; 16]);
+        let peer = DeviceId([2; 16]);
+        let mut record = make_text_record(origin, "private undo payload", 500, 0);
+        record.tags = vec!["sensitive label".into()];
+        let now = now_unix_ms() as i64;
+        sender.insert_paste_with_offers(&record, &[], true, SharingScope::Circle, &[peer], None).unwrap();
+        let offer = sender.claim_live_offer(circle, peer, PlatformKind::Android, record.id, now + 1_000)
+            .unwrap().unwrap();
+        // Commit at the receiver and disconnect before sending the acknowledgement.
+        receiver.accept_replica(&offer.state, Some(origin)).unwrap();
+        // A retry while this peer had restricted Spaces cannot suppress a
+        // subsequent deletion after its access changes again.
+        sender.decline_replica(peer, record.id, offer.digest, unisync_protocol::ReplicaDeclineReason::Scope)
+            .unwrap();
+        let deleted = HlcTimestamp::new(510, 0, origin);
+        sender.apply_mutation(&PasteMutation::Delete { item_id: record.id, hlc: deleted }, false).unwrap();
+        assert!(sender.direct_history_replica(circle, peer, record.id, now).unwrap().is_none());
+        assert!(sender.replica_for_recipient(circle, record.id, Some(peer)).unwrap().is_none());
+        let (last, notices) = sender.pending_delete_notices(
+            circle, peer, PlatformKind::Android, SPACE_MASK_DUAL, "", 32,
+        ).unwrap();
+        let notice = ReplicaDeleteNotice {
+            item_id: record.id, origin, created: record.created_hlc, deleted,
+            scope: SharingScope::Circle, space: SpaceId::Personal,
+        };
+        assert_eq!(notices, [notice]);
+        assert_eq!(last, record.id.to_string());
+        assert!(sender.pending_delete_notices(circle, peer, PlatformKind::Android, SPACE_MASK_DUAL, &last, 32)
+            .unwrap().1.is_empty());
+        assert!(sender.pending_delete_notices(circle, peer, PlatformKind::Android, SpaceId::Work.bit_mask(), "", 32)
+            .unwrap().1.is_empty());
+        let wire = WireMessage::ReplicaDeleteNotices(notices);
+        let frame = unisync_protocol::encode_frame(&wire).unwrap();
+        assert_eq!(unisync_protocol::decode_payload(&frame[4..]).unwrap(), wire);
+        for withheld in ["private undo payload", "sensitive label", "VS Code", "content_hash", "representations"] {
+            assert!(!frame.windows(withheld.len()).any(|w| w == withheld.as_bytes()));
+        }
+        assert!(!unseen.apply_delete_notice(circle, &notice, SPACE_MASK_DUAL).unwrap());
+        assert!(unseen.get_item(record.id).unwrap().is_none());
+        // An absent item must not acquire a queued mutation either.
+        unseen.accept_replica(&offer.state, None).unwrap();
+        assert!(!unseen.get_item(record.id).unwrap().unwrap().is_deleted);
+        for invalid in [
+            ReplicaDeleteNotice { origin: peer, ..notice },
+            ReplicaDeleteNotice { created: deleted, ..notice },
+            ReplicaDeleteNotice { scope: SharingScope::NonApple, ..notice },
+            ReplicaDeleteNotice { space: SpaceId::Work, ..notice },
+            ReplicaDeleteNotice { deleted: HlcTimestamp::new(u64::MAX, 0, peer), ..notice },
+            ReplicaDeleteNotice { deleted: HlcTimestamp::new(499, 0, peer), ..notice },
+        ] {
+            assert!(!receiver.apply_delete_notice(circle, &invalid, SpaceId::Personal.bit_mask()).unwrap());
+        }
+        assert!(!receiver.apply_delete_notice(unisync_protocol::CircleId([9; 16]), &notice, SPACE_MASK_DUAL).unwrap());
+        // Both Spaces must still be jointly permitted if a move interrupted syncing.
+        receiver.apply_mutation(&PasteMutation::SetSpace {
+            item_id: record.id, space_id: SpaceId::Work, hlc: HlcTimestamp::new(504, 0, peer),
+        }, false).unwrap();
+        for mask in [SpaceId::Work.bit_mask(), SpaceId::Personal.bit_mask()] {
+            assert!(!receiver.apply_delete_notice(circle, &notice, mask).unwrap());
+        }
+        assert!(receiver.apply_delete_notice(circle, &notice, SPACE_MASK_DUAL).unwrap());
+        assert!(!receiver.apply_delete_notice(circle, &notice, SPACE_MASK_DUAL).unwrap());
+        assert!(receiver.get_item(record.id).unwrap().unwrap().is_deleted);
+        assert!(sender.clipboard_delivery_acks(circle, record.id).unwrap().is_empty());
+        receiver.apply_mutation(&PasteMutation::Restore {
+            item_id: record.id, hlc: HlcTimestamp::new(520, 0, peer),
+        }, false).unwrap();
+        assert!(!receiver.apply_delete_notice(circle, &notice, SPACE_MASK_DUAL).unwrap());
+        let restored = receiver.get_item(record.id).unwrap().unwrap();
+        assert!(!restored.is_deleted);
+        assert_eq!(restored.last_copied_hlc(), record.created_hlc);
+        assert_eq!(restored.plain_text_preview(), record.plain_text_preview());
+    }
+
+    #[test]
+    fn empty_clip_withholds_undo_metadata_until_scrubbed_on_direct_and_relay_paths() {
+        let storage = Storage::open_in_memory(&[4; 32]).unwrap();
+        let circle = replication_circle(&storage);
+        let origin = DeviceId([4; 16]);
+        let peer = DeviceId([5; 16]);
+        let now = now_unix_ms();
+        let record = make_text_record(origin, "", now, 0);
+        let id = record.id;
+        storage.insert_paste_with_offers(&record, &[], true, SharingScope::NonApple, &[], None).unwrap();
+        for mutation in [
+            PasteMutation::SetPinned { item_id: id, pinned: true, hlc: HlcTimestamp::new(now, 1, origin) },
+            PasteMutation::Delete { item_id: id, hlc: HlcTimestamp::new(now, 2, origin) },
+        ] {
+            assert!(storage.apply_mutation(&mutation, false).unwrap());
+        }
+        let audience = ReplicaAudience::all();
+        let direct = || storage.pending_replicas(circle, peer, PlatformKind::Android, &audience, "", 32).unwrap();
+        let relay = || storage.pending_mailbox_replicas(circle, peer, PlatformKind::Android, "test", &audience, 32).unwrap();
+        let notices = |platform| storage.pending_delete_notices(circle, peer, platform, audience.mask, "", 32).unwrap().1;
+        assert!(direct().is_empty() && relay().is_empty());
+        assert_eq!(notices(PlatformKind::Android).len(), 1);
+        assert!(notices(PlatformKind::MacOs).is_empty());
+        storage.run_gc(now + UNDO_GRACE_MS + 5_000, u64::MAX, u64::MAX).unwrap();
+        assert!(notices(PlatformKind::Android).is_empty());
+        let direct = direct();
+        assert_eq!(direct.len(), 1);
+        let state = &direct[0].1;
+        assert!(state.base.is_deleted && state.base.representations.is_empty());
+        assert_eq!(state.base.content_hash, [0; 32]);
+        assert!(state.base.source_app_name.is_none());
+        assert_eq!(relay().as_slice(), std::slice::from_ref(state));
     }
 
     #[test]

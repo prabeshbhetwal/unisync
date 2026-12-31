@@ -922,6 +922,7 @@ impl UniSyncEngine {
             iroh_contact,
             boot_id: Some(self.boot_id),
             remote_control: true,
+            delete_notices: true,
         })
     }
 
@@ -1037,6 +1038,7 @@ impl UniSyncEngine {
             incumbent,
             boot_id,
             remote_control,
+            delete_notices,
         }) = first
         else {
             return Err(EngineError::State(
@@ -1124,6 +1126,7 @@ impl UniSyncEngine {
             ));
         }
         link.remote_boot_id = boot_id;
+        link.supports_delete_notices = delete_notices;
         link.remote_control = remote_control.then(|| Arc::new(AsyncMutex::new(())));
         selection.remote = incumbent;
         selection.remote_boot_id = boot_id;

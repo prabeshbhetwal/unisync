@@ -3,7 +3,10 @@ use crate::crypto::{
     compute_relay_routing_tag, hkdf_sha256_32, open_relay_envelope, seal_relay_envelope_with_id,
 };
 use tokio::task::JoinSet;
-use unisync_protocol::{BridgedItemEnvelope, PasteMutation, ReplicaDeclineReason, ReplicaState, SharingScope, SpaceId};
+use unisync_protocol::{
+    BridgedItemEnvelope, PasteMutation, ReplicaDeclineReason, ReplicaDeleteNotice, ReplicaState,
+    SharingScope, SpaceId,
+};
 use zeroize::Zeroizing;
 
 fn replica_state_digest(state: &ReplicaState) -> Option<[u8; 32]> {
@@ -263,12 +266,83 @@ impl UniSyncEngine {
             .lock()
             .expect("replication pages")
             .remove(&peer_id);
+        self.delete_notice_scans.lock().expect("delete scans").remove(&peer_id);
         self.replica_wake.notify_one();
         // Propagate our Personal Circle UserIdentityKeys so all our own devices share one Team UserId.
         let eng = Arc::clone(self);
         tokio::spawn(async move {
             eng.sync_user_identity_to_personal_peer(peer_id).await;
         });
+    }
+
+    // A peer can save a clip and lose its receipt. Repair on connection and on
+    // new deletions, including those relayed through an already connected peer.
+    pub(super) fn request_delete_repair(&self) {
+        self.delete_notice_scans.lock().expect("delete scans").clear();
+        self.replica_wake.notify_one();
+    }
+
+    async fn send_delete_notices(&self, link: &ActivePeerLink) {
+        let id = link.device_id;
+        let Some((circle, peer)) = self.replica_peer(id) else { return };
+        let mask = self.replica_space_mask(&peer, link.supports_spaces) & self.local_allowed_spaces();
+        {
+            // A bounded rescan covers one-way delivery during reconciliation.
+            // Coalesce repeated wakeups and keep the normal history queue independent.
+            let mut scans = self.delete_notice_scans.lock().expect("delete scans");
+            scans.retain(|_, (when, _)| when.elapsed() < std::time::Duration::from_secs(30));
+            if scans.get(&id).is_some_and(|(_, prior)| *prior == mask) { return }
+            scans.insert(id, (Instant::now(), mask));
+        }
+        let mut after = String::new();
+        while !link.is_closed() {
+            let storage = self.storage.clone();
+            let Ok(Ok((last, mut notices))) = tokio::task::spawn_blocking(move || {
+                storage.pending_delete_notices(circle, id, peer.platform, mask, &after, DIRECT_PAGE)
+            }).await else {
+                self.delete_notice_scans.lock().expect("delete scans").remove(&id);
+                return;
+            };
+            if last.is_empty() { return }
+            after = last;
+            if notices.is_empty() { continue }
+            let Some((current, peer)) = self.replica_peer(id) else { return };
+            if current != circle { return }
+            let allowed = self.replica_space_mask(&peer, link.supports_spaces) & self.local_allowed_spaces();
+            notices.retain(|n| n.scope.allows(peer.platform)
+                && crate::spaces::can_sync_space_to_peer(n.space, allowed));
+            if notices.is_empty() { continue }
+            let msg = WireMessage::ReplicaDeleteNotices(notices);
+            if !matches!(tokio::time::timeout(
+                std::time::Duration::from_secs(2), self.send_via_link(link, &msg),
+            ).await, Ok(Ok(()))) {
+                // Retry on the next normal replication tick after a transient failure.
+                self.delete_notice_scans.lock().expect("delete scans").remove(&id);
+                return;
+            }
+        }
+    }
+
+    pub(super) fn receive_delete_notices(
+        &self, from_peer: DeviceId, supports_spaces: bool, notices: Vec<ReplicaDeleteNotice>,
+    ) {
+        if notices.len() > DIRECT_PAGE as usize { return }
+        for notice in notices {
+            let Some((circle, peer)) = self.replica_peer(from_peer) else { return };
+            let mask = self.local_allowed_spaces() & self.replica_space_mask(&peer, supports_spaces);
+            if !notice.scope.allows(peer.platform) || !notice.scope.allows(self.local_profile().platform)
+            {
+                continue;
+            }
+            if let Ok(true) = self.storage.apply_delete_notice(circle, &notice, mask) {
+                self.clock.observe(notice.deleted);
+                self.remove_clipboard_bridge(notice.item_id);
+                let _ = self.events.send(EngineEvent::ItemMutated(PasteMutation::Delete {
+                    item_id: notice.item_id, hlc: notice.deleted,
+                }));
+                self.request_delete_repair();
+            }
+        }
     }
 
     async fn negotiate_replica_hello(&self, link: &ActivePeerLink) -> bool {
@@ -604,6 +678,11 @@ impl UniSyncEngine {
         // never head-of-line blocks clip/OTP delivery to healthy peers.
         let mut fanout = JoinSet::new();
         for (peer, link) in links {
+            if link.supports_delete_notices {
+                let engine = self.clone();
+                let repair_link = link.clone();
+                fanout.spawn(async move { engine.send_delete_notices(&repair_link).await });
+            }
             let engine = self.clone();
             fanout.spawn(async move {
                 if let Some((circle, _)) = engine.replica_peer(peer) {
@@ -757,6 +836,7 @@ impl UniSyncEngine {
             self.clock.observe(record.updated_hlc);
             if record.is_deleted {
                 self.remove_clipboard_bridge(record.id);
+                self.request_delete_repair();
             }
             self.maybe_emit_remote_otp_event(&record);
             if applied_live {
@@ -1205,6 +1285,116 @@ mod offline_test;
 mod tests {
     use super::*;
     use crate::crypto::seal_relay_envelope;
+
+    #[tokio::test]
+    async fn reconnect_after_a_lost_clip_receipt_repairs_the_delete_before_undo_expires() {
+        use super::super::transfer_recovery_tests::{config, pair};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let send_cfg = config(&dir.path().join("send"), "Sender");
+        let mut recv_cfg = config(&dir.path().join("receive"), "Receiver");
+        recv_cfg.platform = PlatformKind::Android;
+        let sender = UniSyncEngine::start(send_cfg).await.unwrap();
+        let receiver = UniSyncEngine::start(recv_cfg.clone()).await.unwrap();
+        pair(&sender, &receiver).await;
+        let peer = receiver.device_id();
+        let clip = sender.capture_local_text(
+            "Keep my original date".into(), None, None, &ClipboardProbe::default(),
+        ).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !sender.clipboard_delivery_acks(clip.id).unwrap().contains(&peer) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert!(receiver.storage.visible_item(clip.id).unwrap().is_some());
+        receiver.shutdown();
+        drop(receiver);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sender.connected_peers().await.iter().any(|(id, _)| *id == peer) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        // Reproduce the precise durable state left by a disconnect between
+        // the receiver's commit and the sender's receipt, independently of timing.
+        sender.storage.with_conn(|conn| {
+            assert_eq!(conn.execute(
+                "DELETE FROM replica_ack WHERE peer_id = ?1 AND item_id = ?2",
+                rusqlite::params![peer.to_hex(), clip.id.to_string()],
+            )?, 1);
+            Ok(())
+        }).unwrap();
+        assert!(sender.delete_item(clip.id, false).await.unwrap());
+        let receiver = UniSyncEngine::start(recv_cfg).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !receiver.storage.get_item(clip.id).unwrap().unwrap().is_deleted {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("unacknowledged clip remained visible after reconnect");
+        assert!(receiver.restore_item(clip.id).await.unwrap());
+        let (restored, _) = receiver.storage.visible_item(clip.id).unwrap().unwrap();
+        assert_eq!(restored.plain_text_preview(), clip.plain_text_preview());
+        assert_eq!(restored.last_copied_hlc(), clip.created_hlc);
+        sender.shutdown();
+        receiver.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_live_peer_with_a_lost_receipt_gets_later_deletes_without_reconnecting() {
+        use super::super::transfer_recovery_tests::{config, pair};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = UniSyncEngine::start(config(&dir.path().join("origin"), "Origin")).await.unwrap();
+        let other = UniSyncEngine::start(config(&dir.path().join("other"), "Other")).await.unwrap();
+        let phone = UniSyncEngine::start(config(&dir.path().join("phone"), "Phone")).await.unwrap();
+        pair(&origin, &other).await;
+        pair(&origin, &phone).await;
+        let clip = origin.capture_local_text(
+            "Three-device history".into(), None, None, &ClipboardProbe::default(),
+        ).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while ![phone.device_id(), other.device_id()].iter().all(|id| {
+                origin.clipboard_delivery_acks(clip.id).unwrap().contains(id)
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        // Isolate the already-connected route through the origin. The third
+        // peer's Delete must be forwarded even though the phone's receipt is lost.
+        let (circle, _) = other.replica_peer(origin.device_id()).unwrap();
+        let author = other.device_id();
+        let mut offline_delete = other.storage.replica_for_recipient(
+            circle, clip.id, Some(origin.device_id()),
+        ).unwrap().unwrap();
+        offline_delete.mutations.insert(0, PasteMutation::Delete {
+            item_id: clip.id, hlc: other.item_mutation_timestamp(clip.id).unwrap(),
+        });
+        other.shutdown();
+        drop(other);
+        origin.storage.with_conn(|conn| {
+            assert_eq!(conn.execute(
+                "DELETE FROM replica_ack WHERE peer_id = ?1 AND item_id = ?2",
+                rusqlite::params![phone.device_id().to_hex(), clip.id.to_string()],
+            )?, 1);
+            Ok(())
+        }).unwrap();
+        let link = origin.peer_links.read().await.get(&phone.device_id()).unwrap().clone();
+        origin.send_delete_notices(&link).await;
+        assert!(matches!(origin.receive_replica_revision(author, offline_delete, false, None, None),
+            Ok(Some(WireMessage::ReplicaAck { .. }))));
+        assert!(origin.storage.get_item(clip.id).unwrap().unwrap().is_deleted);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !phone.storage.get_item(clip.id).unwrap().unwrap().is_deleted {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("connected peer did not see the deletion");
+        assert!(!link.is_closed());
+        assert!(phone.restore_item(clip.id).await.unwrap());
+        assert_eq!(phone.storage.visible_item(clip.id).unwrap().unwrap().0.last_copied_hlc(), clip.created_hlc);
+        origin.shutdown();
+        phone.shutdown();
+    }
 
     #[tokio::test]
     async fn slow_ack_backlog_delivers_newest_live_copy_and_keeps_all_history() {

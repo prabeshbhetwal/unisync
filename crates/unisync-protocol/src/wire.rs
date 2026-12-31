@@ -64,6 +64,18 @@ pub struct ReplicaState {
     pub mutations: Vec<PasteMutation>,
 }
 
+/// An incoming clip may have been committed just before its receipt was lost.
+/// Only the identity and deletion travel on this path, never the Undo payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaDeleteNotice {
+    pub item_id: Uuid,
+    pub origin: DeviceId,
+    pub created: HlcTimestamp,
+    pub deleted: HlcTimestamp,
+    pub scope: SharingScope,
+    pub space: crate::SpaceId,
+}
+
 /// Top-level wire message exchanged over QUIC / iroh streams (always inside TLS 1.3 mTLS
 /// except `Pairing` which runs its own authenticated & encrypted SPAKE2 handshake).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +104,9 @@ pub enum WireMessage {
         /// Absent on legacy peers. Never send a remote request without negotiation.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remote_control: bool,
+        /// Direct delete repair for an interrupted clipboard acknowledgement.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_notices: bool,
         circle_id: CircleId,
         circle_epoch: u64,
     },
@@ -118,6 +133,8 @@ pub enum WireMessage {
     },
     ReplicaHello,
     ReplicaRevisionHello,
+    /// Applies only to existing matching records. Never grants delivery credit.
+    ReplicaDeleteNotices(Vec<ReplicaDeleteNotice>),
     /// Exchange the latest signed receiving-device rule on a separate stream.
     ClipboardDownloadPolicyExchange {
         circle_id: CircleId,

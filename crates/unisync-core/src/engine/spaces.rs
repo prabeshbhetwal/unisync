@@ -859,17 +859,17 @@ impl UniSyncEngine {
         }
     }
 
+    pub(super) fn replica_space_mask(&self, peer: &DeviceProfile, supports_spaces: bool) -> u8 {
+        self.effective_peer_allowed_spaces(peer)
+            & if supports_spaces { SPACE_MASK_DUAL } else { SPACE_MASK_PERSONAL }
+    }
+
     pub(super) fn replica_audience(
         &self,
         peer: &DeviceProfile,
         supports_spaces: bool,
     ) -> crate::storage::ReplicaAudience {
-        let mask = self.effective_peer_allowed_spaces(peer)
-            & if supports_spaces {
-                SPACE_MASK_DUAL
-            } else {
-                SPACE_MASK_PERSONAL
-            };
+        let mask = self.replica_space_mask(peer, supports_spaces);
         let mut grants = Vec::new();
         if supports_spaces && mask != SPACE_MASK_DUAL {
             let now = now_unix_ms();

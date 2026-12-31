@@ -435,6 +435,7 @@ struct ActivePeerLink {
     tier: TransportTier,
     remote_boot_id: Option<Uuid>,
     supports_spaces: bool,
+    supports_delete_notices: bool,
     // Only negotiated links have a queue. Serialize requests to the same host.
     remote_control: Option<Arc<tokio::sync::Mutex<()>>>,
     established_at: Instant,
@@ -625,6 +626,7 @@ pub struct UniSyncEngine {
     connectivity: Connectivity,
     replica_pages: Mutex<HashMap<DeviceId, String>>,
     idle_replica_scans: Mutex<HashMap<DeviceId, IdleReplicaScan>>,
+    delete_notice_scans: Mutex<HashMap<DeviceId, (Instant, u8)>>,
     replica_hello_cache: Mutex<HashMap<DeviceId, (LinkGeneration, bool)>>,
     replica_wake: Notify,
     live_sends: Mutex<HashMap<DeviceId, bool>>,
@@ -870,6 +872,7 @@ impl UniSyncEngine {
             connectivity,
             replica_pages: Mutex::new(HashMap::new()),
             idle_replica_scans: Default::default(),
+            delete_notice_scans: Default::default(),
             replica_hello_cache: Mutex::new(HashMap::new()),
             replica_wake: Notify::new(),
             live_sends: Mutex::new(HashMap::new()),
@@ -3163,7 +3166,11 @@ impl UniSyncEngine {
         if changed {
             self.remove_clipboard_bridge(item_id);
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
-            self.replica_wake.notify_one();
+            if !local_only {
+                self.request_delete_repair();
+            } else {
+                self.replica_wake.notify_one();
+            }
         }
         Ok(changed)
     }
@@ -5664,6 +5671,7 @@ impl UniSyncEngine {
             tier: connectivity::route_tier(addr.ip()),
             remote_boot_id: None,
             supports_spaces: false,
+            supports_delete_notices: false,
             remote_control: None,
             established_at: Instant::now(),
             quic: Some(conn),
@@ -5707,6 +5715,7 @@ impl UniSyncEngine {
                 tier: connectivity::route_tier(conn.remote_address().ip()),
                 remote_boot_id: None,
                 supports_spaces: false,
+                supports_delete_notices: false,
                 remote_control: None,
                 established_at: Instant::now(),
                 quic: Some(conn),
@@ -6098,6 +6107,7 @@ impl UniSyncEngine {
             tier: TransportTier::P2pIroh,
             remote_boot_id: None,
             supports_spaces: false,
+            supports_delete_notices: false,
             remote_control: None,
             established_at: Instant::now(),
             quic: None,
@@ -6129,6 +6139,7 @@ impl UniSyncEngine {
             tier: TransportTier::P2pIroh,
             remote_boot_id: None,
             supports_spaces: false,
+            supports_delete_notices: false,
             remote_control: None,
             established_at: Instant::now(),
             quic: None,
@@ -6213,6 +6224,16 @@ impl UniSyncEngine {
                     WireMessage::ClipboardDownloadPolicyExchange { circle_id, update }
                 })
             }
+            WireMessage::ReplicaDeleteNotices(notices) => {
+                let supports_spaces = self.peer_links.read().await.get(&from_peer)
+                    .filter(|link| link.supports_delete_notices && !link.is_closed())?
+                    .supports_spaces;
+                let eng = Arc::clone(self);
+                let _ = tokio::task::spawn_blocking(move || {
+                    eng.receive_delete_notices(from_peer, supports_spaces, notices);
+                }).await;
+                None
+            }
             WireMessage::ReplicaPush { state, live, bridge_source, revision_digest } => {
                 let eng = Arc::clone(self);
                 let res = tokio::task::spawn_blocking(move || {
@@ -6268,6 +6289,9 @@ impl UniSyncEngine {
                             .apply_legacy_remote_mutation(&mutation, peer.platform)
                         {
                             eng.clock.observe(mutation.hlc());
+                            if matches!(mutation, PasteMutation::Delete { .. }) {
+                                eng.request_delete_repair();
+                            }
                             let _ = eng.events.send(EngineEvent::ItemMutated(mutation));
                         }
                     })

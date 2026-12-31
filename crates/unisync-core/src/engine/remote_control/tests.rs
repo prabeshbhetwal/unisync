@@ -314,6 +314,7 @@ async fn legacy_hello_has_no_capability_and_receives_no_command() {
         incumbent: None,
         boot_id: None,
         remote_control: false,
+        delete_notices: false,
         circle_id,
         circle_epoch,
     };
@@ -321,6 +322,9 @@ async fn legacy_hello_has_no_capability_and_receives_no_command() {
     assert!(!frame
         .windows(b"remote_control".len())
         .any(|w| w == b"remote_control"));
+    assert!(!frame
+        .windows(b"delete_notices".len())
+        .any(|w| w == b"delete_notices"));
     assert_eq!(
         unisync_protocol::decode_payload(&frame[4..]).unwrap(),
         hello
