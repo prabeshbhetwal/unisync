@@ -807,7 +807,7 @@ class UniSyncImeService : InputMethodService() {
                 val nextPinned = !item.isPinned
                 scope.launch {
                     val ok = withContext(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.setPinned(item.id, nextPinned).optBoolean("ok", true) }
+                        runCatching { UniSyncBridge.setPinned(item.id, nextPinned) }
                             .getOrDefault(false)
                     }
                     Toast.makeText(

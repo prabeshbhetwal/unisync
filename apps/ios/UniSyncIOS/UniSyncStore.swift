@@ -3072,6 +3072,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             self.pinUpdates.remove(id)
             do {
                 let result: NativePinUpdate = try Self.decode(response)
+                guard result.changed else {
+                    self.refresh()
+                    self.message = pinned ? "Couldn’t pin this clip." : "Couldn’t unpin this clip."
+                    return
+                }
                 if let index = self.items.firstIndex(where: { $0.id == id }) { self.items[index].pinned = result.pinned }
                 self.refresh()
             } catch { self.message = "Could not update pin: \(error.localizedDescription)" }

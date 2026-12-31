@@ -31,7 +31,7 @@ internal fun ClipActions.copyTogether(items: List<PasteItem>) {
 internal fun ClipActions.pinTogether(
     items: List<PasteItem>,
     pinned: Boolean,
-    setPinned: (String, Boolean) -> Boolean = { id, value -> UniSyncBridge.setPinned(id, value).optBoolean("ok") }
+    setPinned: (String, Boolean) -> Boolean = UniSyncBridge::setPinned
 ) {
     val changes = items.filter { it.isPinned != pinned }
     if (changes.isEmpty()) return

@@ -913,11 +913,15 @@ object UniSyncBridge {
         return res
     }
 
-    fun setPinned(itemId: String, pinned: Boolean): JSONObject {
+    // A successful bridge call can still be refused, for example for a temporary Space share.
+    internal fun pinApplied(response: JSONObject): Boolean =
+        response.optBoolean("ok") && response.optJSONObject("data")?.optBoolean("changed") == true
+
+    fun setPinned(itemId: String, pinned: Boolean): Boolean {
         ensureLoaded()
         val res = JSONObject(nativeSetPinned(itemId, pinned))
         bumpStateVersion()
-        return res
+        return pinApplied(res)
     }
 
     fun revokeDevice(deviceId: String, reason: String = "revoked from Android"): JSONObject {

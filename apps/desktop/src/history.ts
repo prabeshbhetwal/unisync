@@ -1577,8 +1577,9 @@ export function useHistory({
       }
     }
     refresh();
-    if (failure) {
-      notify(nextPinned ? "Couldn't pin some clips" : "Couldn't unpin some clips", String(failure));
+    if (changedCount < toChange.length) {
+      const affected = toChange.length === 1 ? "the clip" : `${toChange.length - changedCount} of ${toChange.length} clips`;
+      notify(`Couldn't ${nextPinned ? "pin" : "unpin"} ${affected}`, failure ? String(failure) : undefined);
     } else if (changedCount > 0) {
       notify(
         nextPinned

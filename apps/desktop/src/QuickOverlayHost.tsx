@@ -399,35 +399,31 @@ export function QuickOverlayHost({ workOnly = false }: { workOnly?: boolean } = 
     [mode, showOverlayNotice, closeOverlay, targetMeta.canAutoPaste, targetMeta.isElevated],
   );
 
-  const handlePinItem = useCallback(
-    (itemId: string, pinned: boolean) => {
-      setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, is_pinned: pinned } : it)));
-      void api.setPinned(itemId, pinned)
-        .catch((error) => showOverlayNotice(pinned ? "Couldn't pin the clip" : "Couldn't unpin the clip", { detail: describeError(error).message, tone: "error" }))
-        .then(() => refreshWarmCache());
-    },
-    [refreshWarmCache, showOverlayNotice],
-  );
-
   const handlePinItems = useCallback(
     (itemIds: string[], pinned: boolean) => {
       const uniqueIds = Array.from(new Set(itemIds));
       if (uniqueIds.length === 0) return;
-      const idSet = new Set(uniqueIds);
-      setItems((prev) =>
-        prev.map((it) => (idSet.has(it.id) ? { ...it, is_pinned: pinned } : it)),
-      );
       void Promise.allSettled(uniqueIds.map((id) => api.setPinned(id, pinned))).then((results) => {
-        const failures = results.filter((result) => result.status === "rejected");
+        const failures = results.filter((result) => result.status === "rejected" || !result.value);
+        const single = uniqueIds.length === 1;
         if (failures.length) {
-          showOverlayNotice(`Couldn't ${pinned ? "pin" : "unpin"} ${failures.length} of ${uniqueIds.length} clips`, {
-            detail: describeError(failures[0].reason).message, tone: "error",
+          const affected = single ? "the clip" : `${failures.length} of ${uniqueIds.length} clips`;
+          showOverlayNotice(`Couldn't ${pinned ? "pin" : "unpin"} ${affected}`, {
+            detail: failures[0].status === "rejected" ? describeError(failures[0].reason).message : undefined,
+            tone: "error",
           });
+        } else {
+          showOverlayNotice(`${pinned ? "Pinned" : "Unpinned"} ${single ? "clip" : `${uniqueIds.length} clips`}`);
         }
         return refreshWarmCache();
       });
     },
     [refreshWarmCache, showOverlayNotice],
+  );
+
+  const handlePinItem = useCallback(
+    (itemId: string, pinned: boolean) => handlePinItems([itemId], pinned),
+    [handlePinItems],
   );
 
   const restoreFocusElement = useCallback((el: HTMLElement | null) => {

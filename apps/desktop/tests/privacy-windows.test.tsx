@@ -1642,6 +1642,44 @@ test("overlay search also finds clips beyond the recent ones", async () => {
   }
 });
 
+test("the stack reports a pin the engine refused even if refreshing the list fails", async () => {
+  replies.set_pinned = false;
+  try {
+    await openOverlay("stack");
+    const row = document.querySelector<HTMLElement>('[data-clip-id="sample"]')!;
+    row.focus();
+    rejected = { list_items: "Offline" };
+    await press("p", { ctrlKey: true }, row);
+    expect(callsWithArgs).toContainEqual({ command: "set_pinned", args: { itemId: "sample", pinned: true } });
+    expect(document.body.textContent).toContain("Couldn't pin the clip");
+    expect(document.body.textContent).not.toContain("Pinned clip");
+    // Retrying still requests a pin. The row must not display the unconfirmed state.
+    await press("p", { ctrlKey: true }, row);
+    expect(callsWithArgs.filter(c => c.command === "set_pinned").at(-1)?.args).toEqual({ itemId: "sample", pinned: true });
+  } finally {
+    rejected = {};
+    delete replies.set_pinned;
+  }
+});
+
+test("Quick Shelf does not report a successful batch when a pin is refused", async () => {
+  replies.list_items = clips;
+  replies.set_pinned = false;
+  try {
+    await openOverlay("shelf");
+    const row = document.querySelector<HTMLElement>('[data-clip-id="newest"]')!;
+    row.focus();
+    await press("a", { ctrlKey: true }, row);
+    await act(async () => document.querySelector<HTMLButtonElement>('[title="Pin or unpin selected clips"]')!.click());
+    expect(callsWithArgs.filter(c => c.command === "set_pinned")).toHaveLength(clips.length);
+    expect(document.body.textContent).toContain("Couldn't pin 3 of 3 clips");
+    expect(document.body.textContent).not.toContain("Pinned 3 clips");
+  } finally {
+    replies.list_items = [clip];
+    delete replies.set_pinned;
+  }
+});
+
 test("the delete question starts on Cancel", async () => {
   replies.list_items = [{ ...clip, is_pinned: true }];
   try {

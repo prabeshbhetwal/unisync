@@ -54,7 +54,8 @@ class ClipActions internal constructor(
 
     fun message(text: String) {
         scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
+            // Queue background results behind an active Undo instead of taking its button away.
+            snackbar.currentSnackbarData?.takeUnless { it.visuals.actionLabel == "Undo" }?.dismiss()
             snackbar.showSnackbar(text, duration = SnackbarDuration.Short)
         }
     }

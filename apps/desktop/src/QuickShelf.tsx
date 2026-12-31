@@ -686,9 +686,8 @@ function VisibleQuickShelf({
           onPinItem(id, pinned);
         }
       }
-      showToast(pinned ? `Pinned ${ids.length} clips` : `Unpinned ${ids.length} clips`);
     },
-    [onPinItems, onPinItem, showToast],
+    [onPinItems, onPinItem],
   );
 
   const handleRequestDelete = useCallback(
@@ -1275,7 +1274,6 @@ function VisibleQuickShelf({
           break;
         case "toggle-pin":
           onPinItem(primaryItem.id, !primaryItem.is_pinned);
-          showToast(primaryItem.is_pinned ? "Unpinned clip" : "Pinned clip");
           break;
         case "toggle-paste-stack":
           toggleEnqueue(primaryItem);

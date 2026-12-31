@@ -7,6 +7,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -57,6 +59,35 @@ class ClipBatchActionsTest {
             Thread.sleep(5)
         }
         assertEquals("one\ntwo", clipboardManager(context).primaryClip?.getItemAt(0)?.text.toString())
+    }
+
+    @Test
+    fun pinRequiresAConfirmedMutationEvenWhenTheBridgeCallSucceeded() {
+        val response = JSONObject().put("ok", true)
+        assertFalse(UniSyncBridge.pinApplied(response))
+        val data = JSONObject().put("pinned", true).put("changed", false)
+        response.put("data", data)
+        assertFalse(UniSyncBridge.pinApplied(response))
+        data.put("changed", true)
+        assertTrue(UniSyncBridge.pinApplied(response))
+        response.put("ok", false)
+        assertFalse(UniSyncBridge.pinApplied(response))
+    }
+
+    @Test
+    fun aDelayedResultWaitsForAnActiveUndo() {
+        val snackbar = SnackbarHostState()
+        val actions = ClipActions(context, scope, snackbar, UniSyncPrefsState(context), { true }) { _, _ -> }
+        val looper = shadowOf(Looper.getMainLooper())
+        scope.launch { snackbar.showSnackbar("Clip removed", actionLabel = "Undo") }
+        looper.idle()
+        val undo = checkNotNull(snackbar.currentSnackbarData)
+        actions.message("Couldn't pin this clip")
+        looper.idle()
+        assertEquals(undo, snackbar.currentSnackbarData)
+        undo.performAction()
+        looper.idle()
+        assertEquals("Couldn't pin this clip", snackbar.currentSnackbarData?.visuals?.message)
     }
 
     @Test
