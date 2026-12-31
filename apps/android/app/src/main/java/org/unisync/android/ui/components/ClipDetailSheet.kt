@@ -348,7 +348,7 @@ private fun DetailBody(
                 DetailImagePreview(previewItem, preview, openViewer)
             }
             if (fullImage != null && viewing) {
-                ClipImageViewer(fullImage, previewItem.fileName) { viewing = false }
+                ClipImageViewer(fullImage, previewItem) { viewing = false }
             }
             if (page.total > 1 && entry != null) {
                 Text(entry.value, style = MaterialTheme.typography.bodyMedium)

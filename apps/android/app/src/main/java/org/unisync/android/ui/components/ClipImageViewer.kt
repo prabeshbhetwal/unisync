@@ -23,13 +23,24 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import org.unisync.android.nativebridge.PasteItem
+
+/** On a long scroll capture the short side can be much smaller than an eighth of the screen. */
+internal fun readingScale(view: IntSize, image: IntSize): Float {
+    if (view.width <= 0 || view.height <= 0 || image.width <= 0 || image.height <= 0) return 1f
+    val x = view.width.toFloat() / image.width
+    val y = view.height.toFloat() / image.height
+    return (maxOf(x, y) / minOf(x, y)).coerceIn(3f, 128f)
+}
 
 internal data class ClipZoom(val scale: Float = 1f, val offset: Offset = Offset.Zero) {
     fun transform(view: IntSize, image: IntSize, focus: Offset, pan: Offset, zoom: Float): ClipZoom {
-        val next = (scale * zoom).coerceIn(1f, 8f)
+        val limit = (readingScale(view, image) * 2f).coerceIn(8f, 128f)
+        val next = (scale * zoom).coerceIn(1f, limit)
         if (next == 1f) return ClipZoom()
         // Keep the point under the fingers fixed, then clamp to the fitted image's edges.
         val center = Offset(view.width / 2f, view.height / 2f)
@@ -42,8 +53,9 @@ internal data class ClipZoom(val scale: Float = 1f, val offset: Offset = Offset.
 }
 
 @Composable
-internal fun ClipImageViewer(bitmap: ImageBitmap, name: String?, onClose: () -> Unit) {
+internal fun ClipImageViewer(bitmap: ImageBitmap, item: PasteItem, onClose: () -> Unit) {
     var zoom by remember(bitmap) { mutableStateOf(ClipZoom()) }
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
     val image = IntSize(bitmap.width, bitmap.height)
     Dialog(
         onDismissRequest = onClose,
@@ -52,9 +64,13 @@ internal fun ClipImageViewer(bitmap: ImageBitmap, name: String?, onClose: () -> 
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             Image(
                 bitmap = bitmap,
-                contentDescription = name ?: "Clipboard image",
+                contentDescription = item.fileName ?: "Clipboard image",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize()
+                    .onSizeChanged {
+                        if (it != viewport) zoom = ClipZoom()
+                        viewport = it
+                    }
                     .pointerInput(bitmap) {
                         detectTransformGestures { focus, pan, factor, _ ->
                             zoom = zoom.transform(size, image, focus, pan, factor)
@@ -63,7 +79,7 @@ internal fun ClipImageViewer(bitmap: ImageBitmap, name: String?, onClose: () -> 
                     .pointerInput(bitmap) {
                         detectTapGestures(onDoubleTap = { tap ->
                             zoom = if (zoom.scale > 1f) ClipZoom()
-                            else zoom.transform(size, image, tap, Offset.Zero, 3f)
+                            else zoom.transform(size, image, tap, Offset.Zero, readingScale(size, image))
                         })
                     }
                     .graphicsLayer {
@@ -73,8 +89,18 @@ internal fun ClipImageViewer(bitmap: ImageBitmap, name: String?, onClose: () -> 
                         translationY = zoom.offset.y
                     }
             )
+            ZoomDetail(item, viewport, image) { zoom }
             Row(Modifier.align(Alignment.TopEnd).systemBarsPadding().background(Color.Black.copy(alpha = 0.7f))) {
-                TextButton(onClick = { zoom = if (zoom.scale > 1f) ClipZoom() else ClipZoom(3f) }) {
+                TextButton(onClick = {
+                    val scale = readingScale(viewport, image)
+                    zoom = when {
+                        zoom.scale > 1f -> ClipZoom()
+                        // Start long captures at the top. Double tapping still follows the tapped point.
+                        scale > 3f && image.height > image.width ->
+                            zoom.transform(viewport, image, Offset(viewport.width / 2f, 0f), Offset.Zero, scale)
+                        else -> ClipZoom(scale)
+                    }
+                }) {
                     Text(if (zoom.scale > 1f) "Reset" else "Zoom in", color = Color.White)
                 }
                 UniSyncIconButton(UniSyncIcons.Close, "Close image", onClick = onClose, tint = Color.White)
