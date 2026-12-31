@@ -257,6 +257,33 @@ class ScreenshotCaptureTest {
     }
 
     @Test
+    fun aCompletedShotIsVerifiedWithinOneTenthOfASecond() = runBlocking {
+        val fixture = CaptureFixture(copy = true, share = true)
+        val first = fixture.publish(42, 1)
+        val next = fixture.scan()
+        assertTrue("Next stability check was scheduled for $next ms", next in 1..100)
+        assertTrue(fixture.captured.isEmpty())
+        fixture.scan(afterMs = next)
+        assertPayloads(fixture.captured, first)
+        assertEquals("42", clipboardId())
+        assertEquals(listOf(true), fixture.shared)
+    }
+
+    @Test
+    fun writerChangesBetweenFastReadsNeverPublishAHalfWrittenFrame() = runBlocking {
+        val fixture = CaptureFixture(copy = true, share = true)
+        fixture.publish(42, 1)
+        fixture.scan()
+        val final = fixture.publish(42, 2)
+        fixture.scan(afterMs = 100)
+        assertTrue(fixture.shared.isEmpty())
+        fixture.scan(afterMs = 100)
+        fixture.scan(afterMs = 100)
+        assertPayloads(fixture.captured, final)
+        assertEquals("42", clipboardId())
+    }
+
+    @Test
     fun consecutiveShotsCopyInOrderEvenWhenTheSecondPredatesTheFirstClipboardWrite() = runBlocking {
         val fixture = CaptureFixture(copy = true)
         val first = fixture.publish(42, 1)
@@ -833,12 +860,93 @@ class ScreenshotCaptureTest {
     }
 
     @Test
-    fun roundedExifTimeCannotCrossAnUnlockBoundaryEvenWithANewInsertionGeneration() {
+    fun coldStartAndNewConsentNeverRoundTheCutoffBackwards() {
         val wholeSecond = samsung.copy(takenMs = now / 1000 * 1000)
         assertTrue(ScreenshotWindow(now - 1_500, 7).accepts(wholeSecond, now))
         assertFalse(ScreenshotWindow(now - 10, 7).accepts(wholeSecond, now))
         assertFalse(ScreenshotWindow(now - 10, 8).accepts(wholeSecond, now))
         assertFalse(ScreenshotWindow(now - 10, null).accepts(wholeSecond, now))
+    }
+
+    @Test
+    fun roundedUnlockNeedsAFreshInsertionInTheSameLibrary() {
+        val shot = samsung.copy(takenMs = now / 1000 * 1000)
+        val session = ScreenshotSession()
+        val first = session.open(now - 10, 7, now, "primary")
+        assertFalse(first.accepts(shot, now))
+        assertFalse(session.open(now - 10, 7, now, "primary").accepts(shot, now))
+        // The shutter can beat observer registration. Insertion 8 was not present before lock.
+        session.lock()
+        val resumed = session.open(now - 10, 8, now, "primary")
+        assertTrue(resumed.accepts(shot, now))
+        assertTrue(resumed.accepts(shot.copy(generation = 9), now))
+        assertFalse(resumed.accepts(shot.copy(generation = 7, modifiedGeneration = 10), now))
+        assertFalse(resumed.accepts(shot.copy(generation = 7, takenMs = now - 5), now))
+        assertFalse(resumed.accepts(shot.copy(generation = 0), now))
+        assertFalse(resumed.accepts(shot.copy(takenMs = now - 50), now))
+        assertFalse(resumed.accepts(shot.copy(takenMs = shot.takenMs - 1_000), now))
+        assertFalse(resumed.accepts(shot.copy(folder = "Downloads"), now))
+        assertFalse(resumed.accepts(shot.copy(pending = true), now))
+        assertFalse(resumed.accepts(shot, now + 181_000))
+        resumed.noteInsertion(shot.copy(generation = 9))
+        session.lock()
+        assertFalse(session.open(now - 10, 10, now, "primary").accepts(shot.copy(generation = 9), now))
+        session.lock()
+        assertFalse(session.open(now - 10, 10, now, "reindexed").accepts(shot.copy(generation = 11), now))
+        session.lock()
+        assertFalse(session.open(now - 10, 6, now, "reindexed").accepts(shot, now))
+        session.lock()
+        assertFalse(session.open(now - 10, null, now, null).accepts(shot, now))
+    }
+
+    @Test
+    fun aServiceStartingLockedCanRecoverOnlyFreshRowsAfterUnlock() {
+        val session = ScreenshotSession()
+        session.lock()
+        val window = session.open(now - 10, 7, now, "primary")
+        val stamp = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", java.util.Locale.ROOT))
+        val named = samsung.copy(takenMs = 0, name = "Screenshot_${stamp}_Gallery.png")
+        assertTrue(window.accepts(named, now))
+        assertTrue(window.localAtUnlock(named))
+        assertFalse(window.accepts(named.copy(generation = 7), now))
+        assertFalse(window.accepts(named.copy(name = "Screenshot_no_timestamp.png"), now))
+        assertFalse(window.localAtUnlock(named.copy(takenMs = now - 5)))
+    }
+
+    @Test
+    fun unlockSecondIsLocalOnlyEvenWhenScrollingChangesItsTimestamp() = runBlocking {
+        val fixture = CaptureFixture(copy = true, share = true)
+        val first = fixture.publish(42, 1)
+        val second = fixture.provider.images.getValue(42).row.addedSeconds * 1_000
+        fixture.update(42) { it.copy(takenMs = second) }
+        val session = ScreenshotSession()
+        session.open(second - 5_000, 7, second - 4_000, "primary")
+        session.lock()
+        fixture.resume(session, second + 10)
+        fixture.scan()
+        fixture.scan(afterMs = 100)
+        assertPayloads(fixture.captured, first)
+        assertEquals(listOf(false), fixture.shared)
+        assertEquals(listOf(second), fixture.historyTimes)
+        assertEquals(null, clipboardId())
+
+        val extended = fixture.publish(42, 2)
+        fixture.update(42) { it.copy(takenMs = second + 500) }
+        fixture.scan(changedId = 42L)
+        fixture.scan(afterMs = 100)
+        assertPayloads(fixture.captured, first, extended)
+        assertEquals(listOf(false, false), fixture.shared)
+        assertEquals(listOf(second, second), fixture.historyTimes)
+        assertEquals(listOf(null, "import-1"), fixture.predecessors)
+        assertEquals(null, clipboardId())
+
+        fixture.publish(43, 3, takenOffset = 1_000)
+        fixture.update(43) { it.copy(generation = 9) }
+        fixture.scan(afterMs = 1_000)
+        fixture.scan(afterMs = 100)
+        assertEquals(listOf(false, false, true), fixture.shared)
+        assertEquals("43", clipboardId())
     }
 
     @Test
@@ -1010,8 +1118,8 @@ class ScreenshotCaptureTest {
 
         init { registerProvider(context, provider, MediaStore.AUTHORITY) }
 
-        private fun watcher(startedMs: Long) = ScreenshotWatcher(
-            context, ScreenshotWindow(startedMs, 7), copy, share,
+        private fun watcher(startedMs: Long, window: ScreenshotWindow = ScreenshotWindow(startedMs, 7)) = ScreenshotWatcher(
+            context, window, copy, share,
             save = { bytes, mime, share, previous, historyAtMs ->
                 predecessors.add(previous)
                 assertEquals(expectedMime, mime)
@@ -1030,6 +1138,10 @@ class ScreenshotCaptureTest {
         )
 
         fun startNewWindow() { watcher = watcher(start + 1_000 + elapsed) }
+
+        fun resume(session: ScreenshotSession, unlockedAt: Long) {
+            watcher = watcher(unlockedAt, session.open(unlockedAt, 7, start + 1_000 + elapsed, "primary"))
+        }
 
         fun publish(
             id: Long, payload: Int, takenOffset: Long = 0, size: Int = 128, reportedSize: Long = size.toLong()
@@ -1052,9 +1164,9 @@ class ScreenshotCaptureTest {
             provider.images[id] = image.copy(row = transform(image.row))
         }
 
-        suspend fun scan(afterMs: Long = 0, changedId: Long? = null, changedIds: Set<Long> = setOfNotNull(changedId)) {
+        suspend fun scan(afterMs: Long = 0, changedId: Long? = null, changedIds: Set<Long> = setOfNotNull(changedId)): Long {
             elapsed += afterMs
-            watcher.scan(changedIds) { active }
+            return watcher.scan(changedIds) { active }
         }
     }
 }

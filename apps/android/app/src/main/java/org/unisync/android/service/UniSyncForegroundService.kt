@@ -55,6 +55,7 @@ import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.ui.state.previewIsWholeText
 import org.unisync.android.clipboard.canReadNewScreenshots
+import org.unisync.android.clipboard.ScreenshotSession
 import org.unisync.android.clipboard.ScreenshotStatus
 import org.unisync.android.clipboard.clearRevokedScreenshotAccess
 import org.unisync.android.clipboard.watchScreenshots
@@ -123,11 +124,14 @@ class UniSyncForegroundService : Service() {
     private var shizuku: ShizukuCapture? = null
     private var screenshots: Job? = null
     private val screenshotObserver = Mutex()
+    private var screenshotSession = ScreenshotSession()
 
-    private fun canWatchScreenshots() = !destroyed.get() && screenInteractive &&
+    private fun screenshotCaptureEnabled() = !destroyed.get() &&
         engineState.value == EngineState.READY && !isStoppedByUser(this) &&
         UniSyncPrefs.screenshots(this) && UniSyncPrefs.automaticClipboardSync(this) &&
         canReadNewScreenshots(this)
+
+    private fun canWatchScreenshots() = screenInteractive && screenshotCaptureEnabled()
 
     // SCREEN_ON can precede both the interactive flag and keyguard dismissal.
     private fun screenshotsLocked() =
@@ -136,7 +140,10 @@ class UniSyncForegroundService : Service() {
     @Synchronized
     private fun refreshScreenshots(restart: Boolean = false, afterUnlock: Boolean = false) {
         clearRevokedScreenshotAccess(this)
-        val enabled = canWatchScreenshots()
+        val permitted = screenshotCaptureEnabled()
+        if (restart || !permitted) screenshotSession = ScreenshotSession()
+        if (permitted && !screenInteractive) screenshotSession.lock()
+        val enabled = screenInteractive && permitted
         if (!enabled || restart || (afterUnlock && screenshotStatus.value == ScreenshotStatus.WAITING_FOR_UNLOCK)) {
             screenshots?.cancel()
             screenshots = null
@@ -144,6 +151,7 @@ class UniSyncForegroundService : Service() {
         }
         if (enabled && screenshots?.isActive != true) {
             val unlockedAt = if (screenshotsLocked()) null else System.currentTimeMillis()
+            val captureSession = screenshotSession
             screenshots = scope.launch {
                 val session = coroutineContext[Job]
                 fun report(status: ScreenshotStatus) = synchronized(this@UniSyncForegroundService) {
@@ -153,7 +161,7 @@ class UniSyncForegroundService : Service() {
                     // Wait for a cancelled provider read to finish before changing capture windows.
                     screenshotObserver.withLock {
                         watchScreenshots(
-                            applicationContext, unlockedAt, locked = ::screenshotsLocked,
+                            applicationContext, unlockedAt, captureSession, locked = ::screenshotsLocked,
                             status = ::report, enabled = ::canWatchScreenshots
                         )
                     }

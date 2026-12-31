@@ -894,7 +894,7 @@ internal fun ScreenshotSettings(prefs: UniSyncPrefsState) {
     if (prefs.screenshots) {
         SwitchRow(
             title = "Copy screenshots on this phone",
-            subtitle = "Replace the phone clipboard with each new screenshot.",
+            subtitle = "Copy new screenshots automatically. If the capture time overlaps unlock, the image stays in Clips on this phone only.",
             checked = prefs.copyScreenshots, enabled = prefs.automaticClipboardSync || prefs.copyScreenshots,
             onCheckedChange = prefs::updateCopyScreenshots
         )
