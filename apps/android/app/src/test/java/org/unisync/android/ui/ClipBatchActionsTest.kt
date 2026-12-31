@@ -3,6 +3,7 @@ package org.unisync.android.ui
 import android.content.Context
 import android.os.Looper
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,6 +31,7 @@ import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.copyTogether
 import org.unisync.android.ui.state.otpSender
 import org.unisync.android.ui.state.pinTogether
+import org.unisync.android.ui.state.showClipResult
 import org.unisync.android.ui.state.spokenSummary
 import org.unisync.android.ui.state.withSenderMuted
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -88,6 +90,34 @@ class ClipBatchActionsTest {
         undo.performAction()
         looper.idle()
         assertEquals("Couldn't pin this clip", snackbar.currentSnackbarData?.visuals?.message)
+    }
+
+    @Test
+    fun fileSaveAndIncomingCopyWaitForUndoAndKeepTheirOwnActions() {
+        val snackbar = SnackbarHostState()
+        val looper = shadowOf(Looper.getMainLooper())
+        var deletion: SnackbarResult? = null
+        var arrival: SnackbarResult? = null
+        scope.launch { deletion = snackbar.showSnackbar("Clip removed", actionLabel = "Undo") }
+        looper.idle()
+        val undo = checkNotNull(snackbar.currentSnackbarData)
+        scope.launch { snackbar.showClipResult("File saved") }
+        scope.launch { arrival = snackbar.showClipResult("From Studio Mac", actionLabel = "Copy") }
+        looper.idle()
+        assertEquals(undo, snackbar.currentSnackbarData)
+        undo.performAction()
+        looper.idle()
+        assertEquals(SnackbarResult.ActionPerformed, deletion)
+        val saved = checkNotNull(snackbar.currentSnackbarData)
+        assertEquals("File saved", saved.visuals.message)
+        saved.dismiss()
+        looper.idle()
+        val incoming = checkNotNull(snackbar.currentSnackbarData)
+        assertEquals("Copy", incoming.visuals.actionLabel)
+        incoming.performAction()
+        looper.idle()
+        assertEquals(SnackbarResult.ActionPerformed, arrival)
+        assertEquals(null, snackbar.currentSnackbarData)
     }
 
     @Test

@@ -53,7 +53,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -144,6 +143,7 @@ import org.unisync.android.ui.state.copyTogether
 import org.unisync.android.ui.state.deleteTogether
 import org.unisync.android.ui.state.kind
 import org.unisync.android.ui.state.pinTogether
+import org.unisync.android.ui.state.showClipResult
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -383,8 +383,7 @@ private fun MainScaffold(
                 scope.launch {
                     val saved = context.saveAttachment(path, target)
                     if (saved) UniSyncHaptics.confirm(view) else UniSyncHaptics.reject(view)
-                    snackbar.currentSnackbarData?.dismiss()
-                    snackbar.showSnackbar(if (saved) "File saved" else "Couldn't save this file")
+                    snackbar.showClipResult(if (saved) "File saved" else "Couldn't save this file")
                 }
             }
         }
@@ -694,13 +693,7 @@ private fun MainScaffold(
                 } else {
                     "↓ ${snapshot.size} items from $device"
                 }
-                // An Undo offer stays until it times out; the arrival is shown after it.
-                snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel != "Undo" }?.dismiss()
-                val res = snackbar.showSnackbar(
-                    message = message,
-                    actionLabel = "Copy",
-                    duration = SnackbarDuration.Short
-                )
+                val res = snackbar.showClipResult(message, actionLabel = "Copy")
                 if (res == SnackbarResult.ActionPerformed) {
                     actions.copy(latest)
                 }

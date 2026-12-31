@@ -63,7 +63,7 @@ internal fun ClipActions.deleteTogether(items: List<PasteItem>) {
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
             message = if (items.size == 1) "Clip removed" else "${items.size} clips removed",
-            actionLabel = "Undo",
+            actionLabel = DELETE_UNDO_LABEL,
             duration = SnackbarDuration.Long
         )
         if (result == SnackbarResult.ActionPerformed) {
@@ -100,8 +100,7 @@ internal fun ClipActions.muteOtpSender(item: PasteItem) {
         }
         confirmFeedback()
         withContext(Dispatchers.IO) { runCatching { UniSyncBridge.dismissOtp(item.id) } }
-        snackbar.currentSnackbarData?.dismiss()
-        val result = snackbar.showSnackbar(
+        val result = snackbar.showClipResult(
             message = "Codes from $sender are muted",
             actionLabel = "Unmute",
             duration = SnackbarDuration.Long
