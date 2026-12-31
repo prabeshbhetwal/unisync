@@ -350,6 +350,43 @@ class ScreenshotCaptureTest {
     }
 
     @Test
+    fun pendingInsertionTimeCannotSuppressANewerCompletedScreenshot() = runBlocking {
+        val fixture = CaptureFixture(copy = true, share = true)
+        val older = fixture.publish(42, 1)
+        val captured = fixture.provider.images.getValue(42).row.takenMs
+        fixture.update(42) { it.copy(takenMs = 0, pending = true, addedSeconds = it.addedSeconds + 3) }
+        val newer = fixture.publish(43, 2, takenOffset = 1_500)
+        fixture.scan(afterMs = 4_000)
+        fixture.scan(afterMs = 2_000)
+        assertEquals("43", clipboardId())
+
+        fixture.update(42) { it.copy(takenMs = captured, pending = false) }
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertPayloads(fixture.captured, newer, older)
+        assertEquals(listOf(0L, captured), fixture.historyTimes)
+        assertEquals("43", clipboardId())
+    }
+
+    @Test
+    fun pendingScreenshotWithAKnownNewerTimeStillTakesPriority() = runBlocking {
+        val fixture = CaptureFixture(copy = true)
+        fixture.publish(42, 1)
+        val captured = fixture.provider.images.getValue(42).row.takenMs
+        fixture.publish(43, 2, takenOffset = 500)
+        fixture.update(43) { it.copy(pending = true) }
+        fixture.scan()
+        fixture.scan(afterMs = 2_000)
+        assertEquals(null, clipboardId())
+
+        fixture.update(43) { it.copy(pending = false) }
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(listOf(captured, 0L), fixture.historyTimes)
+        assertEquals("43", clipboardId())
+    }
+
+    @Test
     fun aTimestampFromALaterRewriteCannotMoveAPendingCapturePastANewerCopy() = runBlocking {
         val fixture = CaptureFixture(copy = true)
         fixture.publish(42, 1)

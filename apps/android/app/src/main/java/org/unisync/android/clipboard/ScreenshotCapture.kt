@@ -86,7 +86,7 @@ internal data class ScreenshotRow(
     val modifiedSeconds: Long = 0L,
     val pending: Boolean = false
 ) {
-    // Use the insertion time only to order pending placeholders. Never read one as a finished image.
+    // Use insertion time only to track a pending row until its capture time is known.
     val captureMs: Long = takenMs.takeIf { it > 0 } ?:
         (if (pending) addedSeconds * 1000 else captureTimeFromName(name) ?: 0L)
     val ready: Boolean get() = !pending && size in 1..MAX_SCREENSHOT_BYTES
@@ -379,8 +379,9 @@ internal class ScreenshotWatcher(
             if (prior != null && prior.sameInsertion(row)) prior.also { it.update(row) }
             else Candidate(row, now).also { tracked[row.id] = it }
         }
-        // A revision can change DATE_TAKEN. Keep its original position for clipboard ordering.
-        present.maxWithOrNull(captureOrder)?.let { candidate ->
+        // A late insertion without a capture time must not block a completed screenshot.
+        val timed = present.asSequence().filterNot { it.original.pending && it.original.takenMs <= 0 }
+        timed.maxWithOrNull(captureOrder)?.let { candidate ->
             val previous = newest
             if (previous == null || captureOrder.compare(candidate, previous) >= 0) newest = candidate
         }
