@@ -341,6 +341,46 @@ pub(crate) const STREAM_PRIORITY_BLOB: i32 = -5;
 /// QUIC stream priority for multi-MB direct file and Team blob bulk streams.
 pub(crate) const STREAM_PRIORITY_BULK: i32 = -10;
 
+const FILE_STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+// A 256 KiB chunk can take longer than the idle interval on a slow connection.
+// Reset the deadline only when bytes move. Control frames keep their own deadlines.
+async fn write_file_bytes(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut bytes: &[u8],
+) -> Result<(), NetworkError> {
+    while !bytes.is_empty() {
+        let n = tokio::time::timeout(FILE_STREAM_IDLE, writer.write(bytes))
+            .await
+            .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        if n == 0 {
+            return Err(NetworkError::Quic(
+                "transfer stream closed during write".into(),
+            ));
+        }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+async fn read_file_bytes(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    mut bytes: &mut [u8],
+) -> Result<(), NetworkError> {
+    while !bytes.is_empty() {
+        let n = tokio::time::timeout(FILE_STREAM_IDLE, reader.read(bytes))
+            .await
+            .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        if n == 0 {
+            return Err(NetworkError::Quic("incomplete transfer stream".into()));
+        }
+        bytes = &mut bytes[n..];
+    }
+    Ok(())
+}
+
 /// Unified send half over either direct LAN/Tailscale QUIC (`quinn`) or Tier 3 `iroh` QUIC.
 pub enum PeerSendStream {
     Quic(quinn::SendStream),
@@ -363,21 +403,11 @@ impl PeerSendStream {
     }
 
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), NetworkError> {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            match self {
-                Self::Quic(s) => s
-                    .write_all(buf)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string())),
-                #[cfg(feature = "iroh-transport")]
-                Self::Iroh(s) => s
-                    .write_all(buf)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string())),
-            }
-        })
-        .await
-        .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
+        match self {
+            Self::Quic(s) => write_file_bytes(s, buf).await,
+            #[cfg(feature = "iroh-transport")]
+            Self::Iroh(s) => write_file_bytes(s, buf).await,
+        }
     }
 
     pub async fn write_wire(&mut self, msg: &WireMessage) -> Result<(), NetworkError> {
@@ -415,21 +445,11 @@ pub enum PeerRecvStream {
 
 impl PeerRecvStream {
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), NetworkError> {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            match self {
-                Self::Quic(r) => r
-                    .read_exact(buf)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string())),
-                #[cfg(feature = "iroh-transport")]
-                Self::Iroh(r) => r
-                    .read_exact(buf)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string())),
-            }
-        })
-        .await
-        .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
+        match self {
+            Self::Quic(r) => read_file_bytes(r, buf).await,
+            #[cfg(feature = "iroh-transport")]
+            Self::Iroh(r) => read_file_bytes(r, buf).await,
+        }
     }
 
     /// Reads a frame without the idle limit, for a reply that waits on a person. The caller
@@ -1843,6 +1863,55 @@ fn file_unix_mode(_meta: &std::fs::Metadata) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn file_stream_progress_resets_both_idle_deadlines() {
+        let piece = STREAM_CHUNK_SIZE / 8;
+        let (mut local, mut remote) = tokio::io::duplex(piece);
+        let (mut reader, mut writer) = tokio::io::split(&mut local);
+        let source: Vec<_> = (0..STREAM_CHUNK_SIZE).map(|i| (i % 251) as u8).collect();
+        let mut received = vec![0; source.len()];
+        let echo = async {
+            let mut buffer = vec![0; piece];
+            for _ in 0..8 {
+                tokio::time::sleep(FILE_STREAM_IDLE / 4).await;
+                remote.read_exact(&mut buffer).await.unwrap();
+                remote.write_all(&buffer).await.unwrap();
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let (sent, read, ()) = tokio::join!(
+            write_file_bytes(&mut writer, &source),
+            read_file_bytes(&mut reader, &mut received),
+            echo,
+        );
+        sent.unwrap();
+        read.unwrap();
+        assert!(started.elapsed() > FILE_STREAM_IDLE);
+        assert!(received == source);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_stream_stalls_still_time_out_and_eof_is_immediate() {
+        let (mut local, mut remote) = tokio::io::duplex(1);
+        let mut bytes = [0; 2];
+        remote.write_all(&[1]).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let read = read_file_bytes(&mut local, &mut bytes).await.unwrap_err();
+        assert!(read.to_string().contains("idle timeout"));
+        assert_eq!(bytes, [1, 0]);
+        assert_eq!(started.elapsed(), FILE_STREAM_IDLE);
+
+        let write = write_file_bytes(&mut local, &[2, 3]).await.unwrap_err();
+        assert!(write.to_string().contains("idle timeout"));
+        assert_eq!(started.elapsed(), FILE_STREAM_IDLE * 2);
+        assert_eq!(remote.read_u8().await.unwrap(), 2);
+
+        remote.shutdown().await.unwrap();
+        let eof = read_file_bytes(&mut local, &mut bytes).await.unwrap_err();
+        assert!(eof.to_string().contains("incomplete transfer stream"));
+        assert_eq!(started.elapsed(), FILE_STREAM_IDLE * 2);
+    }
 
     #[test]
     fn reservations_apply_to_the_same_or_unknown_volume() {
