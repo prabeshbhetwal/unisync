@@ -336,8 +336,10 @@ fun ClipboardScreen(
                             ) { Text("Couldn’t refresh · Retry") }
                         }
                     }
-                    sections.forEach { section ->
-                        item(key = "header-${section.title}") { SectionLabel(section.title) }
+                    sections.forEachIndexed { index, section ->
+                        // At the top, keep a restored Pinned or newly created Today section in view.
+                        val key = if (index == 0) "feed-start" else "header-${section.title}"
+                        item(key = key) { SectionLabel(section.title) }
                         items(section.items, key = { it.id }) { item ->
                             // The swipe state keeps its first callback, so read the clip as it is now.
                             val latest by rememberUpdatedState(item)

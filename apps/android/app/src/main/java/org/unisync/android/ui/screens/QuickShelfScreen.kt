@@ -1447,6 +1447,7 @@ internal class QuickShelfController(
     // UI and state mutations run on the main dispatcher. IO responses may complete out of order.
     private var stateGeneration = 0L
     private var queryGeneration = 0L
+    private var undoGeneration = 0L
     private var changingSpace = false
 
     suspend fun loadInitial(applyDefaultTab: Boolean = true) {
@@ -1471,6 +1472,7 @@ internal class QuickShelfController(
             applyDefault = applyDefaultTab && !appliedInitialDefaultTab
         )
         appliedInitialDefaultTab = true
+        val priorScope = _uiState.value.effectiveSpaceScope
         _uiState.update {
             val base = if (it.spaces != loadedState.spaces || initialTab != it.activeTab) {
                 it.clearResults().copy(lastDeletedClipIds = emptyList())
@@ -1484,6 +1486,7 @@ internal class QuickShelfController(
                 errorMessage = null
             )
         }
+        if (_uiState.value.isTeamView || priorScope != _uiState.value.effectiveSpaceScope) undoGeneration++
         expireUndoOffers()
         runQueryInternal(resetList = true)
     }
@@ -1510,6 +1513,7 @@ internal class QuickShelfController(
             TAB_TEAM -> TAB_TEAM
             else -> normalizeHexId(tab)
         }
+        if (normalized != _uiState.value.activeTab) undoGeneration++
         _uiState.update { current ->
             current.clearResults().copy(
                 activeTab = normalized,
@@ -1803,13 +1807,14 @@ internal class QuickShelfController(
         expireUndoOffers()
         val ids = _uiState.value.lastDeletedClipIds
         if (ids.isEmpty()) return@withLock
-        val space = _uiState.value.effectiveSpaceScope
+        val generation = undoGeneration
+        fun interrupted() = changingSpace || _uiState.value.isTeamView || generation != undoGeneration
         var restored = 0
         var alreadyVisible = 0
         var failed = 0
         var changed = 0
         for (id in ids) {
-            if (changingSpace || _uiState.value.isTeamView || _uiState.value.effectiveSpaceScope != space) break
+            if (interrupted()) break
             val offer = removed[id] ?: continue
             if (now() - offer.at >= UNDO_GRACE_MS) continue
             // One newer peer action must not block the other Undo offers.
@@ -1834,10 +1839,10 @@ internal class QuickShelfController(
             removed.remove(id)
         }
         expireUndoOffers()
-        if (changingSpace || _uiState.value.isTeamView || _uiState.value.effectiveSpaceScope != space) return@withLock
+        if (interrupted()) return@withLock
         val message = when {
             failed > 0 -> "Restored $restored. Couldn’t restore $failed."
-            changed > 0 -> "Restored $restored. Kept newer changes to $changed."
+            changed > 0 -> "Restored $restored. $changed changed or expired."
             alreadyVisible > 0 && restored == 0 -> "Already in Clips"
             alreadyVisible > 0 -> "Restored $restored. $alreadyVisible already in Clips."
             restored == 1 -> "Clip restored"
@@ -2168,6 +2173,7 @@ internal class QuickShelfController(
         }
         if (changingSpace) return null
         changingSpace = true
+        undoGeneration++
         stateGeneration++
         queryGeneration++
         _uiState.update { it.clearResults().copy(lastDeletedClipIds = emptyList(), isRefreshing = true) }

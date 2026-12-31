@@ -2423,13 +2423,17 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
         "undo_delete" => {
             let id = parse_uuid(parsed.item_id.as_deref().ok_or("Missing item_id")?, "item_id")?;
             let deletion = parsed.undo_revision.ok_or("Missing deletion revision")?;
-            require_restorable(&engine, id)?;
+            // The guarded mutation returns zero for expired, purged or superseded removals.
             let restored = engine.undo_deletion(id, deletion).map_err(|e| e.to_string())?;
             Ok(json!({
                 "ok": true,
                 "action": action,
                 "affected_count": usize::from(restored),
                 "item_ids": if restored { vec![id.to_string()] } else { Vec::new() },
+                "promoted_paste_id": Value::Null,
+                "expires_at_ms": Value::Null,
+                "confirmed_count": Value::Null,
+                "item": Value::Null,
             }))
         }
         "restore" => {
@@ -3388,6 +3392,23 @@ mod tests {
         assert!(require_visible(&engine, work_clip.id).is_ok());
         assert!(require_visible(&engine, personal_clip.id).is_ok());
 
+        // Both includes Work, but is not the Space that offered Undo.
+        let removed = handle(
+            Arc::clone(&engine), "clip.action",
+            json!({"action":"delete","item_id":work_clip.id,"local_only":true}),
+        ).await.unwrap();
+        let revision = &removed["undo_revisions"][work_clip.id.to_string()];
+        let undo = |id: Uuid| handle(
+            Arc::clone(&engine), "clip.action",
+            json!({"action":"undo_delete","item_id":id,"undo_revision":revision}),
+        );
+        assert_eq!(undo(personal_clip.id).await.unwrap()["affected_count"], 0);
+        handle(Arc::clone(&engine), "spaces.set", json!({"active_scope":"both"})).await.unwrap();
+        assert!(undo(work_clip.id).await.is_err());
+        assert!(require_visible(&engine, work_clip.id).is_err());
+        handle(Arc::clone(&engine), "spaces.set", json!({"active_scope":"work"})).await.unwrap();
+        assert_eq!(undo(work_clip.id).await.unwrap()["affected_count"], 1);
+
         handle(Arc::clone(&engine), "spaces.set", json!({"work_safe":true}))
             .await
             .unwrap();
@@ -3576,6 +3597,7 @@ mod tests {
             );
             let first = delete().await.unwrap();
             assert_eq!(undo(&first).await.unwrap()["affected_count"], 1);
+            assert_eq!(undo(&first).await.unwrap()["affected_count"], 0);
             assert!(require_visible(&engine, id).is_ok());
 
             let second = delete().await.unwrap();

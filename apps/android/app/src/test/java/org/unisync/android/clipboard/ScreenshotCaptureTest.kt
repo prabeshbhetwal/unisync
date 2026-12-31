@@ -44,7 +44,14 @@ class ScreenshotCaptureTest {
     )
 
     @Test
-    fun unlockWithoutUserPresentAndDelayedPublicationSaveOnlyTheNewScreenshot() = runBlocking {
+    fun unlockWithoutUserPresentAndDelayedPublicationSaveOnlyTheNewScreenshot() =
+        checkDelayedPublication(notifyInsert = true)
+
+    @Test
+    fun pendingDuringRegistrationWithoutAnotherNotificationIsStillSaved() =
+        checkDelayedPublication(notifyInsert = false)
+
+    private fun checkDelayedPublication(notifyInsert: Boolean) = runBlocking {
         val saved = CompletableDeferred<Boolean>()
         val waiting = CompletableDeferred<Unit>()
         val file = context.cacheDir.resolve("synthetic.jpg").apply {
@@ -53,6 +60,7 @@ class ScreenshotCaptureTest {
         var locked = true
         var queries = 0
         var saves = 0
+        val publishedOnQuery = if (notifyInsert) 4 else 2
         val whileLocked = System.currentTimeMillis()
         registerProvider(context, object : FixtureProvider() {
             private var taken = 0L
@@ -61,13 +69,13 @@ class ScreenshotCaptureTest {
                 uri: Uri, projection: Array<out String>?, selection: String?,
                 selectionArgs: Array<out String>?, sortOrder: String?
             ) = MatrixCursor(requireNotNull(projection)).apply {
-                // Insert after registration. The writer leaves the file pending past the first retry.
+                // Simulate a writer that finalizes without sending a second notification.
                 if (++queries == 1) {
                     taken = System.currentTimeMillis()
-                    requireNotNull(context).contentResolver.notifyChange(uri, null)
+                    if (notifyInsert) requireNotNull(context).contentResolver.notifyChange(uri, null)
                 }
                 addRow(arrayOf<Any>(41, samsung.name, samsung.folder, whileLocked / 1000, whileLocked, 128L, 7L).copyOf(columnCount))
-                if (queries < 4) return@apply
+                if (queries < publishedOnQuery) return@apply
                 val row = arrayOf<Any>(samsung.id, samsung.name, samsung.folder, taken / 1000, taken, 128L, 8L)
                 addRow(row.copyOf(columnCount))
             }
@@ -95,7 +103,7 @@ class ScreenshotCaptureTest {
             assertEquals(0, queries)
             locked = false
             assertEquals(false, withTimeoutOrNull(8_000) { saved.await() })
-            assertEquals(4, queries)
+            assertEquals(publishedOnQuery, queries)
             context.contentResolver.notifyChange(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, null)
             delay(350)
             assertEquals(1, saves)

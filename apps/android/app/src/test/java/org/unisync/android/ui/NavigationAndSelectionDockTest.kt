@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.CompositionLocalProvider
@@ -657,6 +658,7 @@ class NavigationAndSelectionDockTest {
     @Test
     fun normalModeBackCollapsesExpandedClipAndEmptyFeedOffersNonObscuringSyncClipboard() {
         val now = 1_700_000_000_000L
+        val listState = LazyListState()
         var items by mutableStateOf(listOf(testClip("Expandable synthesis note", copiedMs = now, id = "exp-1")))
         val actions = syntheticActions()
         var backDispatcher: androidx.activity.OnBackPressedDispatcher? = null
@@ -684,6 +686,7 @@ class NavigationAndSelectionDockTest {
                         actions = actions,
                         onUndoRemovals = {},
                         onRequestDelete = {},
+                        listState = listState,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -698,6 +701,21 @@ class NavigationAndSelectionDockTest {
         compose.runOnIdle { backDispatcher?.onBackPressed() }
         compose.waitForIdle()
         compose.onAllNodesWithText("Copy").assertCountEquals(0)
+
+        // Undo can add a section above Today. Only readers at the top should see the new first row.
+        val today = List(15) { testClip("Note $it", now, "note-$it") }
+        val pinned = testClip("Restored clip", now, "pin").copy(isPinned = true)
+        compose.runOnIdle { items = today }
+        compose.runOnIdle { items = listOf(pinned) + today }
+        compose.onNodeWithText("Restored clip").assertIsDisplayed()
+        compose.runOnIdle { items = today }
+        compose.runOnIdle { listState.requestScrollToItem(5) }
+        fun readingPosition() = listState.layoutInfo.visibleItemsInfo
+            .first { it.index == listState.firstVisibleItemIndex }.let { it.key to it.offset }
+        val before = compose.runOnIdle { readingPosition() }
+        assertEquals("note-4", before.first)
+        compose.runOnIdle { items = listOf(pinned) + today }
+        compose.runOnIdle { assertEquals(before, readingPosition()) }
 
         // When empty, EmptyFeed surfaces Sync clipboard inline (48 dp target) and hides dead-end Select.
         items = emptyList()

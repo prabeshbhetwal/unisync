@@ -88,7 +88,7 @@ object PendingDeletes {
                 }
                 _failures.tryEmit("Couldn't restore this clip. Check your Space and try again.")
             } else if (!restored.getOrThrow()) {
-                _failures.tryEmit("This clip changed. The newer change was kept.")
+                _failures.tryEmit("Undo unavailable. This clip changed or expired.")
             }
         }
         restorations[itemId] = job

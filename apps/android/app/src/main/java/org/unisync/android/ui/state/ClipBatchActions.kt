@@ -38,8 +38,9 @@ internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
 }
 
 /** Removes the clips from the feed now. Undo restores all of them for 60 s. */
-internal fun ClipActions.deleteTogether(items: List<PasteItem>, confirmed: Boolean, space: String?) {
+internal fun ClipActions.deleteTogether(items: List<PasteItem>, confirmed: Boolean, activeSpace: () -> String?) {
     if (items.isEmpty()) return
+    val space = activeSpace()
     confirmFeedback()
     val offers = items.mapNotNull { item ->
         PendingDeletes.schedule(item.id, localOnlyDeletes, confirmed, space)?.let { item.id to it }
@@ -48,14 +49,14 @@ internal fun ClipActions.deleteTogether(items: List<PasteItem>, confirmed: Boole
         val removed = offers.filter { (id, offer) ->
             offer.removed.await() != null && PendingDeletes.pending.value[id] === offer
         }
-        if (removed.isEmpty()) return@launch
+        if (removed.isEmpty() || activeSpace() != space) return@launch
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
             message = if (removed.size == 1) "Clip removed" else "${removed.size} clips removed",
             actionLabel = "Undo",
             duration = SnackbarDuration.Long
         )
-        if (result == SnackbarResult.ActionPerformed) {
+        if (result == SnackbarResult.ActionPerformed && activeSpace() == space) {
             confirmFeedback()
             removed.forEach { (id, offer) -> if (PendingDeletes.pending.value[id] === offer) PendingDeletes.undo(id) }
         }

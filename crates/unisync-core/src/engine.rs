@@ -43,7 +43,7 @@ use crate::policy::{
     classify_text, evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
 };
 use crate::relay_client::RelayClient;
-use crate::storage::{ClipboardReadTarget, DeletionRevision, InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
+use crate::storage::{ClipboardReadTarget, InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
 use crate::transfer::{
     ack_file, collect_transfer_manifest, disambiguate_root_name, nack_file, receive_file_part,
     stream_open_file, FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream,
@@ -75,6 +75,20 @@ use uuid::Uuid;
 mod connectivity;
 pub use connectivity::PeerDiagnostics;
 use connectivity::Connectivity;
+
+/// A mobile Undo applies only to this clip, Space and deletion.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct DeletionRevision {
+    item_id: Uuid,
+    space: Option<unisync_protocol::SpaceId>,
+    change: DeletionChange,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum DeletionChange {
+    Local { deleted_at_ms: i64 },
+    Synced { revision: unisync_protocol::HlcTimestamp },
+}
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -3115,19 +3129,20 @@ impl UniSyncEngine {
         let hlc = self.item_mutation_timestamp(item_id)?;
         let mutation = PasteMutation::Delete { item_id, hlc };
         let deleted_at_ms = now_unix_ms() as i64;
-        let changed = {
-            let state = self.spaces_runtime.state.read().expect("spaces lock");
-            self.storage.delete_for_undo(&mutation, local_only, unconfirmed, state.effective_space(), deleted_at_ms)?
-        };
+        let state = self.spaces_runtime.state.read().expect("spaces lock");
+        let space = state.effective_space();
+        let changed = self.storage.delete_for_undo(&mutation, local_only, unconfirmed, space, deleted_at_ms)?;
+        drop(state);
         if !changed {
             return Ok(None);
         }
         self.record_deletion(mutation);
-        Ok(Some(if local_only {
-            DeletionRevision::Local { deleted_at_ms }
+        let change = if local_only {
+            DeletionChange::Local { deleted_at_ms }
         } else {
-            DeletionRevision::Synced { revision: hlc }
-        }))
+            DeletionChange::Synced { revision: hlc }
+        };
+        Ok(Some(DeletionRevision { item_id, space, change }))
     }
 
     /// Undo must never turn a local removal into a synced restore, or reverse a newer delete.
@@ -3138,11 +3153,17 @@ impl UniSyncEngine {
         };
         let state = self.spaces_runtime.state.read().expect("spaces lock");
         let space = state.effective_space();
-        let changed = match deleted {
-            DeletionRevision::Local { deleted_at_ms } => {
+        if deleted.item_id != item_id {
+            return Ok(false);
+        }
+        if deleted.space != space {
+            return Err(EngineError::State("Return to the original Space to undo".into()));
+        }
+        let changed = match deleted.change {
+            DeletionChange::Local { deleted_at_ms } => {
                 self.storage.restore_local_deletion(item_id, Some(deleted_at_ms), space)?
             }
-            DeletionRevision::Synced { revision } => {
+            DeletionChange::Synced { revision } => {
                 if revision.node_id != self.device_id() || revision.physical_ms > i64::MAX as u64 {
                     return Ok(false);
                 }

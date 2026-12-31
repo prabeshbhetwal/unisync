@@ -153,7 +153,8 @@ class ClipDeletionTest {
                 calls.add(args)
                 val data = when (op) {
                     "shelf.clip.action" -> if (args.getString("action") == "delete_unconfirmed") {
-                        val revision = JSONObject().put("Local", JSONObject().put("deleted_at_ms", 1234L))
+                        val revision = JSONObject().put("item_id", clip.id).put("space", JSONObject.NULL)
+                            .put("change", JSONObject().put("Local", JSONObject().put("deleted_at_ms", 1234L)))
                         JSONObject().put("undo_revisions", JSONObject().put(clip.id, revision))
                     } else JSONObject().put("affected_count", 0)
                     "workspace.visible" -> {
@@ -169,7 +170,7 @@ class ClipDeletionTest {
             assertTrue(visible.await(5, TimeUnit.SECONDS))
             assertTrue(calls.first().getBoolean("local_only"))
             assertEquals("undo_delete", calls[1].getString("action"))
-            assertEquals(1234L, calls[1].getJSONObject("undo_revision").getJSONObject("Local").getLong("deleted_at_ms"))
+            assertEquals(1234L, calls[1].getJSONObject("undo_revision").getJSONObject("change").getJSONObject("Local").getLong("deleted_at_ms"))
             assertFalse(clip.id in PendingDeletes.pending.value)
         } finally {
             UniSyncBridge.workspaceInvokerForTesting = saved

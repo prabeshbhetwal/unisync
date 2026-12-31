@@ -19,13 +19,6 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 
-/// Identifies the specific deletion that a short-lived mobile Undo can reverse.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub enum DeletionRevision {
-    Local { deleted_at_ms: i64 },
-    Synced { revision: HlcTimestamp },
-}
-
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("clipboard revision was already evicted")]
@@ -6874,6 +6867,39 @@ mod tests {
         let record = storage.accept_replica(&state, None).unwrap().0.unwrap().0;
         assert!(record.is_pinned);
         assert_eq!(record.id, id);
+    }
+
+    #[test]
+    fn mobile_undo_rejects_expired_and_purged_rows_in_the_write_transaction() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        for local_only in [true, false] {
+            let record = make_text_record(origin, "temporary", now, 0);
+            let item_id = record.id;
+            let space = Some(SpaceId::Personal);
+            storage.insert_paste_in_space(&record, SpaceId::Personal, false, &[], true).unwrap();
+            let hlc = HlcTimestamp::new(now, 1, origin);
+            let delete = PasteMutation::Delete { item_id, hlc };
+            assert!(storage.delete_for_undo(&delete, local_only, false, space, now as i64).unwrap());
+            let undo = || {
+                if local_only {
+                    storage.restore_local_deletion(item_id, Some(now as i64), space)
+                } else {
+                    let restore = PasteMutation::Restore { item_id, hlc: HlcTimestamp::new(now, 2, origin) };
+                    storage.undo_synced_deletion(&restore, hlc, space)
+                }
+            };
+            // Move the expiry through the cutoff without relying on a wall-clock sleep.
+            storage.conn.lock().unwrap().execute(
+                "UPDATE paste_items SET expires_at_ms = 1 WHERE id = ?1", [item_id.to_string()],
+            ).unwrap();
+            assert!(!undo().unwrap());
+            storage.conn.lock().unwrap().execute(
+                "DELETE FROM paste_items WHERE id = ?1", [item_id.to_string()],
+            ).unwrap();
+            assert!(!undo().unwrap());
+        }
     }
 
     #[test]

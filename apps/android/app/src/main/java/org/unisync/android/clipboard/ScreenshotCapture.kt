@@ -163,10 +163,11 @@ private suspend fun observeScreenshots(
         override fun onChange(selfChange: Boolean) { changes.trySend(true) }
     }
     try {
-        changes.trySend(false) // Scan once on unlock, without scheduling retries unless media changes.
+        changes.trySend(false) // Start with an immediate scan.
         resolver.registerContentObserver(Media.EXTERNAL_CONTENT_URI, true, observer)
         if (images != Media.EXTERNAL_CONTENT_URI) resolver.registerContentObserver(images, true, observer)
-        var retry = retryDelays.size
+        // The first notification can precede registration while the new row is still pending.
+        var retry = 0
         while (true) {
             // A provider can announce insertion while the image is pending and never announce completion.
             val wait = retryDelays.getOrNull(retry)

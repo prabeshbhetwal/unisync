@@ -656,11 +656,13 @@ class QuickShelfScreenTest {
         assertTrue(batchDelete.getBoolean("local_only"))
         assertEquals(2, batchDelete.getJSONArray("item_ids").length())
         val beforeSwitch = transport.calls.count { it.args.optString("action") == "undo_delete" }
-        switchToTeam = { controller.selectTab(TAB_TEAM) }
+        switchToTeam = {
+            controller.selectTab(TAB_TEAM)
+            controller.selectTab(TAB_ALL)
+        }
         controller.restoreDeletedClips()
         assertEquals(beforeSwitch + 1, transport.calls.count { it.args.optString("action") == "undo_delete" })
         switchToTeam = null
-        controller.selectTab(TAB_ALL)
         assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
         changedOnPeer = CLIP_PERSONAL_URL
         controller.restoreDeletedClips()

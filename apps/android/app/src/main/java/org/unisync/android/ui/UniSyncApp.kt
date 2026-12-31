@@ -414,7 +414,7 @@ private fun MainScaffold(
 
     val deletion = remember(actions, tab, page, summary.space, prefs.localOnlyDeletes) {
         ClipDeletion(prefs) { clips, confirmed ->
-            actions.deleteTogether(clips, confirmed, summary.space)
+            actions.deleteTogether(clips, confirmed) { summary.space }
             clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
             if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
         }
