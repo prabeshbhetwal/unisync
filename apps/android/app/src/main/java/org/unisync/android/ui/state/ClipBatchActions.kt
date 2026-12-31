@@ -28,11 +28,28 @@ internal fun ClipActions.copyTogether(items: List<PasteItem>) {
     }
 }
 
-internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
-    confirmFeedback()
-    scope.launch(Dispatchers.IO) {
-        items.filter { it.isPinned != pinned }.forEach {
-            runCatching { UniSyncBridge.setPinned(it.id, pinned) }
+internal fun ClipActions.pinTogether(
+    items: List<PasteItem>,
+    pinned: Boolean,
+    setPinned: (String, Boolean) -> Boolean = UniSyncBridge::setPinned
+) {
+    val changes = items.filter { it.isPinned != pinned }
+    if (changes.isEmpty()) return
+    scope.launch {
+        val failed = withContext(Dispatchers.IO) {
+            changes.count { !runCatching { setPinned(it.id, pinned) }.getOrDefault(false) }
+        }
+        if (failed == 0) {
+            confirmFeedback()
+        } else {
+            rejectFeedback()
+            val action = if (pinned) "pin" else "unpin"
+            val affected = when {
+                items.size == 1 -> "this clip"
+                failed == 1 -> "1 clip"
+                else -> "$failed clips"
+            }
+            message("Couldn't $action $affected")
         }
     }
 }
@@ -41,17 +58,17 @@ internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
 internal fun ClipActions.deleteTogether(items: List<PasteItem>) {
     if (items.isEmpty()) return
     confirmFeedback()
-    items.forEach { PendingDeletes.schedule(it.id, localOnlyDeletes) }
+    val undo = items.map { PendingDeletes.schedule(it.id, localOnlyDeletes) }
     scope.launch {
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
             message = if (items.size == 1) "Clip removed" else "${items.size} clips removed",
-            actionLabel = "Undo",
+            actionLabel = DELETE_UNDO_LABEL,
             duration = SnackbarDuration.Long
         )
         if (result == SnackbarResult.ActionPerformed) {
             confirmFeedback()
-            items.forEach { PendingDeletes.undo(it.id) }
+            undo.forEach { it() }
         }
     }
 }
@@ -83,8 +100,7 @@ internal fun ClipActions.muteOtpSender(item: PasteItem) {
         }
         confirmFeedback()
         withContext(Dispatchers.IO) { runCatching { UniSyncBridge.dismissOtp(item.id) } }
-        snackbar.currentSnackbarData?.dismiss()
-        val result = snackbar.showSnackbar(
+        val result = snackbar.showClipResult(
             message = "Codes from $sender are muted",
             actionLabel = "Unmute",
             duration = SnackbarDuration.Long

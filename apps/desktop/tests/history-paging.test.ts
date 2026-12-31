@@ -224,6 +224,15 @@ describe("History Paging Geometry, Scope & Pure Helpers (PRO-65)", () => {
     expect(stuck.nextCursor).toBeNull();
   });
 
+  test("a duplicate with the same revision can supply a more recent copy time", () => {
+    const old = makeClip("same", { created_ms: 100, copied_ms: 100, updated_ms: 300 });
+    const recovered = { ...old, copied_ms: 200 };
+    const merged = appendHistoryPage([old], {
+      items: [recovered, old], next_cursor: null, has_more: false, total_count: 1,
+    }, null, 1);
+    expect(merged.records).toEqual([recovered]);
+  });
+
   test("scroll anchor capture & restoration preserves viewport position on live prepends and handles deleted anchor", () => {
     // At top of list (scrollTop <= 4): never anchor so new live clips appear naturally at top
     expect(
@@ -353,8 +362,8 @@ describe("History Paging Geometry, Scope & Pure Helpers (PRO-65)", () => {
 
   test("truthful grouping, totals, and selection labels distinguish loaded subset vs complete history", () => {
     const pinned = makeClip("p1", { is_pinned: true, updated_ms: BASE_NOW - 10 * 86_400_000 });
-    const today = makeClip("t1", { updated_ms: BASE_NOW - 60_000 });
-    const earlier = makeClip("e1", { updated_ms: BASE_NOW - 5 * 86_400_000 });
+    const today = makeClip("t1", { created_ms: BASE_NOW - 60_000 });
+    const earlier = makeClip("e1", { created_ms: BASE_NOW - 5 * 86_400_000, updated_ms: BASE_NOW });
 
     // While hasMore is true, only the last group is marked mayHaveMore ("1+")
     const pagedGroups = buildAnnotatedHistoryGroups([pinned, today, earlier], BASE_NOW, true, historySectionFor);
@@ -424,6 +433,20 @@ describe("History Paging Geometry, Scope & Pure Helpers (PRO-65)", () => {
     const a = makeClip("clip-a", { updated_ms: BASE_NOW });
     const z = makeClip("clip-z", { updated_ms: BASE_NOW });
     expect(promoteClipInList([a], z).map(r => r.id)).toEqual(["clip-z", "clip-a"]);
+  });
+
+  test("remote metadata keeps an earlier clip in place until the clip is copied again", () => {
+    const today = makeClip("recent", { copied_ms: BASE_NOW, copied_logical: 1 });
+    const old = makeClip("old", { created_ms: BASE_NOW - 5 * 86_400_000 });
+    const edited = { ...old, updated_ms: BASE_NOW, updated_logical: 2, tags: ["remote edit"] };
+    const afterEdit = promoteClipInList([today, old], edited);
+    expect(afterEdit.map(item => item.id)).toEqual([today.id, old.id]);
+    expect(historySectionFor(afterEdit[1], BASE_NOW)).toBe("Earlier");
+
+    const recopied = { ...edited, copied_ms: BASE_NOW, copied_logical: 3, updated_logical: 3 };
+    const afterRecopy = promoteClipInList(afterEdit, recopied);
+    expect(afterRecopy.map(item => item.id)).toEqual([old.id, today.id]);
+    expect(historySectionFor(afterRecopy[0], BASE_NOW)).toBe("Today");
   });
 });
 
@@ -826,7 +849,7 @@ describe("HistoryPagingController Async State Machine (PRO-65)", () => {
     expect(controller.getState().totalCount).toBe(140);
 
     controller.promoteRecord(
-      { ...target, preview_text: "Updated inline", updated_ms: BASE_NOW + 99_000 },
+      { ...target, preview_text: "Updated inline", copied_ms: BASE_NOW + 99_000, updated_ms: BASE_NOW + 99_000 },
       promoteClipInList,
       { onBeforeCommit: () => { promoteAnchored += 1; } },
     );

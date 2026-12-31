@@ -657,4 +657,896 @@ final class MobileOverhaulTests: XCTestCase {
             XCTAssertTrue(find(unsupported).isEmpty)
         }
     }
+
+    func testCircleSharePlanRoutesAttachmentsToDirectFileTransferWithoutNote() throws {
+        let imageID = UUID()
+        let fileID = UUID()
+        let imageClip = PasteItem(id: imageID, type: .image, text: "photo.png")
+        let fileClip = PasteItem(id: fileID, type: .file, text: "report.pdf")
+
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["mac-2", "ipad-1"]
+
+        // Single image with empty note uses direct file transfer with nil note.
+        let singleImage = try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID])
+        XCTAssertEqual(
+            singleImage,
+            .directFileTransfer(
+                peerIDs: ["ipad-1", "mac-2"],
+                entries: [.attachment(imageID)],
+                note: nil
+            )
+        )
+
+        // Single image with whitespace-only note normalizes note to nil and still uses direct file transfer.
+        draft.circleNote = "   \n\t  "
+        let whitespaceImage = try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID])
+        XCTAssertEqual(whitespaceImage, singleImage)
+
+        // Single image with a non-empty note trims and preserves the note.
+        draft.circleNote = "  Original photo  "
+        let notedImage = try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID])
+        XCTAssertEqual(
+            notedImage,
+            .directFileTransfer(
+                peerIDs: ["ipad-1", "mac-2"],
+                entries: [.attachment(imageID)],
+                note: "Original photo"
+            )
+        )
+
+        // Single file and multi-select image + file without a note also use direct file transfer.
+        draft.circleNote = ""
+        XCTAssertEqual(
+            try draft.circleSharePlan(for: [fileClip], expectedIDs: [fileID]),
+            .directFileTransfer(
+                peerIDs: ["ipad-1", "mac-2"],
+                entries: [.attachment(fileID)],
+                note: nil
+            )
+        )
+        XCTAssertEqual(
+            try draft.circleSharePlan(for: [imageClip, fileClip], expectedIDs: [imageID, fileID]),
+            .directFileTransfer(
+                peerIDs: ["ipad-1", "mac-2"],
+                entries: [.attachment(imageID), .attachment(fileID)],
+                note: nil
+            )
+        )
+    }
+
+    func testCircleSharePlanRoutesMixedAndTextClipsCorrectly() throws {
+        let imageID = UUID()
+        let textID = UUID()
+        let urlID = UUID()
+        let codeID = UUID()
+        let colorID = UUID()
+        let htmlID = UUID()
+        let imageClip = PasteItem(id: imageID, type: .image, text: "shot.png")
+        let textClip = PasteItem(id: textID, type: .plainText, text: "Hello")
+        let urlClip = PasteItem(id: urlID, type: .url, text: "https://example.com")
+        let codeClip = PasteItem(id: codeID, type: .code, text: "let x = 1")
+        let colorClip = PasteItem(id: colorID, type: .color, text: "#112233")
+        let htmlClip = PasteItem(id: htmlID, type: .richHtml, text: "<b>Hi</b>")
+
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["mac-1"]
+
+        // Pure non-attachment clips with empty or whitespace note continue using workspace.sync.
+        let nonAttachments = [textClip, urlClip, codeClip, colorClip, htmlClip]
+        let nonAttachmentIDs = [textID, urlID, codeID, colorID, htmlID]
+        XCTAssertEqual(
+            try draft.circleSharePlan(for: nonAttachments, expectedIDs: nonAttachmentIDs),
+            .workspaceSync(peerIDs: ["mac-1"], itemIDs: nonAttachmentIDs)
+        )
+        draft.circleNote = "   "
+        XCTAssertEqual(
+            try draft.circleSharePlan(for: [textClip], expectedIDs: [textID]),
+            .workspaceSync(peerIDs: ["mac-1"], itemIDs: [textID])
+        )
+
+        // Text clip with a note routes through direct file transfer as Clip-1.txt.
+        draft.circleNote = "Read this"
+        XCTAssertEqual(
+            try draft.circleSharePlan(for: [textClip], expectedIDs: [textID]),
+            .directFileTransfer(
+                peerIDs: ["mac-1"],
+                entries: [.textFile(textID, fileName: "Clip-1.txt")],
+                note: "Read this"
+            )
+        )
+
+        // Mixed attachment + text selection WITHOUT a note keeps text as text (workspace sync)
+        // and sends attachments as full originals with only attachment item IDs.
+        draft.circleNote = ""
+        let mixedNoNote = try draft.circleSharePlan(for: [imageClip, textClip], expectedIDs: [imageID, textID])
+        XCTAssertEqual(
+            mixedNoNote,
+            .mixed(
+                peerIDs: ["mac-1"],
+                transferEntries: [.attachment(imageID)],
+                syncItemIDs: [textID]
+            )
+        )
+        XCTAssertEqual(mixedNoNote.transferSourceItemIDs, [imageID])
+        XCTAssertEqual(mixedNoNote.syncItemIDs, [textID])
+        XCTAssertNil(mixedNoNote.note)
+
+        // Whitespace-only note on a mixed selection also preserves no-note mixed semantics.
+        draft.circleNote = "  \n\t "
+        XCTAssertEqual(
+            try draft.circleSharePlan(for: [imageClip, textClip], expectedIDs: [imageID, textID]),
+            mixedNoNote
+        )
+
+        // Mixed attachment + text selection WITH a note routes through direct file transfer with all source IDs.
+        draft.circleNote = "  With context  "
+        let mixedWithNote = try draft.circleSharePlan(for: [imageClip, textClip], expectedIDs: [imageID, textID])
+        XCTAssertEqual(
+            mixedWithNote,
+            .directFileTransfer(
+                peerIDs: ["mac-1"],
+                entries: [.attachment(imageID), .textFile(textID, fileName: "Clip-2.txt")],
+                note: "With context"
+            )
+        )
+        XCTAssertEqual(mixedWithNote.transferSourceItemIDs, [imageID, textID])
+        XCTAssertEqual(mixedWithNote.syncItemIDs, [])
+    }
+
+    func testCircleSharePlanEnforcesRestrictionsAndAvailability() {
+        let imageID = UUID()
+        let otherID = UUID()
+        let imageClip = PasteItem(id: imageID, type: .image, text: "photo.png")
+        let otpClip = PasteItem(id: otherID, type: .plainText, text: "123456", otpInfo: OtpInfo(code: "123456"))
+
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["mac-1"]
+
+        // OTP clips are rejected.
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [otpClip], expectedIDs: [otherID]))
+        // Missing or mismatched clips are rejected.
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [], expectedIDs: []))
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [], expectedIDs: [imageID]))
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [imageClip], expectedIDs: [otherID]))
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [imageClip, imageClip], expectedIDs: [imageID, imageID]))
+        // Empty or whitespace-only peer list is rejected.
+        draft.devices = []
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID]))
+        draft.devices = [""]
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID]))
+        draft.devices = ["   \t "]
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID]))
+        // Non-circle destination is rejected.
+        draft.devices = ["mac-1"]
+        draft.destination = .clipboard
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID]))
+        draft.destination = .teams
+        XCTAssertThrowsError(try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID]))
+    }
+
+    @MainActor
+    func testCircleShareExecutorMixedNoNoteKeepsTextAsTextAndForwardsAttachmentItemIDs() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "circle-exec-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let imageFile = root.appending(path: "photo.png")
+        try Data("png-bytes".utf8).write(to: imageFile)
+
+        let imageID = UUID()
+        let textID = UUID()
+        let imageClip = PasteItem(id: imageID, type: .image, text: "photo.png")
+        let textClip = PasteItem(id: textID, type: .plainText, text: "Keep as text")
+
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["mac-1"]
+        let plan = try draft.circleSharePlan(for: [imageClip, textClip], expectedIDs: [imageID, textID])
+
+        @MainActor
+        final class Probe {
+            var offeredURLs: [URL] = []
+            var offeredItemIDs: [UUID] = []
+            var offeredNote: String? = "sentinel"
+            var syncedPairs: [(String, UUID)] = []
+            var fullTextCalled = false
+        }
+        let probe = Probe()
+
+        let result = try await CircleShareExecutor.execute(
+            plan: plan,
+            clips: [imageClip, textClip],
+            requireVisible: { _ in },
+            prepareAttachments: { clip in
+                XCTAssertEqual(clip.id, imageID)
+                return [imageFile]
+            },
+            textRepresentations: { _ in
+                probe.fullTextCalled = true
+                return NativeItemText(text: "should not become .txt", html: nil, rtf_b64: nil)
+            },
+            offerFiles: { peerIDs, urls, note, sourceItemIDs, onStart in
+                onStart?()
+                probe.offeredURLs = urls
+                probe.offeredItemIDs = sourceItemIDs
+                probe.offeredNote = note
+                let batch = SendBatchState(
+                    stagedPaths: urls.map(\.path),
+                    sourceItemIDs: sourceItemIDs,
+                    recipients: peerIDs.map {
+                        SendRecipientState(peerId: $0, peerName: "Mac", transferId: "t-1", phase: .offered)
+                    }
+                )
+                return SendBatchOfferResult(
+                    batch: batch, startedCount: peerIDs.count, failedPeerIds: [],
+                    unconfirmedCount: 0, feedbackMessage: "Started sending to 1 device"
+                )
+            },
+            syncClip: { peerID, itemID in
+                probe.syncedPairs.append((peerID, itemID))
+                return true
+            },
+            temporaryRoot: root
+        )
+
+        XCTAssertFalse(probe.fullTextCalled, "Mixed no-note text must stay text, never become a .txt file")
+        XCTAssertEqual(probe.offeredURLs, [imageFile])
+        XCTAssertEqual(probe.offeredItemIDs, [imageID])
+        XCTAssertNil(probe.offeredNote)
+        XCTAssertEqual(probe.syncedPairs.count, 1)
+        XCTAssertEqual(probe.syncedPairs.first?.0, "mac-1")
+        XCTAssertEqual(probe.syncedPairs.first?.1, textID)
+        XCTAssertTrue(result.fullyConfirmed)
+    }
+
+    @MainActor
+    func testMixedShareRetriesOnlyTheMissingTextForTheFailedDevice() async throws {
+        let image = PasteItem(id: UUID(), type: .image, text: "photo.png")
+        let text = PasteItem(id: UUID(), type: .plainText, text: "First")
+        let other = PasteItem(id: UUID(), type: .plainText, text: "Second")
+        let ids = [text.id, other.id]
+        let clips = [image, text, other]
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["mac", "pc"]
+        let plan = try draft.circleSharePlan(for: clips, expectedIDs: clips.map(\.id))
+        let batch = SendBatchState(
+            sourceItemIDs: [image.id],
+            recipients: [
+                SendRecipientState(peerId: "mac", peerName: "Mac", phase: .failed("Offline")),
+                SendRecipientState(peerId: "pc", peerName: "PC", transferId: "t-1", phase: .offered)
+            ]
+        )
+        let offer = SendBatchOfferResult(
+            batch: batch, startedCount: 1, failedPeerIds: ["mac"], unconfirmedCount: 0,
+            feedbackMessage: "Started sending to 1 device"
+        )
+        var initial: [UUID] = []
+        let result = try await CircleShareExecutor.execute(
+            plan: plan, clips: clips, requireVisible: { _ in },
+            prepareAttachments: { _ in [URL.temporaryDirectory.appending(path: "photo.png")] },
+            textRepresentations: { _ in throw CancellationError() },
+            offerFiles: { _, _, _, _, _ in offer },
+            syncClip: { peer, id in
+                XCTAssertEqual(peer, "pc")
+                initial.append(id)
+                return true
+            }
+        )
+        XCTAssertFalse(result.fullyConfirmed)
+        XCTAssertEqual(initial, ids)
+        XCTAssertTrue(result.message.contains("2 of 4 text clips"))
+        XCTAssertEqual(result.pendingTextByPeer, ["mac": ids])
+        // Pre-sync retention keeps pending text on every paired recipient so nothing is
+        // dropped before companion text sync runs.
+        let preSync = offer.batchRetainingUnsentText(plan.syncItemIDs)
+        XCTAssertEqual(preSync.recipients[0].pendingTextItemIDs, ids)
+        XCTAssertEqual(preSync.recipients[1].pendingTextItemIDs, ids)
+        // Post-sync retention clears confirmed peers whose text all succeeded while
+        // keeping pending text blocked on the failed peer.
+        let encoded = try JSONEncoder().encode(
+            offer.batchRetainingUnsentText(plan.syncItemIDs, remainingByPeer: result.pendingTextByPeer)
+        )
+        let restored = try JSONDecoder().decode(SendBatchState.self, from: encoded)
+        XCTAssertEqual(restored.sourceItemIDs, [image.id])
+        XCTAssertNil(restored.recipients[1].pendingTextItemIDs)
+        let pending = try XCTUnwrap(restored.recipients[0].pendingTextItemIDs)
+        XCTAssertEqual(pending, ids)
+        let remainder = await CircleShareExecutor.sendPendingText(peerID: "mac", itemIDs: pending) { peer, id in
+            XCTAssertEqual(peer, "mac")
+            return id == text.id
+        }
+        XCTAssertEqual(remainder, [other.id])
+        let retried = await CircleShareExecutor.sendPendingText(peerID: "mac", itemIDs: remainder) { peer, id in
+            XCTAssertEqual(peer, "mac")
+            XCTAssertEqual(id, other.id)
+            return true
+        }
+        XCTAssertTrue(retried.isEmpty)
+    }
+
+    @MainActor
+    func testMixedShareTracksMissingTextForInitiallyOfferedPeerBlocksFailedAndUnconfirmedAndRetriesWithoutStage() async throws {
+        let image = PasteItem(id: UUID(), type: .image, text: "photo.png")
+        let text1 = PasteItem(id: UUID(), type: .plainText, text: "First")
+        let text2 = PasteItem(id: UUID(), type: .plainText, text: "Second")
+        let text3 = PasteItem(id: UUID(), type: .plainText, text: "Third")
+        let textIDs = [text1.id, text2.id, text3.id]
+        let clips = [image, text1, text2, text3]
+
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["ipad", "mac", "pc"]
+        let plan = try draft.circleSharePlan(for: clips, expectedIDs: clips.map(\.id))
+
+        let batch = SendBatchState(
+            stageDir: URL.temporaryDirectory.appending(path: "stage-dir"),
+            retainToken: UUID(),
+            stagedPaths: ["/tmp/photo.png"],
+            sourceItemIDs: [image.id],
+            recipients: [
+                SendRecipientState(peerId: "ipad", peerName: "iPad", phase: .unconfirmed("Interrupted")),
+                SendRecipientState(peerId: "mac", peerName: "Mac", phase: .failed("Offline")),
+                SendRecipientState(peerId: "pc", peerName: "PC", transferId: "t-pc", phase: .offered)
+            ]
+        )
+        let offer = SendBatchOfferResult(
+            batch: batch, startedCount: 1, failedPeerIds: ["mac"], unconfirmedCount: 1,
+            feedbackMessage: "Started sending to 1 device"
+        )
+
+        @MainActor
+        final class Probe {
+            var syncedPairs: [(String, UUID)] = []
+            var liveBatch: SendBatchState
+            var syncingEvents: [(String, Bool)] = []
+            init(batch: SendBatchState) { self.liveBatch = batch }
+        }
+        let probe = Probe(batch: offer.batchRetainingUnsentText(plan.syncItemIDs))
+
+        let result = try await CircleShareExecutor.execute(
+            plan: plan,
+            clips: clips,
+            requireVisible: { _ in },
+            prepareAttachments: { _ in [URL.temporaryDirectory.appending(path: "photo.png")] },
+            textRepresentations: { _ in throw CancellationError() },
+            offerFiles: { _, _, _, _, _ in offer },
+            syncClip: { peer, id in
+                probe.syncedPairs.append((peer, id))
+                return peer == "pc" && id == text1.id
+            },
+            onPendingTextUpdate: { batchID, peerID, transferID, remaining in
+                XCTAssertEqual(batchID, batch.id)
+                probe.liveBatch.setPendingTextItemIDs(remaining, forPeer: peerID, expectedTransferId: transferID)
+            },
+            onPendingTextSyncingChange: { _, peerID, active in
+                probe.syncingEvents.append((peerID, active))
+            }
+        )
+
+        XCTAssertFalse(result.fullyConfirmed)
+        // Only the confirmed peer ("pc") had companion text attempted; failed ("mac") and
+        // unconfirmed ("ipad") were strictly blocked.
+        XCTAssertEqual(probe.syncedPairs.map(\.0), ["pc", "pc", "pc"])
+        XCTAssertEqual(probe.syncedPairs.map(\.1), textIDs)
+        XCTAssertEqual(probe.syncingEvents.count, 2)
+        XCTAssertEqual(probe.syncingEvents.map(\.0), ["pc", "pc"])
+        XCTAssertEqual(probe.syncingEvents.map(\.1), [true, false])
+
+        // Only missing IDs [text2, text3] remain on "pc"; all 3 stay blocked on "mac" and "ipad".
+        XCTAssertEqual(result.pendingTextByPeer["pc"], [text2.id, text3.id])
+        XCTAssertEqual(result.pendingTextByPeer["mac"], textIDs)
+        XCTAssertEqual(result.pendingTextByPeer["ipad"], textIDs)
+        XCTAssertEqual(probe.liveBatch.recipients.first { $0.peerId == "pc" }?.pendingTextItemIDs, [text2.id, text3.id])
+        XCTAssertEqual(probe.liveBatch.recipients.first { $0.peerId == "mac" }?.pendingTextItemIDs, textIDs)
+        XCTAssertEqual(probe.liveBatch.recipients.first { $0.peerId == "ipad" }?.pendingTextItemIDs, textIDs)
+
+        // Transfers eligibility: "pc" can retry ONLY text (never resending files), "mac" retries files
+        // first (text blocked), "ipad" is blocked from both file and text retries.
+        XCTAssertFalse(probe.liveBatch.canRetry(peerId: "pc"))
+        XCTAssertTrue(probe.liveBatch.canRetryPendingText(peerId: "pc"))
+        XCTAssertTrue(probe.liveBatch.canRetry(peerId: "mac"))
+        XCTAssertFalse(probe.liveBatch.canRetryPendingText(peerId: "mac"))
+        XCTAssertFalse(probe.liveBatch.canRetry(peerId: "ipad"))
+        XCTAssertFalse(probe.liveBatch.canRetryPendingText(peerId: "ipad"))
+
+        // Even once "pc" completes and the file stage is cleared/deleted, Transfers can retry
+        // ONLY the missing text without resending files or requiring retained staged files.
+        let completedTransfer = NativeFileTransfer(
+            transfer_id: "t-pc", direction: "outgoing",
+            peer_device_id: "pc", peer_device_name: "PC",
+            total_files: 1, completed_files: 1, total_bytes: 100, transferred_bytes: 100,
+            bytes_per_sec: 0, status: "completed"
+        )
+        probe.liveBatch.reconcile(with: [completedTransfer], pairedPeerIds: ["ipad", "mac", "pc"])
+        probe.liveBatch.stageDir = nil
+        probe.liveBatch.retainToken = nil
+        probe.liveBatch.stagedPaths = []
+        XCTAssertFalse(probe.liveBatch.hasRetainedStage)
+        XCTAssertTrue(probe.liveBatch.canRetryPendingText(peerId: "pc"))
+        XCTAssertFalse(probe.liveBatch.canRetryPendingText(peerId: "mac"))
+        XCTAssertFalse(probe.liveBatch.canRetryPendingText(peerId: "ipad"))
+
+        // First text-only retry confirms text2 and leaves only text3.
+        let firstRetryProbe = Probe(batch: probe.liveBatch)
+        let retry1 = await CircleShareExecutor.retryMissingCompanionText(
+            batch: probe.liveBatch,
+            peerIDs: ["ipad", "mac", "pc"],
+            latestTransfers: [completedTransfer],
+            pairedPeerIDs: ["ipad", "mac", "pc"],
+            syncClip: { peer, id in
+                firstRetryProbe.syncedPairs.append((peer, id))
+                return id == text2.id
+            }
+        )
+        XCTAssertEqual(firstRetryProbe.syncedPairs.map(\.0), ["pc", "pc"])
+        XCTAssertEqual(firstRetryProbe.syncedPairs.map(\.1), [text2.id, text3.id])
+        XCTAssertEqual(retry1.attemptedCount, 2)
+        XCTAssertEqual(retry1.confirmedCount, 1)
+        XCTAssertEqual(retry1.missingCount, 1)
+        XCTAssertEqual(retry1.batch.recipients.first { $0.peerId == "pc" }?.pendingTextItemIDs, [text3.id])
+
+        // Second text-only retry sends ONLY text3 and clears pendingTextItemIDs on "pc".
+        let secondRetryProbe = Probe(batch: retry1.batch)
+        let retry2 = await CircleShareExecutor.retryMissingCompanionText(
+            batch: retry1.batch,
+            peerIDs: ["pc"],
+            latestTransfers: [completedTransfer],
+            pairedPeerIDs: ["ipad", "mac", "pc"],
+            syncClip: { peer, id in
+                secondRetryProbe.syncedPairs.append((peer, id))
+                return true
+            }
+        )
+        XCTAssertEqual(secondRetryProbe.syncedPairs.map(\.0), ["pc"])
+        XCTAssertEqual(secondRetryProbe.syncedPairs.map(\.1), [text3.id])
+        XCTAssertEqual(retry2.confirmedCount, 1)
+        XCTAssertEqual(retry2.missingCount, 0)
+        XCTAssertNil(retry2.batch.recipients.first { $0.peerId == "pc" }?.pendingTextItemIDs)
+        XCTAssertFalse(retry2.batch.canRetryPendingText(peerId: "pc"))
+    }
+
+    @MainActor
+    func testCompanionTextRetryRemainsBlockedUntilFileOfferIsSafelyConfirmed() async throws {
+        let missingText = UUID()
+        let batch = SendBatchState(
+            stageDir: nil,
+            retainToken: nil,
+            stagedPaths: [],
+            sourceItemIDs: [UUID()],
+            recipients: [
+                SendRecipientState(peerId: "unconfirmed", peerName: "Unconfirmed", phase: .unconfirmed("Interrupted"), pendingTextItemIDs: [missingText]),
+                SendRecipientState(peerId: "declined-live", peerName: "Declined", transferId: "t-dec", phase: .offered, pendingTextItemIDs: [missingText]),
+                SendRecipientState(peerId: "revoked", peerName: "Revoked", transferId: "t-rev", phase: .completed, pendingTextItemIDs: [missingText]),
+                SendRecipientState(peerId: "resuming", peerName: "Resuming", transferId: "t-res", phase: .failed("Disconnected"), needsSources: true, pendingTextItemIDs: [missingText])
+            ]
+        )
+
+        @MainActor
+        final class SyncCounter {
+            var calls: [(String, UUID)] = []
+        }
+        let counter = SyncCounter()
+
+        let blockedTransfers = [
+            NativeFileTransfer(
+                transfer_id: "t-dec", direction: "outgoing", peer_device_id: "declined-live", peer_device_name: "Declined",
+                total_files: 1, completed_files: 0, total_bytes: 50, transferred_bytes: 0, bytes_per_sec: 0, status: "declined"
+            ),
+            NativeFileTransfer(
+                transfer_id: "t-res", direction: "outgoing", peer_device_id: "resuming", peer_device_name: "Resuming",
+                total_files: 1, completed_files: 0, total_bytes: 50, transferred_bytes: 10, bytes_per_sec: 0, status: "failed", needs_sources: true
+            )
+        ]
+        let blocked = await CircleShareExecutor.retryMissingCompanionText(
+            batch: batch,
+            peerIDs: ["unconfirmed", "declined-live", "revoked", "resuming"],
+            latestTransfers: blockedTransfers,
+            pairedPeerIDs: ["unconfirmed", "declined-live", "resuming"],
+            syncClip: { peer, id in
+                counter.calls.append((peer, id))
+                return true
+            }
+        )
+        XCTAssertTrue(counter.calls.isEmpty, "Unconfirmed, declined, revoked, and failed/needsSources offers must block companion text")
+        XCTAssertEqual(blocked.attemptedCount, 0)
+
+        // Once the auto-resuming transfer transitions to active transferring, companion text unlocks.
+        let resumedTransfer = NativeFileTransfer(
+            transfer_id: "t-res", direction: "outgoing", peer_device_id: "resuming", peer_device_name: "Resuming",
+            total_files: 1, completed_files: 0, total_bytes: 50, transferred_bytes: 25, bytes_per_sec: 10, status: "transferring", needs_sources: false
+        )
+        let resumed = await CircleShareExecutor.retryMissingCompanionText(
+            batch: blocked.batch,
+            peerIDs: ["unconfirmed", "declined-live", "revoked", "resuming"],
+            latestTransfers: [resumedTransfer],
+            pairedPeerIDs: ["unconfirmed", "declined-live", "resuming"],
+            syncClip: { peer, id in
+                counter.calls.append((peer, id))
+                return true
+            }
+        )
+        XCTAssertEqual(counter.calls.map(\.0), ["resuming"])
+        XCTAssertEqual(counter.calls.map(\.1), [missingText])
+        XCTAssertEqual(resumed.confirmedCount, 1)
+        XCTAssertNil(resumed.batch.recipients.first { $0.peerId == "resuming" }?.pendingTextItemIDs)
+
+        // Fresh offer immediately declined in a post-offer snapshot must be reconciled out of
+        // confirmedRecipients so companion text is never sent.
+        let freshOffer = SendBatchOfferResult(
+            batch: SendBatchState(
+                sourceItemIDs: [UUID()],
+                recipients: [
+                    SendRecipientState(peerId: "mac", peerName: "Mac", transferId: "t-fast-dec", phase: .offered)
+                ]
+            ),
+            startedCount: 1,
+            failedPeerIds: [],
+            unconfirmedCount: 0,
+            feedbackMessage: "Started sending to 1 device"
+        )
+        let immediatelyDeclined = NativeFileTransfer(
+            transfer_id: "t-fast-dec", direction: "outgoing", peer_device_id: "mac", peer_device_name: "Mac",
+            total_files: 1, completed_files: 0, total_bytes: 50, transferred_bytes: 0, bytes_per_sec: 0,
+            status: "declined", error: "Recipient declined"
+        )
+        let reconciledOffer = freshOffer.reconciling(with: [immediatelyDeclined], pairedPeerIds: ["mac"])
+        XCTAssertTrue(reconciledOffer.isAllFailed)
+        XCTAssertTrue(reconciledOffer.confirmedRecipients.isEmpty)
+        XCTAssertEqual(reconciledOffer.failedPeerIds, ["mac"])
+        XCTAssertEqual(reconciledOffer.primaryFailureMessage, "Recipient declined")
+    }
+
+    @MainActor
+    func testMixedSharePreservesPendingTextWhenEnclosingTaskCancelsAfterConfirmation() async throws {
+        let image = PasteItem(id: UUID(), type: .image, text: "photo.png")
+        let text1 = PasteItem(id: UUID(), type: .plainText, text: "One")
+        let text2 = PasteItem(id: UUID(), type: .plainText, text: "Two")
+        let clips = [image, text1, text2]
+
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["pc"]
+        let plan = try draft.circleSharePlan(for: clips, expectedIDs: clips.map(\.id))
+
+        let batch = SendBatchState(
+            sourceItemIDs: [image.id],
+            recipients: [
+                SendRecipientState(peerId: "pc", peerName: "PC", transferId: "t-pc", phase: .offered)
+            ]
+        )
+        let offer = SendBatchOfferResult(
+            batch: batch, startedCount: 1, failedPeerIds: [], unconfirmedCount: 0,
+            feedbackMessage: "Started sending to 1 device"
+        )
+
+        @MainActor
+        final class DisappearProbe {
+            var liveBatch: SendBatchState?
+            var activeCount = 0
+        }
+        let probe = DisappearProbe()
+        let (offerEntered, signalOffer) = AsyncStream.makeStream(of: CheckedContinuation<Void, Never>.self)
+
+        let task = Task { @MainActor in
+            defer { signalOffer.finish() }
+            return try await CircleShareExecutor.execute(
+                plan: plan,
+                clips: clips,
+                requireVisible: { _ in },
+                prepareAttachments: { _ in [URL.temporaryDirectory.appending(path: "photo.png")] },
+                textRepresentations: { _ in throw CancellationError() },
+                offerFiles: { _, _, _, _, onStart in
+                    onStart?()
+                    await withCheckedContinuation { signalOffer.yield($0) }
+                    probe.liveBatch = offer.batchRetainingUnsentText(plan.syncItemIDs)
+                    return offer
+                },
+                syncClip: { _, id in
+                    if id == text1.id { return true }
+                    // Simulate caller-cancelled sync throwing on second clip.
+                    try Task.checkCancellation()
+                    return true
+                },
+                onPendingTextUpdate: { _, peerID, transferID, remaining in
+                    probe.liveBatch?.setPendingTextItemIDs(remaining, forPeer: peerID, expectedTransferId: transferID)
+                },
+                onPendingTextSyncingChange: { _, _, active in
+                    probe.activeCount += active ? 1 : -1
+                }
+            )
+        }
+
+        var iterator = offerEntered.makeAsyncIterator()
+        guard let resumeOffer = await iterator.next() else {
+            return XCTFail("Expected offerFiles to start")
+        }
+        // Simulate view disappearing right after offers started.
+        task.cancel()
+        resumeOffer.resume()
+
+        let result = try await task.value
+        XCTAssertFalse(result.fullyConfirmed)
+        XCTAssertEqual(result.pendingTextByPeer, ["pc": [text2.id]])
+        XCTAssertEqual(probe.liveBatch?.recipients.first?.pendingTextItemIDs, [text2.id])
+        XCTAssertEqual(probe.liveBatch?.canRetryPendingText(peerId: "pc"), true)
+        XCTAssertEqual(probe.activeCount, 0, "Syncing state must always unwind cleanly")
+    }
+
+    func testTextFileShareKeepsExactRepresentationsForTheNativeSourceCheck() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appending(path: "Clip-1.txt")
+        let plain = "Açai 🍊"
+        let html = "<p>HTML</p>"
+        let rtf = Data([123, 92, 114, 116, 102, 49, 32, 0xff, 125])
+        let originals: [(NativeItemText, String, Data)] = [
+            (NativeItemText(text: plain, html: html, rtf_b64: rtf), "txt", Data(plain.utf8)),
+            (NativeItemText(text: nil, html: html, rtf_b64: rtf), "html", Data(html.utf8)),
+            (NativeItemText(text: nil, html: nil, rtf_b64: rtf), "rtf", rtf)
+        ]
+        for (content, suffix, expected) in originals {
+            let url = try content.writeShareFile(to: target)
+            XCTAssertEqual(url.pathExtension, suffix)
+            XCTAssertEqual(try Data(contentsOf: url), expected)
+        }
+        XCTAssertThrowsError(try NativeItemText(text: nil, html: nil, rtf_b64: nil).writeShareFile(to: target))
+    }
+
+    @MainActor
+    func testCircleShareExecutorAbortsAllOrNothingOnPreparationFailureAndCleansTempFiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "circle-abort-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let imageID = UUID()
+        let textID = UUID()
+        let imageClip = PasteItem(id: imageID, type: .image, text: "photo.png")
+        let textClip = PasteItem(id: textID, type: .plainText, text: "Hello")
+
+        // 1. Mixed no-note: empty attachment list aborts before ANY offer or workspace.sync call.
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["mac-1"]
+        let mixedPlan = try draft.circleSharePlan(for: [imageClip, textClip], expectedIDs: [imageID, textID])
+        @MainActor
+        final class AbortProbe {
+            var offered = false
+            var synced = false
+        }
+        let probe = AbortProbe()
+
+        do {
+            _ = try await CircleShareExecutor.execute(
+                plan: mixedPlan,
+                clips: [imageClip, textClip],
+                requireVisible: { _ in },
+                prepareAttachments: { _ in [] },
+                textRepresentations: { NativeItemText(text: $0.text, html: nil, rtf_b64: nil) },
+                offerFiles: { _, _, _, _, _ in
+                    probe.offered = true
+                    throw SharedBridgeError(message: "Should not offer")
+                },
+                syncClip: { _, _ in
+                    probe.synced = true
+                    return true
+                },
+                temporaryRoot: root
+            )
+            XCTFail("Missing attachment must abort the entire send")
+        } catch {
+            XCTAssertFalse(probe.offered)
+            XCTAssertFalse(probe.synced)
+        }
+
+        // 2. Note-bearing batch: failure during second clip cleans up temporary .txt directory.
+        draft.circleNote = "See attached"
+        let notedPlan = try draft.circleSharePlan(for: [textClip, imageClip], expectedIDs: [textID, imageID])
+        do {
+            _ = try await CircleShareExecutor.execute(
+                plan: notedPlan,
+                clips: [textClip, imageClip],
+                requireVisible: { _ in },
+                prepareAttachments: { _ in throw SharedBridgeError(message: "Attachment missing") },
+                textRepresentations: { NativeItemText(text: $0.text, html: nil, rtf_b64: nil) },
+                offerFiles: { _, _, _, _, _ in
+                    probe.offered = true
+                    throw SharedBridgeError(message: "Should not offer")
+                },
+                syncClip: { _, _ in true },
+                temporaryRoot: root
+            )
+            XCTFail("Preparation error must abort note-bearing send")
+        } catch {
+            XCTAssertFalse(probe.offered)
+            let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            XCTAssertTrue(remaining.isEmpty, "Temporary .txt directory must be cleaned up on failure")
+        }
+    }
+
+    @MainActor
+    func testCircleShareExecutorRespectsCancellationAfterEveryAwaitBeforeOffersStart() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "circle-cancel-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let imageFile = root.appending(path: "big.png")
+        try Data("large-image".utf8).write(to: imageFile)
+
+        let imageID = UUID()
+        let textID = UUID()
+        let imageClip = PasteItem(id: imageID, type: .image, text: "big.png")
+        let textClip = PasteItem(id: textID, type: .plainText, text: "Context")
+
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["mac-1"]
+        draft.circleNote = "Note"
+        let plan = try draft.circleSharePlan(for: [textClip, imageClip], expectedIDs: [textID, imageID])
+
+        @MainActor
+        final class Probe {
+            var offersStarted = false
+            var offerCalled = false
+            var syncCalled = false
+        }
+        let probe = Probe()
+        let (enteredPrep, signalPrep) = AsyncStream.makeStream(of: CheckedContinuation<Void, Never>.self)
+
+        let task = Task { @MainActor in
+            defer { signalPrep.finish() }
+            return try await CircleShareExecutor.execute(
+                plan: plan,
+                clips: [textClip, imageClip],
+                requireVisible: { _ in },
+                prepareAttachments: { _ in
+                    await withCheckedContinuation { signalPrep.yield($0) }
+                    return [imageFile]
+                },
+                textRepresentations: { NativeItemText(text: $0.text, html: nil, rtf_b64: nil) },
+                offerFiles: { _, _, _, _, onStart in
+                    onStart?()
+                    probe.offerCalled = true
+                    throw SharedBridgeError(message: "Should never start offers after cancellation")
+                },
+                syncClip: { _, _ in
+                    probe.syncCalled = true
+                    return true
+                },
+                onOffersStarting: { probe.offersStarted = true },
+                temporaryRoot: root
+            )
+        }
+
+        var iterator = enteredPrep.makeAsyncIterator()
+        guard let resumePrep = await iterator.next() else {
+            return XCTFail("Expected prepareAttachments to start")
+        }
+        task.cancel()
+        resumePrep.resume()
+
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            XCTAssertFalse(probe.offersStarted)
+            XCTAssertFalse(probe.offerCalled)
+            XCTAssertFalse(probe.syncCalled)
+            let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            XCTAssertEqual(remaining, ["big.png"], "Only fixture file should remain; temp share dir must be removed")
+        }
+    }
+
+    @MainActor
+    func testCircleShareExecutorNeverReportsFalseSuccessOnFailedOrUnconfirmedOffersOrZeroSyncs() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "circle-fail-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let imageFile = root.appending(path: "shot.png")
+        try Data("png".utf8).write(to: imageFile)
+
+        let imageID = UUID()
+        let textID = UUID()
+        let imageClip = PasteItem(id: imageID, type: .image, text: "shot.png")
+        let textClip = PasteItem(id: textID, type: .plainText, text: "Note")
+
+        var draft = MultiTeamShareState(destination: .circle)
+        draft.devices = ["mac-1"]
+
+        // 1. All offers failed (even when retryablePeerIds is non-empty!) MUST throw, never succeed.
+        let imagePlan = try draft.circleSharePlan(for: [imageClip], expectedIDs: [imageID])
+        let failedBatch = SendBatchState(
+            stageDir: root,
+            retainToken: UUID(),
+            stagedPaths: [imageFile.path],
+            sourceItemIDs: [imageID],
+            recipients: [
+                SendRecipientState(
+                    peerId: "mac-1", peerName: "Mac",
+                    phase: .failed("Clip is not allowed in this Space."),
+                    errorMessage: "Clip is not allowed in this Space."
+                )
+            ]
+        )
+        XCTAssertEqual(failedBatch.retryablePeerIds, ["mac-1"])
+        let failedOffer = SendBatchOfferResult(
+            batch: failedBatch, startedCount: 0, failedPeerIds: ["mac-1"],
+            unconfirmedCount: 0, feedbackMessage: "Couldn't send to Mac"
+        )
+        XCTAssertTrue(failedOffer.isAllFailed)
+        XCTAssertEqual(failedOffer.primaryFailureMessage, "Clip is not allowed in this Space.")
+
+        do {
+            _ = try await CircleShareExecutor.execute(
+                plan: imagePlan,
+                clips: [imageClip],
+                requireVisible: { _ in },
+                prepareAttachments: { _ in [imageFile] },
+                textRepresentations: { NativeItemText(text: $0.text, html: nil, rtf_b64: nil) },
+                offerFiles: { _, _, _, _, _ in failedOffer },
+                syncClip: { _, _ in true },
+                temporaryRoot: root
+            )
+            XCTFail("All-failed offer must throw instead of reporting success")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Clip is not allowed in this Space.")
+        }
+
+        // 2. Mixed batch: failed attachment offer aborts BEFORE syncing text clips.
+        let mixedPlan = try draft.circleSharePlan(for: [imageClip, textClip], expectedIDs: [imageID, textID])
+        @MainActor
+        final class SyncProbe {
+            var called = false
+        }
+        let syncProbe = SyncProbe()
+        do {
+            _ = try await CircleShareExecutor.execute(
+                plan: mixedPlan,
+                clips: [imageClip, textClip],
+                requireVisible: { _ in },
+                prepareAttachments: { _ in [imageFile] },
+                textRepresentations: { NativeItemText(text: $0.text, html: nil, rtf_b64: nil) },
+                offerFiles: { _, _, _, _, _ in failedOffer },
+                syncClip: { _, _ in
+                    syncProbe.called = true
+                    return true
+                },
+                temporaryRoot: root
+            )
+            XCTFail("Failed attachment offer in mixed batch must throw")
+        } catch {
+            XCTAssertFalse(syncProbe.called)
+        }
+
+        // 3. Unconfirmed-only offer must NOT report fullyConfirmed success.
+        let unconfirmedBatch = SendBatchState(
+            stagedPaths: [imageFile.path],
+            sourceItemIDs: [imageID],
+            recipients: [
+                SendRecipientState(peerId: "mac-1", peerName: "Mac", phase: .unconfirmed("Interrupted"))
+            ]
+        )
+        let unconfirmedOffer = SendBatchOfferResult(
+            batch: unconfirmedBatch, startedCount: 0, failedPeerIds: [],
+            unconfirmedCount: 1, feedbackMessage: "Check active transfers before retrying"
+        )
+        let unconfirmedResult = try CircleShareExecutor.evaluateOfferResult(unconfirmedOffer, totalPeers: 1)
+        XCTAssertFalse(unconfirmedResult.fullyConfirmed)
+        XCTAssertTrue(unconfirmedResult.message.contains("couldn’t be confirmed"))
+
+        // 4. Workspace sync with 0 acknowledged MUST throw, never report success.
+        let textPlan = try draft.circleSharePlan(for: [textClip], expectedIDs: [textID])
+        do {
+            _ = try await CircleShareExecutor.execute(
+                plan: textPlan,
+                clips: [textClip],
+                requireVisible: { _ in },
+                prepareAttachments: { _ in [] },
+                textRepresentations: { NativeItemText(text: $0.text, html: nil, rtf_b64: nil) },
+                offerFiles: { _, _, _, _, _ in failedOffer },
+                syncClip: { _, _ in false },
+                temporaryRoot: root
+            )
+            XCTFail("Zero acknowledged workspace.sync must throw instead of reporting success")
+        } catch {
+            XCTAssertTrue(error is SharedBridgeError)
+        }
+    }
 }

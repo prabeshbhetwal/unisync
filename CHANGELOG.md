@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-31
+
+Keep the full scrolling screenshot, send originals to the devices you choose and find older clips under their original dates.
+
+### Changed
+- Android has pill-shaped clip filters and a lower, translucent navigation bar. Image details group buttons by task. Tap the magnifier to zoom in and read long screenshots.
+- To send a full image or file, choose **Share** and select the receiving device. Accept it in **Transfers** on that device. **Sync to device** still adds a clip to history using the receiver’s download settings.
+
+### Fixed
+- Android can pick up consecutive screenshots and follow a scrolling screenshot as the phone finishes saving it. When the same capture grows, the complete image replaces its untouched first frame. UniSync keeps a frame you pinned, edited or copied again.
+- Sharing now keeps the original files available while a transfer starts. If the connection drops, UniSync can reconnect on a fresh port and resume from the receiver’s last confirmed position. Slow transfers can continue while data is moving.
+- Pinning, deleting and using Undo no longer move an old clip into Today. Restoring a backup also preserves copy dates. A deliberate copy still moves the clip to the top.
+- A device that disconnected while saving a clip can catch up on a missed deletion after reconnecting. Update both devices for this fix.
+
 ## [0.15.0] - 2026-12-30
 
 Preview shared photos, choose how Android handles new screenshots and keep copying while another device is slow to respond.

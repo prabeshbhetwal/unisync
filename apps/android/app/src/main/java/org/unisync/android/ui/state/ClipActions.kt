@@ -3,6 +3,7 @@ package org.unisync.android.ui.state
 import android.content.Context
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +34,18 @@ import org.unisync.android.ui.theme.UniSyncPrefsState
 internal enum class FileAction { OPEN, SAVE, SHARE, COPY }
 enum class AttachmentRequest { DOWNLOAD, KEEP_OFFLINE }
 
+internal const val DELETE_UNDO_LABEL = "Undo"
+
+/** A background result can replace a status message, but must wait for a pending deletion decision. */
+internal suspend fun SnackbarHostState.showClipResult(
+    message: String,
+    actionLabel: String? = null,
+    duration: SnackbarDuration = SnackbarDuration.Short
+): SnackbarResult {
+    currentSnackbarData?.takeUnless { it.visuals.actionLabel == DELETE_UNDO_LABEL }?.dismiss()
+    return showSnackbar(message, actionLabel = actionLabel, duration = duration)
+}
+
 /** UI-facing clip operations; every engine call runs off the main thread with tactile haptic feedback. */
 class ClipActions internal constructor(
     internal val context: Context,
@@ -53,10 +66,7 @@ class ClipActions internal constructor(
     fun rejectFeedback() = hapticReject()
 
     fun message(text: String) {
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(text, duration = SnackbarDuration.Short)
-        }
+        scope.launch { snackbar.showClipResult(text) }
     }
 
     internal suspend fun hydrateText(item: PasteItem): Pair<String, String?>? {
@@ -278,7 +288,7 @@ class ClipActions internal constructor(
         }
     }
 
-    /** Removes from the feed now; the engine delete commits after the 60 s undo window. */
+    /** Removes from the feed immediately and offers Undo for 60 seconds. */
     fun delete(item: PasteItem) = deleteTogether(listOf(item))
 
     /** Returns true once the new text is stored. */

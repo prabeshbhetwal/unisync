@@ -61,6 +61,8 @@ public final class SendStageManager: @unchecked Sendable {
         var peersByTransfer: [String: String]
         var waitForIdle: Bool
         var retainTokens: Set<UUID>
+        var awaitingReceiptUntil: [String: Date]
+        var unpairedSince: [String: Date]
     }
 
     private enum Entry {
@@ -130,6 +132,7 @@ public final class SendStageManager: @unchecked Sendable {
         into directory: URL,
         suggestedName: String? = nil
     ) throws -> (url: URL, byteSize: Int64) {
+        try Task.checkCancellation()
         guard source.isFileURL else {
             throw SendStageError.unsupportedFileType
         }
@@ -144,36 +147,36 @@ public final class SendStageManager: @unchecked Sendable {
         guard try source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
             throw SendStageError.unsupportedFileType
         }
-        let copiedURL: URL
         #if canImport(Darwin)
         var coordinatorError: NSError?
-        var copyResult: Result<URL, Error>?
+        var copyResult: Result<(url: URL, byteSize: Int64), Error>?
         NSFileCoordinator().coordinate(readingItemAt: source, options: .withoutChanges, error: &coordinatorError) { readable in
             copyResult = Result {
                 try copyValidatedItem(from: readable, into: directory, suggestedName: suggestedName)
             }
         }
         if let coordinatorError {
+            try Task.checkCancellation()
             throw coordinatorError
         }
+        try Task.checkCancellation()
         guard let copyResult else {
             throw SendStageError.noReadableFiles
         }
-        copiedURL = try copyResult.get()
+        return try copyResult.get()
         #else
-        copiedURL = try copyValidatedItem(from: source, into: directory, suggestedName: suggestedName)
+        return try copyValidatedItem(from: source, into: directory, suggestedName: suggestedName)
         #endif
-
-        let byteSize = computeByteSize(at: copiedURL)
-        return (copiedURL, byteSize)
     }
 
     /// Copies every readable file or directory URL into a new isolated stage directory with
     /// collision-safe deduplicated filenames. Per-URL read failures are counted in `failedCount`
-    /// without aborting readable siblings. If no files succeed, the stage directory is discarded
-    /// immediately before returning.
-    /// Queued sends use requireAll so a partial copy can never consume the original manifest.
+    /// without aborting readable siblings unless `requireAll` is `true`. If no files succeed,
+    /// `requireAll` fails, or the current task is cancelled, the stage directory is discarded
+    /// immediately before returning or throwing.
+    /// Queued and stored-clip sends use `requireAll` so a partial copy can never proceed.
     public func stage(urls: [URL], requireAll: Bool = false) throws -> StagedSendResult {
+        try Task.checkCancellation()
         guard !urls.isEmpty else {
             throw SendStageError.emptySelection
         }
@@ -200,19 +203,27 @@ public final class SendStageManager: @unchecked Sendable {
         var totalBytes: Int64 = 0
         var failedCount = 0
 
-        for url in urls {
-            do {
-                let staged = try Self.stageItem(from: url, into: stageDir)
-                stagedPaths.append(staged.url.path)
-                fileNames.append(staged.url.lastPathComponent)
-                totalBytes += max(0, staged.byteSize)
-            } catch {
-                if requireAll {
-                    bindOrDiscard(stageDir: stageDir, peersByTransfer: [:])
-                    throw SharedBridgeError(message: "Couldn’t stage every file. Nothing was sent. Check available storage and try again.")
+        do {
+            for url in urls {
+                try Task.checkCancellation()
+                do {
+                    let staged = try Self.stageItem(from: url, into: stageDir)
+                    stagedPaths.append(staged.url.path)
+                    fileNames.append(staged.url.lastPathComponent)
+                    totalBytes += staged.byteSize
+                } catch {
+                    try Task.checkCancellation()
+                    if error is CancellationError { throw error }
+                    if requireAll {
+                        throw SharedBridgeError(message: "Couldn’t stage every file. Nothing was sent. Check available storage and try again.")
+                    }
+                    failedCount += 1
                 }
-                failedCount += 1
             }
+            try Task.checkCancellation()
+        } catch {
+            bindOrDiscard(stageDir: stageDir, peersByTransfer: [:])
+            throw error
         }
 
         if stagedPaths.isEmpty {
@@ -235,18 +246,23 @@ public final class SendStageManager: @unchecked Sendable {
         stageDir: URL,
         peersByTransfer: [String: String],
         waitForIdle: Bool = false,
-        retainToken: UUID? = nil
+        retainToken: UUID? = nil,
+        attemptIDs: Set<String> = []
     ) {
         withLock {
             let key = Self.normalize(stageDir)
             var mergedPeers: [String: String]
             var mergedWaitForIdle: Bool
             var mergedTokens: Set<UUID>
+            var awaitingReceiptUntil: [String: Date] = [:]
+            var unpairedSince: [String: Date] = [:]
 
             if case .bound(let existing) = pending[key] {
                 mergedPeers = existing.peersByTransfer
                 mergedWaitForIdle = existing.waitForIdle || waitForIdle
                 mergedTokens = existing.retainTokens
+                awaitingReceiptUntil = existing.awaitingReceiptUntil
+                unpairedSince = existing.unpairedSince
             } else {
                 mergedPeers = [:]
                 mergedWaitForIdle = waitForIdle
@@ -257,6 +273,10 @@ public final class SendStageManager: @unchecked Sendable {
                 let cleaned = transferId.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty {
                     mergedPeers[cleaned] = peerId
+                    unpairedSince.removeValue(forKey: cleaned)
+                    if attemptIDs.contains(cleaned) {
+                        awaitingReceiptUntil[cleaned] = Date().addingTimeInterval(300)
+                    }
                 }
             }
             if let retainToken {
@@ -267,7 +287,9 @@ public final class SendStageManager: @unchecked Sendable {
                 pending[key] = .bound(Owners(
                     peersByTransfer: mergedPeers,
                     waitForIdle: mergedWaitForIdle,
-                    retainTokens: mergedTokens
+                    retainTokens: mergedTokens,
+                    awaitingReceiptUntil: awaitingReceiptUntil,
+                    unpairedSince: unpairedSince
                 ))
             } else {
                 pending.removeValue(forKey: key)
@@ -311,9 +333,13 @@ public final class SendStageManager: @unchecked Sendable {
                 let cleaned = transferId.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty {
                     owners.peersByTransfer[cleaned] = peerId
+                    owners.unpairedSince.removeValue(forKey: cleaned)
+                    if waitForIdle {
+                        owners.awaitingReceiptUntil[cleaned] = Date().addingTimeInterval(300)
+                    }
                 }
             }
-            if waitForIdle {
+            if waitForIdle && transferId == nil {
                 owners.waitForIdle = true
             }
 
@@ -375,10 +401,11 @@ public final class SendStageManager: @unchecked Sendable {
     /// (`!needsSources`), while preserving active, resumable, unconfirmed, and retry-pinned stages.
     public func cleanupCompletedTransfers(
         _ transfers: [NativeFileTransfer],
+        now: Date = Date(),
         pairedPeerIds: () -> Set<String>? = { nil }
     ) {
         withLock {
-            cleanupCompletedTransfersUnlocked(transfers, pairedPeerIds: pairedPeerIds)
+            cleanupCompletedTransfersUnlocked(transfers, now: now, pairedPeerIds: pairedPeerIds)
         }
     }
 
@@ -386,12 +413,10 @@ public final class SendStageManager: @unchecked Sendable {
 
     private func cleanupCompletedTransfersUnlocked(
         _ transfers: [NativeFileTransfer],
+        now: Date = Date(),
         pairedPeerIds: () -> Set<String>?
     ) {
-        let byId = Dictionary(
-            transfers.map { ($0.transfer_id, $0) },
-            uniquingKeysWith: { _, latest in latest }
-        )
+        let receipts = OutgoingReceipts(transfers)
         var cachedPaired: Set<String>?
         var didFetchPaired = false
         func resolvedPairedIds() -> Set<String>? {
@@ -410,16 +435,31 @@ public final class SendStageManager: @unchecked Sendable {
             guard case .bound(var owners) = pending[dir] else { continue }
             var remainingOwners: [String: String] = [:]
             for (transferId, peerId) in owners.peersByTransfer {
-                if let transfer = byId[transferId] {
-                    if !(transfer.isTerminal && !transfer.needsSources) {
+                if let transfer = receipts.receipt(transferId, peer: peerId) {
+                    owners.awaitingReceiptUntil.removeValue(forKey: transferId)
+                    owners.unpairedSince.removeValue(forKey: transferId)
+                    if !transfer.isTerminal || transfer.needsSources {
                         remainingOwners[transferId] = peerId
                     }
                 } else {
-                    // A missing transfer alone is not proof of completion. Revocation removes
-                    // its native receipt, so require confirmed non-membership before release.
-                    let revoked = resolvedPairedIds().map { !$0.contains(peerId) } ?? false
-                    if !revoked {
+                    // Transfers and membership are separate snapshots. A missing
+                    // receipt plus one empty device list cannot establish revocation.
+                    let releasable: Bool
+                    if let deadline = owners.awaitingReceiptUntil[transferId] {
+                        releasable = idle && deadline <= now
+                    } else if resolvedPairedIds()?.contains(peerId) == false {
+                        let since = owners.unpairedSince[transferId] ?? now
+                        owners.unpairedSince[transferId] = since
+                        releasable = owners.retainTokens.isEmpty && idle && now.timeIntervalSince(since) >= 300
+                    } else {
+                        owners.unpairedSince.removeValue(forKey: transferId)
+                        releasable = false
+                    }
+                    if !releasable {
                         remainingOwners[transferId] = peerId
+                    } else {
+                        owners.awaitingReceiptUntil.removeValue(forKey: transferId)
+                        owners.unpairedSince.removeValue(forKey: transferId)
                     }
                 }
             }
@@ -466,41 +506,87 @@ public final class SendStageManager: @unchecked Sendable {
         dir.resolvingSymlinksInPath().standardizedFileURL
     }
 
+    private static func withBoundedMemory<T>(_ body: () throws -> T) rethrows -> T {
+        #if canImport(Darwin)
+        try autoreleasepool {
+            try body()
+        }
+        #else
+        try body()
+        #endif
+    }
+
     private static func copyValidatedItem(
         from url: URL,
         into directory: URL,
         suggestedName: String?
-    ) throws -> URL {
-        let attributes = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
-        guard attributes.isSymbolicLink != true,
-              attributes.isDirectory == true || attributes.isRegularFile == true else {
-            throw SendStageError.unsupportedFileType
-        }
+    ) throws -> (url: URL, byteSize: Int64) {
+        try Task.checkCancellation()
         let rawName = (suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? suggestedName
             : url.lastPathComponent
-        let desiredName = sanitizeFileName(rawName)
-        let target = uniqueTargetURL(in: directory, desiredName: desiredName)
+        let target = uniqueTargetURL(in: directory, desiredName: sanitizeFileName(rawName))
         let manager = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+        var pending = [(url, target)]
+        var bytes: Int64 = 0
         do {
-            try manager.copyItem(at: url, to: target)
-            // Check the actual copy, including descendants. A folder can contain links
-            // that would otherwise expose files outside the selected tree.
-            var directories = attributes.isDirectory == true ? [target] : []
-            let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
-            while let directory = directories.popLast() {
-                let contents = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
-                for child in contents {
-                    let values = try child.resourceValues(forKeys: keys)
-                    guard values.isSymbolicLink != true, values.isDirectory == true || values.isRegularFile == true else {
+            // Count the bytes as we write them. Checking every child and every
+            // chunk lets Cancel interrupt both large folders and single files.
+            while let (source, destination) = pending.popLast() {
+                try Task.checkCancellation()
+                let nextEntries: [(URL, URL)] = try withBoundedMemory {
+                    let values = try source.resourceValues(forKeys: keys)
+                    guard values.isSymbolicLink != true else { throw SendStageError.unsupportedFileType }
+                    if values.isDirectory == true {
+                        try manager.createDirectory(at: destination, withIntermediateDirectories: false)
+                        var children: [(URL, URL)] = []
+                        for child in try manager.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys)) {
+                            try Task.checkCancellation()
+                            children.append((child, destination.appending(path: child.lastPathComponent)))
+                        }
+                        return children
+                    } else if values.isRegularFile == true {
+                        bytes += try copyFile(from: source, to: destination)
+                        return []
+                    } else {
                         throw SendStageError.unsupportedFileType
                     }
-                    if values.isDirectory == true { directories.append(child) }
                 }
+                pending.append(contentsOf: nextEntries)
             }
-            return target
+            try Task.checkCancellation()
+            return (target, bytes)
         } catch {
             try? manager.removeItem(at: target)
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    private static func copyFile(from source: URL, to destination: URL) throws -> Int64 {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        try Data().write(to: destination, options: .withoutOverwriting)
+        let output = try FileHandle(forWritingTo: destination)
+        var total: Int64 = 0
+        do {
+            while true {
+                try Task.checkCancellation()
+                let chunkBytes: Int = try withBoundedMemory {
+                    guard let data = try input.read(upToCount: 256 * 1024), !data.isEmpty else { return 0 }
+                    try Task.checkCancellation()
+                    try output.write(contentsOf: data)
+                    return data.count
+                }
+                if chunkBytes == 0 { break }
+                total += Int64(chunkBytes)
+            }
+            try Task.checkCancellation()
+            try output.close()
+            return total
+        } catch {
+            try? output.close()
             throw error
         }
     }

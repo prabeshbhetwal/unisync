@@ -729,6 +729,8 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
     public let originDeviceName: String
     public let createdMs: UInt64
     public let updatedMs: UInt64
+    public let copiedMs: UInt64
+    public let copiedLogical: UInt32
     public let updatedDeviceId: String?
     public let primaryType: String
     public let previewText: String
@@ -768,6 +770,8 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
         case originDeviceName = "origin_device_name"
         case createdMs = "created_ms"
         case updatedMs = "updated_ms"
+        case copiedMs = "copied_ms"
+        case copiedLogical = "copied_logical"
         case updatedDeviceId = "updated_device_id"
         case primaryType = "primary_type"
         case previewText = "preview_text"
@@ -808,6 +812,8 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
         originDeviceName: String,
         createdMs: UInt64,
         updatedMs: UInt64? = nil,
+        copiedMs: UInt64? = nil,
+        copiedLogical: UInt32 = 0,
         updatedDeviceId: String? = nil,
         primaryType: String = "Text",
         previewText: String,
@@ -846,6 +852,8 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.originDeviceName = originDeviceName
         self.createdMs = createdMs
         self.updatedMs = updatedMs ?? createdMs
+        self.copiedMs = copiedMs ?? createdMs
+        self.copiedLogical = copiedLogical
         self.updatedDeviceId = updatedDeviceId
         self.primaryType = primaryType
         self.previewText = previewText
@@ -887,6 +895,8 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
         originDeviceName = try c.decodeIfPresent(String.self, forKey: .originDeviceName) ?? "This device"
         createdMs = try c.decodeIfPresent(UInt64.self, forKey: .createdMs) ?? 0
         updatedMs = try c.decodeIfPresent(UInt64.self, forKey: .updatedMs) ?? createdMs
+        copiedMs = try c.decodeIfPresent(UInt64.self, forKey: .copiedMs) ?? createdMs
+        copiedLogical = try c.decodeIfPresent(UInt32.self, forKey: .copiedLogical) ?? 0
         updatedDeviceId = try c.decodeIfPresent(String.self, forKey: .updatedDeviceId)
         primaryType = try c.decodeIfPresent(String.self, forKey: .primaryType) ?? "Text"
         previewText = try c.decodeIfPresent(String.self, forKey: .previewText) ?? ""
@@ -966,6 +976,10 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
         Date(timeIntervalSince1970: Double(updatedMs) / 1000.0)
     }
 
+    public var copiedAt: Date {
+        Date(timeIntervalSince1970: Double(copiedMs) / 1000.0)
+    }
+
     public var expiresAt: Date? {
         expiresAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
     }
@@ -1005,6 +1019,8 @@ public struct ShelfClip: Codable, Equatable, Hashable, Identifiable, Sendable {
             sourceApp: sourceAppName,
             createdAt: createdAt,
             updatedAt: updatedAt,
+            copiedAt: copiedAt,
+            copiedLogical: copiedLogical,
             cached: blobCachedLocally,
             keptOffline: keptOffline,
             ackedPeerIds: ackedPeerIds,
@@ -2642,7 +2658,17 @@ public final class QuickShelfController: ObservableObject {
                 noticeMessage = "Kept offline"
             case .syncToPeer:
                 let confirmed = resp.confirmedCount ?? resp.affectedCount
-                noticeMessage = "Synced \(confirmed) clip\(confirmed == 1 ? "" : "s") to device"
+                let syncedIDs = Set(resp.itemIds.isEmpty ? (itemIds ?? itemId.map { [$0] } ?? []) : resp.itemIds)
+                let includesAttachment = items.contains { clip in
+                    syncedIDs.contains(clip.id) && (clip.primaryType == "Image" || clip.primaryType == "File")
+                }
+                if confirmed == 0 {
+                    noticeMessage = "Waiting for device to confirm clipboard history sync"
+                } else if includesAttachment {
+                    noticeMessage = "Synced clipboard history for \(confirmed) clip\(confirmed == 1 ? "" : "s")"
+                } else {
+                    noticeMessage = "Synced \(confirmed) clip\(confirmed == 1 ? "" : "s") to device"
+                }
             case .burnOtp:
                 if resp.ok, items.contains(where: { $0.id == itemId && $0.burningKeepsClip }) {
                     noticeMessage = "Code marked as used. The clip stays in your history."

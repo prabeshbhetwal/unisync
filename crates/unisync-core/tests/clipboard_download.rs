@@ -6,7 +6,7 @@ use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 use unisync_core::{
     ClipboardDownloadMode, ClipboardDownloadPolicy, ClipboardProbe, EngineConfig, EngineEvent,
-    SearchFilter, UniSyncEngine,
+    SearchFilter, TransferStatus, UniSyncEngine,
 };
 use unisync_protocol::{PairingMode, PasteRecord, PasteType, PlatformKind};
 
@@ -44,8 +44,12 @@ async fn pair(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
         .unwrap();
 }
 
-async fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(20), async {
+async fn wait_for(description: &str, ready: impl FnMut() -> bool) {
+    wait_within(Duration::from_secs(20), description, ready).await;
+}
+
+async fn wait_within(limit: Duration, description: &str, mut ready: impl FnMut() -> bool) {
+    timeout(limit, async {
         while !ready() {
             sleep(Duration::from_millis(50)).await;
         }
@@ -382,6 +386,275 @@ async fn android_gallery_image_reaches_mac_history_and_live_clipboard_under_limi
         .is_none());
     phone.shutdown();
     mac.shutdown();
+}
+
+// The engine resolves the download directory before saving. Temporary directories
+// may use an alias such as /var on macOS or a non-verbatim path on Windows.
+fn canonical_download(directory: &Path, saved: &Path) -> std::path::PathBuf {
+    let directory = directory.canonicalize().unwrap();
+    let saved = saved.canonicalize().unwrap();
+    assert!(
+        saved.starts_with(&directory),
+        "saved outside the test download directory"
+    );
+    saved
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
+    let (src, dst, other) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let phone = UniSyncEngine::start(config(src.path(), PlatformKind::Android))
+        .await
+        .unwrap();
+    let receiver = config(dst.path(), PlatformKind::MacOs);
+    let download_dir = receiver.download_dir.clone();
+    let mac = UniSyncEngine::start(receiver).await.unwrap();
+    let pc = UniSyncEngine::start(config(other.path(), PlatformKind::Windows))
+        .await
+        .unwrap();
+    let large = std::env::var_os("UNISYNC_QA_LARGE_FILES").is_some();
+    if !large {
+        pair(&phone, &mac).await;
+        pair(&phone, &pc).await;
+    }
+    mac.set_clipboard_download_policy(TEXT, false).unwrap();
+
+    // Exercise the original and its smaller inline preview independently. The
+    // large-file run also crosses the Android byte-array limit.
+    let mib = if large { 17 } else { 1 };
+    let mut original = vec![17; (mib * MIB) as usize];
+    original.extend_from_slice(b"last line of the scrolling screenshot");
+    let clip = phone
+        .capture_screenshot_with_preview(
+            original.clone(),
+            "image/png".into(),
+            false,
+            Some(b"preview".to_vec()),
+            || Ok(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let blob = clip.representations[0].blob_ref.as_ref().unwrap();
+    let path = phone
+        .pull_remote_blob_to_path(
+            clip.id,
+            blob.blob_hash,
+            blob.total_size_bytes,
+            None,
+            src.path().join("scroll.png"),
+        )
+        .await
+        .unwrap();
+    if large {
+        // Match the emulator fixture: a local screenshot predates joining, and the
+        // phone learns a direct address for both existing members of the Circle.
+        pair(&mac, &pc).await;
+        pair(&pc, &phone).await;
+        wait_for("Mac knows about the phone", || {
+            mac.active_members().len() == 3
+        })
+        .await;
+        pair(&mac, &phone).await;
+    }
+    timeout(Duration::from_secs(20), async {
+        while phone.connected_peers().await.len() != 2 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both devices must be online");
+    let mut paths = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let offer = phone
+            .send_clip_files_to_peer(mac.device_id(), vec![path.clone()], None, vec![clip.id])
+            .await
+            .unwrap();
+        let id = offer.transfer_id;
+        wait_for("offer at the selected Mac", || {
+            mac.get_transfer(id).is_some()
+        })
+        .await;
+        mac.accept_transfer(id, None).await.unwrap();
+        wait_for("receipts at both ends", || {
+            [phone.as_ref(), mac.as_ref()].iter().all(|engine| {
+                engine
+                    .get_transfer(id)
+                    .is_some_and(|t| t.status == TransferStatus::Completed)
+            })
+        })
+        .await;
+        let receipt = mac.get_transfer(id).unwrap();
+        assert_eq!(receipt.saved_paths.len(), 1);
+        assert!(paths.insert(canonical_download(&download_dir, &receipt.saved_paths[0])));
+        assert!(std::fs::read(&receipt.saved_paths[0]).unwrap() == original);
+        assert!(!has_history(&mac, &clip));
+        assert!(!has_history(&pc, &clip));
+        assert!(pc.list_transfers().is_empty());
+    }
+    // Later receipts must leave the earlier downloads intact.
+    for path in paths {
+        assert!(std::fs::read(path).unwrap() == original);
+    }
+    pc.shutdown();
+    mac.shutdown();
+    phone.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "run alongside the isolated Android instrumentation test on the same host"]
+async fn receive_emulator_scroll_capture() {
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // This socket is only for the test fixture. File offers, acceptance and
+    // receipts use the real Android share sheet, JNI and paired QUIC transport.
+    let port: u16 = std::env::var("UNISYNC_ANDROID_TEST_PORT")
+        .expect("set the emulator fixture port")
+        .parse()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    // Keep fixture coordination on loopback even on physical hardware. Only
+    // bind QUIC to a specific private interface when explicitly requested.
+    let bind_ip = std::env::var("UNISYNC_ANDROID_TEST_LAN")
+        .map(|ip| ip.parse::<Ipv4Addr>().expect("invalid test interface"))
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+    assert!(bind_ip.is_loopback() || bind_ip.is_private());
+    let (dst, other) = (tempdir().unwrap(), tempdir().unwrap());
+    let mut receiver = config(dst.path(), PlatformKind::MacOs);
+    receiver.bind_addr = SocketAddr::from((bind_ip, 0));
+    let download_dir = receiver.download_dir.clone();
+    receiver.auto_accept_file_transfers = false;
+    let mac = UniSyncEngine::start(receiver).await.unwrap();
+    let mut bystander = config(other.path(), PlatformKind::Windows);
+    bystander.bind_addr = SocketAddr::from((bind_ip, 0));
+    bystander.auto_accept_file_transfers = true;
+    let other_downloads = bystander.download_dir.clone();
+    std::fs::create_dir_all(&other_downloads).unwrap();
+    let pc = UniSyncEngine::start(bystander).await.unwrap();
+    pair(&mac, &pc).await;
+    mac.set_clipboard_download_policy(TEXT, false).unwrap();
+    let (mut channel, _) = timeout(Duration::from_secs(300), listener.accept())
+        .await
+        .expect("the Android instrumentation test did not connect")
+        .unwrap();
+    let mut scroll = [0; 32];
+    let mut restored = [0; 32];
+    for hash in [&mut scroll, &mut restored] {
+        timeout(Duration::from_secs(10), channel.read_exact(hash))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_ne!(scroll, restored);
+    // Pair directly over the selected test interface for each peer. The device
+    // must see both online before it offers the file to just the Mac.
+    let limit = Duration::from_secs(90);
+    for host in [&pc, &mac] {
+        let offer = host.start_pairing_acceptor(PairingMode::Pin6, 120).unwrap();
+        let reply = format!(
+            "{} {}\n",
+            host.local_quic_addr().port(),
+            offer.pin6.unwrap()
+        );
+        channel.write_all(reply.as_bytes()).await.unwrap();
+        wait_within(limit, "all devices in one Circle", || {
+            mac.active_members().len() == 3 && pc.active_members().len() == 3
+        })
+        .await;
+    }
+    drop(listener);
+
+    let mut received = std::collections::HashMap::new();
+    let offers = [vec![scroll], vec![scroll], vec![scroll, restored]];
+    for (index, mut expected) in offers.into_iter().enumerate() {
+        wait_within(limit, "Android file offer", || {
+            mac.list_transfers()
+                .iter()
+                .any(|t| t.status == TransferStatus::Offered)
+        })
+        .await;
+        let id = mac
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.status == TransferStatus::Offered)
+            .unwrap()
+            .transfer_id;
+        let accepted = mac.accept_transfer(id, None).await.unwrap();
+        let receipt = timeout(limit, async {
+            loop {
+                if let Some(current) = mac
+                    .get_transfer(id)
+                    .filter(|t| t.status == TransferStatus::Completed)
+                {
+                    return current;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let state = mac.get_transfer(id).expect("accepted offer disappeared");
+            panic!(
+                "Offer {} timed out on Mac. {:?}, {}/{} bytes, {}/{} files, error={:?}, peer={:?}",
+                index + 1,
+                state.status,
+                state.transferred_bytes,
+                state.total_bytes,
+                state.completed_files,
+                state.total_files,
+                state.error,
+                mac.peer_diagnostics(accepted.peer_device_id),
+            )
+        });
+        assert_eq!(receipt.saved_paths.len(), expected.len());
+        assert_eq!(receipt.total_files as usize, expected.len());
+        assert_eq!(receipt.completed_files, receipt.total_files);
+        let mut actual = Vec::new();
+        let mut saved_bytes = 0u64;
+        for path in &receipt.saved_paths {
+            let path = canonical_download(&download_dir, path);
+            let bytes = std::fs::read(&path).unwrap();
+            saved_bytes += bytes.len() as u64;
+            let hash = <[u8; 32]>::from(Sha256::digest(&bytes));
+            let extension = path.extension().and_then(|ext| ext.to_str());
+            if hash == scroll {
+                assert_eq!(extension, Some("png"));
+                assert!(bytes.len() as u64 > 16 * MIB);
+            } else {
+                assert!(matches!(extension, Some("jpg" | "jpeg")));
+            }
+            assert!(received.insert(path, hash).is_none(), "reused a saved file");
+            actual.push(hash);
+        }
+        assert_eq!(receipt.total_bytes, saved_bytes);
+        assert_eq!(receipt.transferred_bytes, saved_bytes);
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+    let confirmed = timeout(limit, channel.read_u8()).await.unwrap().unwrap();
+    assert_eq!(confirmed, 1);
+    assert_eq!(mac.list_transfers().len(), 3);
+    assert_eq!(received.len(), 4);
+    for (path, expected) in received {
+        let saved = std::fs::read(path).unwrap();
+        assert_eq!(<[u8; 32]>::from(Sha256::digest(saved)), expected);
+    }
+    assert!(pc.list_transfers().is_empty());
+    assert!(std::fs::read_dir(other_downloads).unwrap().next().is_none());
+    for engine in [&mac, &pc] {
+        assert!(engine
+            .search(&SearchFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+        engine.shutdown();
+    }
 }
 
 #[tokio::test]

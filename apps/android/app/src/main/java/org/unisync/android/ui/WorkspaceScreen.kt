@@ -22,7 +22,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -38,8 +37,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.ClipActionRow
+import org.unisync.android.ui.components.SettingsDivider
+import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
@@ -111,7 +114,10 @@ internal fun WorkspaceHome(
 ) {
     LazyColumn(
         state = listState, modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(UniSyncSpacing.screen),
+        contentPadding = PaddingValues(
+            start = UniSyncSpacing.screen, top = UniSyncSpacing.screen, end = UniSyncSpacing.screen,
+            bottom = UniSyncSpacing.screen + LocalDockInset.current
+        ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
         item {
@@ -186,30 +192,40 @@ internal fun WorkspaceDetail(
 }
 
 @Composable
-internal fun SyncClipMenu(id: String, peers: List<PeerInfo>, actions: ClipActions) {
-    val targets = peers.filterNot { it.isSelf }
+internal fun SyncClipMenu(item: PasteItem, peers: List<PeerInfo>, actions: ClipActions) {
+    val targets = peers.filterNot { it.isSelf || it.deviceId in item.gatedPeerIds }
     if (targets.isEmpty()) return
     var expanded by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     Box {
-        TextButton(enabled = !sending, onClick = { expanded = true }) { Text("Sync to device") }
+        ClipActionRow(
+            if (sending) "Syncing…" else "Sync to device", UniSyncIcons.Circle,
+            subtitle = if (item.isAttachment) "Syncs clip history. Use Share to send the original." else null,
+            enabled = !sending, trailing = UniSyncIcons.Expand
+        ) { expanded = true }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             targets.forEach { peer ->
-                DropdownMenuItem(text = { Text(peer.deviceName) }, onClick = {
+                DropdownMenuItem(text = {
+                    Column {
+                        Text(peer.deviceName)
+                        Text(if (peer.connected) "Online" else "Offline",
+                            style = MaterialTheme.typography.bodySmall, color = UniSyncTheme.colors.text.secondary)
+                    }
+                }, onClick = {
                     expanded = false
                     sending = true
                     scope.launch {
                         val result = withContext(Dispatchers.IO) {
                             runCatching {
                                 UniSyncBridge.workspace("workspace.sync",
-                                    JSONObject().put("item_id", id).put("device_id", peer.deviceId)
+                                    JSONObject().put("item_id", item.id).put("device_id", peer.deviceId)
                                 ).getBoolean("acknowledged")
                             }
                         }
                         sending = false
                         actions.message(result.fold(
-                            onSuccess = { if (it) "Synced to ${peer.deviceName}" else "Waiting for ${peer.deviceName} to confirm" },
+                            onSuccess = { if (it) "History confirmed by ${peer.deviceName}" else "Waiting for ${peer.deviceName} to confirm" },
                             onFailure = { it.message ?: "Couldn’t sync this clip" }
                         ))
                     }
@@ -217,4 +233,5 @@ internal fun SyncClipMenu(id: String, peers: List<PeerInfo>, actions: ClipAction
             }
         }
     }
+    SettingsDivider()
 }

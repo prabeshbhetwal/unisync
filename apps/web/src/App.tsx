@@ -413,6 +413,7 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
               textIsPreview: incoming.textIsPreview,
             } : {}),
             updated: clipRevision(incoming),
+            copied: Math.max(existing.copied ?? existing.created, incoming.copied ?? incoming.created),
             pinned: incoming.pinned,
             tags: incoming.tags,
             space: resolveClipSpace(incoming),
@@ -424,6 +425,15 @@ export function createRelaySessionRuntime(deps: RelaySessionRuntimeDeps) {
           };
           byId.set(incoming.id, merged);
           toSave.set(incoming.id, merged);
+          if (!roundAddedIds.has(incoming.id)) roundUpdatedIds.add(incoming.id);
+        } else if (incoming.copied !== undefined &&
+          incoming.copied > (existing.copied ?? existing.created) &&
+          incoming.copied <= clipRevision(incoming)) {
+          // A legacy peer may have delivered this edit without its copy time.
+          // Recover only that field, preserving newer content and local promotions.
+          const recovered = { ...existing, copied: incoming.copied };
+          byId.set(incoming.id, recovered);
+          toSave.set(incoming.id, recovered);
           if (!roundAddedIds.has(incoming.id)) roundUpdatedIds.add(incoming.id);
         }
       }
@@ -1181,13 +1191,13 @@ export default function App() {
             otpInfo: { ...list[index].otpInfo!, consumedAtMs: Date.now() },
           });
         }
-        notify(
-          list.length === 1
-            ? list[index].otpInfo && !list[index].otpDismissed
-              ? "Verification code copied"
-              : "Copied to clipboard"
-            : "Copied " + (index + 1) + " of " + list.length,
-        );
+        const item = list[index];
+        if (list.length > 1) notify("Copied " + (index + 1) + " of " + list.length);
+        else if (item.otpInfo && !item.otpDismissed) notify("Verification code copied");
+        else if ((item.kind === "image" || item.kind === "file") && (plainOnly || !item.blob))
+          notify("File name copied");
+        else if (item.kind === "image" && item.lazy) notify("Image preview copied");
+        else notify("Copied to clipboard");
       }
       setPendingCopy(null);
       return true;

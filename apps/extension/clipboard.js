@@ -1,4 +1,4 @@
-// Generated from apps/web/src/clips.ts by sync-design.mjs.
+// Shared clip helpers adapted from apps/web/src/clips.ts, with extension-specific Space rules.
 export const kinds = [
     "text",
     "url",
@@ -740,13 +740,7 @@ export function rankOtpsForHostname(items, hostname, now = Date.now()) {
         if (isOtpExpired(item, now))
             continue;
         const score = domainMatchScore(hostname, otp.domainHint, otp.serviceName);
-        const ts = item.updated ??
-            item.updatedAt ??
-            item.updated_ms ??
-            item.created ??
-            item.createdAt ??
-            item.created_ms ??
-            0;
+        const ts = clipTimestamp(item);
         scored.push({ item, score, ts, conf: otp.confidence ?? 0 });
     }
     scored.sort((a, b) => b.score - a.score || b.ts - a.ts || b.conf - a.conf);
@@ -1109,7 +1103,9 @@ export function clip(text, kind = classify(text), source = "Browser", detectOtp 
     return base;
 }
 export function clipTimestamp(item) {
-    return item.updated ?? item.created;
+    return Math.max(item.promotedAt ?? 0, item.copied ?? item.copiedAt ?? item.copied_ms ??
+        item.created ?? item.createdAt ?? item.created_ms ??
+        item.updated ?? item.updatedAt ?? item.updated_ms ?? 0);
 }
 export function promoteClipInList(clips, id, now = Date.now()) {
     const maxTs = clips.reduce((max, item) => Math.max(max, clipTimestamp(item)), 0);
@@ -1119,7 +1115,7 @@ export function promoteClipInList(clips, id, now = Date.now()) {
         if (item.id !== id)
             return item;
         matched = true;
-        return { ...item, updated: bumped };
+        return { ...item, promotedAt: bumped };
     });
     if (!matched)
         return [...clips];

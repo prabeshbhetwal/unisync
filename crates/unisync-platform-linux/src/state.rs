@@ -1421,6 +1421,7 @@ mod tests {
             origin_device_id: dev_remote,
             created_hlc: HlcTimestamp::new(ms, 0, dev_remote),
             updated_hlc: HlcTimestamp::new(ms, 0, dev_remote),
+            copied_hlc: None,
             primary_type: pt,
             content_hash: [4; 32],
             representations: vec![PasteRepresentation {
@@ -1605,6 +1606,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: [0x42; 32],
             representations: vec![PasteRepresentation {
@@ -1800,6 +1802,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: [0x11; 32],
             representations: vec![PasteRepresentation {

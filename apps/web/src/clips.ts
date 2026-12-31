@@ -188,6 +188,7 @@ export interface Clip {
   fileManifest?: FileManifestEntry[];
   created: number;
   updated?: number;
+  copied?: number;
   promotedAt?: number;
   textIsPreview?: boolean;
   source: string;
@@ -805,6 +806,10 @@ export function domainMatchScore(
 
 export interface RankableOtpItem {
   id: string;
+  copied?: number;
+  copiedAt?: number;
+  copied_ms?: number;
+  promotedAt?: number;
   otpInfo?: OtpInfo;
   otp_info?: unknown;
   expiresAtMs?: number;
@@ -828,14 +833,12 @@ export function rankOtpsForHostname<T extends RankableOtpItem>(
     if (!otp || !otp.normalizedCode) continue;
     if (isOtpExpired(item, now)) continue;
     const score = domainMatchScore(hostname, otp.domainHint, otp.serviceName);
-    const ts =
-      item.updated ??
-      item.updatedAt ??
-      item.updated_ms ??
-      item.created ??
-      item.createdAt ??
-      item.created_ms ??
-      0;
+    const ts = Math.max(
+      item.promotedAt ?? 0,
+      item.copied ?? item.copiedAt ?? item.copied_ms ??
+        item.created ?? item.createdAt ?? item.created_ms ??
+        item.updated ?? item.updatedAt ?? item.updated_ms ?? 0,
+    );
     scored.push({ item, score, ts, conf: otp.confidence ?? 0 });
   }
   scored.sort(
@@ -1233,8 +1236,8 @@ export function clipRevision(item: Pick<Clip, "created" | "updated">) {
   return item.updated ?? item.created;
 }
 
-export function clipTimestamp(item: Pick<Clip, "created" | "updated" | "promotedAt">) {
-  return Math.max(clipRevision(item), item.promotedAt ?? 0);
+export function clipTimestamp(item: Pick<Clip, "created" | "copied" | "promotedAt">) {
+  return Math.max(item.copied ?? item.created, item.promotedAt ?? 0);
 }
 
 export function promoteClipInList(
@@ -1405,6 +1408,9 @@ export async function copyClip(item: Clip, textOnly = false) {
   if (item.textIsPreview) {
     throw Error("Only a preview is available. Copy the full clip on the sending device.");
   }
+  if ((item.kind === "image" || item.kind === "file") && (textOnly || !item.blob)) {
+    return navigator.clipboard.writeText(item.name || item.text);
+  }
   if (!textOnly && item.blob) {
     if (item.kind === "image" && typeof ClipboardItem !== "undefined") {
       const png =
@@ -1452,7 +1458,20 @@ async function toPng(blob: Blob): Promise<Blob> {
   );
 }
 
+export function downloadName(item: Clip): string | undefined {
+  if ((item.kind === "image" || item.kind === "file") && !item.blob) return;
+  if (item.kind === "image" && item.lazy && item.blob) {
+    // The relay preview can have a different format from the original.
+    const ext = item.blob.type === "image/jpeg" ? "jpg" : item.blob.type.slice("image/".length);
+    const stem = (item.name || "image").replace(/\.[^.]+$/, "") || "image";
+    return stem + "-preview." + ext;
+  }
+  return item.name || "clip." + (item.kind === "html" ? "html" : "txt");
+}
+
 export function download(item: Clip) {
+  const name = downloadName(item);
+  if (!name) return;
   const blob =
     item.blob ||
     new Blob([item.text], {
@@ -1461,8 +1480,7 @@ export function download(item: Clip) {
   const url = URL.createObjectURL(blob),
     link = document.createElement("a");
   link.href = url;
-  link.download =
-    item.name || "clip." + (item.kind === "html" ? "html" : "txt");
+  link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
@@ -1792,13 +1810,14 @@ export function getPrimaryQuickAction(
     }
     return { id: "copy", label: "Copy URL" };
   }
+  if ((item.kind === "file" || item.kind === "image") && !item.blob) {
+    return { id: "copy-plain", label: "Copy name" };
+  }
   if (item.kind === "file") {
-    return item.lazy && !item.blob
-      ? { id: "copy-plain", label: "Copy name" }
-      : { id: "download", label: "Download" };
+    return { id: "download", label: "Download" };
   }
   if (item.kind === "image") {
-    return { id: "copy", label: "Copy PNG" };
+    return { id: "copy", label: item.lazy ? "Copy preview" : "Copy PNG" };
   }
   if (item.kind === "code") {
     const lang = language(item.text);

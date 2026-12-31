@@ -1951,6 +1951,7 @@ mod tests {
             origin_device_id: DeviceId([0x11; 16]),
             created_hlc: HlcTimestamp::new(now_ms(), 1, DeviceId([0x11; 16])),
             updated_hlc: HlcTimestamp::new(now_ms(), 1, DeviceId([0x11; 16])),
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: *blake3::hash(&bytes).as_bytes(),
             representations: vec![PasteRepresentation {

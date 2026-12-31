@@ -287,6 +287,7 @@ async fn e2e_ephemeral_expiry_filtering_and_purge_event() {
         origin_device_id: dev,
         created_hlc: hlc,
         updated_hlc: hlc,
+        copied_hlc: None,
         primary_type: PasteType::Text,
         content_hash: *blake3::hash(b"112233").as_bytes(),
         representations: vec![PasteRepresentation {

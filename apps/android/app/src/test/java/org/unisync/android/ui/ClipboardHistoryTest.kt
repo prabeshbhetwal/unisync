@@ -111,6 +111,33 @@ class ClipboardHistoryTest {
     }
 
     @Test
+    fun firstLoadWaitsForProfileStartupAndQueriesOnlyTheLatestSearch() = runBlocking {
+        val starting = CompletableDeferred<Unit>()
+        val ready = CompletableDeferred<Unit>()
+        val queries = mutableListOf<String>()
+        val history = ClipboardHistory("", ClipFilter.ALL, null, awaitStartup = {
+            starting.complete(Unit)
+            ready.await()
+        }) { _, args ->
+            queries.add(args.getString("query"))
+            page(listOf(image(42)))
+        }
+        val initial = launch { history.load() }
+        withTimeout(5_000) { starting.await() }
+        assertTrue(history.loading)
+        assertFalse(history.failed)
+        assertTrue(queries.isEmpty())
+        val search = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { history.search("capture") }
+        ready.complete(Unit)
+        initial.join()
+        search.join()
+        assertEquals(listOf("capture"), queries)
+        assertFalse(history.failed)
+        assertFalse(history.loading)
+        assertEquals("image-42", history.visibleItems(0).single().id)
+    }
+
+    @Test
     fun missingNativeBridgeFailsClosedAndRetryStartsAtTheHead() = runBlocking {
         var available = false
         val history = ClipboardHistory("", ClipFilter.ALL, null) { _, args ->

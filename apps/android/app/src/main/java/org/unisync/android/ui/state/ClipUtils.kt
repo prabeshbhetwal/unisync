@@ -351,7 +351,7 @@ fun isToday(thenMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
         a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
 }
 
-/** Promotes a re-copied clip into canonical history order (`isPinned DESC, updatedMs DESC`) without duplicates. */
+/** Merge a re-copied clip without letting newer metadata reorder older copies. */
 fun promotePasteItemInList(items: List<PasteItem>, promoted: PasteItem): List<PasteItem> {
     val updated = buildList(items.size + 1) {
         add(promoted)
@@ -359,7 +359,9 @@ fun promotePasteItemInList(items: List<PasteItem>, promoted: PasteItem): List<Pa
     }
     return updated.sortedWith(
         compareByDescending<PasteItem> { it.isPinned }
-            .thenByDescending { it.updatedMs }
+            .thenByDescending { it.copiedMs }
+            .thenByDescending { it.copiedLogical }
+            .thenByDescending { it.id }
     )
 }
 

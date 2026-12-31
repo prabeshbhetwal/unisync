@@ -40,6 +40,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBinder
 import org.robolectric.util.ReflectionHelpers
+import org.unisync.android.BuildConfig
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.MAX_IMAGE_BYTES
@@ -337,7 +338,7 @@ class ShizukuCaptureTest {
         val gallery = ClipData.newRawUri("Gallery", Uri.parse("content://gallery/photo"))
         assertNull(bridgePayload(context, gallery, false))
         assertEquals(1, bridgePayload(context, gallery, true)?.attachments?.size)
-        for (uri in listOf("file:///private", "content://org.unisync.android.fileprovider/private")) {
+        for (uri in listOf("file:///private", "content://${BuildConfig.APPLICATION_ID}.fileprovider/private")) {
             assertNull(bridgePayload(context, ClipData.newRawUri("Other", Uri.parse(uri)), true))
         }
     }

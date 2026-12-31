@@ -143,7 +143,7 @@ struct PasteDetailSheet: View {
                     ClipSpaceControls(itemID: item.id) { close() }
                         .disabled(hasUnsavedChanges || operation != nil)
                     TitledSection("Workspace") {
-                        SyncClipMenu(itemID: item.id)
+                        SyncClipMenu(itemID: item.id, isAttachment: attachment)
                         Button("Send to team") { sharingWithTeam = true }
                         NavigationLink("Copied Stack") {
                             CopiedStackView(initialIDs: [item.id.uuidString]).navigationTitle("Copied Stack")
@@ -367,8 +367,8 @@ struct PasteDetailSheet: View {
                     if let app = item.sourceApp { LabeledContent("App", value: app) }
                     LabeledContent("Captured", value: item.createdAt.formatted())
                         .monospacedDigit()
-                    if liveItem.updatedAt.timeIntervalSince(item.createdAt) > 1 {
-                        LabeledContent("Last copied", value: liveItem.updatedAt.formatted())
+                    if liveItem.copiedAt.timeIntervalSince(item.createdAt) > 1 {
+                        LabeledContent("Last copied", value: liveItem.copiedAt.formatted())
                             .monospacedDigit()
                     }
                 }

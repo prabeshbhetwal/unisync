@@ -333,6 +333,7 @@ async fn e2e_relay_binary_auth_persistence_across_restart_and_decrypt() {
         origin_device_id: DeviceId([0x22; 16]),
         created_hlc: HlcTimestamp::new(1_750_000_000_000, 1, DeviceId([0x22; 16])),
         updated_hlc: HlcTimestamp::new(1_750_000_000_000, 1, DeviceId([0x22; 16])),
+        copied_hlc: None,
         primary_type: PasteType::Text,
         content_hash: *blake3::hash(&bytes).as_bytes(),
         representations: vec![PasteRepresentation {

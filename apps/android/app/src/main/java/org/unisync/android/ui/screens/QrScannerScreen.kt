@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import org.unisync.android.ui.components.LocalDockInset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -103,6 +104,7 @@ fun QrScannerScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
+                    .padding(bottom = LocalDockInset.current)
                     .padding(UniSyncSpacing.screen),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -367,7 +369,8 @@ private fun CameraScannerViewport(
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+                .then(if (LocalDockInset.current > 0.dp) Modifier.padding(bottom = LocalDockInset.current)
+                    else Modifier.navigationBarsPadding())
                 .padding(horizontal = 24.dp, vertical = 32.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xFF0B0D12).copy(alpha = 0.78f))

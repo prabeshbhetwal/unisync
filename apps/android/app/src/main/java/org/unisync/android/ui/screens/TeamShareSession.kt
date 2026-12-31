@@ -16,6 +16,7 @@ internal class ShareDraft(
 ) {
     val state = ShareDraftState(caption)
     val session = TeamShareSession(scope, repository, state, onDone)
+    val circleSession = CircleShareSession(scope, state, onDone)
 }
 
 /** Main-thread owner of one submission. Undo replaces the poller without extending its deadline. */

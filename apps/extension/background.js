@@ -336,6 +336,18 @@ function buildNativeListPayload({ query, smart_lens, smartLens, pinned_only, pin
   return payload;
 }
 
+function wireCopyTime(raw, createdMs) {
+  const ms = Number(raw.copied_ms ?? raw.copiedAt ?? createdMs);
+  const logical = Number(raw.copied_logical ?? 0);
+  if (!Number.isSafeInteger(ms) || ms < createdMs) {
+    return { copied_ms: createdMs, copied_logical: 0 };
+  }
+  return {
+    copied_ms: ms,
+    copied_logical: Number.isSafeInteger(logical) && logical >= 0 ? logical : 0,
+  };
+}
+
 function normalizeWireClipItem(raw, fromDesktop = true) {
   if (!raw || typeof raw !== "object") return null;
   const otpNorm = raw.otp_info || raw.otpInfo ? normalizeWireOtpItem(raw, fromDesktop) : null;
@@ -368,6 +380,7 @@ function normalizeWireClipItem(raw, fromDesktop = true) {
     updatedAt: updatedMs,
     created_ms: createdMs,
     updated_ms: updatedMs,
+    ...wireCopyTime(raw, createdMs),
     space,
     space_id: space === "work" ? 1 : 0,
     smartLens: raw.smart_lens || raw.smartLens || undefined,
@@ -550,6 +563,7 @@ function normalizeWireOtpItem(raw, fromDesktop = false) {
     space: normalizeSpace(raw.space ?? raw.space_id ?? raw.spaceId, "personal"),
     created_ms: createdMs,
     updated_ms: updatedMs,
+    ...wireCopyTime(raw, createdMs),
     createdAt: createdMs,
     updatedAt: updatedMs,
     expires_at_ms: expiresAtMs,
@@ -584,6 +598,26 @@ function isExactHost(item, hostname) {
   return normalizeHostname(info?.domain_hint || info?.domainHint) === normalizeHostname(hostname);
 }
 
+function copiedTime(item) {
+  return item.copied_ms ?? item.copiedAt ?? item.created_ms ?? item.createdAt ??
+    item.updated_ms ?? item.updatedAt ?? 0;
+}
+
+function newestCopyFirst(a, b) {
+  return copiedTime(b) - copiedTime(a) || (b.copied_logical ?? 0) - (a.copied_logical ?? 0);
+}
+
+function markVaultCopy(item, items, now) {
+  // Two captures can arrive in the same millisecond. Advance only on a real copy.
+  const stamp = items.reduce((next, entry) => Math.max(next, copiedTime(entry) + 1), now);
+  item.copiedAt = stamp;
+  item.updatedAt = Math.max(stamp, item.updatedAt ?? item.updated_ms ?? 0);
+  // Normalize any imported desktop fields to the vault's local representation.
+  delete item.copied_ms;
+  delete item.copied_logical;
+  delete item.updated_ms;
+}
+
 // Codes for the current site first, the exact host before the rest of the site,
 // then the newest.
 function rankOtpItems(items, hostname, now = Date.now()) {
@@ -601,7 +635,7 @@ function rankOtpItems(items, hostname, now = Date.now()) {
       (a, b) =>
         Number(b.site_match) - Number(a.site_match) ||
         Number(isExactHost(b, hostname)) - Number(isExactHost(a, hostname)) ||
-        (b.updated_ms ?? b.created_ms ?? 0) - (a.updated_ms ?? a.created_ms ?? 0),
+        newestCopyFirst(a, b),
     );
 }
 
@@ -1223,16 +1257,17 @@ async function dispatchVault(msg) {
       );
       const previous = existing >= 0 ? items.splice(existing, 1)[0] : null;
       const id = previous?.id || crypto.randomUUID();
-      const stamp = Date.now();
       createdId = id;
-      items.unshift({
+      const capture = {
         ...item,
         id,
         space: normalizeSpace(item.space ?? item.space_id ?? previous?.space, "personal"),
         pinned: previous?.pinned || false,
-        createdAt: previous?.createdAt || stamp,
-        updatedAt: stamp,
-      });
+        createdAt: previous?.createdAt ?? previous?.created_ms ?? now,
+        ...(previous?.tags ? { tags: previous.tags } : {}),
+      };
+      markVaultCopy(capture, items, previous ? Math.max(now, copiedTime(previous) + 1) : now);
+      items.unshift(capture);
       changed = true;
       break;
     }
@@ -1247,11 +1282,7 @@ async function dispatchVault(msg) {
     case "PROMOTE_ITEM": {
       const item = items.find((i) => i.id === msg.id && !i.removedUntil);
       if (item) {
-        const maxTs = items.reduce(
-          (max, entry) => Math.max(max, entry.updatedAt ?? entry.createdAt ?? 0),
-          0,
-        );
-        item.updatedAt = Math.max(Date.now(), maxTs + 1);
+        markVaultCopy(item, items, now);
         changed = true;
       }
       break;
@@ -1306,12 +1337,14 @@ async function dispatchVault(msg) {
   items.sort(
     (a, b) =>
       Number(b.pinned) - Number(a.pinned) ||
-      (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt),
+      newestCopyFirst(a, b),
   );
   let recent = 0;
-  const kept = items.filter(
-    (i) => i.pinned || i.removedUntil || ++recent <= limit,
-  );
+  // Undo and unpin can return an older item to a full recent list. Keep it
+  // at its original position until another capture needs the space.
+  const kept = msg.type === "SAVE_CLIP"
+    ? items.filter((i) => i.pinned || i.removedUntil || ++recent <= limit)
+    : items;
   if (changed) await putEncryptedItems(kept, unreadable);
   const cachedProbe = await readCachedProbe();
   const extra = await extension.storage.local.get(["unisync_last_update_check"]);

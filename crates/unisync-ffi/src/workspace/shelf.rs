@@ -1146,6 +1146,8 @@ fn shelf_clip_to_json(
         "origin_device_name": origin_name,
         "created_ms": rec.created_hlc.physical_ms,
         "updated_ms": rec.updated_hlc.physical_ms,
+        "copied_ms": rec.last_copied_hlc().physical_ms,
+        "copied_logical": rec.last_copied_hlc().logical,
         "updated_device_id": rec.updated_hlc.node_id.to_hex(),
         "primary_type": format!("{:?}", rec.primary_type),
         "preview_text": rec.plain_text_preview().unwrap_or_default(),

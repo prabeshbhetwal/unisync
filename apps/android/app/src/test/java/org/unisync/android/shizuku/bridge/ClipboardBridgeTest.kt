@@ -31,6 +31,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowClipboardManager
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.shadows.ShadowProcess
+import org.unisync.android.BuildConfig
 import org.unisync.android.clipboard.OWN_CLIP_EXTRA
 import org.unisync.android.clipboard.SENSITIVE_EXTRA
 import java.io.File
@@ -361,7 +362,7 @@ class ClipboardBridgeTest {
     fun noFilePathsCrossUserAuthoritiesOrOversizeBinderPayloads() {
         for (value in listOf("file:///secret", "content://10@media/file", "content://10%40media/file",
             "content:///no-authority", "content://a/" + "x".repeat(4096), "data:image/png;base64,AA",
-            "content://org.unisync.android.fileprovider/own")
+            "content://${BuildConfig.APPLICATION_ID}.fileprovider/own")
         ) {
             assertNull(selectClip(ClipData.newRawUri(null, Uri.parse(value))))
         }

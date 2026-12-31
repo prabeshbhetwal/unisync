@@ -204,7 +204,7 @@ const Picture = memo(function Picture({ item }: { item: Clip }) {
       </span>
       <span className={"pill " + (item.lazy ? "lazy" : "cached")}>
         {item.lazy ? <CloudIcon size={12} /> : <HardDriveIcon size={12} />}
-        {item.lazy ? "Preview" : "Cached"}
+        {!item.blob ? "Name only" : item.lazy ? "Preview" : "Cached"}
       </span>
     </div>
   );

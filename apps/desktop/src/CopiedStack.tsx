@@ -26,6 +26,7 @@ import {
 import { ClipContextMenu } from "./ClipContextMenu";
 import { openClipFile } from "./file-actions";
 import { resolveClipSpace } from "./history";
+import { compareCopyRecency, lastCopiedMs } from "./types";
 import { useOtpMasking } from "./otp-mask";
 import { useOverlayMessage } from "./OverlayMessage";
 import { useListChoice } from "./list-choice";
@@ -376,7 +377,7 @@ function VisibleCopiedStack({
     }
 
     // Sort chronologically, then auto-pin freshest unexpired 2FA OTP to Slot 1
-    const sorted = [...list].sort((a, b) => b.updated_ms - a.updated_ms);
+    const sorted = [...list].sort(compareCopyRecency);
     const otpIdx = sorted.findIndex(
       (it) => Boolean(it.otp_info) && (!it.expires_at_ms || it.expires_at_ms > nowMs),
     );
@@ -1238,7 +1239,7 @@ function VisibleCopiedStack({
     if (item.primary_type === "Color" && item.color_info) {
       return {
         title: item.color_info.hex.toUpperCase(),
-        sub: `rgb(${item.color_info.r}, ${item.color_info.g}, ${item.color_info.b}) · ${item.origin_device_name} · ${formatTimeShort(item.updated_ms, nowMs)}`,
+        sub: `rgb(${item.color_info.r}, ${item.color_info.g}, ${item.color_info.b}) · ${item.origin_device_name} · ${formatTimeShort(lastCopiedMs(item), nowMs)}`,
         subColor: "var(--ink-3)",
         otpProgress: null,
       };
@@ -1272,7 +1273,7 @@ function VisibleCopiedStack({
     }
     return {
       title: firstLine(item.preview_text) || "Empty clip",
-      sub: `${item.primary_type === "Html" || item.primary_type === "Rtf" ? "Formatted text" : `${item.preview_text.length.toLocaleString()} ${item.preview_text.length === 1 ? "character" : "characters"}`} · ${item.origin_device_name} · ${formatTimeShort(item.updated_ms, nowMs)}`,
+      sub: `${item.primary_type === "Html" || item.primary_type === "Rtf" ? "Formatted text" : `${item.preview_text.length.toLocaleString()} ${item.preview_text.length === 1 ? "character" : "characters"}`} · ${item.origin_device_name} · ${formatTimeShort(lastCopiedMs(item), nowMs)}`,
       subColor: "var(--ink-3)",
       otpProgress: null,
     };

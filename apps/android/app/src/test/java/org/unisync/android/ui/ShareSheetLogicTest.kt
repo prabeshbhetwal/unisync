@@ -528,7 +528,8 @@ class ShareSheetLogicTest {
         val peers = listOf("one", "two").map { PeerInfo(it, it, "Android", false, true, null) }
         val result = repository.sendCircle(RuntimeEnvironment.getApplication(), batch, peers, "note")
         assertEquals(listOf("b:ticket-b", "a:ticket-a", "b:one", "a:one", "b:two", "a:two"), calls)
-        assertEquals("Confirmed 3 of 4 clip deliveries", result)
+        assertEquals("Confirmed 3 of 4 clip deliveries", result.message)
+        assertEquals(setOf("b"), result.unacknowledgedText)
     }
 
     @Test

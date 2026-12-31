@@ -9,7 +9,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
 use unisync_protocol::{
     CircleId, DeviceId, HlcTimestamp, PasteMutation, PasteRecord, PasteRepresentation, PasteType,
-    PlatformKind, ReplicaState, SharingScope, SpaceId,
+    PlatformKind, ReplicaDeleteNotice, ReplicaState, SharingScope, SpaceId,
 };
 use uuid::Uuid;
 
@@ -113,6 +113,22 @@ pub(super) fn wins<T: Serialize>(
             > blake3::hash(&encode(existing)?).as_bytes());
     }
     Ok(incoming_hlc > existing_hlc)
+}
+
+/// Copy time merges independently of metadata. Omit it from the tie-break
+/// shared with peers that predate the field.
+pub(super) fn base_wins(
+    incoming: &PasteRecord,
+    existing: &PasteRecord,
+) -> Result<bool, StorageError> {
+    if incoming.updated_hlc != existing.updated_hlc {
+        return Ok(incoming.updated_hlc > existing.updated_hlc);
+    }
+    let mut incoming = incoming.clone();
+    let mut existing = existing.clone();
+    incoming.copied_hlc = None;
+    existing.copied_hlc = None;
+    wins(incoming.updated_hlc, &incoming, existing.updated_hlc, &existing)
 }
 
 pub(super) fn scope_value(scope: SharingScope) -> i64 {
@@ -311,6 +327,63 @@ pub(super) fn replica_state(
     raw.as_deref().map(decode).transpose()
 }
 
+/// Retire only an untouched frame from this device. Keep a different clip ID
+/// for the next image because receivers cache immutable blobs by clip ID.
+pub(super) fn retire_screenshot(
+    tx: &Transaction<'_>,
+    previous: Uuid,
+    next: &PasteRecord,
+    scope: SharingScope,
+    space: i64,
+) -> Result<Option<PasteMutation>, StorageError> {
+    let Some(mut state) = replica_state(tx, previous)? else {
+        return Ok(None);
+    };
+    let old = &state.base;
+    if old.id == next.id
+        || old.origin_device_id != next.origin_device_id
+        || old.primary_type != PasteType::Image
+        || next.primary_type != PasteType::Image
+        || old.source_app_name.as_deref() != Some("Screenshot")
+        || old.source_app_name != next.source_app_name
+        || old.updated_hlc >= next.updated_hlc
+        || old.copied_hlc.is_some()
+        || state.scope != scope
+        || state.mutations.iter().any(|m| {
+            !matches!(m, PasteMutation::SetSpace { space_id: SpaceId::Work, hlc, .. }
+                if *hlc == old.updated_hlc)
+        })
+    {
+        return Ok(None);
+    }
+    let untouched: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM paste_items p JOIN replica_state s ON s.item_id = p.id
+            WHERE p.id = ?1 AND p.space_id = ?2 AND p.is_bridged = 0 AND p.received_bridge = 0
+              AND p.is_pinned = 0 AND p.is_deleted = 0 AND p.local_only_deleted = 0
+              AND (s.scope = 0 OR s.circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), ''))
+              AND NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = p.id)
+              AND NOT EXISTS (SELECT 1 FROM clipboard_descriptions WHERE item_id = p.id)
+              AND NOT EXISTS (SELECT 1 FROM clipboard_downloads WHERE item_id = p.id AND kept_offline = 1)
+              AND NOT EXISTS (SELECT 1 FROM team_staged_clips WHERE item_id = p.id)
+        )",
+        params![previous.to_string(), space],
+        |row| row.get(0),
+    )?;
+    if !untouched {
+        return Ok(None);
+    }
+    let deletion = PasteMutation::Delete {
+        item_id: previous,
+        hlc: next.updated_hlc,
+    };
+    merge_mutation(&mut state.mutations, &deletion)?;
+    save_state(tx, &state)?;
+    live::clear_live_offers(tx, previous)?;
+    write_mutated_record(tx, &materialize(&state), &deletion)?;
+    Ok(Some(deletion))
+}
+
 pub(super) fn prune_evicted_replicas(tx: &Transaction<'_>) -> Result<(), StorageError> {
     // Backfill may replace an evicted clip only with a later revision.
     {
@@ -363,6 +436,7 @@ fn retain_tombstone_mutations(state: &mut ReplicaState) {
 
 pub(super) fn promote_base(state: &mut ReplicaState, hlc: HlcTimestamp) -> Result<(), StorageError> {
     state.base.updated_hlc = hlc;
+    state.base.copied_hlc = Some(Box::new(hlc));
     merge_mutation(&mut state.mutations, &PasteMutation::Restore { item_id: state.base.id, hlc })?;
     Ok(())
 }
@@ -638,7 +712,7 @@ impl Storage {
         local_only: bool,
         legacy_remote: bool,
     ) -> Result<bool, StorageError> {
-        self.apply_mutation_with_peer(mutation, local_only, legacy_remote, None)
+        self.apply_mutation_with_peer(mutation, local_only, legacy_remote, None, None)
     }
 
     pub(crate) fn apply_legacy_remote_mutation(
@@ -646,7 +720,21 @@ impl Storage {
         mutation: &PasteMutation,
         peer_platform: PlatformKind,
     ) -> Result<bool, StorageError> {
-        self.apply_mutation_with_peer(mutation, false, true, Some(peer_platform))
+        self.apply_mutation_with_peer(mutation, false, true, Some(peer_platform), None)
+    }
+
+    /// Never create a record or queue a mutation for an item this device did
+    /// not receive. Validate provenance and apply the delete in one transaction.
+    pub(crate) fn apply_delete_notice(
+        &self, circle: CircleId, notice: &ReplicaDeleteNotice, allowed_spaces: u8,
+    ) -> Result<bool, StorageError> {
+        if notice.deleted.physical_ms > i64::MAX as u64
+            || !crate::spaces::can_sync_space_to_peer(notice.space, allowed_spaces)
+        {
+            return Ok(false);
+        }
+        let delete = PasteMutation::Delete { item_id: notice.item_id, hlc: notice.deleted };
+        self.apply_mutation_with_peer(&delete, false, false, None, Some((circle, notice, allowed_spaces)))
     }
 
     fn apply_mutation_with_peer(
@@ -655,6 +743,7 @@ impl Storage {
         local_only: bool,
         legacy_remote: bool,
         legacy_peer_platform: Option<PlatformKind>,
+        notice: Option<(CircleId, &ReplicaDeleteNotice, u8)>,
     ) -> Result<bool, StorageError> {
         if legacy_remote && matches!(mutation, PasteMutation::SetSpace { .. }) {
             return Ok(false);
@@ -699,6 +788,25 @@ impl Storage {
             return Ok(changed);
         }
         if let Some(mut state) = replica_state(&tx, id)? {
+            if let Some((circle, expected, allowed_spaces)) = notice {
+                // A SetSpace may have raced the disconnect. Both the sender's
+                // Space and our stored Space must be in the shared audience.
+                if state.base.origin_device_id != expected.origin
+                    || state.base.created_hlc != expected.created
+                    || state.scope != expected.scope
+                    || state.scope == SharingScope::Local
+                    || !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM replica_state s JOIN paste_items p ON p.id = s.item_id
+                         WHERE s.item_id = ?1 AND s.circle_id = ?2 AND (?3 & (1 << p.space_id)) != 0
+                           AND s.circle_id = (SELECT circle_id FROM circle_state WHERE id = 1)
+                           AND p.received_bridge = 0 AND p.local_only_deleted = 0)",
+                        params![id.to_string(), circle.to_hex(), allowed_spaces],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    return Ok(false);
+                }
+            }
             if matches!(mutation, PasteMutation::Restore { .. }) && is_scrubbed(&state.base) {
                 return Ok(false);
             }
@@ -754,7 +862,7 @@ impl Storage {
             return Ok(true);
         }
 
-        if raw.is_none() && !legacy_remote {
+        if notice.is_some() || (raw.is_none() && !legacy_remote) {
             return Ok(false);
         }
 
@@ -862,7 +970,7 @@ impl Storage {
         })
     }
 
-    /// Promotes an existing visible clipboard item's `updated_hlc` without creating a
+    /// Advances an existing visible clipboard item's copy time without creating a
     /// duplicate row, preserving pin, tags, edits, OCR, URL title, and attachment refs.
     pub fn promote_item(
         &self,
@@ -919,6 +1027,7 @@ impl Storage {
         } else {
             let mut rec = existing;
             rec.updated_hlc = effective_hlc;
+            rec.copied_hlc = Some(Box::new(effective_hlc));
             rec
         };
 
@@ -959,6 +1068,9 @@ impl Storage {
             || encode(&incoming.base)?.len() > MAX_BASE_BYTES
             || replica_revision(incoming).physical_ms > i64::MAX as u64
             || incoming.base.updated_hlc < incoming.base.created_hlc
+            || incoming.base.copied_hlc.as_deref().is_some_and(|&copied| {
+                copied < incoming.base.created_hlc || copied > incoming.base.updated_hlc
+            })
             || incoming.mutations.len() > 9
             || incoming
                 .mutations
@@ -1012,6 +1124,18 @@ impl Storage {
             tx.execute("DELETE FROM replica_evictions WHERE item_id = ?1", [&item])?;
         }
         let mut state = incoming.clone();
+        // Legacy replicas used the same Restore mutation for undo and re-copy.
+        // A live offer from the copying peer is evidence of a capture. A history
+        // revision carrying only Restore cannot establish a copy time.
+        if state.base.copied_hlc.is_none()
+            && live_from == Some(state.base.updated_hlc.node_id)
+            && state.base.updated_hlc > state.base.created_hlc
+            && state.mutations.iter().any(|m| {
+                matches!(m, PasteMutation::Restore { hlc, .. } if *hlc == state.base.updated_hlc)
+            })
+        {
+            state.base.copied_hlc = Some(Box::new(state.base.updated_hlc));
+        }
         let mut changed = true;
         if let Some(previous) = replica_state(&tx, incoming.base.id)? {
             let (current_circle, received_bridge): (bool, bool) = tx.query_row(
@@ -1036,6 +1160,7 @@ impl Storage {
             if bridged && !received_bridge {
                 return Ok((None, digest));
             }
+            let copied_hlc = state.base.copied_hlc.max(previous.base.copied_hlc.clone());
             state = previous.clone();
             for mutation in &incoming.mutations {
                 merge_mutation(&mut state.mutations, mutation)?;
@@ -1053,16 +1178,12 @@ impl Storage {
             {
                 !incoming_scrubbed
             } else {
-                wins(
-                incoming.base.updated_hlc,
-                &incoming.base,
-                state.base.updated_hlc,
-                &state.base,
-                )?
+                base_wins(&incoming.base, &state.base)?
             };
             if incoming_wins {
                 state.base = incoming.base.clone();
             }
+            state.base.copied_hlc = copied_hlc;
             if let Some(hlc) = restore.filter(|_| !is_scrubbed(&state.base)) {
                 state.base.updated_hlc = state.base.updated_hlc.max(hlc);
             }
@@ -1138,6 +1259,52 @@ impl Storage {
         ))
     }
 
+    /// Direct repair for the gap between committing a clip and acknowledging
+    /// it. The ordinary history path must keep withholding the retained payload.
+    /// Temporary cross-Space grants never authorize a deletion notice.
+    pub(crate) fn pending_delete_notices(
+        &self, circle: CircleId, peer: DeviceId, platform: PlatformKind, mask: u8,
+        after: &str, limit: u32,
+    ) -> Result<(String, Vec<ReplicaDeleteNotice>), StorageError> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT p.id, s.state_cbor, p.space_id FROM paste_items p
+             JOIN replica_state s ON s.item_id = p.id
+             WHERE p.id > ?1 AND s.circle_id = ?2 AND s.scope >= ?3
+               AND p.is_deleted = 1 AND p.local_only_deleted = 0 AND p.received_bridge = 0
+               AND p.content_hash != zeroblob(32) AND p.origin_device_id != ?4
+               AND (?5 & (1 << p.space_id)) != 0
+               AND NOT EXISTS (SELECT 1 FROM replica_ack a WHERE a.item_id = s.item_id AND a.peer_id = ?4)
+               AND NOT EXISTS (SELECT 1 FROM replica_decline d WHERE d.item_id = s.item_id
+                   AND d.peer_id = ?4 AND d.digest = s.digest AND d.retry_ms > ?7)
+             ORDER BY p.id LIMIT ?6",
+        )?;
+        let min_scope = if platform.is_apple() { 2 } else { 1 };
+        let mut rows = stmt.query(params![
+            after, circle.to_hex(), min_scope, peer.to_hex(), mask, limit, super::now_unix_ms() as i64,
+        ])?;
+        let mut last = String::new();
+        let mut notices = Vec::new();
+        while let Some(row) = rows.next()? {
+            last = row.get(0)?;
+            let Some(space) = u8::try_from(row.get::<_, i64>(2)?).ok().and_then(SpaceId::from_u8) else {
+                continue;
+            };
+            let state: ReplicaState = decode(&row.get::<_, Vec<u8>>(1)?)?;
+            if let Some(PasteMutation::Delete { hlc, .. }) = state.mutations.first() {
+                notices.push(ReplicaDeleteNotice {
+                    item_id: state.base.id,
+                    origin: state.base.origin_device_id,
+                    created: state.base.created_hlc,
+                    deleted: *hlc,
+                    scope: state.scope,
+                    space,
+                });
+            }
+        }
+        Ok((last, notices))
+    }
+
     pub(crate) fn pending_replicas(
         &self,
         circle: CircleId,
@@ -1155,7 +1322,7 @@ impl Storage {
              WHERE s.item_id > ?2 AND s.scope >= ?3 AND s.circle_id = ?4
                AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
-               AND (p.is_deleted = 0 OR p.total_size_bytes = 0 OR a.digest IS NOT NULL OR p.origin_device_id = ?1)
+               AND (p.is_deleted = 0 OR p.content_hash = zeroblob(32) OR a.digest IS NOT NULL OR p.origin_device_id = ?1)
                AND NOT EXISTS (SELECT 1 FROM replica_decline d WHERE d.item_id = s.item_id
                    AND d.peer_id = ?1 AND d.digest = s.digest AND d.retry_ms > ?8)
                AND p.received_bridge = 0
@@ -1325,7 +1492,7 @@ impl Storage {
              WHERE s.scope >= ?3 AND s.circle_id = ?4
                AND p.local_only_deleted = 0
                AND (a.digest IS NULL OR a.digest != s.digest)
-               AND (p.is_deleted = 0 OR p.total_size_bytes = 0 OR a.digest IS NOT NULL OR p.origin_device_id = ?1)
+               AND (p.is_deleted = 0 OR p.content_hash = zeroblob(32) OR a.digest IS NOT NULL OR p.origin_device_id = ?1)
                AND NOT EXISTS (SELECT 1 FROM replica_decline d WHERE d.item_id = s.item_id
                    AND d.peer_id = ?1 AND d.digest = s.digest AND d.retry_ms > ?9)
                AND p.received_bridge = 0
@@ -1414,6 +1581,7 @@ mod local_clear_tests {
                 origin_device_id: author,
                 created_hlc: hlc,
                 updated_hlc: hlc,
+                copied_hlc: None,
                 primary_type: PasteType::Text,
                 content_hash: *blake3::hash(text.as_bytes()).as_bytes(),
                 representations: vec![PasteRepresentation {

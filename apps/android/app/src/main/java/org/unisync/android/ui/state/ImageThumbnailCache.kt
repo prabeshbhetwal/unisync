@@ -10,15 +10,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.MAX_IMAGE_BYTES
+import org.unisync.android.clipboard.MAX_SCREENSHOT_BYTES
 import org.unisync.android.clipboard.mimeForName
+import org.unisync.android.clipboard.previewSampleSize
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import java.io.File
+import java.lang.OutOfMemoryError
 import kotlin.collections.IndexedValue
 
 /**
@@ -40,14 +46,15 @@ internal object ImageThumbnailCache {
         cache.evictAll()
     }
 
-    suspend fun decodeThumbnail(itemId: String, thumbnailB64: String?): Bitmap? {
+    suspend fun decodeThumbnail(itemId: String, thumbnailB64: String?, detail: Boolean = false): Bitmap? {
         if (thumbnailB64.isNullOrBlank() || thumbnailB64.length > MAX_INLINE_BASE64_LENGTH) return null
-        val key = "thumb:$itemId:${thumbnailB64.hashCode()}"
+        val edge = if (detail) 1440 else THUMBNAIL_EDGE_PX
+        val key = "thumb:$itemId:$edge:${thumbnailB64.hashCode()}"
         cache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
         return withContext(Dispatchers.Default) {
             val decoded = runCatching {
                 val bytes = Base64.decode(thumbnailB64, Base64.DEFAULT)
-                decodeSampled(THUMBNAIL_EDGE_PX) { options ->
+                decodeSampled(edge) { options ->
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
                 }
             }.getOrNull()
@@ -94,15 +101,37 @@ internal object ImageThumbnailCache {
         }
     }
 
+    /** Sample a cached long screenshot from disk for zoom. Its tiny wire thumbnail
+     * is a placeholder and the encoded original is too large for a JNI array. */
+    suspend fun loadLargeDetail(item: PasteItem, localFile: suspend () -> File?): Bitmap? {
+        if (!item.canSampleLargeImage) return null
+        val key = "large:${item.id}"
+        cache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
+        return withContext(previewIo) {
+            try {
+                val file = localFile() ?: return@withContext null
+                if (file.length() != item.totalSizeBytes) return@withContext null
+                ensureActive()
+                decodeSampled(1440) { BitmapFactory.decodeFile(file.path, it) }?.also { cache.put(key, it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: UnsatisfiedLinkError) {
+                null
+            }
+        }
+    }
+
     private inline fun decodeSampled(maxEdgePx: Int, decode: (BitmapFactory.Options) -> Bitmap?): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         decode(options)
-        val edge = maxOf(options.outWidth, options.outHeight)
         if (options.outWidth <= 0 || options.outHeight <= 0) return null
-        var sample = 1
-        while (edge.toLong() > maxEdgePx.toLong() * sample) sample *= 2
+        val maxDimension = if (maxEdgePx > THUMBNAIL_EDGE_PX) 4096 else maxEdgePx
         options.inJustDecodeBounds = false
-        options.inSampleSize = sample
+        options.inSampleSize = previewSampleSize(options.outWidth, options.outHeight, maxEdgePx, maxDimension)
         options.inPreferredConfig = Bitmap.Config.ARGB_8888
         return decode(options)
     }
@@ -118,6 +147,9 @@ private val PasteItem.hasImageOriginal: Boolean
 
 internal val PasteItem.hasImagePreview: Boolean
     get() = hasImageOriginal || (primaryType == "File" && !thumbnailB64.isNullOrBlank())
+
+internal val PasteItem.canSampleLargeImage: Boolean
+    get() = blobCached && primaryType == "Image" && totalSizeBytes in (MAX_IMAGE_BYTES + 1)..MAX_SCREENSHOT_BYTES
 
 internal val PasteItem.canLoadImageOriginal: Boolean
     get() = blobCached && hasImageOriginal && (
@@ -167,17 +199,21 @@ internal fun rememberClipImagePreview(
     retry: Int = 0,
     readComponent: (String, Int?, Long) -> ByteArray? = UniSyncBridge::readCachedImageComponent
 ): ClipImagePreview {
-    val canLoadOriginal = item.canLoadImageOriginal
+    val context = LocalContext.current.applicationContext
+    val largeDetail = detail && item.canSampleLargeImage
+    val canLoadOriginal = item.canLoadImageOriginal || largeDetail
     val inline = item.thumbnailB64?.takeIf { item.hasImagePreview }
-    val preview = remember(item.id, inline, canLoadOriginal, item.imageFiles, detail, retry) {
+    val preview = remember(item.id, inline, canLoadOriginal, item.imageFiles, detail, largeDetail, retry) {
         mutableStateOf(ClipImagePreview(loading = canLoadOriginal || !inline.isNullOrBlank()))
     }
     LaunchedEffect(preview) {
-        val thumb = ImageThumbnailCache.decodeThumbnail(item.id, inline)?.asImageBitmap()
+        val thumb = ImageThumbnailCache.decodeThumbnail(item.id, inline, detail)?.asImageBitmap()
         val loadOriginal = canLoadOriginal && (detail || thumb == null)
         preview.value = ClipImagePreview(thumb, loading = loadOriginal)
         if (loadOriginal) {
-            val original = ImageThumbnailCache.loadOriginal(item, detail, readComponent)
+            val original = if (largeDetail) {
+                ImageThumbnailCache.loadLargeDetail(item) { ClipboardFiles.get(context, item).singleOrNull()?.file }
+            } else ImageThumbnailCache.loadOriginal(item, detail, readComponent)
             preview.value = ClipImagePreview(original?.asImageBitmap() ?: thumb)
         }
     }

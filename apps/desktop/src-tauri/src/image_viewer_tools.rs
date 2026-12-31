@@ -217,6 +217,7 @@ pub(crate) fn build_local_image_clipboard_record(
         origin_device_id: device,
         created_hlc: stamp,
         updated_hlc: stamp,
+        copied_hlc: None,
         primary_type: PasteType::Image,
         content_hash: [0; 32],
         representations: vec![PasteRepresentation {

@@ -48,7 +48,7 @@ internal class IncomingPasteQueue {
         accessVersion: Long?
     ): PendingRemotePaste? {
         if (!automaticSyncEnabled) return null
-        val effectiveMs = maxOf(item.updatedMs, item.createdMs)
+        val effectiveMs = item.copiedMs
         if (!item.canPasteAsText || effectiveMs <= 0) return null
         val revision = minOf(effectiveMs, nowMs)
         val newest = newestRemote
@@ -56,10 +56,10 @@ internal class IncomingPasteQueue {
             if (revision < newest.revision) return null
             if (revision == newest.revision) {
                 val prior = newest.item
-                val priorMs = maxOf(prior.updatedMs, prior.createdMs)
+                val priorMs = prior.copiedMs
                 if (effectiveMs < priorMs) return null
-                if (effectiveMs == priorMs && (item.updatedLogical < prior.updatedLogical ||
-                    (item.id == prior.id && item.updatedLogical == prior.updatedLogical))
+                if (effectiveMs == priorMs && (item.copiedLogical < prior.copiedLogical ||
+                    (item.id == prior.id && item.copiedLogical == prior.copiedLogical))
                 ) return null
             }
         }

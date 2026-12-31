@@ -489,6 +489,9 @@ final class UniSyncSharedTests: XCTestCase {
           "origin_device_name": "PraBookPro",
           "created_ms": 1730000000000,
           "updated_ms": 1730086400000,
+          "copied_ms": 1730086399999,
+          "copied_logical": 1,
+          "copied_device_id": "android-3",
           "updated_device_id": "iphone-2",
           "primary_type": "Text",
           "preview_text": "Older note re-copied today",
@@ -512,8 +515,11 @@ final class UniSyncSharedTests: XCTestCase {
         let decoded = record.item
         XCTAssertEqual(decoded.createdAt.timeIntervalSince1970, 1_730_000_000, accuracy: 0.001)
         XCTAssertEqual(decoded.updatedAt.timeIntervalSince1970, 1_730_086_400, accuracy: 0.001)
+        XCTAssertEqual(decoded.copiedAt.timeIntervalSince1970, 1_730_086_399.999, accuracy: 0.0001)
+        XCTAssertEqual(decoded.copiedLogical, 1)
         XCTAssertEqual(decoded.originDeviceId, "mac-1")
         XCTAssertEqual(decoded.updatedDeviceId, "iphone-2")
+        XCTAssertEqual(decoded.copiedDeviceId, "android-3")
 
         let now = Date(timeIntervalSince1970: 1_730_086_400)
         let yesterday = Date(timeIntervalSince1970: 1_730_000_000)
@@ -527,7 +533,10 @@ final class UniSyncSharedTests: XCTestCase {
 
         var bumpedPinned = pinnedOld
         bumpedPinned.updatedAt = now.addingTimeInterval(10)
-        let afterPinned = PasteItem.promoteInList(afterUnpinned, promoted: bumpedPinned)
+        let afterMetadata = PasteItem.promoteInList(afterUnpinned, promoted: bumpedPinned)
+        XCTAssertEqual(afterMetadata.map(\.id), afterUnpinned.map(\.id))
+        bumpedPinned.copiedAt = bumpedPinned.updatedAt
+        let afterPinned = PasteItem.promoteInList(afterMetadata, promoted: bumpedPinned)
         XCTAssertEqual(afterPinned.map(\.id), [pinnedOld.id, pinnedNew.id, id, today.id])
     }
 
@@ -940,6 +949,87 @@ final class UniSyncSharedTests: XCTestCase {
         XCTAssertEqual(lightLimit.bgHex, "#8C50061C")
         XCTAssertEqual(lightLimit.ringHex, "#8C500657")
         XCTAssertEqual(lightLimit.inkHex, "#8C5006")
+    }
+
+    func testPromoteRecopiedAdvancesBeyondSameAndFutureCopiedAtWhilePreservingCreatedAt() throws {
+        let base = Date(timeIntervalSince1970: 1_730_000_000)
+        let now = base.addingTimeInterval(100)
+        let future = now.addingTimeInterval(600)
+
+        let pinnedID = UUID()
+        let lowID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let highID = try XCTUnwrap(UUID(uuidString: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"))
+
+        let pinned = PasteItem(id: pinnedID, text: "Pinned", pinned: true, createdAt: base, updatedAt: base, copiedAt: base)
+        let sameTimeHigh = PasteItem(
+            id: highID, text: "Top at now", pinned: false,
+            createdAt: base, updatedAt: now, copiedAt: now, copiedLogical: 4
+        )
+        let olderLow = PasteItem(
+            id: lowID, text: "Recopied clip", pinned: false,
+            createdAt: base.addingTimeInterval(-50), updatedAt: base, copiedAt: now, copiedLogical: 0
+        )
+
+        // 1. Same timestamp (even with lower logical & smaller UUID) strictly advances beyond current copiedAt.
+        let afterSameTime = PasteItem.promoteRecopied(
+            in: [pinned, sameTimeHigh, olderLow],
+            itemID: lowID,
+            now: now
+        )
+        XCTAssertEqual(afterSameTime.map(\.id), [pinnedID, lowID, highID])
+        let promotedSame = try XCTUnwrap(afterSameTime.first { $0.id == lowID })
+        XCTAssertGreaterThan(promotedSame.copiedAt, now)
+        XCTAssertEqual(promotedSame.createdAt, olderLow.createdAt)
+
+        // 2. Future timestamp on a sibling clip: recopying an older clip advances past the future copiedAt.
+        let futureSibling = PasteItem(
+            id: highID, text: "Future sibling", pinned: false,
+            createdAt: base, updatedAt: future, copiedAt: future
+        )
+        let afterFutureSibling = PasteItem.promoteRecopied(
+            in: [pinned, futureSibling, olderLow],
+            itemID: lowID,
+            now: now
+        )
+        XCTAssertEqual(afterFutureSibling.map(\.id), [pinnedID, lowID, highID])
+        let promotedPastFuture = try XCTUnwrap(afterFutureSibling.first { $0.id == lowID })
+        XCTAssertGreaterThan(promotedPastFuture.copiedAt, future)
+        XCTAssertEqual(promotedPastFuture.createdAt, olderLow.createdAt)
+
+        // 3. Future timestamp on the recopied clip itself: advances strictly forward, never regresses to `now`.
+        let futureSelf = PasteItem(
+            id: lowID, text: "Future self", pinned: false,
+            createdAt: base, updatedAt: future, copiedAt: future
+        )
+        let afterFutureSelf = PasteItem.promoteRecopied(in: [futureSelf], itemID: lowID, now: now)
+        let promotedSelf = try XCTUnwrap(afterFutureSelf.first)
+        XCTAssertGreaterThan(promotedSelf.copiedAt, future)
+        XCTAssertEqual(promotedSelf.createdAt, base)
+
+        // 4. Repeated recopies at the exact same wall-clock `now` advance monotonically each time.
+        let firstPass = PasteItem.promoteRecopied(in: afterFutureSibling, itemID: highID, now: now)
+        XCTAssertEqual(firstPass.map(\.id), [pinnedID, highID, lowID])
+        let firstHighCopiedAt = try XCTUnwrap(firstPass.first { $0.id == highID }?.copiedAt)
+        XCTAssertGreaterThan(firstHighCopiedAt, promotedPastFuture.copiedAt)
+
+        // 5. Normal past timestamps advance directly to `now`.
+        let pastA = PasteItem(text: "Past A", createdAt: base, updatedAt: base, copiedAt: base)
+        let pastB = PasteItem(text: "Past B", createdAt: base.addingTimeInterval(-10), updatedAt: base, copiedAt: base.addingTimeInterval(-10))
+        let afterNormal = PasteItem.promoteRecopied(in: [pastA, pastB], itemID: pastB.id, now: now)
+        XCTAssertEqual(afterNormal.map(\.id), [pastB.id, pastA.id])
+        XCTAssertEqual(afterNormal.first?.copiedAt, now)
+        XCTAssertEqual(afterNormal.first?.createdAt, pastB.createdAt)
+        let whileDeleted = PasteItem.promoteRecopied(in: [pastB], itemID: pastB.id, now: now)
+        let restored = PasteItem.promoteInList(whileDeleted, promoted: pastA)
+        XCTAssertEqual(restored.map(\.id), [pastB.id, pastA.id])
+        XCTAssertEqual(restored.last?.copiedAt, base)
+        let afterDeletion = PasteItem.promoteRecopied(
+            in: [pastB], itemID: pastB.id, pendingUndo: [futureSibling], now: now
+        )
+        XCTAssertEqual(afterDeletion.map(\.id), [pastB.id])
+        let afterUndo = PasteItem.promoteInList(afterDeletion, promoted: futureSibling)
+        XCTAssertEqual(afterUndo.map(\.id), [pastB.id, futureSibling.id])
+        XCTAssertEqual(afterUndo.last?.copiedAt, future)
     }
 }
 

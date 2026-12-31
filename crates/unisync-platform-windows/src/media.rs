@@ -945,6 +945,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Image,
             content_hash: [2u8; 32],
             representations: vec![PasteRepresentation {

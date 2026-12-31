@@ -792,6 +792,15 @@ describe("Defect 6: Multi-round catch-up toast aggregation & relay-lock late-tra
       await recipientRuntime.transfer();
       expect(recipient.getVaultClips()[0].text).toBe("Complete content");
       expect(recipient.getVaultClips()[0].textIsPreview).toBeFalsy();
+
+      const [saved] = recipient.getVaultClips();
+      next = [{ ...complete, copied: complete.updated, text: "Stale",
+        pinned: !saved.pinned, tags: ["stale"], textIsPreview: true }];
+      await recipientRuntime.transfer();
+      expect(recipient.getVaultClips()[0]).toEqual({ ...saved, copied: complete.updated });
+      next = [complete];
+      await recipientRuntime.transfer();
+      expect(recipient.getVaultClips()[0].copied).toBe(complete.updated);
     } finally {
       cleanup();
     }

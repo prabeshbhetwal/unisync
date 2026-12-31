@@ -252,6 +252,10 @@ export async function sealClip(session: Session, item: Clip) {
     origin_device_id: node,
     created_hlc: createdClock,
     updated_hlc: updatedClock,
+    ...(item.copied !== undefined && item.copied > item.created &&
+      item.copied <= updatedClock.physical_ms ? {
+      copied_hlc: { ...updatedClock, physical_ms: item.copied },
+    } : {}),
     primary_type: type,
     content_hash: Array.from(blake3(data)),
     representations: reps,
@@ -388,6 +392,9 @@ export async function openClip(
   const updated = Number.isFinite(new Date(updatedRaw).getTime())
     ? Math.max(captured, updatedRaw)
     : captured;
+  const copiedRaw = Number(r.copied_hlc?.physical_ms);
+  const copied = Number.isFinite(copiedRaw) && copiedRaw >= captured && copiedRaw <= updated
+    ? copiedRaw : captured;
   const raw = hex(r.id);
   const reps = Array.isArray(r.representations) ? r.representations : [];
   const rep = reps.find(
@@ -423,6 +430,7 @@ export async function openClip(
     id: formatUuid(raw),
     created: captured,
     updated,
+    copied,
     source,
     space,
     pinned: Boolean(r.is_pinned),
@@ -458,7 +466,7 @@ export async function openClip(
         sizeBytes: totalSize,
         imageWidth: Number.isFinite(blobRef.image_width) ? Number(blobRef.image_width) : undefined,
         imageHeight: Number.isFinite(blobRef.image_height) ? Number(blobRef.image_height) : undefined,
-        blob: thumbBytes ? new Blob([thumbBytes], { type: detectImageMime(thumbBytes) }) : undefined,
+        blob: thumbBytes?.length ? new Blob([thumbBytes], { type: detectImageMime(thumbBytes) }) : undefined,
         ...common,
       };
       return item;

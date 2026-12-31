@@ -807,7 +807,7 @@ class UniSyncImeService : InputMethodService() {
                 val nextPinned = !item.isPinned
                 scope.launch {
                     val ok = withContext(Dispatchers.IO) {
-                        runCatching { UniSyncBridge.setPinned(item.id, nextPinned).optBoolean("ok", true) }
+                        runCatching { UniSyncBridge.setPinned(item.id, nextPinned) }
                             .getOrDefault(false)
                     }
                     Toast.makeText(
@@ -837,7 +837,7 @@ class UniSyncImeService : InputMethodService() {
         val meta = buildString {
             append(kind.label)
             append("  ·  ").append(item.originDeviceName.ifBlank { "This phone" })
-            append("  ·  ").append(relativeTime(item.updatedMs, now))
+            append("  ·  ").append(relativeTime(item.copiedMs, now))
             if (item.isPinned) append("  ·  Pinned")
         }
         val metaRow = LinearLayout(this).apply {

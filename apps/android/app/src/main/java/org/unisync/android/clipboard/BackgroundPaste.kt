@@ -22,6 +22,15 @@ internal const val REMOTE_CLIP_LOGICAL = "org.unisync.android.clipboard.REMOTE_C
 internal object LastLocalCopy {
     @Volatile
     private var seenMs = 0L
+    // A remote clipboard write must block an older settling screenshot, but
+    // must not block the next incoming revision as if it were a local copy.
+    var incomingWriteMs = 0L
+        private set
+
+    @Synchronized
+    fun noteIncomingWrite() {
+        incomingWriteMs = System.currentTimeMillis()
+    }
 
     @Synchronized
     fun note(ms: Long) {
@@ -33,6 +42,7 @@ internal object LastLocalCopy {
 
     fun resetForTesting() {
         seenMs = 0L
+        incomingWriteMs = 0L
     }
 }
 
@@ -53,10 +63,13 @@ internal fun Context.writeRemoteClip(item: PasteItem, revision: Long) {
     clip.description.extras = PersistableBundle().apply {
         putBoolean(OWN_CLIP_EXTRA, true)
         putLong(REMOTE_CLIP_REVISION, revision)
-        putLong(REMOTE_CLIP_LOGICAL, item.updatedLogical)
+        putLong(REMOTE_CLIP_LOGICAL, item.copiedLogical)
     }
     RecentClipboardWrites.remember(this, clip)
-    clipboardManager(this).setPrimaryClip(clip)
+    synchronized(LastLocalCopy) {
+        clipboardManager(this).setPrimaryClip(clip)
+        LastLocalCopy.noteIncomingWrite()
+    }
 }
 
 /**

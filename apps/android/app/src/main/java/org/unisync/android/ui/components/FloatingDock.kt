@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -150,20 +151,27 @@ object DockNavigationLogic {
 internal fun FloatingDockSurface(
     borderColor: Color,
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(32.dp),
+    shape: Shape = CircleShape,
     content: @Composable () -> Unit
 ) {
     val c = UniSyncTheme.colors
     Surface(
         modifier = modifier,
         shape = shape,
-        color = c.surface.floating,
+        color = Color.Transparent,
         contentColor = c.text.primary,
         tonalElevation = 0.dp,
-        shadowElevation = if (c.isDark) 8.dp else 6.dp,
-        border = BorderStroke(1.dp, borderColor),
-        content = content
-    )
+        shadowElevation = 4.dp,
+        border = BorderStroke(
+            1.dp,
+            Brush.verticalGradient(listOf(borderColor, c.border.subtle, c.border.default))
+        )
+    ) {
+        Box {
+            DockGlass()
+            content()
+        }
+    }
 }
 
 @Composable
@@ -228,7 +236,7 @@ internal fun FloatingDockRow(
     val edge = if (largeText || narrow) 6.dp else 8.dp
     val gap = if (largeText || narrow) 2.dp else 4.dp
     val divider = navigation && !largeText && !narrow
-    val shape = RoundedCornerShape(if (largeText) 14.dp else 24.dp)
+    val shape = if (largeText) RoundedCornerShape(18.dp) else CircleShape
     val style = MaterialTheme.typography.labelMedium
     val measurer = rememberTextMeasurer()
     val widths = remember(density, style, labels) {
@@ -259,7 +267,7 @@ internal fun FloatingDockRow(
         Row(
             modifier = gestures
                 .then(if (scroll) Modifier.horizontalScroll(rememberScrollState()) else Modifier.fillMaxWidth())
-                .padding(horizontal = edge, vertical = 6.dp),
+                .padding(horizontal = edge, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = if (equalSlots || scroll) Arrangement.spacedBy(gap, Alignment.CenterHorizontally)
                 else Arrangement.SpaceBetween
@@ -342,7 +350,7 @@ private fun DockItem(
 ) {
     val c = UniSyncTheme.colors
     val container by animateColorAsState(
-        targetValue = if (selected) c.accent.subtle else Color.Transparent,
+        targetValue = if (selected) c.accent.solid.copy(alpha = if (c.isDark) 0.21f else 0.13f) else Color.Transparent,
         animationSpec = tween(if (ValueAnimator.areAnimatorsEnabled()) 180 else 0),
         label = "dock-item-bg"
     )
@@ -353,7 +361,7 @@ private fun DockItem(
             .widthIn(min = minWidth)
             .clip(shape)
             .background(container)
-            .then(if (selected) Modifier.border(1.dp, c.accent.border, shape) else Modifier)
+            .then(if (selected) Modifier.border(1.dp, c.accent.solid.copy(alpha = 0.24f), shape) else Modifier)
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
             .padding(horizontal = labelPadding, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
