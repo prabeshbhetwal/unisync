@@ -446,6 +446,30 @@ class ScreenshotCaptureTest {
     }
 
     @Test
+    fun embeddedJpegPreviewDoesNotFinishAPartiallyWrittenScreenshot() = runBlocking {
+        val fixture = CaptureFixture(share = true)
+        fixture.publish(42, 0)
+        val source = fixture.provider.images.getValue(42).file
+        // The APP1 segment contains a thumbnail with its own JPEG end marker.
+        val partial = byteArrayOf(
+            -1, -40, -1, -32, 0, 4, 0, 0,
+            -1, -31, 0, 12, 69, 120, 105, 102, 0, 0, -1, -40, -1, -39,
+            -1, -38, 0, 2, 1, 2, 3
+        )
+        source.writeBytes(partial)
+        fixture.scan()
+        fixture.scan(afterMs = 2_000)
+        assertTrue(fixture.shared.isEmpty())
+        // Keep vendor metadata following the actual end of the image.
+        val finished = partial + byteArrayOf(4, 5, -1, -39) + "SEFT".encodeToByteArray()
+        source.writeBytes(finished)
+        fixture.scan(changedId = 42)
+        fixture.scan(afterMs = 2_000)
+        assertPayloads(fixture.captured, finished)
+        assertEquals(listOf(true), fixture.shared)
+    }
+
+    @Test
     fun onlyAStableFinishedImageIsSharedWhenScrollCaptureReplacesTheInitialFrame() = runBlocking {
         val fixture = CaptureFixture(share = true)
         fixture.publish(42, 1)

@@ -514,16 +514,31 @@ private fun completeScreenshotMime(
     // A screenshot writer can pause with a valid header but no end marker.
     // Samsung may append extra metadata after JPEG's end-of-image marker.
     return when (mime) {
-        "image/jpeg" -> mime.takeIf {
-            (bytes.lastIndex downTo maxOf(3, bytes.size - 64 * 1024)).any { i ->
-                bytes[i - 1] == 0xff.toByte() && bytes[i] == 0xd9.toByte()
-            }
-        }
+        "image/jpeg" -> mime.takeIf { hasJpegEnd(bytes, wholeFile = size == bytes.size) }
         "image/png" -> mime.takeIf {
             size >= 20 && bytes.copyOfRange(bytes.size - 8, bytes.size)
                 .contentEquals(byteArrayOf(73, 69, 78, 68, -82, 66, 96, -126))
         }
         else -> mime
+    }
+}
+
+private fun hasJpegEnd(bytes: ByteArray, wholeFile: Boolean): Boolean {
+    // A writer can pause after the Exif thumbnail, which has its own end marker.
+    // Skip leading APP and comment segments. Large imports supply just the tail.
+    var start = 0
+    if (wholeFile) {
+        start = 2 // SOI
+        while (start + 3 < bytes.size && bytes[start] == 0xff.toByte()) {
+            val marker = bytes[start + 1].toInt() and 255
+            if (marker !in 0xe0..0xef && marker != 0xfe) break
+            val length = ((bytes[start + 2].toInt() and 255) shl 8) or (bytes[start + 3].toInt() and 255)
+            if (length < 2) return false
+            start += 2 + length
+        }
+    }
+    return (bytes.lastIndex downTo maxOf(start + 1, bytes.size - 64 * 1024)).any { i ->
+        bytes[i - 1] == 0xff.toByte() && bytes[i] == 0xd9.toByte()
     }
 }
 
