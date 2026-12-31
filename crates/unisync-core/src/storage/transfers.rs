@@ -81,8 +81,10 @@ impl TransferJournal {
         self.db.conn.lock().expect("db").execute(
             "INSERT OR REPLACE INTO transfer_receipts VALUES (?1, ?2), (?3, ?4)",
             params![
-                expired.snapshot.transfer_id.as_bytes(), old,
-                replacement.snapshot.transfer_id.as_bytes(), new,
+                expired.snapshot.transfer_id.as_bytes(),
+                old,
+                replacement.snapshot.transfer_id.as_bytes(),
+                new,
             ],
         )?;
         Ok(())

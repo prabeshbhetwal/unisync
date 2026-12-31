@@ -9,42 +9,78 @@ use unisync_protocol::TransferFileEntry;
 async fn retry_after_timeout_asks_for_fresh_consent_and_does_not_revive_the_old_offer() {
     let src = tempdir().unwrap();
     let dst = tempdir().unwrap();
-    let a = UniSyncEngine::start(config(src.path(), "sender")).await.unwrap();
-    let b = UniSyncEngine::start(config(dst.path(), "receiver")).await.unwrap();
+    let a = UniSyncEngine::start(config(src.path(), "sender"))
+        .await
+        .unwrap();
+    let b = UniSyncEngine::start(config(dst.path(), "receiver"))
+        .await
+        .unwrap();
     pair(&a, &b).await;
     let id = Uuid::now_v7();
     let peer = b.device_id();
     let path = src.path().join("page.png");
     std::fs::write(&path, b"long page").unwrap();
-    let (entries, sources, total_bytes) = crate::transfer::collect_transfer_entries(&[path]).unwrap();
-    b.handle_trusted_message(a.device_id(), WireMessage::FileTransferOffer {
-        transfer_id: id,
-        sender_device_id: a.device_id(),
-        sender_device_name: "sender".into(),
-        entries: entries.clone(),
-        total_bytes,
-        note: None,
-        created_at_ms: 1,
-    }).await;
+    let (entries, sources, total_bytes) =
+        crate::transfer::collect_transfer_entries(&[path]).unwrap();
+    b.handle_trusted_message(
+        a.device_id(),
+        WireMessage::FileTransferOffer {
+            transfer_id: id,
+            sender_device_id: a.device_id(),
+            sender_device_name: "sender".into(),
+            entries: entries.clone(),
+            total_bytes,
+            note: None,
+            created_at_ms: now_unix_ms(),
+        },
+    )
+    .await;
+    // This fixture inserts the offer directly. Pairing alone can finish before
+    // the sender has a live link. Require the same pending acknowledgement
+    // that a real online offer would have received before forcing its timeout.
+    assert!(matches!(
+        a.query_transfer(peer, id, None).await.unwrap(),
+        WireMessage::FileTransferAck {
+            transfer_id,
+            file_index: None,
+            ok: true,
+            ..
+        } if transfer_id == id
+    ));
     let mut sent = b.get_transfer(id).unwrap();
     sent.direction = TransferDirection::Outgoing;
     sent.peer_device_id = peer;
     let (tx, rx) = oneshot::channel();
     let (flag, notify) = a.transfers.insert_outgoing(sent, sources, tx).unwrap();
     a.transfers.backdate_offer_for_test(id, 1);
-    a.clone().run_outgoing_transfer_worker(id, peer, entries, flag, notify, rx, true).await;
+    a.clone()
+        .run_outgoing_transfer_worker(id, peer, entries, flag, notify, rx, true)
+        .await;
     assert_eq!(a.get_transfer(id).unwrap().status, TransferStatus::Failed);
-    assert_eq!(b.get_transfer(id).unwrap().status, TransferStatus::Cancelled);
+    assert_eq!(
+        b.get_transfer(id).unwrap().status,
+        TransferStatus::Cancelled
+    );
+    assert!(!a.transfers.withdrawal_pending(peer, id));
+    assert!(b.accept_transfer(id, None).await.is_err());
     let retried = a.retry_transfer(id).await.unwrap();
     assert_ne!(id, retried.transfer_id);
-    assert_eq!(b.get_transfer(id).unwrap().status, TransferStatus::Cancelled);
-    assert_eq!(b.get_transfer(retried.transfer_id).unwrap().status, TransferStatus::Offered);
+    assert_eq!(
+        b.get_transfer(id).unwrap().status,
+        TransferStatus::Cancelled
+    );
+    assert_eq!(
+        b.get_transfer(retried.transfer_id).unwrap().status,
+        TransferStatus::Offered
+    );
     b.accept_transfer(retried.transfer_id, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         while a.get_transfer(retried.transfer_id).unwrap().status != TransferStatus::Completed {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let saved = b.get_transfer(retried.transfer_id).unwrap().saved_paths;
     assert_eq!(std::fs::read(&saved[0]).unwrap(), b"long page");
     a.shutdown();
@@ -55,13 +91,21 @@ async fn retry_after_timeout_asks_for_fresh_consent_and_does_not_revive_the_old_
 async fn offline_cancellation_survives_clear_and_reconnect() {
     let src = tempdir().unwrap();
     let dst = tempdir().unwrap();
-    let a = UniSyncEngine::start(config(src.path(), "sender")).await.unwrap();
-    let b = UniSyncEngine::start(config(dst.path(), "receiver")).await.unwrap();
+    let a = UniSyncEngine::start(config(src.path(), "sender"))
+        .await
+        .unwrap();
+    let b = UniSyncEngine::start(config(dst.path(), "receiver"))
+        .await
+        .unwrap();
     pair(&a, &b).await;
     let peer = b.device_id();
     let path = src.path().join("image.png");
     std::fs::write(&path, b"cancel this image").unwrap();
-    let id = a.send_files_to_peer(peer, vec![path], None).await.unwrap().transfer_id;
+    let id = a
+        .send_files_to_peer(peer, vec![path], None)
+        .await
+        .unwrap()
+        .transfer_id;
     assert_eq!(b.get_transfer(id).unwrap().status, TransferStatus::Offered);
     b.shutdown();
     drop(b);
@@ -69,23 +113,34 @@ async fn offline_cancellation_survives_clear_and_reconnect() {
         while !a.connected_peers().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     a.cancel_transfer(id, None).await.unwrap();
     a.clear_finished_transfers();
     assert!(a.get_transfer(id).is_none());
     assert_eq!(a.transfers.pending_withdrawals(peer), [id]);
     a.shutdown();
     drop(a);
-    let sender = UniSyncEngine::start(config(src.path(), "sender")).await.unwrap();
-    let receiver = UniSyncEngine::start(config(dst.path(), "receiver")).await.unwrap();
-    sender.connect_peer_quic(peer, receiver.local_quic_addr()).await.unwrap();
+    let sender = UniSyncEngine::start(config(src.path(), "sender"))
+        .await
+        .unwrap();
+    let receiver = UniSyncEngine::start(config(dst.path(), "receiver"))
+        .await
+        .unwrap();
+    sender
+        .connect_peer_quic(peer, receiver.local_quic_addr())
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         while receiver.get_transfer(id).unwrap().status != TransferStatus::Cancelled
             || !sender.transfers.pending_withdrawals(peer).is_empty()
         {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(receiver.accept_transfer(id, None).await.is_err());
     sender.shutdown();
     receiver.shutdown();
@@ -434,8 +489,7 @@ fn startup_recovers_journaled_unseen_offer_and_respects_expiry_and_cleared_tombs
                 .transfer_id;
             tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 while a.get_transfer(id_done_cleared).unwrap().status != TransferStatus::Completed
-                    || b
-                        .get_transfer(id_done_cleared)
+                    || b.get_transfer(id_done_cleared)
                         .is_none_or(|s| s.status != TransferStatus::Completed)
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -585,8 +639,7 @@ fn startup_recovers_journaled_unseen_offer_and_respects_expiry_and_cleared_tombs
 
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while a.get_transfer(id_live).unwrap().status != TransferStatus::Completed
-                || b
-                    .get_transfer(id_live)
+                || b.get_transfer(id_live)
                     .is_none_or(|s| s.status != TransferStatus::Completed)
             {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
