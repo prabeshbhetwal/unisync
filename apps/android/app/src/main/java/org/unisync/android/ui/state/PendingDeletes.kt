@@ -1,11 +1,10 @@
 package org.unisync.android.ui.state
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,7 +25,10 @@ internal class PendingDeleteQueue(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val restorations = mutableMapOf<String, Job>()
-    class Removal(val deadlineMs: Long, val space: String?, internal val removed: Deferred<JSONObject?>)
+    class Removal(val deadlineMs: Long, val space: String?) {
+        internal val removed = CompletableDeferred<JSONObject?>()
+        @Volatile internal var undone = false
+    }
 
     private val _pending = MutableStateFlow<Map<String, Removal>>(emptyMap())
     val pending: StateFlow<Map<String, Removal>> = _pending
@@ -58,14 +60,18 @@ internal class PendingDeleteQueue(
         val deadline = nowMs() + windowMs
         val remove = engineDelete
         val previous = restorations[itemId]
-        val removed = scope.async {
-            previous?.join()
-            runCatching { remove(itemId, localOnly, confirmed, space ?: "both") }.getOrNull()
-        }
-        val offer = Removal(deadline, space, removed)
+        val offer = Removal(deadline, space)
         _pending.update { it + (itemId to offer) }
         scope.launch {
-            if (removed.await() != null) {
+            previous?.join()
+            // A queued deletion must have no side effects if Undo won before the write started.
+            if (offer.undone) {
+                offer.removed.complete(null)
+                return@launch
+            }
+            val revision = runCatching { remove(itemId, localOnly, confirmed, space ?: "both") }.getOrNull()
+            offer.removed.complete(revision)
+            if (revision != null) {
                 delay(deadline - nowMs())
             } else {
                 _failures.tryEmit(if (confirmed) "Couldn’t remove this clip. Check its original Space." else "Clip changed. Review it before deleting.")
@@ -81,6 +87,7 @@ internal class PendingDeleteQueue(
         if (expected != null && offer !== expected) return
         _pending.update { it - itemId }
         if (nowMs() >= offer.deadlineMs) return
+        offer.undone = true
         val restore = engineRestore
         val job = scope.launch {
             // The native delete may still be running when Undo is tapped.

@@ -114,6 +114,30 @@ class PendingDeleteQueueTest {
     }
 
     @Test
+    fun undoCancelsAQueuedDeleteBeforeTheNativeWrite() = runBlocking {
+        val restoring = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val deletes = AtomicLong()
+        val queue = testQueue(
+            remove = { _, _ -> deletes.incrementAndGet(); true },
+            restore = {
+                restoring.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+        )
+        val first = checkNotNull(queue.schedule("clip", localOnly = false))
+        withTimeout(5_000) { first.removed.await() }
+        queue.undo("clip", first)
+        assertTrue(restoring.await(5, TimeUnit.SECONDS))
+        val second = checkNotNull(queue.schedule("clip", localOnly = false))
+        queue.undo("clip", second)
+        release.countDown()
+        assertEquals(null, withTimeout(5_000) { second.removed.await() })
+        assertEquals(1L, deletes.get())
+        assertTrue(queue.pending.value.isEmpty())
+    }
+
+    @Test
     fun expiredUndoCannotSkipADeleteWaitingForThePreviousRestore() {
         val clock = AtomicLong(1_000)
         val restoring = CountDownLatch(1)

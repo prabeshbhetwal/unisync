@@ -200,7 +200,8 @@ class ClipDeletionTest {
                 }
                 JSONObject().put("ok", true).put("data", data).toString()
             }
-            queue.schedule(clip.id, localOnly = true, confirmed = false, space = "work")
+            val offer = checkNotNull(queue.schedule(clip.id, localOnly = true, confirmed = false, space = "work"))
+            compose.waitUntil(5_000) { offer.removed.isCompleted }
             queue.undo(clip.id)
             assertTrue(visible.await(5, TimeUnit.SECONDS))
             assertTrue(calls.first().getBoolean("local_only"))
@@ -223,6 +224,7 @@ class ClipDeletionTest {
             queue.engineRestore = { _, _ -> error("Space changed") }
             queue.schedule(clip.id, localOnly = true, confirmed = false, space = "Personal")
             val offer = queue.pending.value.getValue(clip.id)
+            compose.waitUntil(5_000) { offer.removed.isCompleted }
             queue.undo(clip.id)
             compose.waitUntil(5_000) { queue.pending.value[clip.id] === offer }
             assertEquals("Personal", offer.space)
@@ -255,7 +257,8 @@ class ClipDeletionTest {
                 check(allowRestore.await(5, TimeUnit.SECONDS))
                 calls.add("restore")
             }
-            queue.schedule(clip.id, true)
+            val first = checkNotNull(queue.schedule(clip.id, true))
+            compose.waitUntil(5_000) { first.removed.isCompleted }
             queue.undo(clip.id)
             assertTrue(restoring.await(5, TimeUnit.SECONDS))
             queue.schedule(clip.id, true)
