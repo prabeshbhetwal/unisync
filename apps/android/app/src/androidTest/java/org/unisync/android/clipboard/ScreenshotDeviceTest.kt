@@ -134,7 +134,7 @@ class ScreenshotDeviceTest {
             check(scroll.length() in (MAX_IMAGE_BYTES + 1)..MAX_SCREENSHOT_BYTES)
             publish(png(dir, 64)) // Pre-existing screenshot must stay out of history.
             val watcher = launch(start = CoroutineStart.UNDISPATCHED) { watchScreenshots(context) { true } }
-            val original = try {
+            val originals = try {
                 publish(first)
                 val firstClip = awaitOriginal(first)
                 val secondUri = publish(second)
@@ -168,11 +168,11 @@ class ScreenshotDeviceTest {
                 assertEquals(firstClip.copiedMs, history.single { it.id == firstClip.id }.copiedMs)
                 assertEquals(firstClip.id, history.last().id)
                 assertEquals("Earlier", buildSections(history, System.currentTimeMillis() + 172_800_000L).single().title)
-                complete
+                listOf(complete, history.last())
             } finally {
                 watcher.cancelAndJoin()
             }
-            if (hostPort != null) sendToEmulatorHost(original, digest(scroll), hostPort)
+            if (hostPort != null) sendToEmulatorHost(originals, digest(scroll) + digest(first), hostPort)
         } finally {
             UniSyncBridge.stop()
             ImageThumbnailCache.clear()
@@ -184,11 +184,11 @@ class ScreenshotDeviceTest {
     }
 
     // Optional localhost fixture in unisync-core/tests/clipboard_download.rs. Never address a LAN device.
-    private suspend fun sendToEmulatorHost(clip: PasteItem, hash: ByteArray, port: Int) {
+    private suspend fun sendToEmulatorHost(clips: List<PasteItem>, hashes: ByteArray, port: Int) {
         val host = "10.0.2.2"
         Socket(host, port).use { socket ->
             socket.soTimeout = 90_000
-            socket.getOutputStream().write(hash)
+            socket.getOutputStream().write(hashes)
             val reader = socket.getInputStream().bufferedReader()
             fun pair(): String {
                 val (quic, code) = checkNotNull(reader.readLine()).split(' ')
@@ -201,15 +201,16 @@ class ScreenshotDeviceTest {
             val unselected = pair()
             val selected = pair()
             check(unselected != selected)
-            sendTwice(clip, selected, unselected)
-            socket.getOutputStream().write(1) // Keep the receiver online until the phone confirms both sends.
+            sendSelections(clips, selected, unselected)
+            socket.getOutputStream().write(1) // Keep the receiver online through all three receipts.
         }
     }
 
-    private suspend fun sendTwice(clip: PasteItem, selected: String, unselected: String) {
+    private suspend fun sendSelections(clips: List<PasteItem>, selected: String, unselected: String) {
         val repository = ShareSheetRepository()
-        val batch = ShareBatch(listOf(ShareCaptureDetails(clip, null)))
-        repeat(2) { index ->
+        // Repeat one send, then select both the scrolling image and the restored image.
+        listOf(clips.take(1), clips.take(1), clips).forEachIndexed { index, selection ->
+            val batch = ShareBatch(selection.map { ShareCaptureDetails(it, null) })
             val mac = withTimeout(45_000) {
                 fun online(): List<PeerInfo> = UniSyncBridge.getStatus()?.peers.orEmpty()
                     .filter { !it.isSelf && it.connected }

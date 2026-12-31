@@ -511,11 +511,15 @@ async fn receive_emulator_scroll_capture() {
         .await
         .expect("the Android instrumentation test did not connect")
         .unwrap();
-    let mut expected = [0; 32];
-    timeout(Duration::from_secs(10), channel.read_exact(&mut expected))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut scroll = [0; 32];
+    let mut restored = [0; 32];
+    for hash in [&mut scroll, &mut restored] {
+        timeout(Duration::from_secs(10), channel.read_exact(hash))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_ne!(scroll, restored);
     // Pair directly through the emulator's host alias for each peer. The device
     // must see both online before it offers the file to just the Mac.
     let limit = Duration::from_secs(90);
@@ -531,7 +535,7 @@ async fn receive_emulator_scroll_capture() {
     drop(listener);
 
     let mut received = std::collections::HashSet::new();
-    for _ in 0..2 {
+    for mut expected in [vec![scroll], vec![scroll], vec![scroll, restored]] {
         wait_within(limit, "Android file offer", || {
             mac.list_transfers()
                 .iter()
@@ -551,16 +555,24 @@ async fn receive_emulator_scroll_capture() {
         })
         .await;
         let receipt = mac.get_transfer(id).unwrap();
-        assert_eq!(receipt.saved_paths.len(), 1);
-        let path = &receipt.saved_paths[0];
-        assert!(path.starts_with(dst.path()) && received.insert(path.clone()));
-        let bytes = std::fs::read(path).unwrap();
-        assert!(bytes.len() as u64 > 16 * MIB);
-        assert_eq!(<[u8; 32]>::from(Sha256::digest(bytes)), expected);
+        assert_eq!(receipt.saved_paths.len(), expected.len());
+        let mut actual = Vec::new();
+        for path in &receipt.saved_paths {
+            assert!(path.starts_with(dst.path()) && received.insert(path.clone()));
+            let bytes = std::fs::read(path).unwrap();
+            let hash = <[u8; 32]>::from(Sha256::digest(&bytes));
+            if hash == scroll {
+                assert!(bytes.len() as u64 > 16 * MIB);
+            }
+            actual.push(hash);
+        }
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
     }
     let confirmed = timeout(limit, channel.read_u8()).await.unwrap().unwrap();
     assert_eq!(confirmed, 1);
-    assert_eq!(mac.list_transfers().len(), 2);
+    assert_eq!(mac.list_transfers().len(), 3);
     assert!(pc.list_transfers().is_empty());
     for engine in [&mac, &pc] {
         assert!(engine

@@ -105,7 +105,7 @@ capture. It checks the original bytes in Clips, decodes the bottom row using the
 image viewer and verifies the copy date through the same Undo queue as the feed.
 
 From `apps/android`, run `./gradlew :app:connectedIsolatedAndroidTest` for the
-local capture check. To include two explicit sends to just one of two peers,
+local capture check. To include three explicit sends to just one of two peers,
 first start the loopback receiver from the repository root in a second terminal.
 
 ```sh
@@ -120,9 +120,11 @@ While the receiver is waiting, run the Android test with the same port.
 
 The emulator reaches the host through its special loopback alias. The receiver
 uses temporary Mac and Windows profiles. The phone connects directly to each
-profile and checks that both are online before each send. The receiver checks
-both saved files against the original SHA-256 and verifies that the unselected
-peer received no offer.
+profile and checks that both are online before each send. It sends the scrolling
+image twice, then selects it together with the restored image. The receiver
+compares all four saved files with the original SHA-256 hashes and verifies
+that the unselected peer received no offer.
+
 This exercises the Android MediaStore and transfer paths. Samsung's scrolling
 toolbar and a real phone-to-Mac network still require hardware checks.
 
