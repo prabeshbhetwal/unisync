@@ -45,14 +45,18 @@ while the phone is unlocked. It checks for newly saved files whose names begin w
 photos and pauses when background sync or automatic clipboard sync is off. Switching
 off capture resets both choices. If the photo library omits the capture time,
 UniSync checks the timestamp in a standard Android or Samsung screenshot filename.
-An image with an unknown capture time or a time rounded to before unlock is skipped.
-A receiving device's download rules still apply.
+Images with no usable capture time are skipped. On Android 11 and later, UniSync
+can use the photo library’s insertion order to recover a new image whose capture
+time was rounded to the start of the unlock second. A delayed lock-screen save
+can look identical, so these images go to local Clips only. UniSync never copies
+or shares them automatically. Turning capture on starts a fresh window.
+The receiving device’s download rules still apply.
 After unlock, the switch says **Watching for new screenshots** when the photo library
 is available. If capture is paused, check **Background sync**, **Automatic clipboard
 sync** and full photo access. Screenshots taken while paused stay out of Clips.
 
 For a scrolling screenshot, finish expanding the page and leave the phone unlocked
-while Android saves it. UniSync waits for the image to settle and watches for
+while Android saves it. UniSync checks that two reads match and watches for
 replacements for up to three minutes after capture. If the phone saves the first frame
 before you finish scrolling, both versions may appear. Tap the image or its magnifier
 to zoom in and check the full page.
@@ -119,7 +123,9 @@ Build the Android JNI library for the emulator ABI and place it in the usual
 `app/src/main/jniLibs` directory. Use a single disposable Android 11 or newer
 emulator. The instrumentation build uses the separate package
 `org.unisync.android.isolated`. Leave its photo permissions off. The test
-publishes and removes its own MediaStore rows. It creates a JPEG with trailing
+publishes and removes its own MediaStore rows. It checks the first screenshot
+in a simulated unlock second before observer registration and reports how long
+the verified image takes to reach Clips. It creates a JPEG with trailing
 metadata, publishes an unfinished PNG, finishes that PNG and then extends it to
 6,000 pixels in the same row. It checks the original bytes in Clips, decodes the
 bottom row using the image viewer and verifies the copy date through pin, unpin,

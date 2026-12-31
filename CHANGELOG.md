@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.15.3] - 2027-01-01
+
+Android adds finished screenshots to Clips faster and recovers new screenshots saved as you unlock.
+
+### Fixed
+- UniSync checks the file again after a brief pause instead of waiting two seconds. It keeps checking when Android is still saving the image or extending a scrolling screenshot.
+- On supported phones, a new screenshot saved in the same second as unlock can now appear in Clips even when Android rounds its timestamp. If the time could also match a delayed lock-screen save, the image stays on this phone. UniSync skips automatic copying and sharing for that image.
+
 ## [0.15.2] - 2026-12-31
 
 Android now resumes screenshot capture after unlocking and asks before deleting clips.

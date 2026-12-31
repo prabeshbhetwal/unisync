@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.MediaStore.Images.Media
 import android.system.Os
@@ -43,7 +45,8 @@ import java.net.DatagramSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.security.MessageDigest
-import java.time.LocalDateTime
+import java.time.Instant
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
@@ -90,16 +93,17 @@ class ScreenshotDeviceTest {
         return file
     }
 
-    private fun publish(file: File, replace: Uri? = null): Uri {
+    private fun publish(file: File, replace: Uri? = null, takenMs: Long = System.currentTimeMillis()): Uri {
         val resolver = context.contentResolver
         val values = ContentValues().apply { put(Media.IS_PENDING, 1) }
         val uri = if (replace == null) {
             // MediaStore can discard DATE_TAKEN on close. Mirror Samsung's name with second precision.
-            val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT))
+            val stamp = Instant.ofEpochMilli(takenMs).atZone(ZoneId.systemDefault())
+                .format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT))
             values.put(Media.DISPLAY_NAME, "Screenshot_${stamp}_${UUID.randomUUID()}.${file.extension}")
             values.put(Media.MIME_TYPE, mimeForName(file.name))
             values.put(Media.RELATIVE_PATH, "Pictures/Screenshots/")
-            values.put(Media.DATE_TAKEN, System.currentTimeMillis())
+            values.put(Media.DATE_TAKEN, takenMs)
             checkNotNull(resolver.insert(Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values))
                 .also { owned.add(it) }
         } else {
@@ -127,7 +131,7 @@ class ScreenshotDeviceTest {
 
     private suspend fun awaitOriginal(expected: File): PasteItem {
         withTimeout(45_000) {
-            while (UniSyncBridge.searchItems().none { it.totalSizeBytes == expected.length() }) delay(200)
+            while (UniSyncBridge.searchItems().none { it.totalSizeBytes == expected.length() }) delay(25)
         }
         val clip = UniSyncBridge.searchItems().single { it.totalSizeBytes == expected.length() }
         assertEquals("Image", clip.primaryType)
@@ -165,17 +169,37 @@ class ScreenshotDeviceTest {
             val scroll = imageFile(dir, 6000)
             check(scroll.length() in (MAX_IMAGE_BYTES + 1)..MAX_SCREENSHOT_BYTES)
             publish(imageFile(dir, 64)) // Pre-existing screenshot must stay out of history.
-            val watcher = launch(start = CoroutineStart.UNDISPATCHED) { watchScreenshots(context) { true } }
+            val session = ScreenshotSession()
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                watchScreenshots(context, session = session) { true }
+            }.cancelAndJoin()
+            session.lock()
+            // Publish in the simulated unlock second, before the new observer can register.
+            val unlockedAt = System.currentTimeMillis().let { if (it % 1000L == 0L) it + 1 else it }
+            val rounded = unlockedAt / 1000 * 1000
+            publish(first, takenMs = rounded)
+            val publishedAt = SystemClock.elapsedRealtime()
+            val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                watchScreenshots(context, unlockedAt, session) { true }
+            }
             val originals = try {
-                // Use a capture second strictly after the consent boundary, even without EXIF.
-                delay(1_000L - System.currentTimeMillis() % 1_000L)
-                publish(first)
+                val firstClip = awaitOriginal(first)
+                val firstMs = SystemClock.elapsedRealtime() - publishedAt
+                assertEquals(rounded, firstClip.copiedMs)
+                // Exercise a separate, unambiguous capture second for the scrolling image.
+                delay((rounded + 1_000 - System.currentTimeMillis()).coerceAtLeast(0L))
                 // Expose a second row as complete while the writer is still finishing the PNG.
                 val secondUri = publish(partial)
-                val firstClip = awaitOriginal(first)
+                delay(200)
                 assertEquals(listOf(firstClip.id), UniSyncBridge.searchItems().map { it.id })
                 publish(second, replace = secondUri)
+                val readyAt = SystemClock.elapsedRealtime()
                 val initial = awaitOriginal(second)
+                val secondMs = SystemClock.elapsedRealtime() - readyAt
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+                    putLong("unlockShotPublishedToVerifiedClipMs", firstMs)
+                    putLong("publishedToVerifiedClipMs", secondMs)
+                })
                 // Simulate an OEM extending an already saved image without inserting another row.
                 publish(scroll, replace = secondUri)
                 val complete = awaitOriginal(scroll)
