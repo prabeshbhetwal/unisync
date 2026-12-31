@@ -26,6 +26,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -250,8 +251,23 @@ class ScreenshotDeviceTest {
             val result = repository.sendCircle(context, batch, listOf(mac), "")
             assertTrue(result.message, result.fullyConfirmed)
             assertEquals(result.message, setOf(selected), result.offeredFilePeers)
-            fun currentOffer() = UniSyncBridge.listTransfers().singleOrNull {
-                it.peerDeviceId == selected && it.direction == "outgoing" && it.transferId !in completed
+            fun currentOffer(): FileTransfer? {
+                val fresh = UniSyncBridge.listTransfers().filterNot { it.transferId in completed }
+                if (fresh.isEmpty()) return null
+                check(fresh.size == 1) {
+                    "Offer ${index + 1} created ${fresh.size} transfers: " +
+                        fresh.joinToString { "${it.transferId} to ${it.peerDeviceId} (${it.status})" }
+                }
+                val offer = fresh.single()
+                assertEquals("Unexpected direction for offer ${index + 1}", "outgoing", offer.direction)
+                assertEquals("Unexpected recipient for offer ${index + 1}", selected, offer.peerDeviceId)
+                // An interrupted, accepted send may still recover from its staged source.
+                check(offer.status != "cancelled" && offer.status != "declined" &&
+                    (offer.status != "failed" || offer.needsSources)
+                ) {
+                    "Offer ${index + 1} ${offer.status} at ${offer.transferredBytes}/${offer.totalBytes} bytes: ${offer.error}"
+                }
+                return offer
             }
             val receipt = withTimeoutOrNull(90_000) {
                 var current = currentOffer()
@@ -271,8 +287,10 @@ class ScreenshotDeviceTest {
                 )
             }
             assertTrue(completed.add(receipt.transferId))
-            assertEquals(selection.size, receipt.completedFiles)
-            assertEquals(selection.sumOf { it.totalSizeBytes }, receipt.transferredBytes)
+            assertEquals(selection.size, receipt.totalFiles)
+            assertEquals(receipt.totalFiles, receipt.completedFiles)
+            assertEquals(selection.sumOf { it.totalSizeBytes }, receipt.totalBytes)
+            assertEquals(receipt.totalBytes, receipt.transferredBytes)
             val receipts = UniSyncBridge.listTransfers()
             assertEquals(index + 1, receipts.size)
             assertEquals(completed, receipts.filter { it.status == "completed" }.map { it.transferId }.toSet())
