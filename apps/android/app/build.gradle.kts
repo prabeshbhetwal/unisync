@@ -14,6 +14,7 @@ android {
         targetSdk = 35
         versionCode = 30
         versionName = "0.15.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -32,7 +33,14 @@ android {
         }
     }
 
+    // Keep device fixtures out of the installed app's profile and keystore.
+    testBuildType = "isolated"
     buildTypes {
+        create("isolated") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".isolated"
+            matchingFallbacks += "debug"
+        }
         release {
             signingConfig = signingConfigs.findByName("unisyncRelease")
             isMinifyEnabled = true
@@ -114,6 +122,8 @@ dependencies {
     testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
 
 // Robolectric's own Maven downloader runs inside each test worker, outside the

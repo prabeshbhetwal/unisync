@@ -465,6 +465,74 @@ async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
 }
 
 #[tokio::test]
+#[ignore = "run alongside the isolated Android instrumentation test on the same host"]
+async fn receive_emulator_scroll_capture() {
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // This socket is only for the test fixture. File offers, acceptance and
+    // receipts use the real Android share sheet, JNI and paired QUIC transport.
+    let port: u16 = std::env::var("UNISYNC_ANDROID_TEST_PORT")
+        .expect("set the emulator fixture port")
+        .parse()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let (dst, other) = (tempdir().unwrap(), tempdir().unwrap());
+    let mut receiver = config(dst.path(), PlatformKind::MacOs);
+    receiver.download_dir = dst.path().join("received");
+    receiver.auto_accept_file_transfers = false;
+    let mac = UniSyncEngine::start(receiver).await.unwrap();
+    let pc = UniSyncEngine::start(config(other.path(), PlatformKind::Windows))
+        .await
+        .unwrap();
+    pair(&mac, &pc).await;
+    mac.set_clipboard_download_policy(TEXT, false).unwrap();
+    let (mut channel, _) = timeout(Duration::from_secs(300), listener.accept())
+        .await
+        .expect("the Android instrumentation test did not connect")
+        .unwrap();
+    let mut expected = [0; 32];
+    timeout(Duration::from_secs(10), channel.read_exact(&mut expected))
+        .await
+        .unwrap()
+        .unwrap();
+    let offer = mac.start_pairing_acceptor(PairingMode::Pin6, 120).unwrap();
+    let reply = format!("{} {}\n", mac.local_quic_addr().port(), offer.pin6.unwrap());
+    channel.write_all(reply.as_bytes()).await.unwrap();
+    drop(listener);
+
+    let mut received = std::collections::HashSet::new();
+    for _ in 0..2 {
+        wait_for("Android file offer", || {
+            mac.list_transfers().iter().any(|t| t.status == TransferStatus::Offered)
+        }).await;
+        let id = mac.list_transfers().into_iter()
+            .find(|t| t.status == TransferStatus::Offered).unwrap().transfer_id;
+        mac.accept_transfer(id, None).await.unwrap();
+        wait_for("original at the selected Mac", || {
+            mac.get_transfer(id).is_some_and(|t| t.status == TransferStatus::Completed)
+        }).await;
+        let receipt = mac.get_transfer(id).unwrap();
+        assert_eq!(receipt.saved_paths.len(), 1);
+        let path = &receipt.saved_paths[0];
+        assert!(path.starts_with(dst.path()) && received.insert(path.clone()));
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() as u64 > 16 * MIB);
+        assert_eq!(<[u8; 32]>::from(Sha256::digest(bytes)), expected);
+    }
+    let confirmed = timeout(Duration::from_secs(45), channel.read_u8()).await.unwrap().unwrap();
+    assert_eq!(confirmed, 1);
+    assert_eq!(mac.list_transfers().len(), 2);
+    assert!(pc.list_transfers().is_empty());
+    for engine in [&mac, &pc] {
+        assert!(engine.search(&SearchFilter { limit: 10, ..Default::default() }).unwrap().is_empty());
+        engine.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn ios_preserves_legacy_limit_then_streams_in_chunks_when_unlimited() {
     let ios_dir = tempdir().unwrap();
     let ios_config = config(ios_dir.path(), PlatformKind::Ios);

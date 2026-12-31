@@ -94,6 +94,35 @@ wins, that a marked-sensitive test clip is skipped, and that disabling either sy
 prevents new imports. Stop Shizuku and check the notification and manual tile. Restart it
 and verify that only a fresh copy syncs. Repeat after a reboot and with permission revoked.
 
+## Run the screenshot and sharing checks on an emulator
+
+Build the Android JNI library for the emulator ABI and place it in the usual
+`app/src/main/jniLibs` directory. Use a single disposable Android 11 or newer
+emulator. The instrumentation build uses the separate package
+`org.unisync.android.isolated`. Leave its photo permissions off. The test
+publishes and removes its own PNGs in MediaStore, including a 6,000-pixel scroll
+capture. It checks the original bytes in Clips and verifies the copy date after Undo.
+
+From `apps/android`, run `./gradlew :app:connectedIsolatedAndroidTest` for the
+local capture check. To include two explicit sends to just one of two peers,
+first start the loopback receiver from the repository root in a second terminal.
+
+```sh
+UNISYNC_ANDROID_TEST_PORT=35627 cargo test --locked -p unisync-core --test clipboard_download receive_emulator_scroll_capture -- --ignored --exact
+```
+
+While the receiver is waiting, run the Android test with the same port.
+
+```sh
+./gradlew :app:connectedIsolatedAndroidTest -Pandroid.testInstrumentationRunnerArguments.receiverPort=35627
+```
+
+The emulator reaches the host through its special loopback alias. The receiver
+uses temporary Mac and Windows profiles, checks both saved files against the
+original SHA-256, and verifies that the unselected peer received no offer.
+This exercises the Android MediaStore and transfer paths. Samsung's scrolling
+toolbar and a real phone-to-Mac network still require hardware checks.
+
 ## Project layout
 
 ```
