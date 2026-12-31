@@ -11,12 +11,13 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
-import org.junit.After
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -27,28 +28,34 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.testClip
 import org.unisync.android.ui.components.ClipDetailSheet
 import org.unisync.android.ui.components.OtpClipCard
+import java.util.concurrent.ConcurrentHashMap
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w411dp-h900dp")
 class CodeConfirmationTest {
+    private val compose = createComposeRule()
+    private val loadedSpaces = ConcurrentHashMap.newKeySet<String>()
+
+    // Keep the workspace stub alive through disposal of the sheet's IO coroutine.
     @get:Rule
-    val compose = createComposeRule()
+    val rules: RuleChain = RuleChain.outerRule(object : ExternalResource() {
+        override fun before() {
+            UniSyncBridge.workspaceInvokerForTesting = { op, args ->
+                if (op == "spaces.item") loadedSpaces.add(JSONObject(args).getString("item_id"))
+                """{"ok":true,"data":{"enabled":false}}"""
+            }
+        }
+
+        override fun after() {
+            UniSyncBridge.workspaceInvokerForTesting = null
+        }
+    }).around(compose)
 
     private val calls = mutableListOf<String>()
     private val code = testClip("123456", copiedMs = 1_000L).copy(
         expiresAtMs = 181_000L,
         otpInfo = OtpInfo(code = "123456", normalizedCode = "123456")
     )
-
-    @Before
-    fun stubSpaceLookup() {
-        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"enabled":false}}""" }
-    }
-
-    @After
-    fun clearSpaceLookup() {
-        UniSyncBridge.workspaceInvokerForTesting = null
-    }
 
     @Test
     fun cardCopyAndTalkBackCopyUseOnlyTheCopyCallback() {
@@ -94,6 +101,7 @@ class CodeConfirmationTest {
     @Test
     fun codeDetailSeparatesLabelRemovalAndOptInFromConfirmedDeletion() {
         compose.setContent { Detail(code, deleteCodeAfterCopy = true) }
+        compose.waitUntil(5_000) { code.id in loadedSpaces }
         compose.onNodeWithText("Delete clip").assertDoesNotExist()
         compose.onNodeWithText("Your settings delete this code after copying.").assertExists()
 
@@ -121,10 +129,13 @@ class CodeConfirmationTest {
     fun detailKeepsTheCorrectDeletePathForOrdinaryAndDurableCodeClips() {
         var item by mutableStateOf(testClip("Synthetic clip"))
         compose.setContent { Detail(item) }
+        compose.waitUntil(5_000) { item.id in loadedSpaces }
         activate("Delete clip")
         assertCalls("delete-clip")
 
         compose.runOnIdle { item = code.copy(id = "durable-code", expiresAtMs = null) }
+        compose.waitForIdle()
+        compose.waitUntil(5_000) { item.id in loadedSpaces }
         compose.onNodeWithText("Delete code").assertDoesNotExist()
         activate("Delete clip")
         assertCalls("delete-clip", "delete-clip")
