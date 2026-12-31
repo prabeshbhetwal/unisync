@@ -1,77 +1,96 @@
 package org.unisync.android.ui.state
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.nativebridge.UniSyncBridge
 
-/**
- * Durable delete with a 60 s native undo window backed by `UniSyncBridge.restoreItem` (DESIGN.md §8.4).
- *
- * A removed clip is deleted in the engine immediately so the deletion survives process restarts,
- * while its ID remains tracked for 60 s so Undo restores it across the Circle via `nativeRestoreItem`.
- */
-object PendingDeletes {
-    const val UNDO_WINDOW_MS = 60_000L
+internal val PendingDeletes = PendingDeleteQueue(
+    remove = { id, localOnly ->
+        val result = UniSyncBridge.deleteItem(id, localOnly)
+        result.optBoolean("ok") && result.optJSONObject("data")?.optBoolean("deleted") == true
+    },
+    restore = { id ->
+        val result = UniSyncBridge.restoreItem(id)
+        result.optBoolean("ok") && result.optJSONObject("data")?.optBoolean("restored") == true
+    }
+)
 
+/** Each clip has its own ordered sequence of native mutations, independent of screen rotation. */
+internal class PendingDeleteQueue(
+    private val remove: (String, Boolean) -> Boolean,
+    private val restore: (String) -> Boolean,
+    private val windowMs: Long = 60_000L
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val lock = Any()
-    private val jobs = HashMap<String, Job>()
+    private class Removal(val decision: CompletableDeferred<Boolean>, val job: Job)
+    private val latest = mutableMapOf<String, Removal>()
 
     private val _pending = MutableStateFlow<Map<String, Long>>(emptyMap())
 
     /** itemId -> epoch-ms deadline until which Undo remains offered. */
     val pending: StateFlow<Map<String, Long>> = _pending
 
-    /** Replaced in tests, where there is no engine. */
-    internal var engineDelete: (String, Boolean) -> Boolean =
-        { itemId, localOnly -> UniSyncBridge.deleteItem(itemId, localOnly).optBoolean("ok") }
-
     private val _failures = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
     /** Messages for removals and restores the engine refused. */
     val failures: SharedFlow<String> = _failures
 
-    fun schedule(itemId: String, localOnly: Boolean) {
-        val deadline = System.currentTimeMillis() + UNDO_WINDOW_MS
-        _pending.update { it + (itemId to deadline) }
-        val job = scope.launch {
-            val removed = runCatching { engineDelete(itemId, localOnly) }.getOrDefault(false)
-            if (!removed) {
-                // The clip still exists, so show it again instead of hiding it for a minute.
+    /** The snackbar can undo only the removal it was shown for, even if the clip is deleted again. */
+    @Synchronized
+    fun schedule(itemId: String, localOnly: Boolean): () -> Unit {
+        val previous = latest[itemId]
+        if (previous != null && !previous.decision.isCompleted) return { undo(itemId, previous) }
+
+        val deadline = System.currentTimeMillis() + windowMs
+        val decision = CompletableDeferred<Boolean>()
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            previous?.job?.join()
+            if (decision.isCompleted) return@launch // Undo won before the delete began.
+            if (!runCatching { remove(itemId, localOnly) }.getOrDefault(false)) {
                 _failures.tryEmit("Couldn't remove this clip")
-            } else {
-                delay(UNDO_WINDOW_MS)
+                return@launch
             }
-            expire(itemId)
+            // A blocking JNI call cannot be cancelled. If Undo arrived during that call,
+            // restore only after the engine has confirmed the delete.
+            withTimeoutOrNull(deadline - System.currentTimeMillis()) { decision.await() }
+            decision.complete(false)
+            if (decision.await() && !runCatching { restore(itemId) }.getOrDefault(false)) {
+                _failures.tryEmit("Couldn't restore this clip")
+            }
         }
-        synchronized(lock) { jobs.put(itemId, job)?.cancel() }
+        val removal = Removal(decision, job)
+        latest[itemId] = removal
+        _pending.value = _pending.value + (itemId to deadline)
+        job.invokeOnCompletion { finish(itemId, removal) }
+        job.start()
+        return { undo(itemId, removal) }
     }
 
-    fun undo(itemId: String) {
-        synchronized(lock) { jobs.remove(itemId)?.cancel() }
-        _pending.update { it - itemId }
-        scope.launch {
-            val restored = runCatching { UniSyncBridge.restoreItem(itemId).optBoolean("ok") }.getOrDefault(false)
-            if (!restored) _failures.tryEmit("Couldn't restore this clip")
-        }
+    @Synchronized
+    private fun undo(itemId: String, removal: Removal) {
+        if (latest[itemId] !== removal) return
+        val deadline = _pending.value[itemId] ?: return
+        removal.decision.complete(System.currentTimeMillis() < deadline)
+        _pending.value = _pending.value - itemId
     }
 
+    @Synchronized
     fun undoAll() {
-        val ids = _pending.value.keys.toList()
-        ids.forEach { undo(it) }
+        _pending.value.keys.forEach { id -> latest[id]?.let { undo(id, it) } }
     }
 
-    private fun expire(itemId: String) {
-        synchronized(lock) { jobs.remove(itemId) }
-        _pending.update { it - itemId }
+    @Synchronized
+    private fun finish(itemId: String, removal: Removal) {
+        if (latest.remove(itemId, removal)) _pending.value = _pending.value - itemId
     }
 }

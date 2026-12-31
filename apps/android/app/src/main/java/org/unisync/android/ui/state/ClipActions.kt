@@ -278,7 +278,7 @@ class ClipActions internal constructor(
         }
     }
 
-    /** Removes from the feed now; the engine delete commits after the 60 s undo window. */
+    /** Removes from the feed immediately and offers Undo for 60 seconds. */
     fun delete(item: PasteItem) = deleteTogether(listOf(item))
 
     /** Returns true once the new text is stored. */

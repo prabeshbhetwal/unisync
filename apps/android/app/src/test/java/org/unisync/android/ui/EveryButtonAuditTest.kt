@@ -35,7 +35,7 @@ import org.unisync.android.ui.screens.TeamInboxWire
 import org.unisync.android.ui.screens.TeamPolicyCatalog
 import org.unisync.android.ui.screens.parseTransferActionOutcome
 import org.unisync.android.ui.state.ClipFilter
-import org.unisync.android.ui.state.PendingDeletes
+import org.unisync.android.ui.state.PendingDeleteQueue
 import org.unisync.android.ui.state.promotePasteItemInList
 
 /**
@@ -548,30 +548,23 @@ class EveryButtonAuditTest {
 
     @Test
     fun pendingDeletesWindowAndClipPromotionMaintainCanonicalFeedOrder() {
-        val engineDelete = PendingDeletes.engineDelete
-        PendingDeletes.engineDelete = { _, _ -> true }
-        try {
-            PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = true)
-            assertTrue(ITEM_TEXT_ID in PendingDeletes.pending.value)
-            PendingDeletes.undo(ITEM_TEXT_ID)
-            assertFalse(ITEM_TEXT_ID in PendingDeletes.pending.value)
+        val queue = PendingDeleteQueue(remove = { _, _ -> true }, restore = { true })
+        val undo = queue.schedule(ITEM_TEXT_ID, localOnly = true)
+        assertTrue(ITEM_TEXT_ID in queue.pending.value)
+        undo()
+        assertFalse(ITEM_TEXT_ID in queue.pending.value)
+        queue.schedule(ITEM_TEXT_ID, localOnly = false)
+        queue.schedule(ITEM_SECRET_ID, localOnly = false)
+        assertEquals(2, queue.pending.value.size)
+        queue.undoAll()
+        assertTrue(queue.pending.value.isEmpty())
 
-            PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = false)
-            PendingDeletes.schedule(ITEM_SECRET_ID, localOnly = false)
-            assertEquals(2, PendingDeletes.pending.value.size)
-            PendingDeletes.undoAll()
-            assertTrue(PendingDeletes.pending.value.isEmpty())
-
-            // A removal the engine refuses must not leave the clip hidden.
-            PendingDeletes.engineDelete = { _, _ -> false }
-            PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = false)
-            val deadline = System.nanoTime() + 5_000_000_000L
-            while (PendingDeletes.pending.value.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
-            assertTrue(PendingDeletes.pending.value.isEmpty())
-        } finally {
-            PendingDeletes.undoAll()
-            PendingDeletes.engineDelete = engineDelete
-        }
+        // A removal the engine refuses must not leave the clip hidden.
+        val refused = PendingDeleteQueue(remove = { _, _ -> false }, restore = { true })
+        refused.schedule(ITEM_TEXT_ID, localOnly = false)
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (refused.pending.value.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
+        assertTrue(refused.pending.value.isEmpty())
 
         val pinned = samplePasteItem(id = "p1", previewText = "Pinned", updatedMs = 1_000L, isPinned = true)
         val older = samplePasteItem(id = "c1", previewText = "Older", updatedMs = 2_000L)

@@ -41,7 +41,7 @@ internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
 internal fun ClipActions.deleteTogether(items: List<PasteItem>) {
     if (items.isEmpty()) return
     confirmFeedback()
-    items.forEach { PendingDeletes.schedule(it.id, localOnlyDeletes) }
+    val undo = items.map { PendingDeletes.schedule(it.id, localOnlyDeletes) }
     scope.launch {
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
@@ -51,7 +51,7 @@ internal fun ClipActions.deleteTogether(items: List<PasteItem>) {
         )
         if (result == SnackbarResult.ActionPerformed) {
             confirmFeedback()
-            items.forEach { PendingDeletes.undo(it.id) }
+            undo.forEach { it() }
         }
     }
 }
