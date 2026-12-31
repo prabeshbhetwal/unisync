@@ -388,15 +388,27 @@ async fn android_gallery_image_reaches_mac_history_and_live_clipboard_under_limi
     mac.shutdown();
 }
 
+// The engine resolves the download directory before saving. Temporary directories
+// may use an alias such as /var on macOS or a non-verbatim path on Windows.
+fn canonical_download(directory: &Path, saved: &Path) -> std::path::PathBuf {
+    let directory = directory.canonicalize().unwrap();
+    let saved = saved.canonicalize().unwrap();
+    assert!(
+        saved.starts_with(&directory),
+        "saved outside the test download directory"
+    );
+    saved
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
     let (src, dst, other) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
     let phone = UniSyncEngine::start(config(src.path(), PlatformKind::Android))
         .await
         .unwrap();
-    let mac = UniSyncEngine::start(config(dst.path(), PlatformKind::MacOs))
-        .await
-        .unwrap();
+    let receiver = config(dst.path(), PlatformKind::MacOs);
+    let download_dir = receiver.download_dir.clone();
+    let mac = UniSyncEngine::start(receiver).await.unwrap();
     let pc = UniSyncEngine::start(config(other.path(), PlatformKind::Windows))
         .await
         .unwrap();
@@ -439,7 +451,10 @@ async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
         // phone learns a direct address for both existing members of the Circle.
         pair(&mac, &pc).await;
         pair(&pc, &phone).await;
-        wait_for("Mac knows about the phone", || mac.active_members().len() == 3).await;
+        wait_for("Mac knows about the phone", || {
+            mac.active_members().len() == 3
+        })
+        .await;
         pair(&mac, &phone).await;
     }
     timeout(Duration::from_secs(20), async {
@@ -471,7 +486,7 @@ async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
         .await;
         let receipt = mac.get_transfer(id).unwrap();
         assert_eq!(receipt.saved_paths.len(), 1);
-        assert!(paths.insert(receipt.saved_paths[0].clone()));
+        assert!(paths.insert(canonical_download(&download_dir, &receipt.saved_paths[0])));
         assert!(std::fs::read(&receipt.saved_paths[0]).unwrap() == original);
         assert!(!has_history(&mac, &clip));
         assert!(!has_history(&pc, &clip));
@@ -499,7 +514,7 @@ async fn receive_emulator_scroll_capture() {
         .unwrap();
     let (dst, other) = (tempdir().unwrap(), tempdir().unwrap());
     let mut receiver = config(dst.path(), PlatformKind::MacOs);
-    receiver.download_dir = dst.path().join("received");
+    let download_dir = receiver.download_dir.clone();
     receiver.auto_accept_file_transfers = false;
     let mac = UniSyncEngine::start(receiver).await.unwrap();
     let pc = UniSyncEngine::start(config(other.path(), PlatformKind::Windows))
@@ -525,7 +540,11 @@ async fn receive_emulator_scroll_capture() {
     let limit = Duration::from_secs(90);
     for host in [&pc, &mac] {
         let offer = host.start_pairing_acceptor(PairingMode::Pin6, 120).unwrap();
-        let reply = format!("{} {}\n", host.local_quic_addr().port(), offer.pin6.unwrap());
+        let reply = format!(
+            "{} {}\n",
+            host.local_quic_addr().port(),
+            offer.pin6.unwrap()
+        );
         channel.write_all(reply.as_bytes()).await.unwrap();
         wait_within(limit, "all devices in one Circle", || {
             mac.active_members().len() == 3 && pc.active_members().len() == 3
@@ -558,7 +577,10 @@ async fn receive_emulator_scroll_capture() {
         assert_eq!(receipt.saved_paths.len(), expected.len());
         let mut actual = Vec::new();
         for path in &receipt.saved_paths {
-            assert!(path.starts_with(dst.path()) && received.insert(path.clone()));
+            assert!(
+                received.insert(canonical_download(&download_dir, path)),
+                "reused a saved file"
+            );
             let bytes = std::fs::read(path).unwrap();
             let hash = <[u8; 32]>::from(Sha256::digest(&bytes));
             if hash == scroll {
@@ -576,7 +598,10 @@ async fn receive_emulator_scroll_capture() {
     assert!(pc.list_transfers().is_empty());
     for engine in [&mac, &pc] {
         assert!(engine
-            .search(&SearchFilter { limit: 10, ..Default::default() })
+            .search(&SearchFilter {
+                limit: 10,
+                ..Default::default()
+            })
             .unwrap()
             .is_empty());
         engine.shutdown();
