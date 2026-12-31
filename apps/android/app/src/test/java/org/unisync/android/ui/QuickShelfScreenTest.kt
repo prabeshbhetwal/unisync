@@ -22,9 +22,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.ShareBatch
 import org.unisync.android.clipboard.ShareCaptureDetails
+import org.unisync.android.finishTestTransfers
 import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.OtpChannel
 import org.unisync.android.nativebridge.PeerInfo
@@ -979,7 +979,7 @@ class QuickShelfScreenTest {
             assertEquals(true, feedback.last().second)
             assertTrue(feedback.last().first.contains("Space"))
         } finally {
-            SendStageManager.cleanupCompletedTransfers(context, emptyList()) { emptySet() }
+            finishTestTransfers(context)
         }
     }
 
@@ -1111,7 +1111,7 @@ class QuickShelfScreenTest {
         } finally {
             release.complete(Unit)
             store.clear()
-            SendStageManager.cleanupCompletedTransfers(context, emptyList()) { emptySet() }
+            finishTestTransfers(context)
         }
     }
     // Synthetic Fixture Builders (100% Synthetic)

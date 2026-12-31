@@ -27,6 +27,7 @@ import org.robolectric.annotation.Config
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.ShareBatch
 import org.unisync.android.clipboard.ShareCaptureDetails
+import org.unisync.android.finishTestTransfers
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -100,7 +101,7 @@ class DeviceImageShareTest {
 
     @After
     fun cleanup() {
-        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { emptySet() }
+        finishTestTransfers(context)
     }
 
     @Test

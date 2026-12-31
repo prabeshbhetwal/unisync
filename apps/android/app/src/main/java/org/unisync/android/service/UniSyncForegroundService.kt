@@ -679,6 +679,10 @@ class UniSyncForegroundService : Service() {
                 while (isActive) {
                     runCatching { ClipboardCapture.cleanupImports() }
                     delay(5 * 60 * 1_000L)
+                    // An idle engine may emit no further events after a peer disappears.
+                    if (SendStageManager.hasActiveStaging()) {
+                        runCatching { SendStageManager.refreshTransfers(applicationContext) }
+                    }
                 }
             }
         }
