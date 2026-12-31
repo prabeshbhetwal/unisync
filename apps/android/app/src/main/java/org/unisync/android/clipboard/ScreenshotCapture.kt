@@ -17,6 +17,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.DataInputStream
@@ -64,8 +65,42 @@ internal class ScreenshotWindow(private val startedMs: Long, private val generat
     }
 }
 
-/** Observe finalized MediaStore images, independent of the keyboard and clipboard reader. */
-internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
+internal enum class ScreenshotStatus { PAUSED, WAITING_FOR_UNLOCK, WATCHING, RETRYING }
+
+/** SCREEN_ON can precede unlock by seconds, and some phones never deliver USER_PRESENT. */
+internal suspend fun watchScreenshots(
+    context: Context,
+    locked: () -> Boolean = { isPhoneLocked(context) },
+    status: (ScreenshotStatus) -> Unit = {},
+    save: (ByteArray, String, Boolean) -> JSONObject = UniSyncBridge::captureScreenshot,
+    enabled: () -> Boolean
+) {
+    while (enabled()) {
+        currentCoroutineContext().ensureActive()
+        if (locked()) {
+            status(ScreenshotStatus.WAITING_FOR_UNLOCK)
+            delay(500)
+            continue
+        }
+        try {
+            // Start a fresh window only after unlock. Never import from the lock screen.
+            observeScreenshots(context, status, save) { enabled() && !locked() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: RuntimeException) {
+            // MediaStore can restart or lose access between the permission check and registration.
+            status(ScreenshotStatus.RETRYING)
+            delay(5_000)
+        }
+    }
+}
+
+private suspend fun observeScreenshots(
+    context: Context,
+    status: (ScreenshotStatus) -> Unit,
+    save: (ByteArray, String, Boolean) -> JSONObject,
+    active: () -> Boolean
+) {
     val resolver = context.contentResolver
     // A preference change starts a fresh window. Never grant new permissions to an in-flight row.
     val share = UniSyncPrefs.shareScreenshots(context)
@@ -112,7 +147,7 @@ internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
             val since = (maxOf(startedMs, now - 60_000) / 1000).toString()
             val rows = mutableListOf<ScreenshotRow>()
             try {
-                resolver.query(images, columns, where, arrayOf(since), "${Media._ID} DESC")?.use { cursor ->
+                checkNotNull(resolver.query(images, columns, where, arrayOf(since), "${Media._ID} DESC")).use { cursor ->
                     while (rows.size < 64 && cursor.moveToNext()) {
                         val row = ScreenshotRow(
                             cursor.getLong(0), cursor.getString(1).orEmpty(), cursor.getString(2).orEmpty(),
@@ -122,9 +157,15 @@ internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
                         if (window.accepts(row, now)) rows.add(row)
                     }
                 }
-            } catch (_: SecurityException) {
-                return
+                status(ScreenshotStatus.WATCHING)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                throw e
             } catch (_: RuntimeException) {
+                status(ScreenshotStatus.RETRYING)
+                delay(2_000)
+                changes.trySend(false)
                 continue
             }
             for (row in rows.asReversed()) {
@@ -136,7 +177,7 @@ internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
                     val mime = desktopImageMime(bytes) ?: continue
                     currentCoroutineContext().ensureActive()
                     if (!active()) return
-                    val result = UniSyncBridge.captureScreenshot(bytes, mime, share && UniSyncPrefs.shareScreenshots(context))
+                    val result = save(bytes, mime, share && UniSyncPrefs.shareScreenshots(context))
                     if (!result.optBoolean("ok")) continue
                     window.saved(row)
                     val id = result.optJSONObject("data")?.optString("id").orEmpty()

@@ -202,7 +202,7 @@ class ClipActions internal constructor(
         }
     }
 
-    fun copyOtp(item: PasteItem, burnAfterPaste: Boolean = false) {
+    fun copyOtp(item: PasteItem, burnAfterPaste: Boolean? = null) {
         val otp = item.otpInfo ?: return copy(item)
         scope.launch {
             if (!isVisible(item)) return@launch
@@ -215,7 +215,12 @@ class ClipActions internal constructor(
                 return@launch
             }
             hapticConfirm()
-            val burn = burnAfterPaste && item.codeCanBeBurned
+            // Explicit Copy must skip consumeOtp, which may delete even with burn=false.
+            if (burnAfterPaste == false) {
+                message("Code copied")
+                return@launch
+            }
+            val burn = burnAfterPaste == true && item.codeCanBeBurned
             val response = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.consumeOtp(item.id, burn) }.getOrNull()
             }
@@ -224,8 +229,9 @@ class ClipActions internal constructor(
     }
 
     fun burnOtp(item: PasteItem) {
-        hapticConfirm()
         scope.launch {
+            if (!item.codeCanBeBurned || !isVisible(item)) return@launch
+            hapticConfirm()
             val response = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.consumeOtp(item.id, burn = true) }.getOrNull()
             }
@@ -277,9 +283,6 @@ class ClipActions internal constructor(
             }
         }
     }
-
-    /** Removes from the feed now; the engine delete commits after the 60 s undo window. */
-    fun delete(item: PasteItem) = deleteTogether(listOf(item))
 
     /** Returns true once the new text is stored. */
     suspend fun editClip(item: PasteItem, newText: String): Boolean {

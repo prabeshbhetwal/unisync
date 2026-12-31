@@ -77,6 +77,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -124,7 +125,9 @@ import org.unisync.android.nativebridge.parseDetectedEntities
 import org.unisync.android.nativebridge.parseOtpInfo
 import org.unisync.android.nativebridge.parseStringArray
 import org.unisync.android.ui.components.ClipCard
+import org.unisync.android.ui.components.ClipDeletion
 import org.unisync.android.ui.components.ClipDetailSheet
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.DeliveryReceiptSheet
 import org.unisync.android.ui.components.OtpClipCard
 import org.unisync.android.ui.components.PeerAvatarCircle
@@ -1577,6 +1580,7 @@ internal class QuickShelfController(
 
     fun toggleSelectClip(clipId: String) {
         _uiState.update { current ->
+            if (current.visibleClips.none { it.id == clipId && !it.isOtp }) return@update current
             val next = if (clipId in current.selectedClipIds) {
                 current.selectedClipIds.filterNot { it == clipId }
             } else {
@@ -1716,6 +1720,14 @@ internal class QuickShelfController(
     private fun restorable(ids: List<String>): List<String> =
         ids.filter { id -> deletedAt[id]?.let { now() - it < UNDO_GRACE_MS } ?: true }
 
+    fun expireUndoOffers(): Int {
+        val ids = restorable(_uiState.value.lastDeletedClipIds)
+        deletedAt.keys.retainAll(ids.toSet())
+        _uiState.update { it.copy(lastDeletedClipIds = ids) }
+        val first = deletedAt.values.minOrNull() ?: return 0
+        return ((first + UNDO_GRACE_MS - now() + 999) / 1000).toInt().coerceAtLeast(0)
+    }
+
     suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean): ShelfActionResponse? {
         if (itemIds.isEmpty()) return null
         val requestedAt = now()
@@ -1754,6 +1766,7 @@ internal class QuickShelfController(
     suspend fun restoreDeletedClips(): ShelfActionResponse? {
         if (_uiState.value.lastDeletedClipIds.isEmpty()) return null
         val ids = restorable(_uiState.value.lastDeletedClipIds)
+        val deletedAtStart = deletedAt.toMap()
         if (ids.isEmpty()) {
             _uiState.update { it.copy(lastDeletedClipIds = emptyList()) }
             onFeedback("It's too late to undo this", true)
@@ -1769,7 +1782,9 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
-                _uiState.update { it.copy(lastDeletedClipIds = emptyList()) }
+                val restored = ids.filter { deletedAt[it] == deletedAtStart[it] }.toSet()
+                _uiState.update { it.copy(lastDeletedClipIds = it.lastDeletedClipIds - restored) }
+                deletedAt.keys.removeAll(restored)
                 onFeedback("Restored ${actionResp.affectedCount.coerceAtLeast(1)} clip(s)", false)
                 refresh(includeState = true)
                 actionResp
@@ -2206,7 +2221,7 @@ internal class QuickShelfController(
                         isRefreshing = false,
                         errorMessage = null,
                         queryResult = mergedResult,
-                        selectedClipIds = current.selectedClipIds.filter { id -> visible.any { it.id == id } },
+                        selectedClipIds = current.selectedClipIds.filter { id -> visible.any { it.id == id && !it.isOtp } },
                         hitCountsByDevice = hitsMap,
                         remoteHits = loaded.remoteHits,
                         remoteHitTotal = loaded.remoteHitTotal
@@ -2347,7 +2362,7 @@ internal fun QuickShelfContent(
         QuickShelfCodec.enforceSpacesVisibility(ui.queryResult?.items.orEmpty(), ui.spaces, nowMs)
     }
     val visibleIds = visibleClips.mapTo(mutableSetOf()) { it.id }
-    val selectedClips = visibleClips.filter { it.id in ui.selectedClipIds }
+    val selectedClips = visibleClips.filter { !it.isOtp && it.id in ui.selectedClipIds }
     val selectedIds = selectedClips.map { it.id }
     val hasExpiringItems = visibleClips.any { it.isOtp || it.isBridged || it.pasteItem.expiresAtMs != null }
     LaunchedEffect(hasExpiringItems) {
@@ -2363,19 +2378,26 @@ internal fun QuickShelfContent(
     var detailImage by remember { mutableStateOf(0) }
     var receiptClipId by remember { mutableStateOf<String?>(null) }
     var quickActionClip by remember { mutableStateOf<ShelfClip?>(null) }
-    var confirmDeletePinned by remember { mutableStateOf<List<String>?>(null) }
+    val localOnly = actions.localOnlyDeletes
+    val deletion by rememberUpdatedState(remember(controller, actions, localOnly) {
+        ClipDeletion(actions.prefs) { clips ->
+            val ids = clips.map { it.id }
+            scope.launch { controller.deleteClips(ids, localOnly) }
+        }
+    })
     var showTabPrefsSheet by remember { mutableStateOf(false) }
     BackHandler(enabled = ui.selectedClipIds.isNotEmpty(), onBack = controller::clearSelection)
     var showOverflowSheet by remember { mutableStateOf(false) }
     var showSpacesSheet by remember { mutableStateOf(false) }
     var quickDeviceMenuTarget by remember { mutableStateOf<ShelfDeviceTab?>(null) }
+    var resettingTab by remember { mutableStateOf<String?>(null) }
     var beamTargetClipIds by remember { mutableStateOf<List<String>?>(null) }
     LaunchedEffect(ui.activeTab, ui.spaces, ui.query, ui.typeFilter, ui.pinnedOnly) {
         expandedClipId = null
         detailClipId = null
         receiptClipId = null
         quickActionClip = null
-        confirmDeletePinned = null
+        deletion.dismiss()
         beamTargetClipIds = null
     }
     val peers: List<PeerInfo> = engineStatus?.peers.orEmpty()
@@ -2389,17 +2411,7 @@ internal fun QuickShelfContent(
             null
         }
 
-    fun deleteClips(ids: List<String>) {
-        scope.launch { controller.deleteClips(ids, localOnly = actions.localOnlyDeletes) }
-    }
-
-    fun requestDeleteClip(clip: ShelfClip) {
-        if (clip.isPinned) {
-            confirmDeletePinned = listOf(clip.id)
-        } else {
-            deleteClips(listOf(clip.id))
-        }
-    }
+    fun requestDeleteClip(clip: ShelfClip) = deletion.request(listOf(clip.pasteItem))
 
     fun handleCopyClip(clip: ShelfClip, mode: ShelfCopyMode = ShelfCopyMode.DEFAULT, burnOtp: Boolean? = null) {
         if (clip.id !in visibleIds) return
@@ -2516,11 +2528,16 @@ internal fun QuickShelfContent(
 
             // Undo stays above the list so it is in sight wherever the list is scrolled.
             if (ui.lastDeletedClipIds.isNotEmpty()) {
-                Box(Modifier.padding(horizontal = UniSyncSpacing.screen, vertical = 4.dp)) {
-                    UndoDeleteBanner(
-                        count = ui.lastDeletedClipIds.size,
-                        onUndo = { scope.launch { controller.restoreDeletedClips() } }
-                    )
+                var secondsLeft by remember { mutableIntStateOf(0) }
+                LaunchedEffect(ui.lastDeletedClipIds) {
+                    while (true) {
+                        secondsLeft = controller.expireUndoOffers()
+                        if (secondsLeft <= 0) break
+                        delay(1_000)
+                    }
+                }
+                RecentlyRemovedChip(ui.lastDeletedClipIds.size, secondsLeft) {
+                    scope.launch { controller.restoreDeletedClips() }
                 }
             }
 
@@ -2659,6 +2676,7 @@ internal fun QuickShelfContent(
                                     val latest by rememberUpdatedState(clip)
                                     val dismissState = rememberSwipeToDismissBoxState(
                                         confirmValueChange = { value ->
+                                            if (latest.isOtp) return@rememberSwipeToDismissBoxState false
                                             when (value) {
                                                 SwipeToDismissBoxValue.StartToEnd -> {
                                                     scope.launch { controller.togglePinClip(latest) }
@@ -2675,7 +2693,7 @@ internal fun QuickShelfContent(
 
                                     SwipeToDismissBox(
                                         state = dismissState,
-                                        gesturesEnabled = selectedIds.isEmpty(),
+                                        gesturesEnabled = selectedIds.isEmpty() && !item.isOtp,
                                         backgroundContent = {
                                             val direction = dismissState.dismissDirection
                                             val isPinSwipe = direction == SwipeToDismissBoxValue.StartToEnd
@@ -2752,10 +2770,6 @@ internal fun QuickShelfContent(
                                                             mode = ShelfCopyMode.DEFAULT,
                                                             burnOtp = true
                                                         )
-                                                    },
-                                                    onBurnOtp = { scope.launch { controller.burnOtp(clip.id) } },
-                                                    onDismissOtp = {
-                                                        scope.launch { controller.dismissOtp(clip.id) }
                                                     },
                                                     onOpenDetail = { detailClipId = clip.id },
                                                     receiptState = receiptState,
@@ -2849,10 +2863,7 @@ internal fun QuickShelfContent(
                             scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.PERSONAL) }
                         },
                         onBeam = { beamTargetClipIds = selectedIds },
-                        onDelete = {
-                            if (selectedClips.any { it.isPinned }) confirmDeletePinned = selectedIds
-                            else deleteClips(selectedIds)
-                        },
+                        onDelete = { deletion.request(selectedClips.map { it.pasteItem }) },
                         onClear = { controller.clearSelection() }
                     )
 
@@ -2871,6 +2882,7 @@ internal fun QuickShelfContent(
         ClipDetailSheet(
             item = item,
             initialImage = detailImage,
+            deleteCodeAfterCopy = otpConfig.burnAfterPaste,
             thisDeviceId = thisDeviceId,
             onDismiss = { detailClipId = null },
             onCopy = {
@@ -2967,7 +2979,7 @@ internal fun QuickShelfContent(
     }
 
     // 3. Quick Shelf Clip Actions Sheet (Smart Copy modes, Space move/bridge, Beam, Pin, Tags, Delete)
-    quickActionClip?.let { target -> visibleClips.firstOrNull { it.id == target.id } }?.let { clip ->
+    quickActionClip?.let { target -> visibleClips.firstOrNull { it.id == target.id && !it.isOtp } }?.let { clip ->
         val onlineTargetPeers = ui.resolvedTabs.allConfigurableTabs.filter {
             it.tabKind == ShelfTabKind.PERSONAL && !it.isSelf && it.online
         }
@@ -3045,9 +3057,7 @@ internal fun QuickShelfContent(
             onSetDeviceSpaceRole = { deviceId, role ->
                 scope.launch { controller.setSpaces(deviceId = deviceId, deviceRole = role) }
             },
-            onResetDevice = { deviceId ->
-                scope.launch { controller.resetTabPreferences(deviceId = deviceId) }
-            },
+            onResetDevice = { resettingTab = it },
             onResetAll = {
                 scope.launch {
                     controller.resetTabPreferences(deviceId = null)
@@ -3176,8 +3186,18 @@ internal fun QuickShelfContent(
             },
             onResetDevice = {
                 quickDeviceMenuTarget = null
-                scope.launch { controller.resetTabPreferences(deviceId = target.deviceId) }
+                resettingTab = target.deviceId
             }
+        )
+    }
+
+    resettingTab?.let { deviceId ->
+        ConfirmDialog(
+            title = "Reset this tab?",
+            text = "This clears the tab’s custom name, tint and display preferences. Your clips stay in history.",
+            confirmLabel = "Reset tab",
+            onDismiss = { resettingTab = null },
+            onConfirm = { scope.launch { controller.resetTabPreferences(deviceId) } }
         )
     }
 
@@ -3237,32 +3257,8 @@ internal fun QuickShelfContent(
         )
     }
 
-    // 9. Confirm Delete Pinned Clip Dialog
-    confirmDeletePinned?.takeIf { ids -> ids.all { it in visibleIds } }?.let { ids ->
-        AlertDialog(
-            onDismissRequest = { confirmDeletePinned = null },
-            containerColor = c.surface.floating,
-            titleContentColor = c.text.primary,
-            textContentColor = c.text.secondary,
-            shape = RoundedCornerShape(16.dp),
-            title = { Text(if (ids.size == 1) "Delete pinned clip?" else "Delete ${ids.size} clips, including pinned clips?") },
-            text = {
-                val where = if (actions.localOnlyDeletes) "this device" else "all your paired devices"
-                Text("This removes the selection from $where. You can restore it right away with Undo.")
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmDeletePinned = null
-                        deleteClips(ids)
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDeletePinned = null }) { Text("Cancel") }
-            }
-        )
+    if (deletion.confirming) {
+        deletion.Confirmation(visibleClips.map { it.pasteItem }, UNDO_GRACE_MS / 1000)
     }
 }
 
@@ -3893,7 +3889,7 @@ private fun ShelfClipMetaRibbon(
             }
         }
         Spacer(Modifier.weight(1f))
-        Row(
+        if (!clip.isOtp) Row(
             modifier = Modifier
                 .clip(CircleShape)
                 .size(48.dp)
@@ -3909,7 +3905,7 @@ private fun ShelfClipMetaRibbon(
                 modifier = Modifier.size(24.dp)
             )
         }
-        if (!selectionMode) Row(
+        if (!selectionMode && !clip.isOtp) Row(
             modifier = Modifier
                 .heightIn(min = 48.dp)
                 .clip(CircleShape)
@@ -3988,18 +3984,23 @@ private fun MultiSelectActionBar(
                         Text("Send")
                     }
                 }
-                OutlinedButton(
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    onClick = onDelete,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.status.danger.fg)
-                ) {
-                    Icon(UniSyncIcons.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Delete")
-                }
             }
+            SettingsDivider()
+            ShelfDeleteButton(count, onDelete)
         }
+    }
+}
+
+@Composable
+private fun ShelfDeleteButton(count: Int, onDelete: () -> Unit) {
+    TextButton(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        onClick = onDelete,
+        colors = ButtonDefaults.textButtonColors(contentColor = UniSyncTheme.colors.status.danger.fg)
+    ) {
+        Icon(UniSyncIcons.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(if (count == 1) "Delete clip" else "Delete $count clips")
     }
 }
 
@@ -4028,32 +4029,6 @@ private fun InlineRecoveryBanner(message: String, onRetry: () -> Unit) {
         TextButton(onClick = onRetry) {
             Text("Retry", color = c.accent.fg)
         }
-    }
-}
-
-@Composable
-private fun UndoDeleteBanner(count: Int, onUndo: () -> Unit) {
-    val c = UniSyncTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .minimumInteractiveComponentSize()
-            .clip(CircleShape)
-            .background(c.accent.subtle)
-            .border(1.dp, c.accent.border, CircleShape)
-            .clickable(role = Role.Button, onClick = onUndo)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Icon(UniSyncIcons.Syncing, contentDescription = null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
-        Text(
-            text = "Deleted $count clip${if (count == 1) "" else "s"}",
-            style = UniSyncCaption,
-            color = c.accent.fg,
-            modifier = Modifier.weight(1f)
-        )
-        Text("Undo", style = MaterialTheme.typography.labelLarge, color = c.accent.fg)
     }
 }
 
@@ -4524,7 +4499,7 @@ private fun TabPreferencesSheet(
                                     ) {
                                         Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Reset this tab", color = c.text.secondary)
+                                        Text("Reset this tab", color = c.status.danger.fg)
                                     }
                                 }
                             }
@@ -5182,41 +5157,34 @@ private fun ClipQuickActionsSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(onClick = onTogglePin, shape = CircleShape) {
+                OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onTogglePin, shape = CircleShape) {
                     Icon(UniSyncIcons.Pin, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(if (clip.isPinned) "Unpin" else "Pin")
                 }
-                OutlinedButton(onClick = onToggleSelect, shape = CircleShape) {
+                OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onToggleSelect, shape = CircleShape) {
                     Text(if (isSelected) "Deselect" else "Select")
                 }
-                OutlinedButton(onClick = onShare, shape = CircleShape) {
+                OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onShare, shape = CircleShape) {
                     Icon(UniSyncIcons.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Share")
                 }
                 if (item.isAttachment && !item.keptOffline) {
-                    OutlinedButton(onClick = onKeepOffline, shape = CircleShape) {
+                    OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onKeepOffline, shape = CircleShape) {
                         Icon(UniSyncIcons.Cached, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Keep offline")
                     }
                 }
-                OutlinedButton(onClick = onOpenDetail, shape = CircleShape) {
+                OutlinedButton(modifier = Modifier.heightIn(min = 48.dp), onClick = onOpenDetail, shape = CircleShape) {
                     Icon(UniSyncIcons.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Inspect / Edit")
                 }
-                OutlinedButton(
-                    onClick = onDelete,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.status.danger.fg)
-                ) {
-                    Icon(UniSyncIcons.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Delete")
-                }
             }
+            SettingsDivider()
+            ShelfDeleteButton(1, onDelete)
 
             Spacer(Modifier.height(12.dp))
         }
@@ -5329,7 +5297,7 @@ private fun DeviceTabQuickMenuSheet(
                 SettingRow(
                     title = "Reset tab preferences",
                     onClick = onResetDevice,
-                    trailing = { Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = c.text.secondary) }
+                    trailing = { Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = c.status.danger.fg) }
                 )
             }
 

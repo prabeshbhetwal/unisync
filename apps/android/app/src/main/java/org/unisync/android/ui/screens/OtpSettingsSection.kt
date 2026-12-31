@@ -61,6 +61,7 @@ import org.unisync.android.otp.OtpHealthChecker
 import org.unisync.android.service.BatteryOptimizationHelper
 import org.unisync.android.otp.OtpHealthOverallStatus
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsDivider
@@ -101,6 +102,7 @@ fun OtpSettingsSection(
     var runningTest by remember { mutableStateOf(false) }
     var lastTestSummary by remember { mutableStateOf<String?>(null) }
     var editingRule by remember { mutableStateOf<CustomOtpRule?>(null) }
+    var deletingRule by remember(otpConfig.customRules) { mutableStateOf<CustomOtpRule?>(null) }
     var showExpiration by remember { mutableStateOf(false) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -152,6 +154,19 @@ fun OtpSettingsSection(
             actions.message("SMS stays off. Codes still come from notifications.")
         }
         healthTick++
+    }
+
+    deletingRule?.let { rule ->
+        ConfirmDialog(
+            title = "Delete rule?",
+            text = "“${rule.name}” will stop finding new codes. Existing clips will stay in your history.",
+            confirmLabel = "Delete rule",
+            onDismiss = { deletingRule = null },
+            onConfirm = {
+                val rules = otpConfig.customRules.filterNot { it.id == rule.id }
+                persistConfig(otpConfig.copy(customRules = rules), "Rule deleted")
+            }
+        )
     }
 
     editingRule?.let { rule ->
@@ -280,7 +295,7 @@ fun OtpSettingsSection(
         SettingsDivider()
         SettingRow(
             title = "Delete codes after pasting",
-            subtitle = "Deletes a received code on your paired devices right after you copy or insert it. Text you copied yourself is kept.",
+            subtitle = "Deletes received codes after pasting or copying from details or notifications. The Copy code button on a card keeps the code.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(
@@ -550,10 +565,7 @@ fun OtpSettingsSection(
                 UniSyncIconButton(
                     icon = UniSyncIcons.Delete,
                     contentDescription = "Delete rule ${rule.name}",
-                    onClick = {
-                        val next = otpConfig.copy(customRules = otpConfig.customRules.filterNot { it.id == rule.id })
-                        persistConfig(next, "Rule deleted")
-                    },
+                    onClick = { deletingRule = rule },
                     tint = c.status.danger.fg
                 )
             }

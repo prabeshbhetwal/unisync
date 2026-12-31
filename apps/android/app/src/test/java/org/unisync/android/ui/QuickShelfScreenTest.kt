@@ -573,6 +573,8 @@ class QuickShelfScreenTest {
         assertTrue(pinResp!!.pinned)
 
         // Batch pin
+        controller.toggleSelectClip(CLIP_OTP)
+        assertTrue(controller.uiState.value.selectedClipIds.isEmpty())
         controller.toggleSelectClip(CLIP_WORK_TEXT)
         controller.toggleSelectClip(CLIP_PERSONAL_URL)
         assertEquals(2, controller.uiState.value.selectedClipIds.size)
@@ -615,6 +617,8 @@ class QuickShelfScreenTest {
         clock = 60_000L
         late.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = true)
         clock = 130_000L
+        assertEquals(50, late.expireUndoOffers())
+        assertEquals(listOf(CLIP_WORK_TEXT), late.uiState.value.lastDeletedClipIds)
         late.restoreDeletedClips()
         val lateUndo = transport.calls.last { it.operation == "shelf.clip.action" }.args
         assertEquals("restore", lateUndo.getString("action"))

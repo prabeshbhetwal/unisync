@@ -102,7 +102,7 @@ internal fun SelectionActionDock(
     val pinLabel = SelectionDockLogic.pinActionLabel(clips)
     var menuOpen by remember { mutableStateOf(false) }
 
-    val labels = remember(pinLabel) { listOf("Copy", "Share", pinLabel, "Delete", "More") }
+    val labels = remember(pinLabel) { listOf("Copy", "Share", pinLabel, "More", "Delete") }
     FloatingDockRow(labels, modifier, onOpenShelf = null) { slotModifier, labelPadding, labelStyle, itemShape, _ ->
         SelectionDockButton(
             icon = UniSyncIcons.Copy,
@@ -144,18 +144,6 @@ internal fun SelectionActionDock(
             shape = itemShape,
             modifier = slotModifier,
             onClick = { onSetPinned(!allPinned) }
-        )
-        SelectionDockButton(
-            icon = UniSyncIcons.Delete,
-            label = "Delete",
-            actionDescription = "Delete selected clips",
-            enabled = any,
-            tint = if (any) c.status.danger.fg else c.text.disabled,
-            labelPadding = labelPadding,
-            labelStyle = labelStyle,
-            shape = itemShape,
-            modifier = slotModifier,
-            onClick = onDelete
         )
         Box(modifier = slotModifier, contentAlignment = Alignment.Center) {
             SelectionDockButton(
@@ -200,6 +188,18 @@ internal fun SelectionActionDock(
                 )
             }
         }
+        SelectionDockButton(
+            icon = UniSyncIcons.Delete,
+            label = "Delete",
+            actionDescription = "Delete selected clips",
+            enabled = any,
+            tint = if (any) c.status.danger.fg else c.text.disabled,
+            labelPadding = labelPadding,
+            labelStyle = labelStyle,
+            shape = itemShape,
+            modifier = slotModifier,
+            onClick = onDelete
+        )
     }
 }
 

@@ -55,6 +55,7 @@ import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.ui.state.previewIsWholeText
 import org.unisync.android.clipboard.canReadNewScreenshots
+import org.unisync.android.clipboard.ScreenshotStatus
 import org.unisync.android.clipboard.watchScreenshots
 import org.unisync.android.clipboard.IncomingClipNotification
 import org.unisync.android.clipboard.IncomingPasteQueue
@@ -123,7 +124,7 @@ class UniSyncForegroundService : Service() {
     private fun canWatchScreenshots() = !destroyed.get() && screenInteractive &&
         engineState.value == EngineState.READY && !isStoppedByUser(this) &&
         UniSyncPrefs.screenshots(this) && UniSyncPrefs.automaticClipboardSync(this) &&
-        canReadNewScreenshots(this) && !isPhoneLocked(this)
+        canReadNewScreenshots(this)
 
     @Synchronized
     private fun refreshScreenshots(restart: Boolean = false) {
@@ -131,13 +132,18 @@ class UniSyncForegroundService : Service() {
         if (!enabled || restart) {
             screenshots?.cancel()
             screenshots = null
+            mutableScreenshotStatus.value = ScreenshotStatus.PAUSED
         }
         if (enabled && screenshots?.isActive != true) {
             screenshots = scope.launch {
+                val session = coroutineContext[Job]
+                fun report(status: ScreenshotStatus) = synchronized(this@UniSyncForegroundService) {
+                    if (screenshots === session) mutableScreenshotStatus.value = status
+                }
                 try {
-                    watchScreenshots(applicationContext, ::canWatchScreenshots)
-                } catch (_: SecurityException) {
-                    // Android can revoke photo access during registration.
+                    watchScreenshots(applicationContext, status = ::report, enabled = ::canWatchScreenshots)
+                } finally {
+                    report(ScreenshotStatus.PAUSED)
                 }
             }
         }
@@ -355,6 +361,14 @@ class UniSyncForegroundService : Service() {
 
         scope.launch(Dispatchers.Main.immediate) {
             shizukuRequests.collect { refreshShizuku(permissionRequested.getAndSet(false)) }
+        }
+        scope.launch(Dispatchers.Main.immediate) {
+            mainForeground.collect { focused ->
+                if (focused) {
+                    screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive == true
+                    refreshScreenshots()
+                }
+            }
         }
 
         // The selected IME's service can be unbound while Gallery has no text field.
@@ -699,6 +713,7 @@ class UniSyncForegroundService : Service() {
 
     override fun onDestroy() {
         destroyed.set(true)
+        refreshScreenshots()
         if (networkCallbackRegistered) {
             runCatching {
                 getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
@@ -965,6 +980,8 @@ class UniSyncForegroundService : Service() {
         private val nativeCleanupScope = CoroutineScope(SupervisorJob() + nativeLifecycleDispatcher)
         private val mutableEngineState = MutableStateFlow(EngineState.STOPPED)
         internal val engineState = mutableEngineState.asStateFlow()
+        private val mutableScreenshotStatus = MutableStateFlow(ScreenshotStatus.PAUSED)
+        internal val screenshotStatus = mutableScreenshotStatus.asStateFlow()
         private val mutableShizukuStatus = MutableStateFlow(ShizukuStatus.OFF)
         internal val shizukuStatus = mutableShizukuStatus.asStateFlow()
         private val shizukuRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)

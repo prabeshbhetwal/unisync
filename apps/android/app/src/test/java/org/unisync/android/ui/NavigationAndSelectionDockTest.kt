@@ -442,6 +442,7 @@ class NavigationAndSelectionDockTest {
                         nowMs = now,
                         actions = actions,
                         onUndoRemovals = {},
+                        onRequestDelete = {},
                         dropState = dropState,
                         modifier = Modifier.fillMaxSize().padding(padding)
                     )
@@ -682,6 +683,7 @@ class NavigationAndSelectionDockTest {
                         nowMs = now,
                         actions = actions,
                         onUndoRemovals = {},
+                        onRequestDelete = {},
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -690,10 +692,12 @@ class NavigationAndSelectionDockTest {
 
         // Expand the card inline, then press Back to collapse it.
         compose.onNodeWithText("Expandable synthesis note").performClick()
-        compose.onNodeWithText("Delete").assertIsDisplayed()
+        compose.onNodeWithText("Copy").assertIsDisplayed()
+        compose.onNodeWithText("Delete").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Details").assertIsDisplayed()
         compose.runOnIdle { backDispatcher?.onBackPressed() }
         compose.waitForIdle()
-        compose.onAllNodesWithText("Delete").assertCountEquals(0)
+        compose.onAllNodesWithText("Copy").assertCountEquals(0)
 
         // When empty, EmptyFeed surfaces Sync clipboard inline (48 dp target) and hides dead-end Select.
         items = emptyList()

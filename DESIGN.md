@@ -26,7 +26,7 @@ UniSync should feel like a precise tool that stays out of the way: calm, sharp a
 2. **The content is the interface.** Show the real image, color, code or link before any label about it.
 3. **One primary action per view.** It uses the person's accent. Everything else is neutral.
 4. **Color means something.** Green, amber, red and the space colors are for status only. They never decorate.
-5. **Every action can be undone or is confirmed.** Delete is neutral until it is hovered, pressed or confirmed.
+5. **Every destructive action can be undone or is confirmed.** On Android, separate Delete from Copy and Share. Use a red label and trash icon, with a solid red button for confirmation.
 6. **Say what is true.** Never promise capture, sync or delivery that the platform cannot do.
 7. **Works for everyone.** Keyboard, touch, screen readers and large text are part of done.
 
@@ -244,6 +244,10 @@ Copy on any device ⇒ card appears at the top of every circle member's feed wit
 Selecting ≥ 2 items shows a sticky **selection bar** (e3, bottom of feed/picker): `3 selected · Paste in order ↵ · Plain ⇧↵ · Clear Esc`. Order badges show sequence; dragging badges reorders. During paste the bar shows `Pasting 2 of 3…` with a 1 s cadence progress; `Esc` cancels remaining.
 
 ### 8.4 Cut / remove with 60 s undo
+On Android, keep Delete at the bottom of clip details. Swiping, TalkBack and selection use the same confirmation. Name the affected devices and the number of clips. Allow skipping the prompt for one unpinned, ordinary clip only. Reset that choice when the deletion scope changes. Pinned clips, multiple clips and manual code deletion always require confirmation. Android removes the clip immediately and offers Undo for 60 seconds in Clips or up to 120 seconds in Quick Shelf.
+
+Desktop removal flow
+
 1. Item disappears immediately (180 ms collapse).
 2. Toast: `Removed 3 items` · **Undo** (`⌘Z`) — visible 8 s.
 3. After the toast hides, a compact **"Recently removed · 0:52"** chip stays in the feed header (countdown ring, tabular) until 60 s elapse; clicking restores.

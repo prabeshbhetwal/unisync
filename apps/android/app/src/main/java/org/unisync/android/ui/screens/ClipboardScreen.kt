@@ -28,10 +28,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -62,6 +60,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -89,7 +89,6 @@ import org.unisync.android.ui.components.UniSyncSearchField
 import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.state.AttachmentRequest
 import org.unisync.android.ui.state.ClipActions
-import org.unisync.android.ui.state.deleteTogether
 import org.unisync.android.ui.state.muteOtpSender
 import org.unisync.android.ui.state.otpSender
 import org.unisync.android.ui.state.spokenSummary
@@ -154,7 +153,7 @@ fun ClipboardScreen(
     edgeTimelineSide: EdgeTimelineSide = EdgeTimelineSide.RIGHT,
     onDrop: (DropTarget) -> Unit = {},
     onPairDevice: () -> Unit = {},
-    onRequestDelete: ((List<PasteItem>) -> Unit)? = null
+    onRequestDelete: (List<PasteItem>) -> Unit
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -171,7 +170,7 @@ fun ClipboardScreen(
         }
     }
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
-    var confirmPinned by remember { mutableStateOf(emptyList<PasteItem>()) }
+    val requestDelete by rememberUpdatedState(onRequestDelete)
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
     var policy by remember { mutableStateOf<ClipboardDownloadPolicy?>(null) }
     LaunchedEffect(version, status?.deviceId) {
@@ -188,18 +187,6 @@ fun ClipboardScreen(
     val peers = status?.peers.orEmpty()
     var showSources by remember { mutableStateOf(false) }
     val sections = remember(items, nowMs / 60_000L) { buildSections(items, nowMs) }
-
-    fun requestDelete(clips: List<PasteItem>) {
-        if (onRequestDelete != null) {
-            onRequestDelete(clips)
-        } else if (clips.any { it.isPinned }) {
-            confirmPinned = clips
-        } else {
-            actions.deleteTogether(clips)
-            clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
-            if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
-        }
-    }
 
     // PRO-86 Wave 2: selection moves bulk actions to the floating bottom action dock; dragging reveals Drop & Queue.
     val selectionActive = dropState.selectionArmed || dropState.selectionActive
@@ -356,6 +343,7 @@ fun ClipboardScreen(
                             val latest by rememberUpdatedState(item)
                             val dismissState = rememberSwipeToDismissBoxState(
                                 confirmValueChange = { value ->
+                                    if (latest.isOtp) return@rememberSwipeToDismissBoxState false
                                     when (value) {
                                         SwipeToDismissBoxValue.StartToEnd -> actions.togglePin(latest)
                                         SwipeToDismissBoxValue.EndToStart -> requestDelete(listOf(latest))
@@ -385,7 +373,7 @@ fun ClipboardScreen(
                                 state = dismissState,
                                 // While selecting, TalkBack and focus target only the selection row, not card buttons.
                                 modifier = rowModifier,
-                                gesturesEnabled = !selectionActive,
+                                gesturesEnabled = !selectionActive && !item.isOtp,
                                 backgroundContent = {
                                     val direction = dismissState.dismissDirection
                                     val isPinSwipe = direction == SwipeToDismissBoxValue.StartToEnd
@@ -442,8 +430,6 @@ fun ClipboardScreen(
                                         maskByDefault = otpConfig.maskByDefault,
                                         onCopyOtp = { actions.copyOtp(item, burnAfterPaste = false) },
                                         onCopyAndBurnOtp = { actions.copyOtp(item, burnAfterPaste = true) },
-                                        onBurnOtp = { actions.burnOtp(item) },
-                                        onDismissOtp = { actions.dismissOtp(item) },
                                         onOpenDetail = { detailId = item.id },
                                         receiptState = receiptState,
                                         onOpenReceipts = { receiptItemId = item.id },
@@ -549,6 +535,7 @@ fun ClipboardScreen(
         ClipDetailSheet(
             item = detailItem,
             initialImage = detailImage,
+            deleteCodeAfterCopy = otpConfig.burnAfterPaste,
             thisDeviceId = thisDeviceId,
             workspaceActions = {
                 SyncClipMenu(detailItem.id, peers, actions)
@@ -659,43 +646,10 @@ fun ClipboardScreen(
             onPairDevice = { onPairDevice?.invoke() }
         )
     }
-
-    confirmPinned.takeIf { it.isNotEmpty() }?.let { clips ->
-        val pinnedCount = clips.count { it.isPinned }
-        AlertDialog(
-            onDismissRequest = { confirmPinned = emptyList() },
-            containerColor = c.surface.floating,
-            titleContentColor = c.text.primary,
-            textContentColor = c.text.secondary,
-            shape = RoundedCornerShape(16.dp),
-            title = { Text(if (clips.size == 1) "Delete pinned clip?" else "Delete ${clips.size} clips?") },
-            text = {
-                val where = if (actions.localOnlyDeletes) "this device" else "all your paired devices"
-                Text(
-                    if (clips.size == 1) "It will disappear from $where. You can undo for 60 seconds."
-                    else "$pinnedCount pinned. They will disappear from $where. You can undo for 60 seconds."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmPinned = emptyList()
-                        actions.deleteTogether(clips)
-                        clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
-                        if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmPinned = emptyList() }) { Text("Cancel") }
-            }
-        )
-    }
 }
 
 @Composable
-private fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Unit) {
+internal fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Unit) {
     val c = UniSyncTheme.colors
     Row(
         modifier = Modifier
@@ -712,11 +666,17 @@ private fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Unit
     ) {
         Icon(UniSyncIcons.Syncing, null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
         Text(
-            text = "Recently removed · $count · 0:${secondsLeft.coerceIn(0, 59).toString().padStart(2, '0')}",
+            text = "Removed $count · ${secondsLeft / 60}:${(secondsLeft % 60).toString().padStart(2, '0')}",
+            modifier = Modifier.weight(1f, fill = false),
             style = UniSyncCaption,
             color = c.accent.fg
         )
-        Text("Undo", style = MaterialTheme.typography.labelLarge, color = c.accent.fg)
+        Text(
+            "Undo",
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.labelLarge,
+            color = c.accent.fg
+        )
     }
 }
 

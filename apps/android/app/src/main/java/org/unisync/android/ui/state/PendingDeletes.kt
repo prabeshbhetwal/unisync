@@ -1,16 +1,16 @@
 package org.unisync.android.ui.state
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.unisync.android.nativebridge.UniSyncBridge
 
 /**
@@ -22,9 +22,8 @@ import org.unisync.android.nativebridge.UniSyncBridge
 object PendingDeletes {
     const val UNDO_WINDOW_MS = 60_000L
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val lock = Any()
-    private val jobs = HashMap<String, Job>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val undoRequests = HashMap<String, CompletableDeferred<Unit>>()
 
     private val _pending = MutableStateFlow<Map<String, Long>>(emptyMap())
 
@@ -35,43 +34,50 @@ object PendingDeletes {
     internal var engineDelete: (String, Boolean) -> Boolean =
         { itemId, localOnly -> UniSyncBridge.deleteItem(itemId, localOnly).optBoolean("ok") }
 
+    internal var engineRestore: (String) -> Boolean =
+        { itemId -> UniSyncBridge.restoreItem(itemId).optBoolean("ok") }
+
     private val _failures = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
     /** Messages for removals and restores the engine refused. */
     val failures: SharedFlow<String> = _failures
 
+    @Synchronized
     fun schedule(itemId: String, localOnly: Boolean) {
+        if (itemId in undoRequests) return
         val deadline = System.currentTimeMillis() + UNDO_WINDOW_MS
+        val undo = CompletableDeferred<Unit>()
+        undoRequests[itemId] = undo
         _pending.update { it + (itemId to deadline) }
-        val job = scope.launch {
-            val removed = runCatching { engineDelete(itemId, localOnly) }.getOrDefault(false)
+        val remove = engineDelete
+        val restore = engineRestore
+        scope.launch {
+            // A quick Undo must wait for a successful native delete, even if the write is slow.
+            val removed = runCatching { remove(itemId, localOnly) }.getOrDefault(false)
             if (!removed) {
-                // The clip still exists, so show it again instead of hiding it for a minute.
                 _failures.tryEmit("Couldn't remove this clip")
             } else {
-                delay(UNDO_WINDOW_MS)
+                withTimeoutOrNull(deadline - System.currentTimeMillis()) { undo.await() }
+                if (undo.isCompleted && !runCatching { restore(itemId) }.getOrDefault(false)) {
+                    _failures.tryEmit("Couldn't restore this clip")
+                }
             }
-            expire(itemId)
+            synchronized(this@PendingDeletes) {
+                if (undoRequests.remove(itemId, undo)) _pending.update { it - itemId }
+            }
         }
-        synchronized(lock) { jobs.put(itemId, job)?.cancel() }
     }
 
+    @Synchronized
     fun undo(itemId: String) {
-        synchronized(lock) { jobs.remove(itemId)?.cancel() }
+        val deadline = _pending.value[itemId] ?: return
+        val undo = undoRequests.remove(itemId) ?: return
         _pending.update { it - itemId }
-        scope.launch {
-            val restored = runCatching { UniSyncBridge.restoreItem(itemId).optBoolean("ok") }.getOrDefault(false)
-            if (!restored) _failures.tryEmit("Couldn't restore this clip")
-        }
+        if (System.currentTimeMillis() < deadline) undo.complete(Unit)
     }
 
     fun undoAll() {
         val ids = _pending.value.keys.toList()
         ids.forEach { undo(it) }
-    }
-
-    private fun expire(itemId: String) {
-        synchronized(lock) { jobs.remove(itemId) }
-        _pending.update { it - itemId }
     }
 }

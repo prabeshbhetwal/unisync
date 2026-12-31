@@ -102,6 +102,7 @@ object UniSyncPrefs {
     const val KEY_SHIZUKU_CAPTURE = "shizukuCapture"
     const val KEY_AUTO_CAPTURE_ON_OPEN = "autoCaptureOnOpen"
     const val KEY_LOCAL_ONLY_DELETES = "localOnlyDeletes"
+    const val KEY_CONFIRM_CLIP_DELETE = "confirmClipDelete"
     const val KEY_RELAY_URL = "relayUrl"
     const val KEY_RELAY_TOKEN_ENC = "relayTokenEnc"
     const val KEY_RELAY_ACTIVE = "relayActive"
@@ -384,6 +385,10 @@ class UniSyncPrefsState(private val appContext: Context) {
         UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_LOCAL_ONLY_DELETES, false)
     )
         private set
+    var confirmClipDelete by mutableStateOf(
+        UniSyncPrefs.getBoolean(appContext, UniSyncPrefs.KEY_CONFIRM_CLIP_DELETE, true)
+    )
+        private set
     var relayUrl by mutableStateOf(UniSyncPrefs.relayUrl(appContext))
         private set
     var relayActive by mutableStateOf(UniSyncPrefs.relayActive(appContext))
@@ -468,8 +473,19 @@ class UniSyncPrefsState(private val appContext: Context) {
     }
 
     fun updateLocalOnlyDeletes(value: Boolean) {
+        if (localOnlyDeletes == value) return
+        // Consent to skip confirmation applies only to the scope the user saw.
         localOnlyDeletes = value
-        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_LOCAL_ONLY_DELETES, value)
+        confirmClipDelete = true
+        UniSyncPrefs.prefs(appContext).edit()
+            .putBoolean(UniSyncPrefs.KEY_LOCAL_ONLY_DELETES, value)
+            .putBoolean(UniSyncPrefs.KEY_CONFIRM_CLIP_DELETE, true)
+            .apply()
+    }
+
+    fun updateConfirmClipDelete(value: Boolean) {
+        confirmClipDelete = value
+        UniSyncPrefs.setBoolean(appContext, UniSyncPrefs.KEY_CONFIRM_CLIP_DELETE, value)
     }
 
     fun updateRelay(url: String, token: String?): Boolean {

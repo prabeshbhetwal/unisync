@@ -14,9 +14,11 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -42,9 +44,16 @@ class ScreenshotCaptureTest {
     )
 
     @Test
-    fun screenshotPublishedAfterTheOnlyNotificationIsStillRead() = runBlocking {
-        val opened = CompletableDeferred<String?>()
+    fun unlockWithoutUserPresentAndDelayedPublicationSaveOnlyTheNewScreenshot() = runBlocking {
+        val saved = CompletableDeferred<Boolean>()
+        val waiting = CompletableDeferred<Unit>()
+        val file = context.cacheDir.resolve("synthetic.jpg").apply {
+            writeBytes(byteArrayOf(-1, -40, -1) + ByteArray(125))
+        }
+        var locked = true
         var queries = 0
+        var saves = 0
+        val whileLocked = System.currentTimeMillis()
         registerProvider(context, object : FixtureProvider() {
             private var taken = 0L
             override fun getType(uri: Uri) = "image/jpeg"
@@ -57,22 +66,55 @@ class ScreenshotCaptureTest {
                     taken = System.currentTimeMillis()
                     requireNotNull(context).contentResolver.notifyChange(uri, null)
                 }
+                addRow(arrayOf<Any>(41, samsung.name, samsung.folder, whileLocked / 1000, whileLocked, 128L, 7L).copyOf(columnCount))
                 if (queries < 4) return@apply
                 val row = arrayOf<Any>(samsung.id, samsung.name, samsung.folder, taken / 1000, taken, 128L, 8L)
                 addRow(row.copyOf(columnCount))
             }
-            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
-                opened.complete(uri.lastPathSegment)
-                return null
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+                assertEquals("42", uri.lastPathSegment)
+                return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             }
         }, MediaStore.AUTHORITY)
-        val watcher = launch { watchScreenshots(context) { true } }
+        val watcher = launch {
+            watchScreenshots(
+                context,
+                locked = { locked },
+                status = { if (it == ScreenshotStatus.WAITING_FOR_UNLOCK) waiting.complete(Unit) },
+                save = { bytes, mime, share ->
+                    saves++
+                    assertEquals("image/jpeg", mime)
+                    assertTrue(bytes.contentEquals(file.readBytes()))
+                    saved.complete(share)
+                    JSONObject().put("ok", true).put("data", JSONObject().put("id", "synthetic"))
+                }
+            ) { true }
+        }
         try {
-            assertEquals("42", withTimeoutOrNull(8_000) { opened.await() })
+            assertEquals(Unit, withTimeoutOrNull(2_000) { waiting.await() })
+            assertEquals(0, queries)
+            locked = false
+            assertEquals(false, withTimeoutOrNull(8_000) { saved.await() })
             assertEquals(4, queries)
+            context.contentResolver.notifyChange(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, null)
+            delay(350)
+            assertEquals(1, saves)
+            assertFalse(clipboardManager(context).hasPrimaryClip())
         } finally {
             watcher.cancelAndJoin()
         }
+    }
+
+    @Test
+    fun screenOffCancelsUnlockWaitWithoutQueryingPhotos() = runBlocking {
+        var enabled = true
+        var waits = 0
+        watchScreenshots(context, locked = { true }, status = {
+            assertEquals(ScreenshotStatus.WAITING_FOR_UNLOCK, it)
+            waits++
+            enabled = false
+        }) { enabled }
+        assertEquals(1, waits)
     }
 
     @Test
@@ -119,6 +161,7 @@ class ScreenshotCaptureTest {
         val capture = compose.onNodeWithText("Add new screenshots to Clips")
         capture.assertIsOff().performClick()
         capture.assertIsOn()
+        compose.onNodeWithText("Capture paused. Check that Background sync is running.").assertExists()
         val copy = compose.onNodeWithText("Copy screenshots on this phone")
         val share = compose.onNodeWithText("Share screenshots with paired devices")
         share.assertIsOff().performClick()

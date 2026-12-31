@@ -43,6 +43,20 @@ while the phone is unlocked. It checks for newly saved files whose names begin w
 **Screenshot**, including Samsung JPEG and PNG files up to 16 MiB. It skips existing
 photos and pauses when background sync or automatic clipboard sync is off. Switching
 off capture resets both choices. A receiving device's download rules still apply.
+After unlock, the switch says **Watching for new screenshots** when the photo library
+is available. If capture is paused, check **Background sync**, **Automatic clipboard
+sync** and full photo access. Screenshots taken while paused stay out of Clips.
+
+## Delete a clip
+
+Open **⋮** on a clip, scroll to **Delete clip** and check which devices are affected.
+Swipe and selection use the same confirmation. **Don’t ask again for single clips**
+applies only to ordinary unpinned clips. To restore the prompt, turn on **Settings →
+Clipboard & sync rules → Ask before deleting a clip**. Changing **Delete only on this
+device** also restores the prompt.
+
+Use **Undo** within 60 seconds in Clips or up to two minutes in Quick Shelf.
+Deleting a verification code permanently is a separate action and has no Undo.
 
 ## Background capture with Samsung Keyboard or another keyboard
 
