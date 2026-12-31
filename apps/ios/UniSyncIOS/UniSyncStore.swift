@@ -3707,6 +3707,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         if queueClaim != nil {
             visibleBatch = offer.startedBatch
         } else if offer.startedCount > 0 || offer.unconfirmedCount > 0
+                    || (!companionTextIDs.isEmpty && offer.batch.recipients.contains { $0.hasConfirmedFileOffer || $0.needsSources })
                     || (recordBatchOnAllFailed && !offer.batch.retryablePeerIds.isEmpty) {
             visibleBatch = offer.batchRetainingUnsentText(companionTextIDs)
         } else {

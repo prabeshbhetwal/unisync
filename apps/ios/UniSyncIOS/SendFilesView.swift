@@ -801,6 +801,7 @@ private struct SendBatchCardRow: View {
     }
 
     private var badgeText: String {
+        if batch.totalTargets == 1, batch.recipients.first?.showsUnpaired == true { return "Unpaired" }
         if batch.totalTargets == 1, let only = batch.recipients.first, only.needsSources && !only.phase.isActive {
             return "Auto-resume"
         }
@@ -1018,7 +1019,11 @@ private struct SendBatchRecipientRow: View {
                     )
             }
 
-            if recipient.needsSources {
+            if recipient.showsUnpaired {
+                Text("This device is no longer paired. Check its transfers before sending again.")
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
+            } else if recipient.needsSources {
                 Text("Waiting for \(recipient.peerName) to reconnect to auto-resume.")
                     .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
@@ -1097,11 +1102,13 @@ private struct SendBatchRecipientRow: View {
 
     private var statusDisplayLabel: String {
         if isRetrying { return "Retrying" }
+        if recipient.showsUnpaired { return "Unpaired" }
         if recipient.needsSources && !recipient.phase.isActive { return "Auto-resume" }
         return recipient.phase.statusLabel
     }
 
     private var statusForegroundColor: Color {
+        if recipient.showsUnpaired { return UniSyncTokens.color("status.warning.fg", effectiveScheme) }
         if isRetrying { return UniSyncTokens.color("e2ee.syncing.fg", effectiveScheme) }
         if recipient.needsSources && !recipient.phase.isActive {
             return UniSyncTokens.color("status.warning.fg", effectiveScheme)

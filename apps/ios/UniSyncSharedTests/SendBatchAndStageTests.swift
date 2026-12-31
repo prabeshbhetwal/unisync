@@ -201,6 +201,9 @@ final class SendBatchAndStageTests: XCTestCase {
         awaitingReceipt.reconcile(with: [], pairedPeerIds: [])
         XCTAssertFalse(awaitingReceipt.recipients[0].isPaired)
         XCTAssertEqual(awaitingReceipt.unconfirmedCount, 1)
+        XCTAssertEqual(awaitingReceipt.targetSummaryBadge, "Unpaired")
+        XCTAssertEqual(CompanionTextCheckpoint.capture([awaitingReceipt]), entries)
+        XCTAssertFalse(awaitingReceipt.canRetryPendingText(peerId: "mac"))
         awaitingReceipt.reconcile(with: [try receipt(attempt, "other", "failed")], pairedPeerIds: ["mac"])
         XCTAssertTrue(awaitingReceipt.recipients[0].isPaired)
         XCTAssertFalse(awaitingReceipt.recipients[0].isRetryEligible)
@@ -208,6 +211,9 @@ final class SendBatchAndStageTests: XCTestCase {
         awaitingReceipt.reconcile(with: [completed], pairedPeerIds: ["mac"])
         XCTAssertEqual(awaitingReceipt.unconfirmedCount, 0)
         XCTAssertEqual(awaitingReceipt.retryableTextPeerIds, ["mac"])
+        awaitingReceipt.reconcile(with: [completed], pairedPeerIds: [])
+        XCTAssertTrue(awaitingReceipt.retryableTextPeerIds.isEmpty)
+        XCTAssertEqual(CompanionTextCheckpoint.capture([awaitingReceipt]), entries)
 
         var fresh = CompanionTextRecovery([])
         XCTAssertEqual(fresh.changes(for: [batch]), entries)
@@ -216,6 +222,26 @@ final class SendBatchAndStageTests: XCTestCase {
         var recovery = CompanionTextRecovery(entries)
         var visible: [SendBatchState] = []
         let launch = Date()
+        var delayedStatus = CompanionTextRecovery(entries)
+        let unknown = try receipt(attempt, "mac", "future-state")
+        delayedStatus.restore(into: &visible, transfers: [unknown], paired: ["mac"], now: launch)
+        XCTAssertTrue(visible.isEmpty)
+        XCTAssertNil(delayedStatus.changes(for: visible))
+        let unrelated = try receipt(attempt, "other", "completed")
+        delayedStatus.restore(into: &visible, transfers: [completed, unrelated], paired: ["mac"], now: launch)
+        XCTAssertEqual(visible.first?.retryableTextPeerIds, ["mac"])
+        visible.removeAll()
+        var membershipLag = CompanionTextRecovery(entries)
+        membershipLag.restore(into: &visible, transfers: [completed], paired: nil, now: launch)
+        membershipLag.restore(into: &visible, transfers: [completed], paired: [], now: launch)
+        XCTAssertTrue(visible.isEmpty)
+        XCTAssertNil(membershipLag.changes(for: visible))
+        membershipLag.restore(into: &visible, transfers: [completed], paired: ["mac"], now: launch.addingTimeInterval(1))
+        XCTAssertEqual(visible.first?.retryableTextPeerIds, ["mac"])
+        visible.removeAll()
+        recovery.restore(into: &visible, transfers: [], paired: [], now: launch)
+        XCTAssertTrue(visible.isEmpty)
+        XCTAssertNil(recovery.changes(for: visible))
         recovery.restore(into: &visible, transfers: [], paired: ["mac"], now: launch)
         XCTAssertTrue(visible.isEmpty)
         XCTAssertNil(recovery.changes(for: visible))
@@ -264,6 +290,122 @@ final class SendBatchAndStageTests: XCTestCase {
         XCTAssertEqual(shown.count, 1)
         XCTAssertEqual(shown.first?.retryableTextPeerIds, ["mac", "other"])
         XCTAssertNil(partial.changes(for: shown))
+    }
+
+    func testAttemptOwnsSourcesAcrossDismissalAndMissingOrUnrelatedReceipts() async throws {
+        let manager = SendStageManager(rootDirectory: tempRoot.appending(path: "interrupted-stage"))
+        let stage = try manager.stage(urls: [try makeFile(named: "photo.png", content: "pixels")])
+        let id = UUID().uuidString.lowercased()
+        let result = await SendBatchCoordinator.offerToRecipients(
+            stage: stage, requestedPeerIds: ["mac"], peers: [makePeer(id: "mac", name: "Mac")],
+            note: nil, stageManager: manager
+        ) { _, _, _ in
+            #"{"ok":false,"unconfirmed":true,"attempt_id":"\#(id)"}"#
+        }
+        let text = UUID()
+        let held = result.reconciling(with: [], pairedPeerIds: []).batchRetainingUnsentText([text])
+        XCTAssertEqual(held.recipients.first?.normalizedPendingTextItemIDs, [text])
+        XCTAssertTrue(held.retryableAnyPeerIds.isEmpty)
+        manager.releaseRetainToken(try XCTUnwrap(result.batch.retainToken), for: stage.stageDir,
+                                   transfers: [], pairedPeerIds: { [] })
+        XCTAssertTrue(manager.isTracked(stage.stageDir))
+        func receipt(_ peer: String, _ direction: String) -> NativeFileTransfer {
+            NativeFileTransfer(transfer_id: id, direction: direction, peer_device_id: peer,
+                               peer_device_name: peer, total_files: 1, completed_files: 1,
+                               total_bytes: 6, transferred_bytes: 6, bytes_per_sec: 0, status: "completed")
+        }
+        manager.cleanupCompletedTransfers([receipt("mac", "incoming")])
+        manager.cleanupCompletedTransfers([receipt("other", "outgoing")])
+        XCTAssertTrue(manager.isTracked(stage.stageDir))
+        manager.cleanupCompletedTransfers([
+            receipt("mac", "outgoing"), receipt("other", "outgoing"), receipt("mac", "incoming")
+        ])
+        XCTAssertFalse(manager.isTracked(stage.stageDir))
+    }
+
+    func testLossOfMembershipAllowsLocalCancelButNeverAnotherOffer() {
+        let recipient = SendRecipientState(peerId: "mac", peerName: "Mac", transferId: "one", phase: .offered)
+        var batch = SendBatchState(recipients: [recipient])
+        for status in ["offered", "transferring", "failed"] {
+            let live = NativeFileTransfer(
+                transfer_id: "one", direction: "outgoing", peer_device_id: "mac", peer_device_name: "Mac",
+                total_files: 1, completed_files: 0, total_bytes: 20, transferred_bytes: 0,
+                bytes_per_sec: 0, status: status, needs_sources: status == "failed"
+            )
+            batch.reconcile(with: [live], pairedPeerIds: [])
+            XCTAssertEqual(batch.targetSummaryBadge, "Unpaired")
+            XCTAssertEqual(batch.cancellableTransferIds, ["one"])
+            XCTAssertTrue(batch.retryableAnyPeerIds.isEmpty)
+        }
+        batch.reconcile(with: [], pairedPeerIds: [])
+        XCTAssertTrue(batch.cancellableTransferIds.isEmpty)
+        XCTAssertEqual(batch.unconfirmedCount, 1)
+    }
+
+    func testRetryCannotTakeAnotherRecipientsReceipt() async throws {
+        let manager = SendStageManager(rootDirectory: tempRoot.appending(path: "collision-stage"))
+        let stage = try manager.stage(urls: [try makeFile(named: "image.png", content: "sample")])
+        let peers = [makePeer(id: "mac", name: "Mac"), makePeer(id: "pc", name: "PC")]
+        let offer = await SendBatchCoordinator.offerToRecipients(
+            stage: stage, requestedPeerIds: ["mac", "pc"], peers: peers, note: nil, stageManager: manager
+        ) { peer, _, _ in
+            peer == "mac" ? Self.makeTransferJSON(id: "one", peerId: peer, peerName: "Mac")
+                : #"{"ok":false,"error":"Offline"}"#
+        }
+        XCTAssertEqual(offer.batch.retryablePeerIds, ["pc"])
+        let updated = await SendBatchCoordinator.retryRecipients(
+            batch: offer.batch, peerIds: ["pc"], peers: peers, stageManager: manager
+        ) { peer, _, _ in
+            Self.makeTransferJSON(id: "one", peerId: peer, peerName: "PC")
+        }
+        XCTAssertEqual(updated.recipients.first { $0.peerId == "mac" }?.transferId, "one")
+        XCTAssertNil(updated.recipients.first { $0.peerId == "pc" }?.transferId)
+        XCTAssertEqual(updated.unconfirmedCount, 1)
+        XCTAssertTrue(updated.retryableAnyPeerIds.isEmpty)
+    }
+
+    func testInterruptedRetryReleasesFilesAfterItsOwnReceipt() throws {
+        let manager = SendStageManager(rootDirectory: tempRoot.appending(path: "attempt-stage"))
+        let stage = try manager.stage(urls: [try makeFile(named: "image.png", content: "sample")])
+        let hold = UUID()
+        manager.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:], retainToken: hold)
+        let token = try XCTUnwrap(manager.beginRetryOffer(stageDir: stage.stageDir))
+        manager.finishRetryOffer(stageDir: stage.stageDir, tempToken: token,
+                                 transferId: "one", peerId: "mac", waitForIdle: true)
+        manager.cleanupCompletedTransfers([], pairedPeerIds: { [] })
+        manager.releaseRetainToken(hold, for: stage.stageDir)
+        XCTAssertTrue(manager.isTracked(stage.stageDir))
+        let live = ["one", "two"].map { id in
+            NativeFileTransfer(transfer_id: id, direction: "outgoing", peer_device_id: "mac",
+                               peer_device_name: "Mac", total_files: 1, completed_files: 0,
+                               total_bytes: 6, transferred_bytes: 0, bytes_per_sec: 0,
+                               status: id == "one" ? "completed" : "transferring")
+        }
+        manager.cleanupCompletedTransfers(live)
+        XCTAssertFalse(manager.isTracked(stage.stageDir))
+    }
+
+    func testUnknownOrDuplicateTransferReceiptsKeepFilesAndTextOnHold() async throws {
+        let manager = SendStageManager(rootDirectory: tempRoot.appending(path: "ambiguous-stage"))
+        let stage = try manager.stage(urls: [try makeFile(named: "one.txt", content: "1")])
+        let peers = ["mac", "pc", "tablet"].map { makePeer(id: $0, name: $0) }
+        let result = await SendBatchCoordinator.offerToRecipients(
+            stage: stage, requestedPeerIds: peers.map(\.id), peers: peers, note: nil, stageManager: manager
+        ) { peer, _, _ in
+            Self.makeTransferJSON(id: peer == "mac" ? "one" : "duplicate", peerId: peer, peerName: peer,
+                                  status: peer == "mac" ? "future-state" : "offered")
+        }
+        XCTAssertEqual(result.startedCount, 0)
+        XCTAssertEqual(result.unconfirmedCount, 3)
+        XCTAssertTrue(result.failedPeerIds.isEmpty)
+        var batch = result.batchRetainingUnsentText([UUID()])
+        let unknown = NativeFileTransfer(transfer_id: "one", direction: "outgoing", peer_device_id: "mac",
+            peer_device_name: "Mac", total_files: 1, completed_files: 0, total_bytes: 6,
+            transferred_bytes: 0, bytes_per_sec: 0, status: "future-state")
+        batch.reconcile(with: [unknown], pairedPeerIds: Set(peers.map(\.id)))
+        XCTAssertTrue(batch.retryableAnyPeerIds.isEmpty)
+        XCTAssertEqual(batch.unconfirmedCount, 3)
+        XCTAssertTrue(manager.isTracked(stage.stageDir))
     }
 
     func testTerminalOfferAndUnpairedUnknownResponseAreNotCountedTwice() async throws {
@@ -978,6 +1120,15 @@ final class SendBatchAndStageTests: XCTestCase {
         batch.reconcile(with: transfers, pairedPeerIds: ["resuming", "unknown"])
         XCTAssertTrue(batch.retryablePeerIds.isEmpty)
         XCTAssertEqual(batch.unconfirmedCount, 1)
+        var missing = outcome.batch
+        missing.reconcile(with: [transfers[1]], pairedPeerIds: ["resuming"])
+        missing.reconcile(with: [], pairedPeerIds: [])
+        missing.reconcile(with: [], pairedPeerIds: Set(peers.map(\.id)))
+        XCTAssertTrue(missing.retryablePeerIds.isEmpty)
+        XCTAssertEqual(missing.unconfirmedCount, 3)
+        missing.reconcile(with: transfers, pairedPeerIds: Set(peers.map(\.id)))
+        XCTAssertEqual(missing.retryablePeerIds, ["removed"])
+        XCTAssertEqual(missing.unconfirmedCount, 1)
         _ = await SendBatchCoordinator.retryRecipients(
             batch: batch, peerIds: peers.map(\.id), peers: peers, stageManager: manager
         ) { _, _, _ in

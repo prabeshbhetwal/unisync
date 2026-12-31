@@ -61,6 +61,7 @@ public final class SendStageManager: @unchecked Sendable {
         var peersByTransfer: [String: String]
         var waitForIdle: Bool
         var retainTokens: Set<UUID>
+        var awaitingReceiptUntil: [String: Date]
     }
 
     private enum Entry {
@@ -244,18 +245,21 @@ public final class SendStageManager: @unchecked Sendable {
         stageDir: URL,
         peersByTransfer: [String: String],
         waitForIdle: Bool = false,
-        retainToken: UUID? = nil
+        retainToken: UUID? = nil,
+        attemptIDs: Set<String> = []
     ) {
         withLock {
             let key = Self.normalize(stageDir)
             var mergedPeers: [String: String]
             var mergedWaitForIdle: Bool
             var mergedTokens: Set<UUID>
+            var awaitingReceiptUntil: [String: Date] = [:]
 
             if case .bound(let existing) = pending[key] {
                 mergedPeers = existing.peersByTransfer
                 mergedWaitForIdle = existing.waitForIdle || waitForIdle
                 mergedTokens = existing.retainTokens
+                awaitingReceiptUntil = existing.awaitingReceiptUntil
             } else {
                 mergedPeers = [:]
                 mergedWaitForIdle = waitForIdle
@@ -266,6 +270,9 @@ public final class SendStageManager: @unchecked Sendable {
                 let cleaned = transferId.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty {
                     mergedPeers[cleaned] = peerId
+                    if attemptIDs.contains(cleaned) {
+                        awaitingReceiptUntil[cleaned] = Date().addingTimeInterval(300)
+                    }
                 }
             }
             if let retainToken {
@@ -276,7 +283,8 @@ public final class SendStageManager: @unchecked Sendable {
                 pending[key] = .bound(Owners(
                     peersByTransfer: mergedPeers,
                     waitForIdle: mergedWaitForIdle,
-                    retainTokens: mergedTokens
+                    retainTokens: mergedTokens,
+                    awaitingReceiptUntil: awaitingReceiptUntil
                 ))
             } else {
                 pending.removeValue(forKey: key)
@@ -320,9 +328,12 @@ public final class SendStageManager: @unchecked Sendable {
                 let cleaned = transferId.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty {
                     owners.peersByTransfer[cleaned] = peerId
+                    if waitForIdle {
+                        owners.awaitingReceiptUntil[cleaned] = Date().addingTimeInterval(300)
+                    }
                 }
             }
-            if waitForIdle {
+            if waitForIdle && transferId == nil {
                 owners.waitForIdle = true
             }
 
@@ -397,10 +408,7 @@ public final class SendStageManager: @unchecked Sendable {
         _ transfers: [NativeFileTransfer],
         pairedPeerIds: () -> Set<String>?
     ) {
-        let byId = Dictionary(
-            transfers.map { ($0.transfer_id, $0) },
-            uniquingKeysWith: { _, latest in latest }
-        )
+        let receipts = OutgoingReceipts(transfers)
         var cachedPaired: Set<String>?
         var didFetchPaired = false
         func resolvedPairedIds() -> Set<String>? {
@@ -419,16 +427,25 @@ public final class SendStageManager: @unchecked Sendable {
             guard case .bound(var owners) = pending[dir] else { continue }
             var remainingOwners: [String: String] = [:]
             for (transferId, peerId) in owners.peersByTransfer {
-                if let transfer = byId[transferId] {
-                    if !(transfer.isTerminal && !transfer.needsSources) {
+                if let transfer = receipts.receipt(transferId, peer: peerId) {
+                    owners.awaitingReceiptUntil.removeValue(forKey: transferId)
+                    if !transfer.isTerminal || transfer.needsSources {
                         remainingOwners[transferId] = peerId
                     }
                 } else {
-                    // A missing transfer alone is not proof of completion. Revocation removes
-                    // its native receipt, so require confirmed non-membership before release.
-                    let revoked = resolvedPairedIds().map { !$0.contains(peerId) } ?? false
-                    if !revoked {
+                    // Native recovery can lag a refresh after a runtime interruption.
+                    // Only an attempt that never produced a receipt can time out.
+                    let releasable: Bool
+                    if let deadline = owners.awaitingReceiptUntil[transferId] {
+                        // An empty membership snapshot can arrive before the worker's receipt.
+                        releasable = idle && deadline <= Date()
+                    } else {
+                        releasable = owners.retainTokens.isEmpty && resolvedPairedIds()?.contains(peerId) == false
+                    }
+                    if !releasable {
                         remainingOwners[transferId] = peerId
+                    } else {
+                        owners.awaitingReceiptUntil.removeValue(forKey: transferId)
                     }
                 }
             }

@@ -103,27 +103,49 @@ public enum SendOfferResponse: Equatable, Sendable {
         }
         if result.unconfirmed == true {
             // An attempt ID identifies a later receipt. It does not confirm a send.
-            let id = result.attempt_id.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
+            let id = !result.ok && result.data == nil
+                ? result.attempt_id.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() } : nil
             return .unconfirmed(result.error ?? "The transfer offer was interrupted before confirmation.", attemptID: id)
         }
         guard result.ok else {
+            if result.data != nil || result.attempt_id != nil {
+                return .unconfirmed("The transfer offer status could not be confirmed.")
+            }
             return .failed(result.error ?? "Could not start file transfer.")
         }
-        guard let transfer = result.data else {
+        guard result.attempt_id == nil, let transfer = result.data else {
             return .unconfirmed("The transfer started without a confirmed transfer ID.")
         }
         let trimmedId = transfer.transfer_id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedId.isEmpty, trimmedId.lowercased() != "null" else {
+        guard !trimmedId.isEmpty, trimmedId == transfer.transfer_id, trimmedId.lowercased() != "null" else {
             return .unconfirmed("The transfer started without a confirmed transfer ID.")
         }
-        if let expectedPeerId, transfer.peer_device_id != expectedPeerId || transfer.direction != "outgoing" {
+        guard transfer.direction == "outgoing", expectedPeerId == nil || transfer.peer_device_id == expectedPeerId else {
             return .unconfirmed("The transfer receipt did not match the requested device.")
+        }
+        guard transfer.isActive || transfer.isTerminal else {
+            return .unconfirmed("The transfer status is unknown.", attemptID: trimmedId)
         }
         return .started(transfer)
     }
 }
 
 // MARK: - Multi-Recipient Batch State Model
+
+/// Match direction and peer before considering status. An incoming transfer
+/// in the same refresh must never shadow an outgoing offer or own its files.
+struct OutgoingReceipts {
+    private let byID: [String: [NativeFileTransfer]]
+
+    init(_ transfers: [NativeFileTransfer]) {
+        byID = Dictionary(grouping: transfers.filter { $0.direction == "outgoing" }, by: \.transfer_id)
+    }
+
+    func receipt(_ id: String, peer: String) -> NativeFileTransfer? {
+        guard let matches = byID[id]?.filter({ $0.peer_device_id == peer }), matches.count == 1 else { return nil }
+        return matches.first
+    }
+}
 
 public enum SendRecipientPhase: Equatable, Hashable, Sendable, Codable {
     case preparing
@@ -212,7 +234,7 @@ public enum SendRecipientPhase: Equatable, Hashable, Sendable, Codable {
         case "failed":
             return .failed(transfer.error ?? "Transfer failed.")
         default:
-            return .offered
+            return .unconfirmed("The transfer status is unknown.")
         }
     }
 }
@@ -325,7 +347,13 @@ public struct SendRecipientState: Identifiable, Equatable, Sendable, Codable {
     public var isTerminal: Bool { phase.isTerminal }
 
     public var canCancel: Bool {
+        // Cancel marks a known transfer locally. A missing receipt during
+        // unpairing is already demoted to an unconfirmed, non-cancellable offer.
         transferId != nil && (phase == .offered || phase == .transferring || needsSources)
+    }
+
+    public var showsUnpaired: Bool {
+        !isPaired && (phase.isUnconfirmed || phase.isActive || needsSources || hasPendingText)
     }
 
     public var isRetryEligible: Bool {
@@ -555,6 +583,7 @@ public struct SendBatchState: Identifiable, Equatable, Sendable, Codable {
 
     public var targetSummaryBadge: String {
         if totalTargets == 1, let only = recipients.first {
+            if only.showsUnpaired { return "Unpaired" }
             return only.phase.statusLabel
         }
         return "\(completedCount)/\(totalTargets) delivered"
@@ -637,29 +666,22 @@ public struct SendBatchState: Identifiable, Equatable, Sendable, Codable {
     }
 
     /// Reconciles every recipient in this batch against a live `listTransfers()` snapshot.
-    /// Missing transfers are ONLY marked failed when `pairedPeerIds` confirms Circle revocation.
+    /// Losing a pairing cannot establish the outcome of an outstanding native offer.
     public mutating func reconcile(with transfers: [NativeFileTransfer], pairedPeerIds: Set<String>?) {
-        let byId = Dictionary(
-            transfers.map { ($0.transfer_id, $0) },
-            uniquingKeysWith: { _, latest in latest }
-        )
+        let receipts = OutgoingReceipts(transfers)
         for index in recipients.indices {
             if let pairedPeerIds {
                 let stillPaired = pairedPeerIds.contains(recipients[index].peerId)
                 recipients[index].isPaired = stillPaired
             }
             if let transferId = recipients[index].transferId,
-               let live = byId[transferId], live.direction == "outgoing",
-               live.peer_device_id == recipients[index].peerId {
+               let live = receipts.receipt(transferId, peer: recipients[index].peerId) {
                 recipients[index].apply(live)
-            } else if recipients[index].phase.isUnconfirmed {
-                // Losing pairing says nothing about an outstanding native offer.
-                // Only its matching receipt can release the duplicate-send hold.
-                continue
-            } else if let pairedPeerIds, !pairedPeerIds.contains(recipients[index].peerId),
+            } else if !recipients[index].isPaired, !recipients[index].phase.isUnconfirmed,
                       (!recipients[index].phase.isTerminal || recipients[index].needsSources) {
-                let message = "That device is no longer paired."
-                recipients[index].phase = .failed(message)
+                let hasAttempt = recipients[index].transferId != nil
+                let message = hasAttempt ? "The transfer could not be confirmed." : "That device is no longer paired."
+                recipients[index].phase = hasAttempt ? .unconfirmed(message) : .failed(message)
                 recipients[index].errorMessage = message
                 recipients[index].needsSources = false
                 recipients[index].bytesPerSec = 0
@@ -683,8 +705,8 @@ struct CompanionTextCheckpoint: Equatable, Sendable, Codable {
     static func capture(_ batches: [SendBatchState]) -> [Self] {
         batches.flatMap { batch in
             batch.recipients.compactMap { recipient -> Self? in
-                guard let transferID = recipient.transferId, recipient.isPaired, recipient.hasPendingText,
-                      recipient.hasConfirmedFileOffer || recipient.phase.isUnconfirmed || recipient.needsSources
+                guard let transferID = recipient.transferId, recipient.hasPendingText,
+                      recipient.phase.isUnconfirmed || recipient.hasConfirmedFileOffer || recipient.needsSources
                 else { return nil }
                 return Self(batchID: batch.id, createdAt: batch.createdAt, transferID: transferID,
                             peerID: recipient.peerId, itemIDs: recipient.normalizedPendingTextItemIDs)
@@ -692,16 +714,21 @@ struct CompanionTextCheckpoint: Equatable, Sendable, Codable {
         }
     }
 
+    func matches(_ receipt: NativeFileTransfer) -> Bool {
+        receipt.transfer_id == transferID && receipt.direction == "outgoing" &&
+            receipt.peer_device_id == peerID &&
+            (receipt.isActive || receipt.status == "completed" || receipt.needsSources)
+    }
+
     /// Recovery only restores the Retry text action for an exact authorized
     /// receipt. It never starts a transfer or sends anything on launch.
     static func restore(_ entries: [Self], transfers: [NativeFileTransfer], paired: Set<String>?) -> [SendBatchState] {
-        let live = Dictionary(transfers.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let live = OutgoingReceipts(transfers)
         var seen = Set<String>()
         var batches: [SendBatchState] = []
         for entry in entries {
-            guard let receipt = live[entry.transferID], receipt.direction == "outgoing",
-                  receipt.peer_device_id == entry.peerID, paired?.contains(entry.peerID) != false,
-                  receipt.isActive || receipt.status == "completed" || receipt.needsSources,
+            guard let receipt = live.receipt(entry.transferID, peer: entry.peerID), entry.matches(receipt),
+                  paired?.contains(entry.peerID) == true,
                   !entry.itemIDs.isEmpty, seen.insert(entry.transferID).inserted else { continue }
             var recipient = SendRecipientState(peerId: entry.peerID, peerName: receipt.peer_device_name,
                                                pendingTextItemIDs: entry.itemIDs)
@@ -742,12 +769,17 @@ struct CompanionTextRecovery {
                 batches.append(batch)
             }
         }
-        // Retire cancelled, mismatched and revoked receipts immediately. Only
-        // absent receipts need a grace period while the engine starts up.
+        // Missing, ambiguous and unknown-status receipts may resolve after
+        // startup. Keep the IDs for five minutes without offering a retry.
         if firstSnapshot == nil { firstSnapshot = now }
         let graceElapsed = now.timeIntervalSince(firstSnapshot ?? now) >= 300
-        let seen = Set(transfers.map(\.id))
-        waiting.removeAll { graceElapsed || seen.contains($0.transferID) || paired?.contains($0.peerID) == false }
+        let live = OutgoingReceipts(transfers)
+        waiting.removeAll { entry in
+            if graceElapsed { return true }
+            guard let receipt = live.receipt(entry.transferID, peer: entry.peerID) else { return false }
+            if !entry.matches(receipt) { return receipt.isTerminal }
+            return paired?.contains(entry.peerID) == true
+        }
     }
 
     mutating func dismiss(_ id: UUID) {
@@ -804,11 +836,12 @@ public struct SendBatchOfferResult: Equatable, Sendable {
         var retained = batch
         for index in retained.recipients.indices {
             let recipient = retained.recipients[index]
-            guard recipient.isPaired else {
+            guard recipient.isPaired || recipient.phase.isUnconfirmed ||
+                    recipient.hasConfirmedFileOffer || recipient.needsSources else {
                 retained.recipients[index].pendingTextItemIDs = nil
                 continue
             }
-            if let remainingByPeer, recipient.hasConfirmedFileOffer {
+            if let remainingByPeer, recipient.isPaired, recipient.hasConfirmedFileOffer {
                 retained.recipients[index].pendingTextItemIDs =
                     SendRecipientState.normalizePendingTextItemIDs(remainingByPeer[recipient.peerId])
             } else {
@@ -1005,6 +1038,7 @@ public enum SendBatchCoordinator {
             )
 
             var peersByTransfer: [String: String] = [:]
+            var attemptIDs = Set<String>()
             var failedPeerIds: [String] = []
             var retryableFailedIds: [String] = []
             var unconfirmedCount = 0
@@ -1057,6 +1091,10 @@ public enum SendBatchCoordinator {
 
                 case .unconfirmed(let reason, let attemptID):
                     unconfirmedCount += 1
+                    if let attemptID {
+                        peersByTransfer[attemptID] = peerId
+                        attemptIDs.insert(attemptID)
+                    }
                     recipients.append(SendRecipientState(
                         peerId: peerId,
                         peerName: peer.name,
@@ -1072,13 +1110,14 @@ public enum SendBatchCoordinator {
 
             let shouldPinBatch = retainBatchPin && (!peersByTransfer.isEmpty || !retryableFailedIds.isEmpty || unconfirmedCount > 0)
             let retainToken: UUID? = shouldPinBatch ? UUID() : nil
-            let waitForIdle = unconfirmedCount > 0
+            let waitForIdle = unconfirmedCount > attemptIDs.count
 
             stageManager.bindOrDiscard(
                 stageDir: stage.stageDir,
                 peersByTransfer: peersByTransfer,
                 waitForIdle: waitForIdle,
-                retainToken: retainToken
+                retainToken: retainToken,
+                attemptIDs: attemptIDs
             )
 
             let keepsStage = !peersByTransfer.isEmpty || waitForIdle || retainToken != nil
@@ -1269,6 +1308,7 @@ public enum SendBatchCoordinator {
                 filePaths: updated.stagedPaths,
                 note: updated.note,
                 sourceItemIDs: normalizedSourceIDs,
+                occupiedIDs: Set(updated.recipients.compactMap { $0.transferId?.lowercased() }),
                 sendWithSources: sendWithSources
             )
             for (peerId, peer, token) in pendingTokens {
@@ -1282,8 +1322,8 @@ public enum SendBatchCoordinator {
                 case .failed:
                     startedId = nil
                     waitForIdle = false
-                case .unconfirmed:
-                    startedId = nil
+                case .unconfirmed(_, let attemptID):
+                    startedId = attemptID
                     waitForIdle = true
                 }
                 stageManager.finishRetryOffer(
@@ -1327,6 +1367,7 @@ public enum SendBatchCoordinator {
         filePaths: [String],
         note: String?,
         sourceItemIDs: [UUID],
+        occupiedIDs: Set<String> = [],
         sendWithSources: @escaping @Sendable (_ peerId: String, _ filePaths: [String], _ note: String?, _ sourceItemIDs: [UUID]) async -> String
     ) async -> [String: SendOfferResponse] {
         guard !peerIds.isEmpty else { return [:] }
@@ -1354,6 +1395,20 @@ public enum SendBatchCoordinator {
                         return (nextPeerId, SendOfferResponse.parse(raw, expectedPeerId: nextPeerId))
                     }
                 }
+            }
+        }
+        // A receipt is only usable when it uniquely identifies one recipient.
+        let ids = results.compactMapValues { response -> String? in
+            switch response {
+            case .started(let transfer): return transfer.transfer_id
+            case .unconfirmed(_, let attemptID): return attemptID
+            case .failed: return nil
+            }
+        }
+        for (id, group) in Dictionary(grouping: ids, by: { $0.value.lowercased() })
+            where group.count > 1 || occupiedIDs.contains(id) {
+            for (peer, _) in group {
+                results[peer] = .unconfirmed("A transfer receipt was reused. Check the other device.")
             }
         }
         return results
