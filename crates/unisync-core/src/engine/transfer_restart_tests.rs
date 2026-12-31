@@ -5,6 +5,95 @@ use std::time::Duration;
 use tempfile::tempdir;
 use unisync_protocol::TransferFileEntry;
 
+/// Simulate a UDP path that silently stops delivering packets from the
+/// listener's port. The engine and the network interface stay up.
+#[derive(Debug)]
+struct StalledSocket(std::net::SocketAddr);
+
+impl quinn::AsyncUdpSocket for StalledSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(Self(self.0))
+    }
+
+    fn try_send(&self, _: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _: &mut std::task::Context<'_>,
+        _: &mut [std::io::IoSliceMut<'_>],
+        _: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        Ok(self.0)
+    }
+}
+
+impl quinn::UdpPoller for StalledSocket {
+    fn poll_writable(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn accepted_transfer_recovers_when_senders_udp_port_stops_working() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let sender = UniSyncEngine::start(config(src.path(), "Phone"))
+        .await
+        .unwrap();
+    let receiver = UniSyncEngine::start(config(dst.path(), "Mac"))
+        .await
+        .unwrap();
+    pair(&receiver, &sender).await;
+    let peer = receiver.device_id();
+    let primary = sender.local_quic_addr();
+    let path = src.path().join("image.png");
+    let bytes = vec![42; 3 * 1024 * 1024];
+    std::fs::write(&path, &bytes).unwrap();
+    let id = sender
+        .send_files_to_peer(peer, vec![path], None)
+        .await
+        .unwrap()
+        .transfer_id;
+    let old = sender.transfer_link(peer).await.unwrap();
+    sender
+        .quic
+        .endpoint()
+        .rebind_abstract(Arc::new(StalledSocket(primary)))
+        .unwrap();
+    old.quic.as_ref().unwrap().close(0u32.into(), b"lost path");
+    receiver.accept_transfer(id, None).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(25), async {
+        while sender.get_transfer(id).unwrap().status != TransferStatus::Completed {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("accepted send must recover without changing the listening port");
+    assert_eq!(sender.local_quic_addr(), primary);
+    let link = receiver.transfer_link(sender.device_id()).await.unwrap();
+    let conn = link.quic.as_ref().unwrap();
+    assert_ne!(conn.remote_address().port(), primary.port());
+    assert_eq!(receiver.list_transfers().len(), 1);
+    let receipt = receiver.get_transfer(id).unwrap();
+    assert_eq!(receipt.saved_paths.len(), 1);
+    assert_eq!(std::fs::read(&receipt.saved_paths[0]).unwrap(), bytes);
+    sender.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .unwrap();
+    receiver.shutdown();
+}
+
 #[tokio::test]
 async fn retry_after_timeout_asks_for_fresh_consent_and_does_not_revive_the_old_offer() {
     let src = tempdir().unwrap();

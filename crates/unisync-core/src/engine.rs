@@ -5712,8 +5712,33 @@ impl UniSyncEngine {
         peer_id: DeviceId,
         addr: SocketAddr,
     ) -> Result<(), EngineError> {
+        self.connect_peer_quic_inner(peer_id, addr, false).await
+    }
+
+    async fn connect_peer_quic_inner(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        addr: SocketAddr,
+        preferred_reconnect: bool,
+    ) -> Result<(), EngineError> {
         let peer = self.member_profile(peer_id)?;
-        let conn = self.quic.connect_trusted_peer(addr, peer.ed25519_pub).await?;
+        let primary = self.quic.connect_trusted_peer(addr, peer.ed25519_pub);
+        // Only race a stalled handshake for the preferred route of an active
+        // send. Both dials use the same peer pin and shared six-second deadline.
+        // Only the winner can start an application session or resume an offer.
+        let conn = if preferred_reconnect && self.transfers.has_pending_send_to(peer_id) {
+            let fallback = async {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                self.quic.reconnect_from_fresh_port(addr, peer.ed25519_pub).await
+            };
+            tokio::select! {
+                biased;
+                result = primary => result?,
+                Ok(conn) = fallback => conn,
+            }
+        } else {
+            primary.await?
+        };
         let link = ActivePeerLink {
             device_id: peer_id,
             initiator: self.device_id(),

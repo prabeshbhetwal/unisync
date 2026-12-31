@@ -708,9 +708,30 @@ impl QuicTransport {
         addr: SocketAddr,
         expected_peer_ed25519: [u8; 32],
     ) -> Result<quinn::Connection, NetworkError> {
+        self.dial_trusted_peer(&self.endpoint, addr, expected_peer_ed25519).await
+    }
+
+    /// A stalled UDP mapping can outlive the QUIC connection. Try a client-only
+    /// socket on the same interface without rebinding the shared listener.
+    pub(crate) async fn reconnect_from_fresh_port(
+        &self,
+        addr: SocketAddr,
+        expected_peer_ed25519: [u8; 32],
+    ) -> Result<quinn::Connection, NetworkError> {
+        let mut local = self.local_addr;
+        local.set_port(0);
+        let endpoint = Endpoint::client(local)?;
+        self.dial_trusted_peer(&endpoint, addr, expected_peer_ed25519).await
+    }
+
+    async fn dial_trusted_peer(
+        &self,
+        endpoint: &Endpoint,
+        addr: SocketAddr,
+        expected_peer_ed25519: [u8; 32],
+    ) -> Result<quinn::Connection, NetworkError> {
         let client_cfg = self.build_client_config(vec![UNISYNC_ALPN.to_vec()], false, Some(expected_peer_ed25519))?;
-        let conn = self
-            .endpoint
+        let conn = endpoint
             .connect_with(client_cfg, addr, "unisync.local")
             .map_err(|e| NetworkError::Quic(e.to_string()))?
             .await

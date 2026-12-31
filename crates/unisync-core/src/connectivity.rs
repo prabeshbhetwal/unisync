@@ -213,7 +213,7 @@ impl UniSyncEngine {
             let engine = self.clone();
             attempts.spawn(async move {
                 sleep(Duration::from_millis(160 * index as u64)).await;
-                timeout(Duration::from_secs(6), engine.connect_peer_quic(id, addr))
+                timeout(Duration::from_secs(6), engine.connect_peer_quic_inner(id, addr, index == 0))
                     .await
                     .map_err(|_| {
                         EngineError::State(format!("direct connection timed out at {addr}"))
@@ -1344,8 +1344,20 @@ impl UniSyncEngine {
             }
         }
         let engine = self.clone();
+        let mut stop = self.shutdown_tx.subscribe();
         tokio::spawn(async move {
-            engine.serve_session(link).await;
+            // A transfer can reconnect through a separate client socket.
+            // Closing the shared listener alone would leave that link alive.
+            let session = engine.clone().serve_session(link.clone());
+            tokio::pin!(session);
+            if !engine.connectivity.stopped.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = &mut session => return,
+                    _ = stop.recv() => {}
+                }
+            }
+            link.close(b"shutdown");
+            session.await;
         });
         let engine = self.clone();
         tokio::spawn(async move {

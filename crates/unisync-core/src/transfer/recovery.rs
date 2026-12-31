@@ -508,6 +508,12 @@ impl FileTransferStore {
             .is_some_and(|state| state.needs_outgoing_sources() && self.authorized(state))
     }
 
+    pub(crate) fn has_pending_send_to(&self, peer: DeviceId) -> bool {
+        self.transfers.read().expect("transfers").values().any(|state| {
+            state.snapshot.peer_device_id == peer && state.needs_outgoing_sources()
+        })
+    }
+
     /// Serialize retirement of a frame with registering a transfer of that frame.
     /// Ordinary captures never need the transfer lock.
     pub(crate) fn with_retained_frame<R>(
