@@ -676,12 +676,15 @@ class UniSyncForegroundService : Service() {
                 refreshShizuku()
                 // Initial network and resume callbacks can arrive before native startup.
                 scheduleConnectivityRefresh()
-                while (isActive) {
-                    runCatching { ClipboardCapture.cleanupImports() }
-                    delay(5 * 60 * 1_000L)
-                    // An idle engine may emit no further events after a peer disappears.
-                    if (SendStageManager.hasActiveStaging()) {
-                        runCatching { SendStageManager.refreshTransfers(applicationContext) }
+                withContext(Dispatchers.IO) {
+                    while (isActive) {
+                        runCatching { ClipboardCapture.cleanupImports() }
+                        delay(5 * 60 * 1_000L)
+                        // An idle engine may emit no further events after a peer disappears.
+                        // Keep the staging lock, native reads and file removal off the UI thread.
+                        if (SendStageManager.hasActiveStaging()) {
+                            runCatching { SendStageManager.refreshTransfers(applicationContext) }
+                        }
                     }
                 }
             }
