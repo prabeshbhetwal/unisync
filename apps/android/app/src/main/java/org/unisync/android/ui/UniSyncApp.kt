@@ -632,8 +632,14 @@ private fun MainScaffold(
     }
 
     val tabStates = rememberSaveableStateHolder()
+    val awaitHistoryStartup: suspend () -> Unit = {
+        if (UniSyncBridge.status.value == null && !UniSyncForegroundService.isStoppedByUser(context)) {
+            // Bounded wait. A failed startup still reaches the normal query and Retry UI.
+            UniSyncForegroundService.awaitEngine()
+        }
+    }
     val history = remember(filter, pinnedOnly, peerId, summary.space, status?.deviceId) {
-        ClipboardHistory(query, filter, peerId, pinnedOnly)
+        ClipboardHistory(query, filter, peerId, pinnedOnly, awaitStartup = awaitHistoryStartup)
     }
     LaunchedEffect(history, query, stateVersion) {
         if (query.isNotBlank()) delay(120)
@@ -1114,7 +1120,7 @@ private fun MainScaffold(
                     if (showShelf) {
                         // Query all pins in the active space, independent of feed search, lens and peer.
                         val pins = remember(summary.space, status?.deviceId) {
-                            ClipboardHistory("", ClipFilter.PINNED, null)
+                            ClipboardHistory("", ClipFilter.PINNED, null, awaitStartup = awaitHistoryStartup)
                         }
                         LaunchedEffect(pins, stateVersion) {
                             pins.load()

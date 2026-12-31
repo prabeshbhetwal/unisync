@@ -2,6 +2,7 @@ package org.unisync.android.clipboard
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import kotlinx.coroutines.CancellationException
 import org.unisync.android.nativebridge.FileTransfer
@@ -23,7 +24,12 @@ internal object SendStageManager {
     private const val ROOT_DIR = "send-stage"
     private val TERMINAL_STATUSES = setOf("completed", "failed", "cancelled", "declined")
 
-    private data class Owners(val peersByTransfer: MutableMap<String, String>, val waitForIdle: Boolean)
+    private data class Owners(
+        val peersByTransfer: MutableMap<String, String>,
+        val waitForIdle: Boolean,
+        val attempts: MutableSet<String>,
+        val recoveryDeadline: Long = SystemClock.elapsedRealtime() + 300_000L
+    )
 
     // A null entry protects the directory while copying or offering files to more peers.
     private val pending = mutableMapOf<File, Owners?>()
@@ -147,10 +153,15 @@ internal object SendStageManager {
 
     /** Publish all owners atomically. A single failed offer cannot discard another peer's files. */
     @Synchronized
-    fun bindOrDiscard(stageDir: File, peersByTransfer: Map<String, String>, waitForIdle: Boolean = false) {
+    fun bindOrDiscard(
+        stageDir: File,
+        peersByTransfer: Map<String, String>,
+        waitForIdle: Boolean = false,
+        attempts: Set<String> = emptySet()
+    ) {
         val owners = peersByTransfer.toMutableMap().apply { keys.removeAll(clearedWhileOffering) }
         if (owners.isNotEmpty() || waitForIdle) {
-            pending[stageDir] = Owners(owners, waitForIdle)
+            pending[stageDir] = Owners(owners, waitForIdle, attempts.toMutableSet())
         } else {
             pending.remove(stageDir)
             stageDir.deleteRecursively()
@@ -191,7 +202,7 @@ internal object SendStageManager {
         transfers: List<FileTransfer>,
         pairedIds: () -> Set<String>? = { null }
     ) {
-        val byId = transfers.associateBy { it.transferId }
+        val outgoing = transfers.filter { it.direction == "outgoing" }.groupBy { it.transferId }
         val paired by lazy(pairedIds)
         val idle = transfers.none {
             it.direction == "outgoing" && (it.status !in TERMINAL_STATUSES || it.needsSources)
@@ -201,11 +212,23 @@ internal object SendStageManager {
             val (dir, owners) = entries.next()
             if (owners == null) continue
             owners.peersByTransfer.entries.removeAll { (id, peer) ->
-                val transfer = byId[id]
+                val matches = outgoing[id].orEmpty().filter { it.peerDeviceId == peer }
+                if (matches.size > 1) return@removeAll false
+                val transfer = matches.singleOrNull()
                 // A missing transfer alone is not proof of completion. Revocation removes
                 // its native receipt, so check current Circle membership before cleanup.
-                if (transfer == null) paired?.contains(peer) == false
-                else transfer.status in TERMINAL_STATUSES && !transfer.needsSources
+                if (transfer == null) {
+                    // A runtime interruption can leave an attempt with no transfer.
+                    // Allow recovery to finish, then retire only idle, unseen attempts.
+                    if (id in owners.attempts) {
+                        idle && SystemClock.elapsedRealtime() >= owners.recoveryDeadline
+                    } else {
+                        paired?.contains(peer) == false
+                    }
+                } else {
+                    owners.attempts.remove(id)
+                    transfer.status in TERMINAL_STATUSES && !transfer.needsSources
+                }
             }
             if (owners.peersByTransfer.isEmpty() && (idle || !owners.waitForIdle)) {
                 entries.remove()

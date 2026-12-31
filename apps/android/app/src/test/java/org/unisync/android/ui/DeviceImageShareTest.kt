@@ -31,6 +31,7 @@ import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.testClip
+import org.unisync.android.testFileOffer
 import org.unisync.android.ui.screens.CircleShareProgress
 import org.unisync.android.ui.screens.InAppShare
 import org.unisync.android.ui.screens.ShareDraftState
@@ -89,7 +90,7 @@ class DeviceImageShareTest {
                     notes.add(note)
                 }
                 sendResponseRule?.invoke(id)
-                    ?: JSONObject().put("ok", true).put("data", JSONObject().put("transfer_id", "offer"))
+                    ?: testFileOffer(id, "offer-$id")
             },
             awaitEngine = { true }
         )
@@ -100,6 +101,21 @@ class DeviceImageShareTest {
     @After
     fun cleanup() {
         SendStageManager.cleanupCompletedTransfers(context, emptyList()) { emptySet() }
+    }
+
+    @Test
+    fun receiptForADifferentDeviceNeverConfirmsOrReoffersTheSelectedImage() = runBlocking {
+        sendResponseRule = { testFileOffer(pc.deviceId, "other-device-offer") }
+        val first = repository.sendCircle(context, batch(local), listOf(mac), "")
+        assertFalse(first.fullyConfirmed)
+        assertEquals(setOf("mac"), first.unconfirmedFilePeers)
+        assertTrue(first.offeredFilePeers.isEmpty())
+        assertTrue(first.retryPeerIds.isEmpty())
+        val progress = CircleShareProgress().merge(first)
+        val repeated = repository.sendCircle(context, batch(local), listOf(mac), "", progress)
+        assertFalse(repeated.fullyConfirmed)
+        assertTrue(repeated.message.contains("Check recent transfers"))
+        assertEquals(listOf("mac"), sent.map { it.first })
     }
 
     @Test
@@ -253,7 +269,7 @@ class DeviceImageShareTest {
 
         // Attempt 1: mac gets file offer + textA (misses textB); pc fails file offer + gets textB (misses textA).
         sendResponseRule = { id ->
-            if (id == mac.deviceId) JSONObject().put("ok", true).put("data", JSONObject().put("transfer_id", "offer-mac"))
+            if (id == mac.deviceId) testFileOffer(id, "offer-mac")
             else JSONObject().put("ok", false)
         }
         textAckRule = { itemId, deviceId ->
@@ -468,7 +484,7 @@ class DeviceImageShareTest {
         share.selection.selectAll(listOf(local.id))
         share.open(listOf(local), fromSelection = true)
         sendResponseRule = { id ->
-            if (id == mac.deviceId) JSONObject().put("ok", true).put("data", JSONObject().put("transfer_id", "offer-mac"))
+            if (id == mac.deviceId) testFileOffer(id, "offer-mac")
             else JSONObject().put("ok", false)
         }
         val firstDraft = checkNotNull(share.draft)
@@ -505,7 +521,7 @@ class DeviceImageShareTest {
         share.selection.selectAll(listOf(local.id))
         share.open(listOf(local), fromSelection = true)
         sendResponseRule = { id ->
-            JSONObject().put("ok", id == mac.deviceId).put("data", JSONObject().put("transfer_id", "offer-mac"))
+            if (id == mac.deviceId) testFileOffer(id, "offer-mac") else JSONObject().put("ok", false)
         }
         val draft = checkNotNull(share.draft)
         draft.circleSession.send { progress ->
@@ -530,7 +546,7 @@ class DeviceImageShareTest {
             save = { error("Should not store subset text") }
         )
         sendResponseRule = { id ->
-            if (id == mac.deviceId) JSONObject().put("ok", true).put("data", JSONObject().put("transfer_id", "ext-mac"))
+            if (id == mac.deviceId) testFileOffer(id, "ext-mac")
             else JSONObject().put("ok", false)
         }
         val draft = ShareDraftState()

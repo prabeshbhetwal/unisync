@@ -1792,12 +1792,16 @@ pub mod core_bridge {
             TransferSources::Files(paths) => (paths, None),
             TransferSources::Clips { paths, item_ids } => (paths, Some(item_ids)),
         };
-        let attempt_id = Uuid::now_v7();
-        match on_runtime(move |eng| async move {
-            eng.send_files_with_id(attempt_id, peer_id, paths, note, clips).await
+        let mut attempt_id = None;
+        match on_runtime(|eng| {
+            let id = Uuid::now_v7();
+            attempt_id = Some(id);
+            async move { eng.send_files_with_id(id, peer_id, paths, note, clips).await }
         }) {
             Ok(Ok(snap)) => ok_str(transfer_to_json(&snap)),
             Ok(Err(e)) => err_str(e.to_string()),
+            // No engine was available to start the worker. A retry is safe.
+            Err(e) if attempt_id.is_none() => err_str(e),
             // The worker may have persisted the offer before the runtime stopped.
             Err(e) => serde_json::json!({
                 "ok": false, "error": e, "unconfirmed": true, "attempt_id": attempt_id,
@@ -4483,6 +4487,18 @@ mod clipboard_tests {
     type IosEventSender = std::sync::mpsc::Sender<(u8, Option<Uuid>)>;
     static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
     static IOS_EVENTS: Mutex<Option<IosEventSender>> = Mutex::new(None);
+
+    #[test]
+    fn stopped_engine_file_send_is_retryable_without_an_attempt_id() {
+        let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(lock_slot().is_none());
+        let response = core_bridge::send_files(DeviceId([7; 16]).to_hex(), "[]".into(), None);
+        let result: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"], "engine not started");
+        assert!(result.get("unconfirmed").is_none());
+        assert!(result.get("attempt_id").is_none());
+    }
 
     #[test]
     fn queued_mobile_copy_keeps_its_original_clock_and_skips_edited_content() {

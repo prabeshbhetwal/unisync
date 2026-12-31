@@ -29,6 +29,7 @@ import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.OtpChannel
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.SmartLens
+import org.unisync.android.testFileOffer
 import org.unisync.android.ui.screens.PatchField
 import org.unisync.android.ui.screens.QuickShelfCodec
 import org.unisync.android.ui.screens.QuickShelfController
@@ -868,7 +869,7 @@ class QuickShelfScreenTest {
                 visible = { true },
                 send = { deviceId, paths, _, itemIds ->
                     sentOffers.add(Triple(deviceId, paths.map { File(it).readText() }, itemIds))
-                    offerResponse ?: JSONObject().put("ok", true).put("data", JSONObject().put("transfer_id", "shelf-offer"))
+                    offerResponse ?: testFileOffer(deviceId, "shelf-offer-$deviceId")
                 },
                 awaitEngine = { true }
             )
@@ -1063,7 +1064,7 @@ class QuickShelfScreenTest {
                 visible = { true },
                 send = { deviceId, _, _, _ ->
                     synchronized(sentPeers) { sentPeers.add(deviceId) }
-                    JSONObject().put("ok", true).put("data", JSONObject().put("transfer_id", "host-offer"))
+                    testFileOffer(deviceId, "host-offer-$deviceId")
                 },
                 awaitEngine = { true }
             )

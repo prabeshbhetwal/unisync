@@ -15,6 +15,7 @@ internal class ClipboardHistory(
     private val filter: ClipFilter,
     private val peerId: String?,
     private val pinnedOnly: Boolean = false,
+    private val awaitStartup: suspend () -> Unit = {},
     private val transport: ShelfWorkspaceTransport = BridgeShelfWorkspaceTransport
 ) {
     private var query = query
@@ -54,6 +55,10 @@ internal class ClipboardHistory(
         loading = true
         failed = false
         try {
+            // The first frame after onboarding can precede native profile startup.
+            // Keep showing Loading and discard superseded searches before querying.
+            if (page == null) awaitStartup()
+            if (request != generation) return
             // Refresh the loaded depth after edits, without combining old and new snapshots.
             val count = if (append) 80 else maxOf(80, page?.items?.size ?: 0)
             val result = withContext(Dispatchers.IO) {
