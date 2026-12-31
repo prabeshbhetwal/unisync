@@ -3125,12 +3125,17 @@ impl UniSyncEngine {
         item_id: Uuid,
         local_only: bool,
         unconfirmed: bool,
+        expected_scope: SpaceScope,
     ) -> Result<Option<DeletionRevision>, EngineError> {
         let hlc = self.item_mutation_timestamp(item_id)?;
         let mutation = PasteMutation::Delete { item_id, hlc };
         let deleted_at_ms = now_unix_ms() as i64;
         let state = self.spaces_runtime.state.read().expect("spaces lock");
         let space = state.effective_space();
+        // The source Space can change between the user's tap and the background write.
+        if space != expected_scope.to_space_id() {
+            return Ok(None);
+        }
         let changed = self.storage.delete_for_undo(&mutation, local_only, unconfirmed, space, deleted_at_ms)?;
         drop(state);
         if !changed {

@@ -9,6 +9,7 @@ import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.WorkspaceSummary
 
 /** Preserve selection order and never publish a partial set of attachments. */
 internal fun ClipActions.copyTogether(items: List<PasteItem>) {
@@ -50,6 +51,12 @@ internal fun ClipActions.deleteTogether(items: List<PasteItem>, confirmed: Boole
             offer.removed.await() != null && PendingDeletes.pending.value[id] === offer
         }
         if (removed.isEmpty() || activeSpace() != space) return@launch
+        // A native Space switch can finish before the app bar receives the new summary.
+        val sameSpace = withContext(Dispatchers.IO) {
+            runCatching { WorkspaceSummary.from(UniSyncBridge.workspace("workspace.summary")).clipScope == space }
+                .getOrDefault(false)
+        }
+        if (!sameSpace || activeSpace() != space) return@launch
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
             message = if (removed.size == 1) "Clip removed" else "${removed.size} clips removed",

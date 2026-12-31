@@ -554,7 +554,7 @@ class EveryButtonAuditTest {
         val engineDelete = PendingDeletes.engineDelete
         val engineRestore = PendingDeletes.engineRestore
         PendingDeletes.engineRestore = { _, _ -> true }
-        PendingDeletes.engineDelete = { _, _, _ -> JSONObject() }
+        PendingDeletes.engineDelete = { _, _, _, _ -> JSONObject() }
         try {
             PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = true)
             assertTrue(ITEM_TEXT_ID in PendingDeletes.pending.value)
@@ -568,7 +568,7 @@ class EveryButtonAuditTest {
             assertTrue(PendingDeletes.pending.value.isEmpty())
 
             // A removal the engine refuses must not leave the clip hidden.
-            PendingDeletes.engineDelete = { _, _, _ -> null }
+            PendingDeletes.engineDelete = { _, _, _, _ -> null }
             PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = false)
             val deadline = System.nanoTime() + 5_000_000_000L
             while (PendingDeletes.pending.value.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)

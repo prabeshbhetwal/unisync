@@ -28,8 +28,9 @@ object PendingDeletes {
     val pending: StateFlow<Map<String, Removal>> = _pending
 
     /** Replaced in tests, where there is no engine. */
-    internal var engineDelete: (String, Boolean, Boolean) -> JSONObject? = { itemId, localOnly, confirmed ->
-        val args = JSONObject().put("action", if (confirmed) "delete" else "delete_unconfirmed")
+    internal var engineDelete: (String, Boolean, Boolean, String) -> JSONObject? = { itemId, localOnly, confirmed, space ->
+        val args = JSONObject().put("action", if (confirmed) "delete_for_undo" else "delete_unconfirmed")
+            .put("expected_scope", space)
             .put("item_id", itemId).put("local_only", localOnly)
         UniSyncBridge.workspace("shelf.clip.action", args).optJSONObject("undo_revisions")?.optJSONObject(itemId)
     }
@@ -55,7 +56,7 @@ object PendingDeletes {
         val previous = restorations[itemId]
         val removed = scope.async {
             previous?.join()
-            runCatching { remove(itemId, localOnly, confirmed) }.getOrNull()
+            runCatching { remove(itemId, localOnly, confirmed, space ?: "both") }.getOrNull()
         }
         val offer = Removal(deadline, space, removed)
         _pending.update { it + (itemId to offer) }

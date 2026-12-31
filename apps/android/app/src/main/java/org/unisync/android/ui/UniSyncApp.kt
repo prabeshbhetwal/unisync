@@ -414,7 +414,7 @@ private fun MainScaffold(
 
     val deletion = remember(actions, tab, page, summary.space, prefs.localOnlyDeletes) {
         ClipDeletion(prefs) { clips, confirmed ->
-            actions.deleteTogether(clips, confirmed) { summary.space }
+            actions.deleteTogether(clips, confirmed) { summary.clipScope }
             clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
             if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
         }
@@ -464,7 +464,7 @@ private fun MainScaffold(
     }
     val bridgeRelayActive by UniSyncBridge.relayConfigured.collectAsState()
     val pending by PendingDeletes.pending.collectAsState()
-    val undoable = pending.filterValues { it.space == summary.space }
+    val undoable = pending.filterValues { it.space == summary.clipScope }
     LaunchedEffect(summary.space) {
         snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel == "Undo" }?.dismiss()
     }

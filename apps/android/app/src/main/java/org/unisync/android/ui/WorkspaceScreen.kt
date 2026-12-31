@@ -70,12 +70,14 @@ internal data class WorkspaceSummary(
     val inbox: Int = 0,
     val requests: Int = 0,
     val space: String? = null,
+    val clipScope: String? = null,
     val mailPaused: Boolean = false
 ) {
     companion object {
         fun from(data: JSONObject) = WorkspaceSummary(
             inbox = data.optInt("offers") + data.optInt("unread"),
             requests = data.optInt("requests"),
+            clipScope = data.optString("scope", "both").takeIf { data.optBoolean("spaces") },
             mailPaused = data.optBoolean("work_safe") || data.optBoolean("work_only"),
             space = when {
                 !data.optBoolean("spaces") -> null

@@ -1754,19 +1754,22 @@ internal class QuickShelfController(
     }
 
     suspend fun deleteClips(
-        itemIds: List<String>, localOnly: Boolean, confirmed: Boolean = true
+        itemIds: List<String>, localOnly: Boolean, confirmed: Boolean = true,
+        space: ShelfSpaceScope? = _uiState.value.effectiveSpaceScope
     ): ShelfActionResponse? = removalLock.withLock {
-        if (itemIds.isEmpty() || changingSpace || _uiState.value.isTeamView || (!confirmed && itemIds.size != 1)) return@withLock null
+        if (itemIds.isEmpty() || changingSpace || _uiState.value.isTeamView ||
+            space != _uiState.value.effectiveSpaceScope || (!confirmed && itemIds.size != 1)
+        ) return@withLock null
         val at = now()
-        val space = _uiState.value.effectiveSpaceScope
         val res = runSuspendCatching {
             val args = if (itemIds.size == 1) {
                 QuickShelfCodec.encodeActionArgs(
-                    if (confirmed) "delete" else "delete_unconfirmed", itemId = itemIds.first(), localOnly = localOnly
+                    if (confirmed) "delete_for_undo" else "delete_unconfirmed", itemId = itemIds.first(), localOnly = localOnly
                 )
             } else {
-                QuickShelfCodec.encodeActionArgs("delete", itemIds = itemIds, localOnly = localOnly)
+                QuickShelfCodec.encodeActionArgs("delete_for_undo", itemIds = itemIds, localOnly = localOnly)
             }
+            args.put("expected_scope", (space ?: ShelfSpaceScope.BOTH).wireValue)
             QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
         }
         res.fold(
@@ -2439,7 +2442,8 @@ internal fun QuickShelfContent(
     val deletion by rememberUpdatedState(remember(controller, actions, localOnly) {
         ClipDeletion(actions.prefs) { clips, confirmed ->
             val ids = clips.map { it.id }
-            scope.launch { controller.deleteClips(ids, localOnly, confirmed) }
+            val space = controller.uiState.value.effectiveSpaceScope
+            scope.launch { controller.deleteClips(ids, localOnly, confirmed, space) }
         }
     })
     var showTabPrefsSheet by remember { mutableStateOf(false) }

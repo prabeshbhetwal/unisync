@@ -165,10 +165,11 @@ class ClipDeletionTest {
                 }
                 JSONObject().put("ok", true).put("data", data).toString()
             }
-            PendingDeletes.schedule(clip.id, localOnly = true, confirmed = false)
+            PendingDeletes.schedule(clip.id, localOnly = true, confirmed = false, space = "work")
             PendingDeletes.undo(clip.id)
             assertTrue(visible.await(5, TimeUnit.SECONDS))
             assertTrue(calls.first().getBoolean("local_only"))
+            assertEquals("work", calls.first().getString("expected_scope"))
             assertEquals("undo_delete", calls[1].getString("action"))
             assertEquals(1234L, calls[1].getJSONObject("undo_revision").getJSONObject("change").getJSONObject("Local").getLong("deleted_at_ms"))
             assertFalse(clip.id in PendingDeletes.pending.value)
@@ -183,7 +184,7 @@ class ClipDeletionTest {
         val restore = PendingDeletes.engineRestore
         val restored = CountDownLatch(1)
         try {
-            PendingDeletes.engineDelete = { _, _, _ -> JSONObject() }
+            PendingDeletes.engineDelete = { _, _, _, _ -> JSONObject() }
             PendingDeletes.engineRestore = { _, _ -> error("Space changed") }
             PendingDeletes.schedule(clip.id, localOnly = true, confirmed = false, space = "Personal")
             val offer = PendingDeletes.pending.value.getValue(clip.id)
@@ -209,7 +210,7 @@ class ClipDeletionTest {
         val removedAgain = CountDownLatch(1)
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         try {
-            PendingDeletes.engineDelete = { _, _, _ ->
+            PendingDeletes.engineDelete = { _, _, _, _ ->
                 calls.add("delete")
                 if (calls.size > 1) removedAgain.countDown()
                 JSONObject()
@@ -246,7 +247,7 @@ class ClipDeletionTest {
         val restored = CountDownLatch(1)
         val calls = mutableListOf<String>()
         try {
-            PendingDeletes.engineDelete = { id, _, _ ->
+            PendingDeletes.engineDelete = { id, _, _, _ ->
                 started.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
                 calls.add("delete $id")

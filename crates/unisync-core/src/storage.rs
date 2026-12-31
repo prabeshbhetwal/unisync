@@ -6870,6 +6870,26 @@ mod tests {
     }
 
     #[test]
+    fn undo_does_not_resurrect_a_scrubbed_legacy_record() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        let mut record = make_text_record(origin, "legacy", now, 0);
+        record.is_deleted = true;
+        {
+            let mut conn = storage.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            replication::scrub_tombstone(&tx, &mut record).unwrap();
+            write_paste_row(&tx, &record, &[]).unwrap();
+            assert!(replica_state(&tx, record.id).unwrap().is_none());
+            tx.commit().unwrap();
+        }
+        let restore = PasteMutation::Restore { item_id: record.id, hlc: HlcTimestamp::new(now, 1, origin) };
+        assert!(!storage.undo_synced_deletion(&restore, record.updated_hlc, None).unwrap());
+        assert!(storage.get_item(record.id).unwrap().unwrap().is_deleted);
+    }
+
+    #[test]
     fn mobile_undo_rejects_expired_and_purged_rows_in_the_write_transaction() {
         let storage = Storage::open_in_memory(&[1; 32]).unwrap();
         let origin = DeviceId([1; 16]);

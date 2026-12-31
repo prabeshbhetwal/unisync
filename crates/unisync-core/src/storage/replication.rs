@@ -843,6 +843,9 @@ impl Storage {
         let mut changed = false;
         if let Some(raw) = raw {
             let mut rec: PasteRecord = decode(&raw)?;
+            if matches!(mutation, PasteMutation::Restore { .. }) && is_scrubbed(&rec) {
+                return Ok(false);
+            }
             if mutation.hlc() >= rec.created_hlc {
                 apply(&mut rec, mutation);
                 write_mutated_record(&tx, &rec, mutation)?;

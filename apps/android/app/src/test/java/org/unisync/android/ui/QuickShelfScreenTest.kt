@@ -653,6 +653,8 @@ class QuickShelfScreenTest {
 
         controller.deleteClips(listOf(CLIP_WORK_TEXT, CLIP_PERSONAL_URL), localOnly = true)
         val batchDelete = transport.calls.last { it.operation == "shelf.clip.action" }.args
+        assertEquals("delete_for_undo", batchDelete.getString("action"))
+        assertEquals("both", batchDelete.getString("expected_scope"))
         assertTrue(batchDelete.getBoolean("local_only"))
         assertEquals(2, batchDelete.getJSONArray("item_ids").length())
         val beforeSwitch = transport.calls.count { it.args.optString("action") == "undo_delete" }
@@ -680,7 +682,7 @@ class QuickShelfScreenTest {
         controller.setClipTags(CLIP_WORK_TEXT, listOf("release", "  notes ", "release"))
 
         val actionOps = transport.calls.filter { it.operation == "shelf.clip.action" }.map { it.args.getString("action") }
-        assertTrue(actionOps.containsAll(listOf("delete", "undo_delete", "move_space", "bridge_space", "sync_to_peer", "keep_offline", "edit_text", "set_tags")))
+        assertTrue(actionOps.containsAll(listOf("delete_for_undo", "undo_delete", "move_space", "bridge_space", "sync_to_peer", "keep_offline", "edit_text", "set_tags")))
         val tagsCall = transport.calls.last { it.operation == "shelf.clip.action" && it.args.getString("action") == "set_tags" }
         assertEquals(2, tagsCall.args.getJSONArray("tags").length())
 
@@ -777,8 +779,13 @@ class QuickShelfScreenTest {
         assertEquals(ShelfSpaceScope.PERSONAL, refreshed?.effectiveScope)
         assertEquals(before + 1, transport.calls.count { it.operation == "shelf.state" })
 
+        val beforeStale = transport.calls.size
+        assertNull(controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true, space = ShelfSpaceScope.WORK))
+        assertEquals(beforeStale, transport.calls.size)
         controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true, confirmed = false)
-        assertEquals("delete_unconfirmed", transport.calls.last { it.operation == "shelf.clip.action" }.args.getString("action"))
+        val unconfirmed = transport.calls.last { it.operation == "shelf.clip.action" }.args
+        assertEquals("delete_unconfirmed", unconfirmed.getString("action"))
+        assertEquals("personal", unconfirmed.getString("expected_scope"))
         assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
         controller.setSpaces(activeScope = ShelfSpaceScope.WORK)
         assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
