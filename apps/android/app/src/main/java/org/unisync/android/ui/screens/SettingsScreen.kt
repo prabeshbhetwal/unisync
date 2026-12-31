@@ -857,6 +857,7 @@ internal fun ScreenshotSettings(prefs: UniSyncPrefsState) {
         subtitle = when {
             !prefs.automaticClipboardSync -> "Paused while Automatic clipboard sync is off."
             prefs.screenshots -> when (status) {
+                ScreenshotStatus.STARTING -> "Starting screenshot capture…"
                 ScreenshotStatus.WATCHING -> "Watching for new screenshots while this phone is unlocked."
                 ScreenshotStatus.WAITING_FOR_UNLOCK -> "Waiting for the phone to unlock."
                 ScreenshotStatus.RETRYING -> "Couldn’t access screenshots. Retrying automatically."

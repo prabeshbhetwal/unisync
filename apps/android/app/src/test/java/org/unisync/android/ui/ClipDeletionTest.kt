@@ -13,6 +13,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -24,6 +25,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
 import org.unisync.android.nativebridge.OtpInfo
+import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.testClip
 import org.unisync.android.ui.components.ClipDeletion
 import org.unisync.android.ui.state.PendingDeletes
@@ -141,19 +143,53 @@ class ClipDeletionTest {
     }
 
     @Test
+    fun mainClipsReturnsTheOriginalRevisionAndRetiresAStaleUndo() {
+        val saved = UniSyncBridge.workspaceInvokerForTesting
+        val calls = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        val visible = CountDownLatch(1)
+        try {
+            UniSyncBridge.workspaceInvokerForTesting = { op, json ->
+                val args = JSONObject(json)
+                calls.add(args)
+                val data = when (op) {
+                    "shelf.clip.action" -> if (args.getString("action") == "delete_unconfirmed") {
+                        val revision = JSONObject().put("Local", JSONObject().put("deleted_at_ms", 1234L))
+                        JSONObject().put("undo_revisions", JSONObject().put(clip.id, revision))
+                    } else JSONObject().put("affected_count", 0)
+                    "workspace.visible" -> {
+                        visible.countDown()
+                        JSONObject().put("visible", false)
+                    }
+                    else -> error(op)
+                }
+                JSONObject().put("ok", true).put("data", data).toString()
+            }
+            PendingDeletes.schedule(clip.id, localOnly = true, confirmed = false)
+            PendingDeletes.undo(clip.id)
+            assertTrue(visible.await(5, TimeUnit.SECONDS))
+            assertTrue(calls.first().getBoolean("local_only"))
+            assertEquals("undo_delete", calls[1].getString("action"))
+            assertEquals(1234L, calls[1].getJSONObject("undo_revision").getJSONObject("Local").getLong("deleted_at_ms"))
+            assertFalse(clip.id in PendingDeletes.pending.value)
+        } finally {
+            UniSyncBridge.workspaceInvokerForTesting = saved
+        }
+    }
+
+    @Test
     fun rejectedRestoreCanBeRetriedInItsOriginalSpace() {
         val remove = PendingDeletes.engineDelete
         val restore = PendingDeletes.engineRestore
         val restored = CountDownLatch(1)
         try {
-            PendingDeletes.engineDelete = { _, _, _ -> true }
-            PendingDeletes.engineRestore = { false }
+            PendingDeletes.engineDelete = { _, _, _ -> JSONObject() }
+            PendingDeletes.engineRestore = { _, _ -> error("Space changed") }
             PendingDeletes.schedule(clip.id, localOnly = true, confirmed = false, space = "Personal")
             val offer = PendingDeletes.pending.value.getValue(clip.id)
             PendingDeletes.undo(clip.id)
             compose.waitUntil(5_000) { PendingDeletes.pending.value[clip.id] === offer }
             assertEquals("Personal", offer.space)
-            PendingDeletes.engineRestore = { restored.countDown(); true }
+            PendingDeletes.engineRestore = { _, _ -> restored.countDown(); true }
             PendingDeletes.undo(clip.id)
             assertTrue(restored.await(5, TimeUnit.SECONDS))
             assertFalse(clip.id in PendingDeletes.pending.value)
@@ -175,9 +211,9 @@ class ClipDeletionTest {
             PendingDeletes.engineDelete = { _, _, _ ->
                 calls.add("delete")
                 if (calls.size > 1) removedAgain.countDown()
-                true
+                JSONObject()
             }
-            PendingDeletes.engineRestore = {
+            PendingDeletes.engineRestore = { _, _ ->
                 restoring.countDown()
                 check(allowRestore.await(5, TimeUnit.SECONDS))
                 calls.add("restore")
@@ -193,7 +229,7 @@ class ClipDeletionTest {
             assertTrue(clip.id in PendingDeletes.pending.value)
         } finally {
             allowRestore.countDown()
-            PendingDeletes.engineRestore = { true }
+            PendingDeletes.engineRestore = { _, _ -> true }
             PendingDeletes.undo(clip.id)
             PendingDeletes.engineDelete = remove
             PendingDeletes.engineRestore = restore
@@ -213,9 +249,10 @@ class ClipDeletionTest {
                 started.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
                 calls.add("delete $id")
+                JSONObject().put("revision", 42)
             }
-            PendingDeletes.engineRestore = { id ->
-                calls.add("restore $id")
+            PendingDeletes.engineRestore = { id, revision ->
+                calls.add("restore $id ${revision.getInt("revision")}")
                 restored.countDown()
                 true
             }
@@ -227,7 +264,7 @@ class ClipDeletionTest {
             assertFalse(restored.await(50, TimeUnit.MILLISECONDS))
             release.countDown()
             assertTrue(restored.await(5, TimeUnit.SECONDS))
-            assertEquals(listOf("delete first", "restore first"), calls)
+            assertEquals(listOf("delete first", "restore first 42"), calls)
         } finally {
             release.countDown()
             PendingDeletes.engineDelete = remove

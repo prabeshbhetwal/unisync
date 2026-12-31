@@ -19,6 +19,13 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 
+/// Identifies the specific deletion that a short-lived mobile Undo can reverse.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum DeletionRevision {
+    Local { deleted_at_ms: i64 },
+    Synced { revision: HlcTimestamp },
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("clipboard revision was already evicted")]
@@ -4404,13 +4411,25 @@ impl Storage {
 
     /// Restores a locally-only deleted item immediately (used for 60s Undo window).
     pub fn restore_local_only_deleted(&self, item_id: Uuid) -> Result<bool, StorageError> {
+        self.restore_local_deletion(item_id, None, None)
+    }
+
+    pub(crate) fn restore_local_deletion(
+        &self,
+        item_id: Uuid,
+        expected_ms: Option<i64>,
+        space: Option<SpaceId>,
+    ) -> Result<bool, StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let id_str = item_id.to_string();
         let raw: Option<Vec<u8>> = tx
             .query_row(
-                "SELECT record_cbor FROM paste_items WHERE id = ?1 AND local_only_deleted = 1",
-                params![&id_str],
+                "SELECT record_cbor FROM paste_items WHERE id = ?1 AND local_only_deleted = 1
+                   AND (?2 IS NULL OR (deleted_at_ms = ?2 AND is_deleted = 0
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)
+                   AND (?4 IS NULL OR space_id = ?4)))",
+                params![&id_str, expected_ms, now_unix_ms() as i64, space.map(|s| s.as_u8())],
                 |r| r.get(0),
             )
             .optional()?;

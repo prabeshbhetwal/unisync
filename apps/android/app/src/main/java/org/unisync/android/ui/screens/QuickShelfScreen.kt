@@ -504,7 +504,8 @@ internal data class ShelfActionResponse(
     val promotedPasteId: String?,
     val expiresAtMs: Long?,
     val confirmedCount: Int?,
-    val item: ShelfClip?
+    val item: ShelfClip?,
+    val undoRevisions: JSONObject? = null
 )
 
 /** Tri-state field so `shelf.prefs.set_device` distinguishes omitted vs explicit `null` vs value. */
@@ -1143,6 +1144,7 @@ internal object QuickShelfCodec {
         promotedPasteId = o.optCleanString("promoted_paste_id"),
         expiresAtMs = o.optNullableLong("expires_at_ms"),
         confirmedCount = o.optNullableInt("confirmed_count"),
+        undoRevisions = o.optJSONObject("undo_revisions"),
         item = o.optJSONObject("item")?.let(::parseShelfClip)
     )
 
@@ -1436,7 +1438,7 @@ internal class QuickShelfController(
     private val onFeedback: (message: String, isError: Boolean) -> Unit = { _, _ -> }
 ) {
     private val _uiState = MutableStateFlow(QuickShelfUiState())
-    private data class Removal(val at: Long, val space: ShelfSpaceScope?)
+    private data class Removal(val at: Long, val space: ShelfSpaceScope?, val revision: JSONObject)
     private val removed = mutableMapOf<String, Removal>()
     private val removalLock = Mutex()
     val uiState: StateFlow<QuickShelfUiState> = _uiState.asStateFlow()
@@ -1750,8 +1752,9 @@ internal class QuickShelfController(
     suspend fun deleteClips(
         itemIds: List<String>, localOnly: Boolean, confirmed: Boolean = true
     ): ShelfActionResponse? = removalLock.withLock {
-        if (itemIds.isEmpty() || changingSpace || (!confirmed && itemIds.size != 1)) return@withLock null
-        val removal = Removal(now(), _uiState.value.effectiveSpaceScope)
+        if (itemIds.isEmpty() || changingSpace || _uiState.value.isTeamView || (!confirmed && itemIds.size != 1)) return@withLock null
+        val at = now()
+        val space = _uiState.value.effectiveSpaceScope
         val res = runSuspendCatching {
             val args = if (itemIds.size == 1) {
                 QuickShelfCodec.encodeActionArgs(
@@ -1766,21 +1769,31 @@ internal class QuickShelfController(
             onSuccess = { actionResp ->
                 val ids = actionResp.itemIds.filter { it in itemIds }
                 if (!actionResp.ok || ids.isEmpty()) {
-                    onFeedback("Clip changed. Review it before deleting.", true)
+                    onFeedback(if (confirmed) "No clips removed. Check their original Space." else "Clip changed. Review it before deleting.", true)
                     refresh(includeState = true)
                     return@withLock null
                 }
-                ids.forEach { removed[it] = removal }
+                ids.forEach { id ->
+                    removed.remove(id)
+                    actionResp.undoRevisions?.optJSONObject(id)?.let { removed[id] = Removal(at, space, it) }
+                }
                 _uiState.update { current ->
                     current.copy(selectedClipIds = current.selectedClipIds.filterNot { it in ids })
                 }
                 expireUndoOffers()
-                onFeedback(if (ids.size == 1) "Clip removed" else "${ids.size} clips removed", false)
+                val partial = ids.size != itemIds.size
+                val message = when {
+                    partial -> "Removed ${ids.size} of ${itemIds.size} clips. Review the remaining selection."
+                    ids.size == 1 -> "Clip removed"
+                    else -> "${ids.size} clips removed"
+                }
+                onFeedback(message, partial)
                 refresh(includeState = true)
                 actionResp
             },
-            onFailure = { err ->
-                onFeedback(err.message ?: "Couldn't remove clip", true)
+            onFailure = {
+                onFeedback("Couldn’t remove the selection. Check each clip’s original Space.", true)
+                refresh(includeState = true)
                 null
             }
         )
@@ -1793,10 +1806,15 @@ internal class QuickShelfController(
         val space = _uiState.value.effectiveSpaceScope
         var restored = 0
         var alreadyVisible = 0
+        var failed = 0
+        var changed = 0
         for (id in ids) {
-            if (changingSpace || _uiState.value.effectiveSpaceScope != space) break
-            // A peer may already have restored one item. Keep the remaining Undo offers usable.
-            val args = QuickShelfCodec.encodeActionArgs("restore", itemId = id)
+            if (changingSpace || _uiState.value.isTeamView || _uiState.value.effectiveSpaceScope != space) break
+            val offer = removed[id] ?: continue
+            if (now() - offer.at >= UNDO_GRACE_MS) continue
+            // One newer peer action must not block the other Undo offers.
+            val args = QuickShelfCodec.encodeActionArgs("undo_delete", itemId = id)
+                .put("undo_revision", offer.revision)
             val response = runSuspendCatching {
                 QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
             }.getOrNull()
@@ -1807,19 +1825,25 @@ internal class QuickShelfController(
                 }.getOrDefault(false)
             ) {
                 alreadyVisible++
-            } else continue
+            } else if (response?.ok == true) {
+                changed++
+            } else {
+                failed++
+                continue
+            }
             removed.remove(id)
         }
         expireUndoOffers()
-        val failed = ids.size - restored - alreadyVisible
+        if (changingSpace || _uiState.value.isTeamView || _uiState.value.effectiveSpaceScope != space) return@withLock
         val message = when {
             failed > 0 -> "Restored $restored. Couldn’t restore $failed."
+            changed > 0 -> "Restored $restored. Kept newer changes to $changed."
             alreadyVisible > 0 && restored == 0 -> "Already in Clips"
             alreadyVisible > 0 -> "Restored $restored. $alreadyVisible already in Clips."
             restored == 1 -> "Clip restored"
             else -> "$restored clips restored"
         }
-        onFeedback(message, failed > 0)
+        onFeedback(message, failed > 0 || changed > 0)
         refresh(includeState = true)
     }
 

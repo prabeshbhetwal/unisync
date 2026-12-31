@@ -128,9 +128,9 @@ class UniSyncForegroundService : Service() {
         canReadNewScreenshots(this)
 
     @Synchronized
-    private fun refreshScreenshots(restart: Boolean = false) {
+    private fun refreshScreenshots(restart: Boolean = false, afterUnlock: Boolean = false) {
         val enabled = canWatchScreenshots()
-        if (!enabled || restart) {
+        if (!enabled || restart || (afterUnlock && screenshotStatus.value == ScreenshotStatus.WAITING_FOR_UNLOCK)) {
             screenshots?.cancel()
             screenshots = null
             mutableScreenshotStatus.value = ScreenshotStatus.PAUSED
@@ -290,7 +290,7 @@ class UniSyncForegroundService : Service() {
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive == true
-                    refreshScreenshots(restart = screenshotStatus.value == ScreenshotStatus.WAITING_FOR_UNLOCK)
+                    refreshScreenshots(afterUnlock = true)
                     shizuku?.refresh()
                     refreshWifiState()
                     updateMulticastLock()

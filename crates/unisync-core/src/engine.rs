@@ -43,7 +43,7 @@ use crate::policy::{
     classify_text, evaluate_capture_policy, CaptureDecision, ClipboardProbe, PrivacyPolicyConfig,
 };
 use crate::relay_client::RelayClient;
-use crate::storage::{ClipboardReadTarget, InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
+use crate::storage::{ClipboardReadTarget, DeletionRevision, InsertOutcome, SearchFilter, Storage, StorageError, TaskKind};
 use crate::transfer::{
     ack_file, collect_transfer_manifest, disambiguate_root_name, nack_file, receive_file_part,
     stream_open_file, FileTransferStore, OfferDecision, PeerRecvStream, PeerSendStream,
@@ -3089,26 +3089,68 @@ impl UniSyncEngine {
         item_id: Uuid,
         local_only: bool,
     ) -> Result<bool, EngineError> {
-        self.delete_clip(item_id, local_only, false)
-    }
-
-    /// Single-clip opt-out cannot authorize deletion of a pinned clip or code.
-    pub fn delete_unconfirmed(&self, item_id: Uuid, local_only: bool) -> Result<bool, EngineError> {
-        self.delete_clip(item_id, local_only, true)
-    }
-
-    fn delete_clip(&self, item_id: Uuid, local_only: bool, unconfirmed: bool) -> Result<bool, EngineError> {
         let mutation = PasteMutation::Delete {
             item_id,
             hlc: self.item_mutation_timestamp(item_id)?,
         };
-        let changed = if unconfirmed {
-            self.storage.delete_unconfirmed(&mutation, local_only)?
-        } else {
-            self.storage.apply_mutation(&mutation, local_only)?
-        };
+        let changed = self.storage.apply_mutation(&mutation, local_only)?;
         if changed {
-            self.remove_clipboard_bridge(item_id);
+            self.record_deletion(mutation);
+        }
+        Ok(changed)
+    }
+
+    fn record_deletion(&self, mutation: PasteMutation) {
+        self.remove_clipboard_bridge(mutation.item_id());
+        let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+        self.replica_wake.notify_one();
+    }
+
+    pub fn delete_for_undo(
+        &self,
+        item_id: Uuid,
+        local_only: bool,
+        unconfirmed: bool,
+    ) -> Result<Option<DeletionRevision>, EngineError> {
+        let hlc = self.item_mutation_timestamp(item_id)?;
+        let mutation = PasteMutation::Delete { item_id, hlc };
+        let deleted_at_ms = now_unix_ms() as i64;
+        let changed = {
+            let state = self.spaces_runtime.state.read().expect("spaces lock");
+            self.storage.delete_for_undo(&mutation, local_only, unconfirmed, state.effective_space(), deleted_at_ms)?
+        };
+        if !changed {
+            return Ok(None);
+        }
+        self.record_deletion(mutation);
+        Ok(Some(if local_only {
+            DeletionRevision::Local { deleted_at_ms }
+        } else {
+            DeletionRevision::Synced { revision: hlc }
+        }))
+    }
+
+    /// Undo must never turn a local removal into a synced restore, or reverse a newer delete.
+    pub fn undo_deletion(&self, item_id: Uuid, deleted: DeletionRevision) -> Result<bool, EngineError> {
+        let mutation = PasteMutation::Restore {
+            item_id,
+            hlc: self.item_mutation_timestamp(item_id)?,
+        };
+        let state = self.spaces_runtime.state.read().expect("spaces lock");
+        let space = state.effective_space();
+        let changed = match deleted {
+            DeletionRevision::Local { deleted_at_ms } => {
+                self.storage.restore_local_deletion(item_id, Some(deleted_at_ms), space)?
+            }
+            DeletionRevision::Synced { revision } => {
+                if revision.node_id != self.device_id() || revision.physical_ms > i64::MAX as u64 {
+                    return Ok(false);
+                }
+                self.storage.undo_synced_deletion(&mutation, revision, space)?
+            }
+        };
+        drop(state);
+        if changed {
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
             self.replica_wake.notify_one();
         }

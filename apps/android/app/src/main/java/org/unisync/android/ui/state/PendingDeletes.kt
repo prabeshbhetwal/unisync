@@ -16,36 +16,30 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 
-/**
- * Durable delete with a 60 s native undo window backed by `UniSyncBridge.restoreItem` (DESIGN.md §8.4).
- *
- * A removed clip is deleted in the engine immediately so the deletion survives process restarts,
- * while its ID remains tracked for 60 s so Undo restores it across the Circle via `nativeRestoreItem`.
- */
+/** Delete immediately. Keep the exact deletion revision for a 60 s Undo in the original Space. */
 object PendingDeletes {
     const val UNDO_WINDOW_MS = 60_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val restorations = mutableMapOf<String, Job>()
-    class Removal(val deadlineMs: Long, val space: String?, internal val removed: Deferred<Boolean>)
+    class Removal(val deadlineMs: Long, val space: String?, internal val removed: Deferred<JSONObject?>)
 
     private val _pending = MutableStateFlow<Map<String, Removal>>(emptyMap())
     val pending: StateFlow<Map<String, Removal>> = _pending
 
     /** Replaced in tests, where there is no engine. */
-    internal var engineDelete: (String, Boolean, Boolean) -> Boolean = { itemId, localOnly, confirmed ->
-        if (confirmed) {
-            UniSyncBridge.deleteItem(itemId, localOnly).optJSONObject("data")?.optBoolean("deleted") == true
-        } else {
-            val args = JSONObject().put("action", "delete_unconfirmed")
-                .put("item_id", itemId).put("local_only", localOnly)
-            UniSyncBridge.workspace("shelf.clip.action", args).optInt("affected_count") == 1
-        }
+    internal var engineDelete: (String, Boolean, Boolean) -> JSONObject? = { itemId, localOnly, confirmed ->
+        val args = JSONObject().put("action", if (confirmed) "delete" else "delete_unconfirmed")
+            .put("item_id", itemId).put("local_only", localOnly)
+        UniSyncBridge.workspace("shelf.clip.action", args).optJSONObject("undo_revisions")?.optJSONObject(itemId)
     }
 
-    internal var engineRestore: (String) -> Boolean = { itemId ->
-        UniSyncBridge.restoreItem(itemId).optJSONObject("data")?.optBoolean("restored") == true ||
-            UniSyncBridge.visibleInWorkspace(itemId)
+    internal var engineRestore: (String, JSONObject) -> Boolean = { itemId, revision ->
+        val args = JSONObject().put("action", "undo_delete").put("item_id", itemId).put("undo_revision", revision)
+        val result = runCatching { UniSyncBridge.workspace("shelf.clip.action", args) }
+        val restored = result.getOrNull()?.optInt("affected_count") == 1 || UniSyncBridge.visibleInWorkspace(itemId)
+        if (!restored) result.getOrThrow() // A temporary error can be retried, a stale deletion cannot.
+        restored
     }
 
     private val _failures = MutableSharedFlow<String>(extraBufferCapacity = 4)
@@ -54,25 +48,26 @@ object PendingDeletes {
     val failures: SharedFlow<String> = _failures
 
     @Synchronized
-    fun schedule(itemId: String, localOnly: Boolean, confirmed: Boolean = true, space: String? = null) {
-        if (itemId in _pending.value) return
+    fun schedule(itemId: String, localOnly: Boolean, confirmed: Boolean = true, space: String? = null): Removal? {
+        if (itemId in _pending.value) return null
         val deadline = System.currentTimeMillis() + UNDO_WINDOW_MS
         val remove = engineDelete
         val previous = restorations[itemId]
         val removed = scope.async {
             previous?.join()
-            runCatching { remove(itemId, localOnly, confirmed) }.getOrDefault(false)
+            runCatching { remove(itemId, localOnly, confirmed) }.getOrNull()
         }
         val offer = Removal(deadline, space, removed)
         _pending.update { it + (itemId to offer) }
         scope.launch {
-            if (removed.await()) {
+            if (removed.await() != null) {
                 delay(deadline - System.currentTimeMillis())
             } else {
-                _failures.tryEmit(if (confirmed) "Couldn't remove this clip" else "Clip changed. Review it before deleting.")
+                _failures.tryEmit(if (confirmed) "Couldn’t remove this clip. Check its original Space." else "Clip changed. Review it before deleting.")
             }
             _pending.update { if (it[itemId] === offer) it - itemId else it }
         }
+        return offer
     }
 
     @Synchronized
@@ -83,13 +78,17 @@ object PendingDeletes {
         val restore = engineRestore
         val job = scope.launch {
             // The native delete may still be running when Undo is tapped.
-            if (!offer.removed.await()) return@launch
-            if (!runCatching { restore(itemId) }.getOrDefault(false)) {
+            val revision = offer.removed.await() ?: return@launch
+            val restored = runCatching { restore(itemId, revision) }
+            if (itemId in _pending.value) return@launch
+            if (restored.isFailure) {
                 _pending.update {
                     if (itemId in it || System.currentTimeMillis() >= offer.deadlineMs) it
                     else it + (itemId to offer)
                 }
                 _failures.tryEmit("Couldn't restore this clip. Check your Space and try again.")
+            } else if (!restored.getOrThrow()) {
+                _failures.tryEmit("This clip changed. The newer change was kept.")
             }
         }
         restorations[itemId] = job

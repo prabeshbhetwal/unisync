@@ -41,17 +41,23 @@ internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
 internal fun ClipActions.deleteTogether(items: List<PasteItem>, confirmed: Boolean, space: String?) {
     if (items.isEmpty()) return
     confirmFeedback()
-    items.forEach { PendingDeletes.schedule(it.id, localOnlyDeletes, confirmed, space) }
+    val offers = items.mapNotNull { item ->
+        PendingDeletes.schedule(item.id, localOnlyDeletes, confirmed, space)?.let { item.id to it }
+    }
     scope.launch {
+        val removed = offers.filter { (id, offer) ->
+            offer.removed.await() != null && PendingDeletes.pending.value[id] === offer
+        }
+        if (removed.isEmpty()) return@launch
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
-            message = if (items.size == 1) "Clip removed" else "${items.size} clips removed",
+            message = if (removed.size == 1) "Clip removed" else "${removed.size} clips removed",
             actionLabel = "Undo",
             duration = SnackbarDuration.Long
         )
         if (result == SnackbarResult.ActionPerformed) {
             confirmFeedback()
-            items.forEach { PendingDeletes.undo(it.id) }
+            removed.forEach { (id, offer) -> if (PendingDeletes.pending.value[id] === offer) PendingDeletes.undo(id) }
         }
     }
 }

@@ -13,6 +13,12 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
+enum MutationGuard {
+    Delete { unconfirmed: bool, space: Option<SpaceId>, at_ms: i64 },
+    Undo { revision: HlcTimestamp, space: Option<SpaceId> },
+}
+
 /// Restrict the candidate set before LIMIT. Grants are a snapshot for
 /// pagination only. Every send still rechecks the live grant and role.
 pub(crate) struct ReplicaAudience {
@@ -638,7 +644,7 @@ impl Storage {
         local_only: bool,
         legacy_remote: bool,
     ) -> Result<bool, StorageError> {
-        self.apply_mutation_with_peer(mutation, local_only, legacy_remote, None, false)
+        self.apply_mutation_with_peer(mutation, local_only, legacy_remote, None, None)
     }
 
     pub(crate) fn apply_legacy_remote_mutation(
@@ -646,15 +652,29 @@ impl Storage {
         mutation: &PasteMutation,
         peer_platform: PlatformKind,
     ) -> Result<bool, StorageError> {
-        self.apply_mutation_with_peer(mutation, false, true, Some(peer_platform), false)
+        self.apply_mutation_with_peer(mutation, false, true, Some(peer_platform), None)
     }
 
-    pub(crate) fn delete_unconfirmed(
+    pub(crate) fn delete_for_undo(
         &self,
         mutation: &PasteMutation,
         local_only: bool,
+        unconfirmed: bool,
+        space: Option<SpaceId>,
+        at_ms: i64,
     ) -> Result<bool, StorageError> {
-        self.apply_mutation_with_peer(mutation, local_only, false, None, true)
+        let guard = MutationGuard::Delete { unconfirmed, space, at_ms };
+        self.apply_mutation_with_peer(mutation, local_only, false, None, Some(guard))
+    }
+
+    pub(crate) fn undo_synced_deletion(
+        &self,
+        mutation: &PasteMutation,
+        revision: HlcTimestamp,
+        space: Option<SpaceId>,
+    ) -> Result<bool, StorageError> {
+        let guard = MutationGuard::Undo { revision, space };
+        self.apply_mutation_with_peer(mutation, false, false, None, Some(guard))
     }
 
     fn apply_mutation_with_peer(
@@ -663,7 +683,7 @@ impl Storage {
         local_only: bool,
         legacy_remote: bool,
         legacy_peer_platform: Option<PlatformKind>,
-        unconfirmed_delete: bool,
+        guard: Option<MutationGuard>,
     ) -> Result<bool, StorageError> {
         if legacy_remote && matches!(mutation, PasteMutation::SetSpace { .. }) {
             return Ok(false);
@@ -673,14 +693,32 @@ impl Storage {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let id = mutation.item_id();
-        // A peer can pin an item after the UI reads it. Check inside the same write transaction.
-        if unconfirmed_delete && (!matches!(mutation, PasteMutation::Delete { .. }) || !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1 AND is_pinned = 0
-                AND is_otp = 0 AND is_deleted = 0 AND local_only_deleted = 0)",
-            [id.to_string()],
-            |row| row.get::<_, bool>(0),
-        )?) {
-            return Ok(false);
+        // Check in the write transaction so a newer pin, Space move or peer deletion wins.
+        if let Some(guard) = guard {
+            let allowed = match guard {
+                MutationGuard::Delete { unconfirmed, space, .. } => tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1
+                       AND is_deleted = 0 AND local_only_deleted = 0
+                       AND (?2 = 0 OR (is_pinned = 0 AND is_otp = 0))
+                       AND (?3 IS NULL OR space_id = ?3)
+                       AND (expires_at_ms IS NULL OR expires_at_ms > ?4))",
+                    params![id.to_string(), unconfirmed, space.map(|s| s.as_u8()), super::now_unix_ms() as i64],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                MutationGuard::Undo { revision, space } => tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1
+                       AND is_deleted = 1 AND local_only_deleted = 0
+                       AND updated_phys_ms = ?2 AND updated_logical = ?3 AND updated_node_id = ?4
+                       AND (expires_at_ms IS NULL OR expires_at_ms > ?5)
+                       AND (?6 IS NULL OR space_id = ?6))",
+                    params![id.to_string(), revision.physical_ms as i64, revision.logical,
+                        revision.node_id.to_hex(), super::now_unix_ms() as i64, space.map(|s| s.as_u8())],
+                    |row| row.get::<_, bool>(0),
+                )?,
+            };
+            if !allowed {
+                return Ok(false);
+            }
         }
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM replica_evictions WHERE item_id = ?1)
@@ -701,7 +739,10 @@ impl Storage {
             if !matches!(mutation, PasteMutation::Delete { .. }) {
                 return Ok(false);
             }
-            let now = super::now_unix_ms() as i64;
+            let now = match guard {
+                Some(MutationGuard::Delete { at_ms, .. }) => at_ms,
+                _ => super::now_unix_ms() as i64,
+            };
             let changed = tx.execute(
                 "UPDATE paste_items
                  SET local_only_deleted = 1, deleted_at_ms = COALESCE(deleted_at_ms, ?2)

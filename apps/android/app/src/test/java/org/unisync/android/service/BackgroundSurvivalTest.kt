@@ -441,6 +441,8 @@ class BackgroundSurvivalTest {
             assertEquals(0, queries.get())
             keyguard.setKeyguardLocked(false)
             awaitStatus(ScreenshotStatus.WATCHING)
+            service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_USER_PRESENT))
+            assertEquals(ScreenshotStatus.WATCHING, UniSyncForegroundService.screenshotStatus.value)
             assertEquals(1, queries.get())
             service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_OFF))
             awaitStatus(ScreenshotStatus.PAUSED)

@@ -58,6 +58,8 @@ Clipboard & sync rules → Ask before deleting a clip**. Changing **Delete only 
 device** also restores the prompt.
 
 Use **Undo** within 60 seconds in Clips or up to two minutes in Quick Shelf.
+Delete temporarily shared clips in their original Space. Undo applies only to the
+removal you made. It preserves any newer deletion from a paired device.
 Deleting a verification code permanently is a separate action and has no Undo.
 
 ## Background capture with Samsung Keyboard or another keyboard

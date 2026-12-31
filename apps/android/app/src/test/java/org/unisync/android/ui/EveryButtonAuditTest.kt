@@ -464,6 +464,7 @@ class EveryButtonAuditTest {
                     .put("action", args.getString("action"))
                     .put("affected_count", 1)
                     .put("item_ids", JSONArray().put(args.optString("item_id", ITEM_TEXT_ID)))
+                    .put("undo_revisions", JSONObject().put(ITEM_TEXT_ID, JSONObject().put("revision", 99)))
                 else -> JSONObject()
             }
         }
@@ -509,7 +510,8 @@ class EveryButtonAuditTest {
         assertEquals(listOf(ITEM_TEXT_ID), controller.uiState.value.lastDeletedClipIds)
         controller.restoreDeletedClips()
         assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
-        assertTrue(calls.any { it.first == "shelf.clip.action" && it.second.getString("action") == "restore" })
+        assertTrue(calls.any { it.first == "shelf.clip.action" && it.second.getString("action") == "undo_delete" &&
+            it.second.getJSONObject("undo_revision").getInt("revision") == 99 })
 
         // OTP "Copy only" (burnOtp = false): copies sensitively, NEVER invokes burn_otp!
         calls.clear()
@@ -551,8 +553,8 @@ class EveryButtonAuditTest {
     fun pendingDeletesWindowAndClipPromotionMaintainCanonicalFeedOrder() {
         val engineDelete = PendingDeletes.engineDelete
         val engineRestore = PendingDeletes.engineRestore
-        PendingDeletes.engineRestore = { true }
-        PendingDeletes.engineDelete = { _, _, _ -> true }
+        PendingDeletes.engineRestore = { _, _ -> true }
+        PendingDeletes.engineDelete = { _, _, _ -> JSONObject() }
         try {
             PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = true)
             assertTrue(ITEM_TEXT_ID in PendingDeletes.pending.value)
@@ -566,7 +568,7 @@ class EveryButtonAuditTest {
             assertTrue(PendingDeletes.pending.value.isEmpty())
 
             // A removal the engine refuses must not leave the clip hidden.
-            PendingDeletes.engineDelete = { _, _, _ -> false }
+            PendingDeletes.engineDelete = { _, _, _ -> null }
             PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = false)
             val deadline = System.nanoTime() + 5_000_000_000L
             while (PendingDeletes.pending.value.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)

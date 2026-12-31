@@ -169,6 +169,12 @@ class ScreenshotCaptureTest {
         val name = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault())
             .format(java.time.format.DateTimeFormatter.ofPattern("'Screenshot_'yyyyMMdd-HHmmss'.png'", java.util.Locale.ROOT))
         val row = samsung.copy(takenMs = 0, name = name)
+        val late = row.copy(addedSeconds = now / 1000 + 5)
+        assertTrue(ScreenshotWindow(now - 1_500, 8, now).accepts(row, now))
+        assertTrue(ScreenshotWindow(now - 1_500, 7).accepts(late, now + 5_000))
+        assertTrue(late.canReplaceCopy(now - 1_500))
+        assertFalse(late.canReplaceCopy(now + 100))
+        assertFalse(late.copy(name = "Screenshot_no_date.png").canReplaceCopy(0))
         for (generation in listOf(null, 7L)) {
             val window = ScreenshotWindow(now - 1_500, generation)
             assertFalse(ScreenshotWindow(now - 1, generation).accepts(row, now))

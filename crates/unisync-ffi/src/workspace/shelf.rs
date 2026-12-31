@@ -322,6 +322,8 @@ struct ClipActionArgs {
     #[serde(default)]
     local_only: bool,
     #[serde(default)]
+    undo_revision: Option<unisync_core::DeletionRevision>,
+    #[serde(default)]
     peer_device_id: Option<String>,
     #[serde(default)]
     suppress_sender: bool,
@@ -2382,20 +2384,28 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
             if unconfirmed && targets.len() != 1 {
                 return Err("Multiple clips require confirmation".into());
             }
+            let active = crate::workspace::scope(&engine);
             for &id in &targets {
                 require_visible(&engine, id)?;
+                // Removing the original revokes a temporary bridge and would strand Undo.
+                if let Some(space) = active {
+                    if engine.get_item_space_info(id).map_err(|e| e.to_string())?.space_id != space {
+                        return Err("Delete this clip from its original Space".into());
+                    }
+                }
             }
             let mut deleted = Vec::new();
-            for (done, &id) in targets.iter().enumerate() {
-                let partial = |e: String| partial_batch_error(e, done, targets.len());
-                require_visible(&engine, id).map_err(partial)?;
-                let result = if unconfirmed {
-                    engine.delete_unconfirmed(id, parsed.local_only)
-                } else {
-                    engine.delete_item(id, parsed.local_only).await
-                };
-                if result.map_err(|e| partial(e.to_string()))? {
-                    deleted.push(id.to_string());
+            let mut revisions = HashMap::new();
+            for &id in &targets {
+                // Keep Undo available for committed rows if a later operation fails.
+                match engine.delete_for_undo(id, parsed.local_only, unconfirmed) {
+                    Ok(Some(revision)) => {
+                        deleted.push(id.to_string());
+                        revisions.insert(id.to_string(), revision);
+                    }
+                    Ok(None) => continue,
+                    Err(e) if deleted.is_empty() => return Err(e.to_string()),
+                    Err(_) => break,
                 }
             }
             Ok(json!({
@@ -2403,10 +2413,23 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 "action": "delete",
                 "affected_count": deleted.len(),
                 "item_ids": deleted,
+                "undo_revisions": revisions,
                 "promoted_paste_id": Value::Null,
                 "expires_at_ms": Value::Null,
                 "confirmed_count": Value::Null,
                 "item": Value::Null,
+            }))
+        }
+        "undo_delete" => {
+            let id = parse_uuid(parsed.item_id.as_deref().ok_or("Missing item_id")?, "item_id")?;
+            let deletion = parsed.undo_revision.ok_or("Missing deletion revision")?;
+            require_restorable(&engine, id)?;
+            let restored = engine.undo_deletion(id, deletion).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "affected_count": usize::from(restored),
+                "item_ids": if restored { vec![id.to_string()] } else { Vec::new() },
             }))
         }
         "restore" => {
@@ -3357,6 +3380,13 @@ mod tests {
         .await
         .expect("query work with bridged clip");
         assert_eq!(work_with_bridge["items"].as_array().unwrap().len(), 2);
+        let blocked = handle(
+            Arc::clone(&engine), "clip.action",
+            json!({"action":"delete","item_ids":[work_clip.id, personal_clip.id]}),
+        ).await.unwrap_err();
+        assert!(blocked.contains("original Space"));
+        assert!(require_visible(&engine, work_clip.id).is_ok());
+        assert!(require_visible(&engine, personal_clip.id).is_ok());
 
         handle(Arc::clone(&engine), "spaces.set", json!({"work_safe":true}))
             .await
@@ -3535,8 +3565,24 @@ mod tests {
         .await
         .is_err());
         assert!(require_visible(&engine, color_rec.id).is_ok());
-        assert!(engine.delete_unconfirmed(color_rec.id, true).unwrap());
-        assert!(engine.delete_unconfirmed(url_rec.id, false).unwrap());
+        for (id, local_only) in [(color_rec.id, true), (url_rec.id, false)] {
+            let delete = || handle(
+                Arc::clone(&engine), "clip.action",
+                json!({"action":"delete_unconfirmed","item_id":id,"local_only":local_only}),
+            );
+            let undo = |result: &Value| handle(
+                Arc::clone(&engine), "clip.action",
+                json!({"action":"undo_delete","item_id":id,"undo_revision":result["undo_revisions"][id.to_string()].clone()}),
+            );
+            let first = delete().await.unwrap();
+            assert_eq!(undo(&first).await.unwrap()["affected_count"], 1);
+            assert!(require_visible(&engine, id).is_ok());
+
+            let second = delete().await.unwrap();
+            assert!(engine.delete_item(id, false).await.unwrap());
+            assert_eq!(undo(&second).await.unwrap()["affected_count"], 0);
+            assert!(engine.storage().get_item(id).unwrap().unwrap().is_deleted);
+        }
 
         // A failed clipboard write must leave the OTP available for retry.
         let otp_rec = engine
@@ -3564,7 +3610,7 @@ mod tests {
         assert_eq!(burned["sensitive"], true);
         assert_eq!(burned["burned"], false);
         assert!(require_visible(&engine, otp_rec.id).is_ok());
-        assert!(!engine.delete_unconfirmed(otp_rec.id, false).unwrap());
+        assert!(engine.delete_for_undo(otp_rec.id, false, true).unwrap().is_none());
         let mut config = engine.otp_config();
         config.burn_after_paste = true;
         engine.set_otp_config(config).unwrap();

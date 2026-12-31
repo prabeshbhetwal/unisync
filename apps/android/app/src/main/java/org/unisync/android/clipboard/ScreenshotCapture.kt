@@ -48,7 +48,11 @@ internal data class ScreenshotRow(
     val takenMs: Long,
     val size: Long,
     val generation: Long
-)
+) {
+    // DATE_ADDED can lag behind the capture and even a subsequent clipboard copy.
+    val captureTimeMs = takenMs.takeIf { it > 0 } ?: captureTimeFromName(name)
+    fun canReplaceCopy(lastCopyMs: Long) = captureTimeMs?.let { lastCopyMs <= it } == true
+}
 
 private val screenshotName = Regex("""^Screenshot[_-](\d{8})[_-](\d{6})(?:[._-]|$)""", RegexOption.IGNORE_CASE)
 private val screenshotDate = DateTimeFormatter.ofPattern("uuuuMMddHHmmss", Locale.ROOT)
@@ -78,11 +82,11 @@ internal class ScreenshotWindow(
         if (!row.folder.equals("Screenshots", ignoreCase = true) ||
             !row.name.startsWith("Screenshot", ignoreCase = true)
         ) return false
-        val taken = row.takenMs.takeIf { it > 0 } ?: captureTimeFromName(row.name) ?: return false
+        val taken = row.captureTimeMs ?: return false
         if (taken !in earliest..now) return false
         // A screenshot can already be indexed when the worker obtains the generation baseline.
         return generation == null || row.generation > generation ||
-            (row.takenMs > startedMs && row.takenMs <= registeredMs)
+            (taken > startedMs && taken <= registeredMs)
     }
 
     fun saved(row: ScreenshotRow) {
@@ -90,7 +94,7 @@ internal class ScreenshotWindow(
     }
 }
 
-internal enum class ScreenshotStatus { PAUSED, WAITING_FOR_UNLOCK, WATCHING, RETRYING }
+internal enum class ScreenshotStatus { PAUSED, WAITING_FOR_UNLOCK, STARTING, WATCHING, RETRYING }
 
 /** SCREEN_ON can precede unlock by seconds, and some phones never deliver USER_PRESENT. */
 internal suspend fun watchScreenshots(
@@ -111,6 +115,8 @@ internal suspend fun watchScreenshots(
             continue
         }
         try {
+            // A late USER_PRESENT must not reset a window already opening after a verified unlock.
+            status(ScreenshotStatus.STARTING)
             val startedMs = start ?: System.currentTimeMillis()
             start = null
             observeScreenshots(context, startedMs, status, save) { enabled() && !locked() }
@@ -198,6 +204,7 @@ private suspend fun observeScreenshots(
                 changes.trySend(true)
                 continue
             }
+            rows.sortByDescending { it.captureTimeMs }
             for (row in rows.asReversed()) {
                 currentCoroutineContext().ensureActive()
                 if (!active()) return
@@ -214,7 +221,7 @@ private suspend fun observeScreenshots(
                     currentCoroutineContext().ensureActive()
                     if (copy && row == rows.first() && id.isNotBlank() && UniSyncPrefs.copyScreenshots(context) &&
                         active() && UniSyncBridge.visibleInWorkspace(id) &&
-                        LastLocalCopy.atMs(context) <= (row.takenMs.takeIf { it > 0 } ?: row.addedSeconds * 1000)
+                        row.canReplaceCopy(LastLocalCopy.atMs(context))
                     ) {
                         context.writeOwnedClip(ClipData("Screenshot", arrayOf(mime), ClipData.Item(uri)))
                     }
