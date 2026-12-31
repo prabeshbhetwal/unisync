@@ -74,7 +74,9 @@ class ClipBatchActionsTest {
             withTimeout(5_000) {
                 coroutineScope {
                     val actions = ClipActions(context, this, snackbar, UniSyncPrefsState(context), { true }) { _, _ -> }
-                    actions.deleteTogether(listOf(item), confirmed = true, space = "work") { "work" }
+                    actions.deleteTogether(listOf(item), confirmed = true, space = "work", onRemoved = {
+                        error("The old dialog must not save its opt-out in the new Space")
+                    }) { "work" }
                 }
             }
             assertTrue(summaryRead)

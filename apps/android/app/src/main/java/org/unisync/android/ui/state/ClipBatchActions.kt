@@ -40,7 +40,7 @@ internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
 
 /** Removes the clips from the feed now. Undo restores all of them for 60 s. */
 internal fun ClipActions.deleteTogether(
-    items: List<PasteItem>, confirmed: Boolean, space: String?, activeSpace: () -> String?
+    items: List<PasteItem>, confirmed: Boolean, space: String?, onRemoved: () -> Unit, activeSpace: () -> String?
 ) {
     if (items.isEmpty() || activeSpace() != space) return
     confirmFeedback()
@@ -58,6 +58,7 @@ internal fun ClipActions.deleteTogether(
                 .getOrDefault(false)
         }
         if (!sameSpace || activeSpace() != space) return@launch
+        if (removed.size == items.size) onRemoved()
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
             message = if (removed.size == 1) "Clip removed" else "${removed.size} clips removed",

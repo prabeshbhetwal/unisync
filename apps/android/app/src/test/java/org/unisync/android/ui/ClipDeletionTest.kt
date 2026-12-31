@@ -46,11 +46,13 @@ class ClipDeletionTest {
     private val removed = mutableListOf<String>()
     private val confirmations = mutableListOf<Boolean>()
     private var currentSpace = "work"
+    private var commitRemoval: (() -> Unit) -> Unit = { it() }
     private val deletion by lazy {
         val requestedSpace = currentSpace
-        ClipDeletion(prefs, isCurrent = { currentSpace == requestedSpace }) { clips, confirmed ->
+        ClipDeletion(prefs, isCurrent = { currentSpace == requestedSpace }) { clips, confirmed, onRemoved ->
             confirmations += confirmed
             removed.addAll(clips.map { it.id })
+            commitRemoval(onRemoved)
         }
     }
     private val skip get() = compose.onNodeWithText("Don’t ask again for single clips")
@@ -94,6 +96,20 @@ class ClipDeletionTest {
         }
         compose.onNodeWithText("Delete clip?").assertDoesNotExist()
         assertEquals(2, removed.size)
+    }
+
+    @Test
+    fun rejectedOrDelayedDeleteDoesNotDisableConfirmations() {
+        var complete: (() -> Unit)? = null
+        commitRemoval = { complete = it }
+        show()
+        compose.onNodeWithText("Delete first clip").performClick()
+        skip.performClick().assertIsOn()
+        compose.onNodeWithText("Delete").performClick()
+        assertTrue(UniSyncPrefsState(context).confirmClipDelete)
+        currentSpace = "both"
+        compose.runOnIdle { checkNotNull(complete).invoke() }
+        assertTrue(UniSyncPrefsState(context).confirmClipDelete)
     }
 
     @Test

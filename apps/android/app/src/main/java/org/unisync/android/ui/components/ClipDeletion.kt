@@ -24,7 +24,7 @@ import org.unisync.android.ui.theme.UniSyncPrefsState
 internal class ClipDeletion(
     private val prefs: UniSyncPrefsState,
     private val isCurrent: () -> Boolean = { true },
-    private val delete: (List<PasteItem>, confirmed: Boolean) -> Unit
+    private val delete: (List<PasteItem>, confirmed: Boolean, onRemoved: () -> Unit) -> Unit
 ) {
     private var pending by mutableStateOf(emptySet<String>())
     val confirming get() = pending.isNotEmpty()
@@ -32,7 +32,7 @@ internal class ClipDeletion(
     fun request(clips: List<PasteItem>) {
         if (confirming || !isCurrent() || clips.isEmpty() || clips.any { it.codeCanBeBurned }) return
         if (clips.size == 1 && !clips.first().isPinned && !clips.first().isOtp && !prefs.confirmClipDelete) {
-            delete(clips, false)
+            delete(clips, false) {}
         } else {
             pending = clips.mapTo(mutableSetOf()) { it.id }
         }
@@ -69,8 +69,10 @@ internal class ClipDeletion(
             onConfirm = {
                 // The previous dialog can still receive a click before the next composition.
                 if (!isCurrent()) return@ConfirmDialog
-                if (single && skip) prefs.updateConfirmClipDelete(false)
-                delete(targets, true)
+                val rememberChoice = single && skip
+                delete(targets, true) {
+                    if (rememberChoice && isCurrent()) prefs.updateConfirmClipDelete(false)
+                }
             },
             onDismiss = ::dismiss
         ) {

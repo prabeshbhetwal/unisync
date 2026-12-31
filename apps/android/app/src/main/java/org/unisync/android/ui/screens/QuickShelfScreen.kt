@@ -2446,9 +2446,12 @@ internal fun QuickShelfContent(
             val current = controller.uiState.value
             current.effectiveSpaceScope == deletionSpace && current.activeTab == deletionTab &&
                 !current.isTeamView && actions.localOnlyDeletes == localOnly
-        }) { clips, confirmed ->
+        }) { clips, confirmed, onRemoved ->
             val ids = clips.map { it.id }
-            scope.launch { controller.deleteClips(ids, localOnly, confirmed, deletionSpace) }
+            scope.launch {
+                val result = controller.deleteClips(ids, localOnly, confirmed, deletionSpace)
+                if (result?.itemIds?.containsAll(ids) == true) onRemoved()
+            }
         }
     })
     var showTabPrefsSheet by remember { mutableStateOf(false) }
