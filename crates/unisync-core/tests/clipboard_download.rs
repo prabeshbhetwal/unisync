@@ -560,7 +560,8 @@ async fn receive_emulator_scroll_capture() {
     drop(listener);
 
     let mut received = std::collections::HashMap::new();
-    for mut expected in [vec![scroll], vec![scroll], vec![scroll, restored]] {
+    let offers = [vec![scroll], vec![scroll], vec![scroll, restored]];
+    for (index, mut expected) in offers.into_iter().enumerate() {
         wait_within(limit, "Android file offer", || {
             mac.list_transfers()
                 .iter()
@@ -573,18 +574,42 @@ async fn receive_emulator_scroll_capture() {
             .find(|t| t.status == TransferStatus::Offered)
             .unwrap()
             .transfer_id;
-        mac.accept_transfer(id, None).await.unwrap();
-        wait_within(limit, "original at the selected Mac", || {
-            mac.get_transfer(id)
-                .is_some_and(|t| t.status == TransferStatus::Completed)
+        let accepted = mac.accept_transfer(id, None).await.unwrap();
+        let receipt = timeout(limit, async {
+            loop {
+                if let Some(current) = mac
+                    .get_transfer(id)
+                    .filter(|t| t.status == TransferStatus::Completed)
+                {
+                    return current;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
         })
-        .await;
-        let receipt = mac.get_transfer(id).unwrap();
+        .await
+        .unwrap_or_else(|_| {
+            let state = mac.get_transfer(id).expect("accepted offer disappeared");
+            panic!(
+                "Offer {} timed out on Mac. {:?}, {}/{} bytes, {}/{} files, error={:?}, peer={:?}",
+                index + 1,
+                state.status,
+                state.transferred_bytes,
+                state.total_bytes,
+                state.completed_files,
+                state.total_files,
+                state.error,
+                mac.peer_diagnostics(accepted.peer_device_id),
+            )
+        });
         assert_eq!(receipt.saved_paths.len(), expected.len());
+        assert_eq!(receipt.total_files as usize, expected.len());
+        assert_eq!(receipt.completed_files, receipt.total_files);
         let mut actual = Vec::new();
+        let mut saved_bytes = 0u64;
         for path in &receipt.saved_paths {
             let path = canonical_download(&download_dir, path);
             let bytes = std::fs::read(&path).unwrap();
+            saved_bytes += bytes.len() as u64;
             let hash = <[u8; 32]>::from(Sha256::digest(&bytes));
             let extension = path.extension().and_then(|ext| ext.to_str());
             if hash == scroll {
@@ -596,6 +621,8 @@ async fn receive_emulator_scroll_capture() {
             assert!(received.insert(path, hash).is_none(), "reused a saved file");
             actual.push(hash);
         }
+        assert_eq!(receipt.total_bytes, saved_bytes);
+        assert_eq!(receipt.transferred_bytes, saved_bytes);
         expected.sort_unstable();
         actual.sort_unstable();
         assert_eq!(actual, expected);

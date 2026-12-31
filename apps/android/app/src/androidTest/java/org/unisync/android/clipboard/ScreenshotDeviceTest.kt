@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -232,6 +233,7 @@ class ScreenshotDeviceTest {
 
     private suspend fun sendSelections(clips: List<PasteItem>, selected: String, unselected: String) {
         val repository = ShareSheetRepository()
+        val completed = mutableSetOf<String>()
         // Repeat one send, then select both the scrolling image and the restored image.
         listOf(clips.take(1), clips.take(1), clips).forEachIndexed { index, selection ->
             val batch = ShareBatch(selection.map { ShareCaptureDetails(it, null) })
@@ -248,12 +250,32 @@ class ScreenshotDeviceTest {
             val result = repository.sendCircle(context, batch, listOf(mac), "")
             assertTrue(result.message, result.fullyConfirmed)
             assertEquals(result.message, setOf(selected), result.offeredFilePeers)
-            withTimeout(90_000) {
-                while (UniSyncBridge.listTransfers().count {
-                    it.peerDeviceId == selected && it.direction == "outgoing" && it.status == "completed"
-                } != index + 1) delay(200)
+            fun currentOffer() = UniSyncBridge.listTransfers().singleOrNull {
+                it.peerDeviceId == selected && it.direction == "outgoing" && it.transferId !in completed
             }
-            assertEquals(index + 1, UniSyncBridge.listTransfers().size)
+            val receipt = withTimeoutOrNull(90_000) {
+                var current = currentOffer()
+                while (current?.status != "completed") {
+                    delay(200)
+                    current = currentOffer()
+                }
+                current
+            } ?: run {
+                val peer = UniSyncBridge.getStatus()?.peers?.find { it.deviceId == selected }
+                val state = currentOffer()
+                error(
+                    "Offer ${index + 1} timed out. ${state?.status}, " +
+                        "${state?.transferredBytes}/${state?.totalBytes} bytes, " +
+                        "${state?.completedFiles}/${state?.totalFiles} files, error=${state?.error}, " +
+                        "connected=${peer?.connected}, last error=${peer?.lastError}"
+                )
+            }
+            assertTrue(completed.add(receipt.transferId))
+            assertEquals(selection.size, receipt.completedFiles)
+            assertEquals(selection.sumOf { it.totalSizeBytes }, receipt.transferredBytes)
+            val receipts = UniSyncBridge.listTransfers()
+            assertEquals(index + 1, receipts.size)
+            assertEquals(completed, receipts.filter { it.status == "completed" }.map { it.transferId }.toSet())
             SendStageManager.refreshTransfers(context)
             check(!SendStageManager.hasActiveStaging())
         }
