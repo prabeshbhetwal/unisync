@@ -436,6 +436,7 @@ final class ClipboardAndCircleTests: XCTestCase {
         let name = try XCTUnwrap(environment["UNISYNC_QA_FILE_NAME"])
         let outbound = try XCTUnwrap(environment["UNISYNC_QA_OUTBOUND_CLIP"])
         let background = try XCTUnwrap(environment["UNISYNC_QA_BACKGROUND_CLIP"])
+        let backgroundPublished = try XCTUnwrap(environment["UNISYNC_QA_BACKGROUND_PUBLISHED"])
         let direct = try XCTUnwrap(environment["UNISYNC_QA_DIRECT_FILE_NAME"])
         let app = launchApp(clipboardText: outbound, skipAnimations: false)
         app.buttons["dock.Transfers"].tap()
@@ -495,9 +496,18 @@ final class ClipboardAndCircleTests: XCTestCase {
         let pasted = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", outbound)).firstMatch
         XCTAssertTrue(pasted.waitForExistence(timeout: 10))
         XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10) || app.state == .runningBackgroundSuspended)
+        let isBackgrounded = NSPredicate { _, _ in
+            let state = app.state
+            return state == .runningBackground || state == .runningBackgroundSuspended
+        }
+        expectation(for: isBackgrounded, evaluatedWith: app)
+        waitForExpectations(timeout: 15)
         // The peer watches the real owner lock and publishes only after suspension handoff.
-        RunLoop.current.run(until: Date().addingTimeInterval(9))
+        let publishedWhileBackgrounded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: backgroundPublished)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [publishedWhileBackgrounded], timeout: 45), .completed,
+                       "The peer did not publish the clip after iOS released the profile lock.")
         app.activate()
         let caughtUp = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", background)).firstMatch
         XCTAssertTrue(caughtUp.waitForExistence(timeout: 20))
@@ -536,22 +546,63 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(open.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Save to Files"].firstMatch.exists)
         let keepOffline = app.buttons["detail.keepOffline"].firstMatch
-        scrollToHittable(keepOffline, in: app)
+        scrollFileDetails(to: keepOffline, in: app)
         keepOffline.tap()
-        XCTAssertTrue(app.staticTexts["detail.keptOfflineBadge"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(keepOffline.waitForNonExistence(timeout: 10), "Keep offline did not complete.")
+        let keptOffline = app.staticTexts["detail.keptOfflineBadge"].firstMatch
+        scrollFileDetails(to: keptOffline, in: app, towardTop: true)
+        scrollFileDetails(to: open, in: app)
         waitForEnabled(open, timeout: 5)
-        if !open.isHittable {
-            // Keep Offline rebuilds the form and can leave Open at its bottom edge.
-            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
-        }
         let done = fileDetails.buttons["Done"]
         XCTAssertTrue(done.isHittable)
         XCTAssertTrue(open.isHittable)
         open.tap()
         expectation(for: NSPredicate(format: "hittable == false"), evaluatedWith: done)
         waitForExpectations(timeout: 10)
+    }
+
+    @MainActor
+    private func scrollFileDetails(
+        to element: XCUIElement,
+        in app: XCUIApplication,
+        towardTop: Bool = false,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let header = app.navigationBars["File details"]
+        let actions = app.descendants(matching: .any)["detail.actions"].firstMatch
+        guard header.exists, actions.exists else {
+            XCTFail("The file details form is missing its title or action bar.", file: file, line: line)
+            return
+        }
+
+        let top = header.frame.maxY
+        let bottom = actions.frame.minY
+        let height = bottom - top
+        guard height > 0 else {
+            XCTFail("The file details form has no visible area to scroll.", file: file, line: line)
+            return
+        }
+
+        func isVisible() -> Bool {
+            guard element.isHittable else { return false }
+            let frame = element.frame
+            return !frame.isEmpty && frame.minY >= top && frame.maxY <= bottom
+        }
+
+        // SwiftUI removes offscreen rows from the accessibility tree. Drag within the
+        // form in short steps so a full-screen swipe cannot skip the target row.
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let appFrame = app.frame
+        let upper = origin.withOffset(CGVector(dx: appFrame.width / 2, dy: top - appFrame.minY + height * 0.35))
+        let lower = upper.withOffset(CGVector(dx: 0, dy: height * 0.3))
+        let start = towardTop ? upper : lower
+        let end = towardTop ? lower : upper
+        for _ in 0..<8 {
+            if isVisible() { return }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertTrue(isVisible(), "The file details control \(element.identifier) is outside the visible form.", file: file, line: line)
     }
 
     @MainActor

@@ -118,6 +118,7 @@ start_peer() {
     original="$attempt_dir/$file_name"
     printf '# UniSync simulator QA\nThe synced Markdown file must keep these exact bytes.\n' > "$original"
     background_clip="UniSyncBackground-$tag"
+    background_published="$attempt_dir/background-published"
     outbound_clip="UniSyncOutbound-$tag"
     direct_name="UniSyncDirect-$tag.bin"
     direct_file="$attempt_dir/$direct_name"
@@ -139,14 +140,15 @@ start_peer() {
     # Keep Xcode's generated run pristine. The sibling path preserves __TESTROOT__.
     fixture_run="${test_run%/*}/.${fixture_dir##*/}.xctestrun"
     cp "$test_run" "$fixture_run"
-    python3 - "$fixture_run" "$fixture_dir/offer.json" "$file_name" "$outbound_clip" "$background_clip" "$direct_name" <<'PY'
+    python3 - "$fixture_run" "$fixture_dir/offer.json" "$file_name" "$outbound_clip" \
+        "$background_clip" "$background_published" "$direct_name" <<'PY'
 import json
 import os
 import plistlib
 import sys
 from pathlib import Path
 
-run_path, offer_path, file_name, outbound_clip, background_clip, direct_name = sys.argv[1:]
+run_path, offer_path, file_name, outbound_clip, background_clip, background_published, direct_name = sys.argv[1:]
 run = Path(run_path)
 settings = plistlib.loads(run.read_bytes())
 offer = json.loads(Path(offer_path).read_text())
@@ -157,6 +159,7 @@ environment.update(
     UNISYNC_QA_FILE_NAME=file_name,
     UNISYNC_QA_OUTBOUND_CLIP=outbound_clip,
     UNISYNC_QA_BACKGROUND_CLIP=background_clip,
+    UNISYNC_QA_BACKGROUND_PUBLISHED=background_published,
     UNISYNC_QA_DIRECT_FILE_NAME=direct_name,
 )
 if os.environ.get("UNISYNC_QA_ALLOW_LAN") == "1":
@@ -212,7 +215,8 @@ import sys
 import time
 
 with open(sys.argv[1], 'rb') as lock:
-    for _ in range(100):
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
@@ -222,6 +226,7 @@ with open(sys.argv[1], 'rb') as lock:
         raise SystemExit('iOS did not release the shared profile in the background.')
 PY
         "$cli" --data-dir "$data_dir" copy "$background_clip"
+        : > "$background_published"
         printf 'The peer published the catch-up clip after iOS released the profile lock.\n'
 
         for ((attempt = 0; attempt < 120; attempt++)); do
