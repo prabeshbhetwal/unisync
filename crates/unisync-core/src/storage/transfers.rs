@@ -50,16 +50,42 @@ impl TransferJournal {
         .then(|| circle.circle_id())
     }
 
-    pub(crate) fn save(&self, record: &TransferRecord) -> Result<(), StorageError> {
+    fn seal_receipt(&self, record: &TransferRecord) -> Result<Vec<u8>, StorageError> {
         let id = record.snapshot.transfer_id;
         let mut plain = Zeroizing::new(Vec::new());
         ciborium::into_writer(record, &mut *plain)
             .map_err(|e| StorageError::Cbor(e.to_string()))?;
         let (nonce, data) = xchacha_seal(&self.key, id.as_bytes(), &plain)
             .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        Ok([nonce.as_slice(), &data].concat())
+    }
+
+    pub(crate) fn save(&self, record: &TransferRecord) -> Result<(), StorageError> {
+        let sealed = self.seal_receipt(record)?;
         self.db.conn.lock().expect("db").execute(
             "INSERT OR REPLACE INTO transfer_receipts VALUES (?1, ?2)",
-            params![id.as_bytes(), [nonce.as_slice(), &data].concat()],
+            params![record.snapshot.transfer_id.as_bytes(), sealed],
+        )?;
+        Ok(())
+    }
+
+    /// Retiring an expired offer and starting its replacement must be atomic.
+    /// A crash or full disk must leave the old retry available or the new one recoverable.
+    pub(crate) fn save_retry(
+        &self,
+        expired: &TransferRecord,
+        replacement: &TransferRecord,
+    ) -> Result<(), StorageError> {
+        let old = self.seal_receipt(expired)?;
+        let new = self.seal_receipt(replacement)?;
+        self.db.conn.lock().expect("db").execute(
+            "INSERT OR REPLACE INTO transfer_receipts VALUES (?1, ?2), (?3, ?4)",
+            params![
+                expired.snapshot.transfer_id.as_bytes(),
+                old,
+                replacement.snapshot.transfer_id.as_bytes(),
+                new,
+            ],
         )?;
         Ok(())
     }
@@ -110,6 +136,16 @@ impl TransferJournal {
 
 #[cfg(test)]
 impl Storage {
+    pub(crate) fn set_receipt_writes_blocked(&self, blocked: bool) {
+        let sql = if blocked {
+            "CREATE TEMP TRIGGER block_receipts BEFORE INSERT ON transfer_receipts
+             BEGIN SELECT RAISE(ABORT, 'write failure'); END;"
+        } else {
+            "DROP TRIGGER block_receipts;"
+        };
+        self.conn.lock().unwrap().execute_batch(sql).unwrap();
+    }
+
     /// Fail the receipt write immediately following the install intent, leaving the
     /// exact on-disk state of a process death after publishing the verified file.
     pub(crate) fn interrupt_after_install_intent(&self) {

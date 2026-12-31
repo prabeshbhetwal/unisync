@@ -93,7 +93,9 @@ class ReceivedFilesTest {
     }
 
     @Test
+    @Config(shadows = [HostFileProvider::class])
     fun aFileThatCannotBeMovedStaysAvailableInsideUniSync() {
+        attachFileProvider(context)
         val file = received("photo.jpg", "x")
         val transfer = transfer("a", paths = listOf(file.path))
         assertFalse(ReceivedFiles.moveToDownloads(context, transfer) { _, _ -> error("no space") })

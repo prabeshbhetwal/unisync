@@ -247,10 +247,19 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, 
                             contentDescription = item.fileName ?: "Image preview",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize().then(
-                                if (selectionMode) Modifier else Modifier.clickable(onClickLabel = "View image") { onImage(0) }
+                                if (selectionMode) Modifier else Modifier.clickable(
+                                    role = Role.Button, onClickLabel = "View image"
+                                ) { onImage(0) }
                             )
                         )
-                        // Subtle 1 dp inset frame for crisp edge separation on dark obsidian cards.
+                        if (!selectionMode) {
+                            Icon(
+                                UniSyncIcons.Zoom, null, tint = Color.White,
+                                modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)
+                                    .background(Color.Black.copy(alpha = 0.68f), CircleShape)
+                                    .padding(6.dp).size(16.dp)
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -316,7 +325,7 @@ private fun CardBody(item: PasteItem, kind: ClipKind, descriptionLabel: String, 
                                         }
                                     }
                                     .then(if (selectionMode) Modifier else Modifier.clickable(
-                                        onClickLabel = "View image",
+                                        role = Role.Button, onClickLabel = "View image",
                                         onClick = { onImage(position) }
                                     )),
                                 contentAlignment = Alignment.Center
@@ -1059,7 +1068,7 @@ fun ClipCard(
     var plainMode by remember(item.id) { mutableStateOf(false) }
     val activeCopy = if (hasRichFormat && plainMode) onCopyPlain else onCopy
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
-    val time = relativeTime(item.updatedMs, nowMs)
+    val time = relativeTime(item.copiedMs, nowMs)
     val summary = item.displayText().take(80)
     val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
     val chevronRotation by animateFloatAsState(

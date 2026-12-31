@@ -28,7 +28,7 @@ import org.unisync.android.nativebridge.OtpInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.testClip
 import org.unisync.android.ui.components.ClipDeletion
-import org.unisync.android.ui.state.PendingDeletes
+import org.unisync.android.ui.state.PendingDeleteQueue
 import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncTheme
 import java.util.concurrent.CountDownLatch
@@ -40,6 +40,7 @@ class ClipDeletionTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = RuntimeEnvironment.getApplication()
     private val prefs by lazy { UniSyncPrefsState(context) }
+    private val queue = PendingDeleteQueue()
     private val clip = testClip("Example", id = "first")
     private val other = testClip("Other", id = "second")
     private val pinned = clip.copy(isPinned = true)
@@ -199,14 +200,14 @@ class ClipDeletionTest {
                 }
                 JSONObject().put("ok", true).put("data", data).toString()
             }
-            PendingDeletes.schedule(clip.id, localOnly = true, confirmed = false, space = "work")
-            PendingDeletes.undo(clip.id)
+            queue.schedule(clip.id, localOnly = true, confirmed = false, space = "work")
+            queue.undo(clip.id)
             assertTrue(visible.await(5, TimeUnit.SECONDS))
             assertTrue(calls.first().getBoolean("local_only"))
             assertEquals("work", calls.first().getString("expected_scope"))
             assertEquals("undo_delete", calls[1].getString("action"))
             assertEquals(1234L, calls[1].getJSONObject("undo_revision").getJSONObject("change").getJSONObject("Local").getLong("deleted_at_ms"))
-            assertFalse(clip.id in PendingDeletes.pending.value)
+            assertFalse(clip.id in queue.pending.value)
         } finally {
             UniSyncBridge.workspaceInvokerForTesting = saved
         }
@@ -214,97 +215,97 @@ class ClipDeletionTest {
 
     @Test
     fun rejectedRestoreCanBeRetriedInItsOriginalSpace() {
-        val remove = PendingDeletes.engineDelete
-        val restore = PendingDeletes.engineRestore
+        val remove = queue.engineDelete
+        val restore = queue.engineRestore
         val restored = CountDownLatch(1)
         try {
-            PendingDeletes.engineDelete = { _, _, _, _ -> JSONObject() }
-            PendingDeletes.engineRestore = { _, _ -> error("Space changed") }
-            PendingDeletes.schedule(clip.id, localOnly = true, confirmed = false, space = "Personal")
-            val offer = PendingDeletes.pending.value.getValue(clip.id)
-            PendingDeletes.undo(clip.id)
-            compose.waitUntil(5_000) { PendingDeletes.pending.value[clip.id] === offer }
+            queue.engineDelete = { _, _, _, _ -> JSONObject() }
+            queue.engineRestore = { _, _ -> error("Space changed") }
+            queue.schedule(clip.id, localOnly = true, confirmed = false, space = "Personal")
+            val offer = queue.pending.value.getValue(clip.id)
+            queue.undo(clip.id)
+            compose.waitUntil(5_000) { queue.pending.value[clip.id] === offer }
             assertEquals("Personal", offer.space)
-            PendingDeletes.engineRestore = { _, _ -> restored.countDown(); true }
-            PendingDeletes.undo(clip.id)
+            queue.engineRestore = { _, _ -> restored.countDown(); true }
+            queue.undo(clip.id)
             assertTrue(restored.await(5, TimeUnit.SECONDS))
-            assertFalse(clip.id in PendingDeletes.pending.value)
+            assertFalse(clip.id in queue.pending.value)
         } finally {
-            PendingDeletes.engineDelete = remove
-            PendingDeletes.engineRestore = restore
+            queue.engineDelete = remove
+            queue.engineRestore = restore
         }
     }
 
     @Test
     fun aSecondDeleteWaitsForThePreviousUndo() {
-        val remove = PendingDeletes.engineDelete
-        val restore = PendingDeletes.engineRestore
+        val remove = queue.engineDelete
+        val restore = queue.engineRestore
         val restoring = CountDownLatch(1)
         val allowRestore = CountDownLatch(1)
         val removedAgain = CountDownLatch(1)
         val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
         try {
-            PendingDeletes.engineDelete = { _, _, _, _ ->
+            queue.engineDelete = { _, _, _, _ ->
                 calls.add("delete")
                 if (calls.size > 1) removedAgain.countDown()
                 JSONObject()
             }
-            PendingDeletes.engineRestore = { _, _ ->
+            queue.engineRestore = { _, _ ->
                 restoring.countDown()
                 check(allowRestore.await(5, TimeUnit.SECONDS))
                 calls.add("restore")
             }
-            PendingDeletes.schedule(clip.id, true)
-            PendingDeletes.undo(clip.id)
+            queue.schedule(clip.id, true)
+            queue.undo(clip.id)
             assertTrue(restoring.await(5, TimeUnit.SECONDS))
-            PendingDeletes.schedule(clip.id, true)
+            queue.schedule(clip.id, true)
             assertFalse(removedAgain.await(50, TimeUnit.MILLISECONDS))
             allowRestore.countDown()
             assertTrue(removedAgain.await(5, TimeUnit.SECONDS))
             assertEquals(listOf("delete", "restore", "delete"), calls)
-            assertTrue(clip.id in PendingDeletes.pending.value)
+            assertTrue(clip.id in queue.pending.value)
         } finally {
             allowRestore.countDown()
-            PendingDeletes.engineRestore = { _, _ -> true }
-            PendingDeletes.undo(clip.id)
-            PendingDeletes.engineDelete = remove
-            PendingDeletes.engineRestore = restore
+            queue.engineRestore = { _, _ -> true }
+            queue.undo(clip.id)
+            queue.engineDelete = remove
+            queue.engineRestore = restore
         }
     }
 
     @Test
     fun immediateUndoWaitsForNativeDeletionAndRestoresOnlyOnce() {
-        val remove = PendingDeletes.engineDelete
-        val restore = PendingDeletes.engineRestore
+        val remove = queue.engineDelete
+        val restore = queue.engineRestore
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
         val restored = CountDownLatch(1)
         val calls = mutableListOf<String>()
         try {
-            PendingDeletes.engineDelete = { id, _, _, _ ->
+            queue.engineDelete = { id, _, _, _ ->
                 started.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
                 calls.add("delete $id")
                 JSONObject().put("revision", 42)
             }
-            PendingDeletes.engineRestore = { id, revision ->
+            queue.engineRestore = { id, revision ->
                 calls.add("restore $id ${revision.getInt("revision")}")
                 restored.countDown()
                 true
             }
-            PendingDeletes.schedule(clip.id, true)
+            queue.schedule(clip.id, true)
             assertTrue(started.await(5, TimeUnit.SECONDS))
-            PendingDeletes.undo(clip.id)
-            PendingDeletes.undo(clip.id)
-            assertFalse(clip.id in PendingDeletes.pending.value)
+            queue.undo(clip.id)
+            queue.undo(clip.id)
+            assertFalse(clip.id in queue.pending.value)
             assertFalse(restored.await(50, TimeUnit.MILLISECONDS))
             release.countDown()
             assertTrue(restored.await(5, TimeUnit.SECONDS))
             assertEquals(listOf("delete first", "restore first 42"), calls)
         } finally {
             release.countDown()
-            PendingDeletes.engineDelete = remove
-            PendingDeletes.engineRestore = restore
+            queue.engineDelete = remove
+            queue.engineRestore = restore
         }
     }
 }

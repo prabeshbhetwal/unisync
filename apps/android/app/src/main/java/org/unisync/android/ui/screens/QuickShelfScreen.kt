@@ -1,5 +1,6 @@
 package org.unisync.android.ui.screens
 
+import android.content.Context
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -83,6 +84,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,7 +103,10 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -115,6 +120,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import org.unisync.android.clipboard.ShareBatch
+import org.unisync.android.clipboard.ShareCaptureDetails
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.OtpConfig
@@ -829,6 +836,9 @@ internal object QuickShelfCodec {
             mimeType = mimeType,
             clipboardHtml = html,
             createdMs = o.optLong("created_ms", updatedMs),
+            copiedMs = o.optLong("copied_ms", o.optLong("created_ms", updatedMs)),
+            copiedLogical = o.optLong("copied_logical"),
+            updatedLogical = o.optLong("updated_logical"),
             keptOffline = o.optBoolean("kept_offline", false),
             thumbnailB64 = thumb,
             ocrText = o.optCleanString("ocr_text"),
@@ -1395,7 +1405,8 @@ internal data class QuickShelfUiState(
     val remoteHitTotal: Int = 0,
     val selectedClipIds: List<String> = emptyList(),
     val lastDeletedClipIds: List<String> = emptyList(),
-    val busyClipIds: Set<String> = emptySet()
+    val busyClipIds: Set<String> = emptySet(),
+    val sendingToPeer: Boolean = false
 ) {
     val spaces: ShelfSpacesInfo get() = state?.spaces ?: ShelfSpacesInfo()
     val prefs: ShelfPrefs get() = state?.prefs ?: ShelfPrefs()
@@ -1435,7 +1446,8 @@ internal class QuickShelfController(
     private val transport: ShelfWorkspaceTransport = BridgeShelfWorkspaceTransport,
     private val clipboardWriter: (text: String, html: String?, sensitive: Boolean) -> Unit = { _, _, _ -> error("Clipboard unavailable") },
     private val now: () -> Long = { SystemClock.elapsedRealtime() },
-    private val onFeedback: (message: String, isError: Boolean) -> Unit = { _, _ -> }
+    private val onFeedback: (message: String, isError: Boolean) -> Unit = { _, _ -> },
+    private val directShare: (suspend (items: List<PasteItem>, peer: PeerInfo) -> StoredShareResult)? = null
 ) {
     private val _uiState = MutableStateFlow(QuickShelfUiState())
     private data class Removal(val at: Long, val space: ShelfSpaceScope?, val revision: JSONObject)
@@ -1460,7 +1472,12 @@ internal class QuickShelfController(
         if (stateResult.isFailure) {
             val msg = stateResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
                 ?: "Couldn't load Quick Shelf"
-            _uiState.update { it.clearResults().copy(isInitialLoading = false, errorMessage = msg, lastDeletedClipIds = emptyList()) }
+            _uiState.update {
+                it.clearResults().copy(
+                    isInitialLoading = false, errorMessage = msg, lastDeletedClipIds = emptyList(),
+                    selectedClipIds = it.selectedClipIds
+                )
+            }
             return
         }
         val (loadedState, loadedTeams) = stateResult.getOrThrow()
@@ -1919,23 +1936,137 @@ internal class QuickShelfController(
         )
     }
 
-    suspend fun syncClipsToPeer(itemIds: List<String>, peerDeviceId: String, peerName: String): ShelfActionResponse? {
-        if (itemIds.isEmpty()) return null
-        val res = runSuspendCatching {
-            val args = if (itemIds.size == 1) {
-                QuickShelfCodec.encodeActionArgs("sync_to_peer", itemId = itemIds.first(), peerDeviceId = peerDeviceId)
-            } else {
-                QuickShelfCodec.encodeActionArgs("sync_to_peer", itemIds = itemIds, peerDeviceId = peerDeviceId)
+    suspend fun syncClipsToPeer(
+        itemIds: List<String>,
+        peerDeviceId: String,
+        peerName: String,
+        peer: PeerInfo? = null
+    ): ShelfActionResponse? {
+        val uniqueIds = itemIds.distinct()
+        if (uniqueIds.isEmpty() || _uiState.value.sendingToPeer) return null
+        if (changingSpace) {
+            onFeedback("Clip unavailable in this Space", true)
+            return null
+        }
+        val snap = _uiState.value
+        val byId = snap.queryResult?.items.orEmpty().associateBy { it.id }
+        val resolvedClips = uniqueIds.mapNotNull { byId[it] }
+        if (resolvedClips.any { isOutsideScope(it) }) {
+            onFeedback("Clip unavailable in this Space", true)
+            return null
+        }
+        if (resolvedClips.size != uniqueIds.size) {
+            val spaceRestricted = snap.spaces.enabled &&
+                (snap.spaces.workSafe || snap.spaces.effectiveScope != ShelfSpaceScope.BOTH)
+            onFeedback(
+                if (spaceRestricted) "Clip unavailable in this Space"
+                else "Review the selection. A clip is no longer available.",
+                true
+            )
+            return null
+        }
+        val normalizedPeerId = normalizeHexId(peerDeviceId)
+        val tabPeer = snap.resolvedTabs.byId[normalizedPeerId]
+        val targetPeer = peer ?: tabPeer?.let {
+            PeerInfo(
+                deviceId = it.deviceId,
+                deviceName = peerName.ifBlank { it.effectiveLabel },
+                platform = it.platform,
+                isSelf = it.isSelf,
+                connected = it.online,
+                transportTier = null
+            )
+        } ?: PeerInfo(
+            deviceId = normalizedPeerId,
+            deviceName = peerName.ifBlank { "Device" },
+            platform = "Device",
+            isSelf = false,
+            connected = true,
+            transportTier = null
+        )
+        if (targetPeer.isSelf || tabPeer?.isSelf == true) {
+            onFeedback("Choose another paired device", true)
+            return null
+        }
+
+        val hasAttachment = resolvedClips.any { it.pasteItem.isAttachment }
+        if (hasAttachment) {
+            val sender = directShare
+            if (sender == null) {
+                onFeedback("Couldn’t send original files to ${targetPeer.deviceName}", true)
+                return null
             }
-            QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
+            val sentSet = uniqueIds.toSet()
+            _uiState.update { it.copy(sendingToPeer = true) }
+            val res = try {
+                runSuspendCatching { sender(resolvedClips.map { it.pasteItem }, targetPeer) }
+            } finally {
+                _uiState.update { it.copy(sendingToPeer = false) }
+            }
+            return res.fold(
+                onSuccess = { result ->
+                    val remaining = buildSet {
+                        if (result.failedFilePeers.isNotEmpty()) {
+                            resolvedClips.filter { it.pasteItem.isAttachment }.forEach { add(it.id) }
+                        }
+                        addAll(result.unacknowledgedText)
+                    }
+                    _uiState.update { current ->
+                        current.copy(
+                            selectedClipIds = current.selectedClipIds.filterNot { it in sentSet && it !in remaining }
+                        )
+                    }
+                    onFeedback(result.message, !result.fullyConfirmed)
+                    refresh(includeState = false)
+                    if (result.fullyConfirmed) {
+                        ShelfActionResponse(
+                            ok = true,
+                            action = "send_to_peer",
+                            affectedCount = uniqueIds.size,
+                            itemIds = uniqueIds,
+                            promotedPasteId = null,
+                            expiresAtMs = null,
+                            confirmedCount = uniqueIds.size,
+                            item = null
+                        )
+                    } else {
+                        null
+                    }
+                },
+                onFailure = { err ->
+                    onFeedback(err.message ?: "Couldn’t send to ${targetPeer.deviceName}", true)
+                    null
+                }
+            )
+        }
+
+        _uiState.update { it.copy(sendingToPeer = true) }
+        val res = try {
+            runSuspendCatching {
+                val args = if (uniqueIds.size == 1) {
+                    QuickShelfCodec.encodeActionArgs("sync_to_peer", itemId = uniqueIds.first(), peerDeviceId = peerDeviceId)
+                } else {
+                    QuickShelfCodec.encodeActionArgs("sync_to_peer", itemIds = uniqueIds, peerDeviceId = peerDeviceId)
+                }
+                QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
+            }
+        } finally {
+            _uiState.update { it.copy(sendingToPeer = false) }
         }
         return res.fold(
             onSuccess = { actionResp ->
-                val confirmed = actionResp.confirmedCount ?: actionResp.affectedCount
-                onFeedback("Sent to $peerName · $confirmed confirmed", false)
-                clearSelection()
+                val confirmed = actionResp.confirmedCount ?: 0
+                // The response lists every attempted ID, with no IDs attached to partial acknowledgments.
+                val fullyConfirmed = actionResp.ok && confirmed == uniqueIds.size
+                if (fullyConfirmed) {
+                    val sentIds = uniqueIds.toSet()
+                    _uiState.update { it.copy(selectedClipIds = it.selectedClipIds.filterNot(sentIds::contains)) }
+                    onFeedback("Sent to $peerName · $confirmed confirmed", false)
+                } else {
+                    onFeedback("$peerName confirmed $confirmed of ${uniqueIds.size} clip deliveries", true)
+                }
                 refresh(includeState = false)
-                actionResp
+                actionResp.takeIf { fullyConfirmed }
             },
             onFailure = { err ->
                 onFeedback(err.message ?: "Couldn't send to $peerName", true)
@@ -2254,15 +2385,35 @@ internal class QuickShelfController(
             cursor = cursor,
             includeHits = true
         )
+        fun matchesSpace(page: ShelfQueryResponse) =
+            page.spacesEnabled == snap.spaces.enabled && page.workSafe == snap.spaces.workSafe &&
+                (!snap.spaces.enabled || page.effectiveSpace == snap.effectiveSpaceScope)
+
         val res = runSuspendCatching {
-            QuickShelfCodec.parseQueryResponse(transport.request("shelf.query", args))
+            val first = QuickShelfCodec.parseQueryResponse(transport.request("shelf.query", args))
+            if (!resetList || !first.hasMore || _uiState.value.selectedClipIds.isEmpty() ||
+                !matchesSpace(first) || generation != queryGeneration
+            ) return@runSuspendCatching first
+
+            // Re-query the same ordered pages until the retained selection has been found or
+            // the results end. Cached rows may have been deleted or may no longer match.
+            val items = first.items.associateByTo(linkedMapOf()) { it.id }
+            var page = first
+            val seenCursors = mutableSetOf<String>()
+            while (page.hasMore && _uiState.value.selectedClipIds.any { it !in items }) {
+                val next = page.nextCursor
+                check(next != null && seenCursors.add(next)) { "Couldn't refresh Quick Shelf selection" }
+                val nextArgs = JSONObject(args.toString()).put("cursor", next).put("include_hits", false)
+                page = QuickShelfCodec.parseQueryResponse(transport.request("shelf.query", nextArgs))
+                if (!matchesSpace(page) || generation != queryGeneration) return@runSuspendCatching page
+                page.items.forEach { items.putIfAbsent(it.id, it) }
+            }
+            first.copy(items = items.values.toList(), nextCursor = page.nextCursor, hasMore = page.hasMore)
         }
         if (generation != queryGeneration) return
         res.fold(
             onSuccess = { loaded ->
-                if (loaded.spacesEnabled != snap.spaces.enabled || loaded.workSafe != snap.spaces.workSafe ||
-                    (snap.spaces.enabled && loaded.effectiveSpace != snap.effectiveSpaceScope)
-                ) {
+                if (!matchesSpace(loaded)) {
                     _uiState.update { it.clearResults().copy(isInitialLoading = false, errorMessage = "Space changed. Refresh Quick Shelf.") }
                     return
                 }
@@ -2274,6 +2425,7 @@ internal class QuickShelfController(
                         current.queryResult.items + loaded.items.filter { seen.add(it.id) }
                     }
                     val visible = QuickShelfCodec.enforceSpacesVisibility(mergedItems, current.spaces)
+                    val visibleIds = visible.filterNot { it.isOtp }.mapTo(HashSet()) { it.id }
                     val mergedResult = loaded.copy(items = visible)
                     val hitsMap = loaded.deviceHits.associate { it.deviceId to it.hitCount }
                     current.copy(
@@ -2281,7 +2433,7 @@ internal class QuickShelfController(
                         isRefreshing = false,
                         errorMessage = null,
                         queryResult = mergedResult,
-                        selectedClipIds = current.selectedClipIds.filter { id -> visible.any { it.id == id && !it.isOtp } },
+                        selectedClipIds = current.selectedClipIds.filter(visibleIds::contains),
                         hitCountsByDevice = hitsMap,
                         remoteHits = loaded.remoteHits,
                         remoteHitTotal = loaded.remoteHitTotal
@@ -2291,7 +2443,7 @@ internal class QuickShelfController(
             onFailure = { err ->
                 val msg = err.message?.takeIf { it.isNotBlank() } ?: "Couldn't load clips"
                 _uiState.update {
-                    val base = if (resetList) it.clearResults() else it
+                    val base = if (resetList) it.clearResults().copy(selectedClipIds = it.selectedClipIds) else it
                     base.copy(isInitialLoading = false, isRefreshing = false, errorMessage = msg)
                 }
             }
@@ -2337,6 +2489,56 @@ internal class QuickShelfController(
 // 4. Public Entry Point & Polished Material 3 Quick Shelf UI
 // =============================================================================
 
+internal data class QuickShelfFeedback(val id: Long, val message: String, val isError: Boolean)
+
+/**
+ * Retains Quick Shelf controller state and any active device send across configuration changes,
+ * using application context so Activity recreation never cancels an in-flight file offer.
+ */
+internal class QuickShelfHostModel(
+    private val transport: ShelfWorkspaceTransport = BridgeShelfWorkspaceTransport,
+    private val shareRepository: ShareSheetRepository = ShareSheetRepository()
+) : ViewModel() {
+    private var appContext: Context? = null
+    private var feedbackSeq = 0L
+
+    val pendingFeedback = MutableStateFlow<QuickShelfFeedback?>(null)
+
+    val controller: QuickShelfController = QuickShelfController(
+        transport = transport,
+        clipboardWriter = { text, html, sensitive ->
+            val ctx = checkNotNull(appContext) { "Clipboard unavailable" }
+            ctx.writeTextClip("UniSync", text, html, sensitive)
+        },
+        onFeedback = { message, isError ->
+            pendingFeedback.value = QuickShelfFeedback(++feedbackSeq, message, isError)
+        },
+        directShare = { items, peer ->
+            val ctx = checkNotNull(appContext) { "Couldn’t send to ${peer.deviceName}" }
+            shareRepository.sendCircle(
+                ctx,
+                ShareBatch(items.map { ShareCaptureDetails(it, null) }),
+                listOf(peer),
+                ""
+            )
+        }
+    )
+
+    fun attach(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    fun sendToPeer(itemIds: List<String>, peer: PeerInfo) {
+        viewModelScope.launch {
+            controller.syncClipsToPeer(itemIds, peer.deviceId, peer.deviceName, peer)
+        }
+    }
+
+    fun feedbackShown(id: Long) {
+        if (pendingFeedback.value?.id == id) pendingFeedback.value = null
+    }
+}
+
 /**
  * Desktop-parity Quick Shelf & Device Tabs screen (PRO-81).
  *
@@ -2349,21 +2551,19 @@ fun QuickShelfScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val controller = remember(context, actions) {
-        QuickShelfController(
-            transport = BridgeShelfWorkspaceTransport,
-            clipboardWriter = { text, html, sensitive ->
-                context.writeTextClip("UniSync", text, html, sensitive)
-            },
-            onFeedback = { message, isError ->
-                if (isError) actions.rejectFeedback() else actions.confirmFeedback()
-                actions.message(message)
-            }
-        )
+    val model = viewModel<QuickShelfHostModel>()
+    model.attach(context)
+    val feedback by model.pendingFeedback.collectAsState()
+    LaunchedEffect(feedback) {
+        val item = feedback ?: return@LaunchedEffect
+        if (item.isError) actions.rejectFeedback() else actions.confirmFeedback()
+        actions.message(item.message)
+        model.feedbackShown(item.id)
     }
     QuickShelfContent(
-        controller = controller,
+        controller = model.controller,
         actions = actions,
+        onSendToPeer = model::sendToPeer,
         modifier = modifier
     )
 }
@@ -2374,7 +2574,8 @@ internal fun QuickShelfContent(
     controller: QuickShelfController,
     actions: ClipActions,
     modifier: Modifier = Modifier,
-    listState: LazyListState = rememberLazyListState()
+    listState: LazyListState = rememberLazyListState(),
+    onSendToPeer: ((List<String>, PeerInfo) -> Unit)? = null
 ) {
     val c = UniSyncTheme.colors
     val scope = rememberCoroutineScope()
@@ -2460,14 +2661,19 @@ internal fun QuickShelfContent(
     var showSpacesSheet by remember { mutableStateOf(false) }
     var quickDeviceMenuTarget by remember { mutableStateOf<ShelfDeviceTab?>(null) }
     var resettingTab by remember { mutableStateOf<String?>(null) }
-    var beamTargetClipIds by remember { mutableStateOf<List<String>?>(null) }
-    LaunchedEffect(ui.activeTab, ui.spaces, ui.query, ui.typeFilter, ui.pinnedOnly) {
-        expandedClipId = null
-        detailClipId = null
-        receiptClipId = null
-        quickActionClip = null
-        deletion.dismiss()
-        beamTargetClipIds = null
+    var beamTargetClipIds by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
+    val filterKey = "${ui.activeTab}|${ui.spaces.effectiveScope}|${ui.spaces.workSafe}|${ui.query}|${ui.typeFilter}|${ui.pinnedOnly}"
+    var lastFilterKey by rememberSaveable { mutableStateOf(filterKey) }
+    LaunchedEffect(filterKey) {
+        if (lastFilterKey != filterKey) {
+            lastFilterKey = filterKey
+            expandedClipId = null
+            detailClipId = null
+            receiptClipId = null
+            quickActionClip = null
+            deletion.dismiss()
+            beamTargetClipIds = null
+        }
     }
     val peers: List<PeerInfo> = engineStatus?.peers.orEmpty()
     val thisDeviceId: String? = ui.state?.localDeviceId?.takeIf { it.isNotEmpty() }
@@ -2931,7 +3137,7 @@ internal fun QuickShelfContent(
                         onMovePersonal = {
                             scope.launch { controller.moveClipSpace(selectedIds, ShelfSpaceId.PERSONAL) }
                         },
-                        onBeam = { beamTargetClipIds = selectedIds },
+                        onBeam = { beamTargetClipIds = ArrayList(selectedIds) },
                         onDelete = { deletion.request(selectedClips.map { it.pasteItem }) },
                         onClear = { controller.clearSelection() }
                     )
@@ -3076,8 +3282,16 @@ internal fun QuickShelfContent(
             },
             onSyncToPeer = { peer ->
                 quickActionClip = null
-                scope.launch { controller.syncClipsToPeer(listOf(clip.id), peer.deviceId, peer.effectiveLabel) }
+                val targetPeer = peers.firstOrNull { !it.isSelf && it.deviceId.equals(peer.deviceId, ignoreCase = true) }
+                    ?.copy(deviceName = peer.effectiveLabel)
+                    ?: PeerInfo(peer.deviceId, peer.effectiveLabel, peer.platform, peer.isSelf, peer.online, null)
+                if (onSendToPeer != null) {
+                    onSendToPeer(listOf(clip.id), targetPeer)
+                } else {
+                    scope.launch { controller.syncClipsToPeer(listOf(clip.id), targetPeer.deviceId, targetPeer.deviceName, targetPeer) }
+                }
             },
+            sendingToPeer = ui.sendingToPeer,
             onKeepOffline = {
                 quickActionClip = null
                 scope.launch { controller.keepClipOffline(clip.id) }
@@ -3275,6 +3489,7 @@ internal fun QuickShelfContent(
         val onlinePeers = ui.resolvedTabs.allConfigurableTabs.filter {
             it.tabKind == ShelfTabKind.PERSONAL && !it.isSelf && it.online
         }
+        val hasAttachments = ids.any { id -> visibleClips.firstOrNull { it.id == id }?.pasteItem?.isAttachment == true }
         AlertDialog(
             onDismissRequest = { beamTargetClipIds = null },
             containerColor = c.surface.floating,
@@ -3287,6 +3502,13 @@ internal fun QuickShelfContent(
                     Text("None of your other devices are online.")
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (hasAttachments) {
+                            Text(
+                                "Original files go only to the device you choose through Transfers. Text clips sync to history.",
+                                style = UniSyncCaption,
+                                color = c.text.secondary
+                            )
+                        }
                         onlinePeers.forEach { peer ->
                             Row(
                                 modifier = Modifier
@@ -3294,10 +3516,18 @@ internal fun QuickShelfContent(
                                     .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(c.surface.overlay)
-                                    .clickable(role = Role.Button) {
+                                    .clickable(enabled = !ui.sendingToPeer, role = Role.Button) {
                                         beamTargetClipIds = null
-                                        scope.launch {
-                                            controller.syncClipsToPeer(ids, peer.deviceId, peer.effectiveLabel)
+                                        val targetPeer = peers.firstOrNull {
+                                            !it.isSelf && it.deviceId.equals(peer.deviceId, ignoreCase = true)
+                                        }?.copy(deviceName = peer.effectiveLabel)
+                                            ?: PeerInfo(peer.deviceId, peer.effectiveLabel, peer.platform, peer.isSelf, peer.online, null)
+                                        if (onSendToPeer != null) {
+                                            onSendToPeer(ids, targetPeer)
+                                        } else {
+                                            scope.launch {
+                                                controller.syncClipsToPeer(ids, targetPeer.deviceId, targetPeer.deviceName, targetPeer)
+                                            }
                                         }
                                     }
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -5047,6 +5277,7 @@ private fun ClipQuickActionsSheet(
     onMoveSpace: (ShelfSpaceId) -> Unit,
     onBridgeOnce: (ShelfSpaceId) -> Unit,
     onSyncToPeer: (ShelfDeviceTab) -> Unit,
+    sendingToPeer: Boolean = false,
     onKeepOffline: () -> Unit,
     onSaveTags: (List<String>) -> Unit,
     onToggleSelect: () -> Unit,
@@ -5174,12 +5405,23 @@ private fun ClipQuickActionsSheet(
 
             if (onlinePeers.isNotEmpty()) {
                 SectionLabel("Send to device")
+                if (item.isAttachment) {
+                    Text(
+                        "Sends the original file to only that device through Transfers.",
+                        style = UniSyncCaption,
+                        color = c.text.secondary
+                    )
+                }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     onlinePeers.forEach { peer ->
-                        OutlinedButton(onClick = { onSyncToPeer(peer) }, shape = CircleShape) {
+                        OutlinedButton(
+                            onClick = { onSyncToPeer(peer) },
+                            enabled = !sendingToPeer,
+                            shape = CircleShape
+                        ) {
                             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(peer.effectiveLabel)

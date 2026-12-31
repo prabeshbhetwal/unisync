@@ -58,10 +58,18 @@ struct ClipboardFeedView: View {
     @State private var targets: [ClipDrag.Target: CGRect] = [:]
     @State private var confirmation: DeviceDrop?
     @State private var sending = false
+    @State private var canCancelSend = false
+    @State private var sendProgressText = "Preparing…"
+    @State private var sendTask: Task<Void, Never>?
 
     private struct DeviceDrop {
+        enum Mode {
+            case sendOriginals
+            case syncHistory
+        }
         let peer: CirclePeer
         let ids: [UUID]
+        let mode: Mode
     }
 
     @State private var importing = false
@@ -78,6 +86,13 @@ struct ClipboardFeedView: View {
         store.selected.contains { id in
             guard let item = store.items.first(where: { $0.id == id }) else { return false }
             return (item.type == .file || item.type == .image) && !item.keptOffline
+        }
+    }
+
+    private var selectedHasAttachment: Bool {
+        store.selected.contains { id in
+            guard let item = store.items.first(where: { $0.id == id }) else { return false }
+            return item.type == .file || item.type == .image
         }
     }
 
@@ -176,6 +191,7 @@ struct ClipboardFeedView: View {
                 }
                 .overlay(alignment: .bottom) {
                     if let drag { dropTargets(drag) }
+                    else if sending { deviceSendProgressBar }
                 }
                 .overlay {
                     if let drag { dragPreview(drag) }
@@ -190,13 +206,46 @@ struct ClipboardFeedView: View {
                 .onChange(of: timelineEnabled) { _, enabled in
                     if !enabled { resetTimeline() }
                 }
-                .onDisappear { resetTimeline() }
+                .onDisappear {
+                    resetTimeline()
+                    // Once offers/syncs have started (canCancelSend == false), do not cancel
+                    // mid-flight companion text delivery when switching away from the feed.
+                    if canCancelSend {
+                        sendTask?.cancel()
+                    }
+                }
                 .onPreferenceChange(DropFrames.self) { targets = $0 }
-                .confirmationDialog("Send these clips?", isPresented: Binding(
-                    get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
-                ), titleVisibility: .visible, presenting: confirmation) { drop in
-                    Button("Send \(drop.ids.count) to \(drop.peer.name)") { sync(drop) }
+                .confirmationDialog(
+                    confirmation?.mode == .syncHistory ? "Sync clipboard history?" : "Send these clips?",
+                    isPresented: Binding(
+                        get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+                    ),
+                    titleVisibility: .visible,
+                    presenting: confirmation
+                ) { drop in
+                    switch drop.mode {
+                    case .sendOriginals:
+                        Button("Send \(drop.ids.count) to \(drop.peer.name)") { sendToDevice(drop) }
+                    case .syncHistory:
+                        Button("Sync \(drop.ids.count) to \(drop.peer.name)") { syncHistory(drop) }
+                    }
                     Button("Cancel", role: .cancel) {}
+                } message: { drop in
+                    let clips = drop.ids.compactMap { id in store.items.first { $0.id == id } }
+                    let hasAttachments = clips.contains { $0.type == .file || $0.type == .image }
+                    let hasNonAttachments = clips.contains { $0.type != .file && $0.type != .image }
+                    switch drop.mode {
+                    case .sendOriginals:
+                        if hasAttachments && hasNonAttachments {
+                            Text("Images and files send as full originals via Transfers. Text clips stay as text.")
+                        } else if hasAttachments {
+                            Text("Images and files send as full originals via Transfers.")
+                        }
+                    case .syncHistory:
+                        if hasAttachments {
+                            Text("Syncs clipboard history and previews only. Drag to a device or use Share to send full originals.")
+                        }
+                    }
                 }
             }
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
@@ -232,9 +281,19 @@ struct ClipboardFeedView: View {
                         Menu {
                             workspaceActions(store.selected)
                             Menu("Sync to device", systemImage: "laptopcomputer.and.iphone") {
-                                ForEach(store.circle.peers) { peer in
-                                    Button(peer.name) {
-                                        confirmation = DeviceDrop(peer: peer, ids: store.selected)
+                                if selectedHasAttachment {
+                                    Section("Syncs clipboard history and previews only. Drag or Share to send full originals.") {
+                                        ForEach(store.circle.peers) { peer in
+                                            Button(peer.name) {
+                                                confirmation = DeviceDrop(peer: peer, ids: store.selected, mode: .syncHistory)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ForEach(store.circle.peers) { peer in
+                                        Button(peer.name) {
+                                            confirmation = DeviceDrop(peer: peer, ids: store.selected, mode: .syncHistory)
+                                        }
                                     }
                                 }
                             }
@@ -574,7 +633,7 @@ struct ClipboardFeedView: View {
                 let fraction = (gesture.location.y - railFrame.minY) / railFrame.height
                 guard let index = EdgeTimelineState.index(fraction: fraction, count: clips.count) else { return }
                 scrubIndex = index
-                scrubDate = clips[index].updatedAt
+                scrubDate = clips[index].copiedAt
                 proxy.scrollTo(clips[index].id, anchor: .top)
             }
     }
@@ -601,7 +660,7 @@ struct ClipboardFeedView: View {
                     guard clips.count > 1 else { return }
                     let delta = direction == .increment ? 1 : -1
                     scrubIndex = min(clips.count - 1, max(0, scrubIndex + delta))
-                    scrubDate = clips[scrubIndex].updatedAt
+                    scrubDate = clips[scrubIndex].copiedAt
                     proxy.scrollTo(clips[scrubIndex].id, anchor: .top)
                     recordMotion()
                 }
@@ -648,7 +707,9 @@ struct ClipboardFeedView: View {
                 }
                 .accessibilityActions {
                     ForEach(store.circle.peers) { peer in
-                        Button("Send to \(peer.name)") { confirmation = DeviceDrop(peer: peer, ids: store.selected) }
+                        Button("Send to \(peer.name)") {
+                            confirmation = DeviceDrop(peer: peer, ids: store.selected, mode: .sendOriginals)
+                        }
                     }
                 }
                 .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
@@ -663,7 +724,7 @@ struct ClipboardFeedView: View {
                             workspaceSelection = WorkspaceSelection(stack: true, items: payload.ids)
                         case .device(let peerID):
                             if let peer = store.circle.peers.first(where: { $0.id == peerID }) {
-                                confirmation = DeviceDrop(peer: peer, ids: payload.ids)
+                                confirmation = DeviceDrop(peer: peer, ids: payload.ids, mode: .sendOriginals)
                             }
                         }
                     })
@@ -696,15 +757,98 @@ struct ClipboardFeedView: View {
         })
     }
 
-    private func sync(_ drop: DeviceDrop) {
+    private var deviceSendProgressBar: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text(sendProgressText)
+                .font(.subheadline)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if canCancelSend {
+                Button("Cancel") {
+                    canCancelSend = false
+                    sendProgressText = "Cancelling…"
+                    sendTask?.cancel()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .floatingSurface(RoundedRectangle(cornerRadius: 14, style: .continuous), scheme: effectiveScheme)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func sendToDevice(_ drop: DeviceDrop) {
         guard !sending else { return }
         sending = true
-        Task {
-            defer { sending = false; store.refresh() }
+        canCancelSend = true
+        sendProgressText = "Preparing…"
+        sendTask = Task {
+            defer {
+                sendTask = nil
+                sending = false
+                canCancelSend = false
+                sendProgressText = "Preparing…"
+                store.refresh()
+            }
+            do {
+                try Task.checkCancellation()
+                guard store.circle.peers.contains(where: { $0.id == drop.peer.id }) else {
+                    throw SharedBridgeError(message: "Device is no longer paired.")
+                }
+                let clips = drop.ids.compactMap { id in store.items.first { $0.id == id } }
+                var draft = MultiTeamShareState(destination: .circle)
+                draft.devices = [drop.peer.id]
+                let plan = try draft.circleSharePlan(for: clips, expectedIDs: drop.ids)
+                let outcome = try await store.sendStoredClipsToCircle(
+                    plan: plan,
+                    clips: clips,
+                    onPhaseChange: { sendProgressText = $0 },
+                    onOffersStarting: { canCancelSend = false }
+                )
+                store.showToast(
+                    outcome.message,
+                    symbol: outcome.fullyConfirmed ? "paperplane.fill" : "exclamationmark.triangle.fill",
+                    kind: outcome.fullyConfirmed ? .success : .warning
+                )
+            } catch is CancellationError {
+                store.showToast("Send cancelled", symbol: "xmark.circle", kind: .info)
+            } catch {
+                store.message = error.localizedDescription
+            }
+        }
+    }
+
+    private func syncHistory(_ drop: DeviceDrop) {
+        guard !sending else { return }
+        sending = true
+        canCancelSend = true
+        sendProgressText = "Syncing history…"
+        sendTask = Task {
+            defer {
+                sendTask = nil
+                sending = false
+                canCancelSend = false
+                sendProgressText = "Preparing…"
+                store.refresh()
+            }
             var confirmed = 0
             do {
                 for id in drop.ids {
+                    try Task.checkCancellation()
                     try await store.requireVisible(id)
+                    try Task.checkCancellation()
+                }
+                guard store.circle.peers.contains(where: { $0.id == drop.peer.id }) else {
+                    throw SharedBridgeError(message: "Device is no longer paired.")
+                }
+                try Task.checkCancellation()
+                canCancelSend = false
+                for id in drop.ids {
                     guard store.circle.peers.contains(where: { $0.id == drop.peer.id }) else {
                         throw SharedBridgeError(message: "Device is no longer paired.")
                     }
@@ -713,8 +857,16 @@ struct ClipboardFeedView: View {
                     ])
                     if result["acknowledged"] as? Bool == true { confirmed += 1 }
                 }
-                store.showToast("\(confirmed) of \(drop.ids.count) confirmed by \(drop.peer.name)",
-                                kind: confirmed == drop.ids.count ? .success : .info)
+                guard confirmed > 0 else {
+                    store.message = "No clips were confirmed by \(drop.peer.name). Check that it’s online, then try again."
+                    return
+                }
+                store.showToast(
+                    "History confirmed for \(confirmed) of \(drop.ids.count) on \(drop.peer.name)",
+                    kind: confirmed == drop.ids.count ? .success : .warning
+                )
+            } catch is CancellationError {
+                store.showToast("Sync cancelled", symbol: "xmark.circle", kind: .info)
             } catch {
                 store.message = "\(confirmed) of \(drop.ids.count) reached \(drop.peer.name). Check that it’s on, then try again."
             }
@@ -983,7 +1135,7 @@ struct InlineStreamRow: View {
     }
 
     private var age: some View {
-        ClipAge(date: item.updatedAt)
+        ClipAge(date: item.copiedAt)
             .font(.caption.monospacedDigit())
             .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
             .lineLimit(1)

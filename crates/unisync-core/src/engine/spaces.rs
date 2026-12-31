@@ -862,17 +862,17 @@ impl UniSyncEngine {
         }
     }
 
+    pub(super) fn replica_space_mask(&self, peer: &DeviceProfile, supports_spaces: bool) -> u8 {
+        self.effective_peer_allowed_spaces(peer)
+            & if supports_spaces { SPACE_MASK_DUAL } else { SPACE_MASK_PERSONAL }
+    }
+
     pub(super) fn replica_audience(
         &self,
         peer: &DeviceProfile,
         supports_spaces: bool,
     ) -> crate::storage::ReplicaAudience {
-        let mask = self.effective_peer_allowed_spaces(peer)
-            & if supports_spaces {
-                SPACE_MASK_DUAL
-            } else {
-                SPACE_MASK_PERSONAL
-            };
+        let mask = self.replica_space_mask(peer, supports_spaces);
         let mut grants = Vec::new();
         if supports_spaces && mask != SPACE_MASK_DUAL {
             let now = now_unix_ms();
@@ -893,8 +893,36 @@ impl UniSyncEngine {
         crate::storage::ReplicaAudience { mask, grants }
     }
 
-    /// Checks whether a local item in `item_space` may be synced to `peer` (either natively or via
-    /// an active one-time bridge grant).
+    /// Check the stored clips behind an explicit file offer against today's permissions.
+    pub(super) fn check_clip_file_access(
+        &self,
+        peer_id: DeviceId,
+        supports_spaces: bool,
+        items: &[Uuid],
+    ) -> Result<(), EngineError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let peer = self.member_profile(peer_id)?;
+        let mask = self.effective_peer_allowed_spaces(&peer);
+        for &item in items {
+            // A file is permanent. A temporary grant only authorizes an expiring
+            // history entry and must not grant a permanent file export.
+            let allowed = self.storage.explicit_share_space(item, peer.platform)?
+                .is_some_and(|space| {
+                    (supports_spaces || space == SpaceId::Personal)
+                        && can_sync_space_to_peer(space, mask)
+                });
+            if !allowed || !self.item_in_active_space(item)? {
+                return Err(EngineError::State(
+                    "This clip cannot be sent to this device. Check Space permissions.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks whether a local item can sync to a peer, including an active one-time bridge.
     pub(super) fn can_replicate_item_to_peer(
         &self,
         item_id: Uuid,

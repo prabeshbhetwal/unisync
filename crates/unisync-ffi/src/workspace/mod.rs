@@ -147,6 +147,19 @@ pub(crate) async fn request(
                 let peer =
                     DeviceId::from_hex(args["device_id"].as_str().ok_or("Missing device ID")?)
                         .map_err(|_| "Invalid device ID")?;
+                // Companion text must follow the exact outgoing offer. It can
+                // be declined or cancelled while an earlier clip is syncing.
+                if let Some(value) = args.get("transfer_id") {
+                    let id = value.as_str().and_then(|s| Uuid::parse_str(s).ok())
+                        .ok_or("Invalid transfer ID")?;
+                    if !engine.get_transfer(id).is_some_and(|t| {
+                        use unisync_core::{TransferDirection, TransferStatus};
+                        t.peer_device_id == peer && t.direction == TransferDirection::Outgoing
+                            && matches!(t.status, TransferStatus::Offered | TransferStatus::Transferring | TransferStatus::Completed)
+                    }) {
+                        return Err("The file transfer is no longer available for this device.".into());
+                    }
+                }
                 let acknowledged = engine
                     .sync_clip_to_peer(item, peer)
                     .await

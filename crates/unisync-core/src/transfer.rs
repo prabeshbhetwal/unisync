@@ -13,6 +13,7 @@
 //!   from either sender or receiver at any moment.
 
 mod recovery;
+pub(crate) use recovery::{FileRetryBudget, OutgoingFailureOutcome};
 use crate::clock::now_unix_ms;
 #[cfg(feature = "iroh-transport")]
 use crate::iroh_transport::{read_iroh_message_within, write_iroh_message};
@@ -103,6 +104,9 @@ pub(crate) const TRANSFER_SIZE_LIMIT_MESSAGE: &str =
 const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 const INCOMING_PART_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const INCOMING_OFFER_RETENTION_MS: u64 = 20 * 60 * 1000;
+const INCOMING_TOMBSTONE_RETENTION_MS: u64 = INCOMING_PART_RETENTION_MS;
+pub(crate) const OUTGOING_OFFER_TTL_MS: u64 = 10 * 60 * 1000;
+const MAX_EARLY_CANCEL_TOMBSTONES_PER_PEER: usize = 1024;
 
 pub(crate) fn check_transfer_space(path: &Path, needed: u64) -> Result<(), String> {
     let available = fs2::available_space(path)
@@ -338,6 +342,46 @@ pub(crate) const STREAM_PRIORITY_BLOB: i32 = -5;
 /// QUIC stream priority for multi-MB direct file and Team blob bulk streams.
 pub(crate) const STREAM_PRIORITY_BULK: i32 = -10;
 
+const FILE_STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+// A 256 KiB chunk can take longer than the idle interval on a slow connection.
+// Reset the deadline only when bytes move. Control frames keep their own deadlines.
+async fn write_file_bytes(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut bytes: &[u8],
+) -> Result<(), NetworkError> {
+    while !bytes.is_empty() {
+        let n = tokio::time::timeout(FILE_STREAM_IDLE, writer.write(bytes))
+            .await
+            .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        if n == 0 {
+            return Err(NetworkError::Quic(
+                "transfer stream closed during write".into(),
+            ));
+        }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+async fn read_file_bytes(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    mut bytes: &mut [u8],
+) -> Result<(), NetworkError> {
+    while !bytes.is_empty() {
+        let n = tokio::time::timeout(FILE_STREAM_IDLE, reader.read(bytes))
+            .await
+            .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
+            .map_err(|e| NetworkError::Quic(e.to_string()))?;
+        if n == 0 {
+            return Err(NetworkError::Quic("incomplete transfer stream".into()));
+        }
+        bytes = &mut bytes[n..];
+    }
+    Ok(())
+}
+
 /// Unified send half over either direct LAN/Tailscale QUIC (`quinn`) or Tier 3 `iroh` QUIC.
 pub enum PeerSendStream {
     Quic(quinn::SendStream),
@@ -360,21 +404,11 @@ impl PeerSendStream {
     }
 
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), NetworkError> {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            match self {
-                Self::Quic(s) => s
-                    .write_all(buf)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string())),
-                #[cfg(feature = "iroh-transport")]
-                Self::Iroh(s) => s
-                    .write_all(buf)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string())),
-            }
-        })
-        .await
-        .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
+        match self {
+            Self::Quic(s) => write_file_bytes(s, buf).await,
+            #[cfg(feature = "iroh-transport")]
+            Self::Iroh(s) => write_file_bytes(s, buf).await,
+        }
     }
 
     pub async fn write_wire(&mut self, msg: &WireMessage) -> Result<(), NetworkError> {
@@ -412,21 +446,11 @@ pub enum PeerRecvStream {
 
 impl PeerRecvStream {
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), NetworkError> {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            match self {
-                Self::Quic(r) => r
-                    .read_exact(buf)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string())),
-                #[cfg(feature = "iroh-transport")]
-                Self::Iroh(r) => r
-                    .read_exact(buf)
-                    .await
-                    .map_err(|e| NetworkError::Quic(e.to_string())),
-            }
-        })
-        .await
-        .map_err(|_| NetworkError::Quic("transfer stream idle timeout".into()))?
+        match self {
+            Self::Quic(r) => read_file_bytes(r, buf).await,
+            #[cfg(feature = "iroh-transport")]
+            Self::Iroh(r) => read_file_bytes(r, buf).await,
+        }
     }
 
     /// Reads a frame without the idle limit, for a reply that waits on a person. The caller
@@ -469,12 +493,24 @@ pub struct OfferDecision {
     pub resume_offsets: Vec<TransferResumeOffset>,
 }
 
+/// A withdrawn offer ID must not be reused, even after the receiver acknowledges it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Withdrawal {
+    #[default]
+    None,
+    Pending,
+    Confirmed,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct TransferRecord {
     pub snapshot: TransferSnapshot,
     scope: Option<unisync_protocol::CircleId>,
     pub finished_indices: std::collections::HashSet<u32>,
     pub local_sources: HashMap<u32, PathBuf>,
+    /// Source clips for an explicit in-app share. Never sent to the receiver.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_items: Vec<Uuid>,
     source_stamps: HashMap<u32, SourceStamp>,
     pub completed_file_bytes: u64,
     // Generated by the receiver on acceptance, independent of the sender's ID.
@@ -483,6 +519,24 @@ pub(crate) struct TransferRecord {
     use_staging_dir: bool,
     pub sender_accepted: bool,
     installing: Option<InstallReceipt>,
+    /// Set once the recipient confirms receipt of the offer or returns a decision,
+    /// so reconnect/startup recovery never re-offers an already-seen transfer.
+    #[serde(default)]
+    pub offer_confirmed: bool,
+    /// Timestamp anchoring the outgoing offer expiry window (reset only on manual retry).
+    #[serde(default)]
+    pub offer_started_at_ms: u64,
+    #[serde(default)]
+    pub withdrawal: Withdrawal,
+    /// Original wire note sent in `FileTransferOffer`, excluding local skipped-item notices.
+    #[serde(default)]
+    offer_note: Option<String>,
+    #[serde(default)]
+    offer_note_recorded: bool,
+    /// Hidden tombstone retained after an incoming transfer expires or is cleared so late
+    /// re-offers with the same `transfer_id` cannot resurrect it.
+    #[serde(default)]
+    pub tombstone: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +577,9 @@ pub(crate) struct TransferEntryState {
     record: TransferRecord,
     pub cancel_flag: Arc<AtomicBool>,
     pub cancel_notify: Arc<Notify>,
+    pub peer_wake: Arc<Notify>,
+    pub peer_ready_epoch: u64,
+    pub pending_failure_save: bool,
     pub receive_lock: Arc<tokio::sync::Mutex<()>>,
     pub response_tx: Option<oneshot::Sender<OfferDecision>>,
     pub active_file_bytes: u64,
@@ -547,11 +604,17 @@ impl std::ops::DerefMut for TransferEntryState {
 impl TransferEntryState {
     fn from_record(record: TransferRecord) -> Self {
         Self {
-            cancel_flag: Arc::new(AtomicBool::new(matches!(
-                record.snapshot.status,
-                TransferStatus::Cancelled | TransferStatus::Declined
-            ))),
+            cancel_flag: Arc::new(AtomicBool::new(
+                record.tombstone
+                    || matches!(
+                        record.snapshot.status,
+                        TransferStatus::Cancelled | TransferStatus::Declined
+                    ),
+            )),
             cancel_notify: Arc::new(Notify::new()),
+            peer_wake: Arc::new(Notify::new()),
+            peer_ready_epoch: 0,
+            pending_failure_save: false,
             record,
             receive_lock: Default::default(),
             response_tx: None,
@@ -588,6 +651,28 @@ pub(crate) type RecoveredTransferWorker = (
     Arc<Notify>,
     oneshot::Receiver<OfferDecision>,
 );
+
+pub(crate) enum ExistingOfferAction {
+    New,
+    Ignore,
+    Reply(Box<WireMessage>),
+}
+
+// An explicit response to an offer query from a receiver that retains terminal
+// receipts. Older receivers close the stream for both missing and pending offers.
+pub(crate) const MISSING_OFFER: &str = "offer_not_received";
+
+pub(crate) enum ReofferPlan {
+    Send {
+        snapshot: Box<TransferSnapshot>,
+        note: Option<String>,
+    },
+    NotNeeded,
+    Abort {
+        status: TransferStatus,
+        reason: String,
+    },
+}
 
 /// Thread-safe registry of active, pending, and recent direct file transfers.
 pub struct FileTransferStore {
@@ -631,7 +716,7 @@ impl FileTransferStore {
             .read()
             .expect("transfers lock")
             .values()
-            .filter(|e| self.authorized(e))
+            .filter(|e| !e.tombstone && self.authorized(e))
             .map(|e| e.snapshot.clone())
             .collect();
         list.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
@@ -643,18 +728,30 @@ impl FileTransferStore {
             .read()
             .expect("transfers lock")
             .get(&id)
-            .filter(|e| self.authorized(e))
+            .filter(|e| !e.tombstone && self.authorized(e))
             .map(|e| e.snapshot.clone())
     }
 
-    pub fn clear_finished(&self) {
+    pub fn clear_finished(&self) -> Vec<Uuid> {
         self.prune_expired_incoming();
+        let now = now_unix_ms();
         let mut to_discard = Vec::new();
         {
             self.transfers
                 .write()
                 .expect("transfers")
                 .retain(|id, state| {
+                    if state.tombstone {
+                        if state.tombstone_expired(now)
+                            && self
+                                .journal
+                                .as_ref()
+                                .is_none_or(|j| j.forget(*id).is_ok())
+                        {
+                            return false;
+                        }
+                        return true;
+                    }
                     if !state.snapshot.is_terminal() {
                         return true;
                     }
@@ -662,6 +759,24 @@ impl FileTransferStore {
                         && state.snapshot.status == TransferStatus::Failed
                         && state.partial_key.is_some()
                     {
+                        return true;
+                    }
+                    if state.snapshot.direction == TransferDirection::Incoming
+                        || state.withdrawal == Withdrawal::Pending
+                    {
+                        let tombstone = state.record.as_tombstone(
+                            state.snapshot.status,
+                            state.snapshot.error.clone(),
+                            now,
+                        );
+                        if self.save(&tombstone).is_err() {
+                            return true;
+                        }
+                        to_discard.push(state.record.clone());
+                        state.record = tombstone;
+                        state.restart_worker = false;
+                        state.cancel_flag.store(true, Ordering::Release);
+                        state.cancel_notify.notify_waiters();
                         return true;
                     }
                     if self
@@ -677,9 +792,10 @@ impl FileTransferStore {
         }
         // Delete temporary `.unisync-part` files OUTSIDE the transfers write lock so
         // concurrent transfer progress/status updates and incoming offers never stall on disk I/O.
-        for record in to_discard {
+        to_discard.into_iter().map(|record| {
             record.discard_parts();
-        }
+            record.snapshot.transfer_id
+        }).collect()
     }
 
     fn insert(
@@ -687,6 +803,8 @@ impl FileTransferStore {
         snapshot: TransferSnapshot,
         mut local_sources: HashMap<u32, PathBuf>,
         response_tx: Option<oneshot::Sender<OfferDecision>>,
+        offer_note: Option<Option<String>>,
+        source_items: Vec<Uuid>,
     ) -> Result<Option<CancelHandle>, StorageError> {
         // Resolve filesystem canonical paths & source stamps OUTSIDE the write lock.
         let mut source_stamps = HashMap::new();
@@ -714,7 +832,8 @@ impl FileTransferStore {
             let active_entries: usize = map
                 .values()
                 .filter(|state| {
-                    state.snapshot.direction == TransferDirection::Incoming
+                    !state.tombstone
+                        && state.snapshot.direction == TransferDirection::Incoming
                         && !state.snapshot.is_terminal()
                 })
                 .map(|state| state.snapshot.entries.len())
@@ -729,7 +848,8 @@ impl FileTransferStore {
             && map
                 .values()
                 .filter(|state| {
-                    state.snapshot.direction == TransferDirection::Incoming
+                    !state.tombstone
+                        && state.snapshot.direction == TransferDirection::Incoming
                         && state.snapshot.peer_device_id == snapshot.peer_device_id
                         && !state.snapshot.is_terminal()
                 })
@@ -741,10 +861,22 @@ impl FileTransferStore {
                 "too many pending file offers from this device".into(),
             ));
         }
+        let offer_started_at_ms = if snapshot.updated_at_ms != 0 {
+            snapshot.updated_at_ms
+        } else if snapshot.created_at_ms != 0 {
+            snapshot.created_at_ms
+        } else {
+            now_unix_ms()
+        };
+        let (offer_note_recorded, offer_note) = match offer_note {
+            Some(note) => (true, note),
+            None => (false, None),
+        };
         let record = TransferRecord {
             scope,
             snapshot,
             local_sources,
+            source_items,
             source_stamps,
             finished_indices: Default::default(),
             partial_key: None,
@@ -752,6 +884,12 @@ impl FileTransferStore {
             sender_accepted: false,
             installing: None,
             completed_file_bytes: 0,
+            offer_confirmed: false,
+            offer_started_at_ms,
+            withdrawal: Withdrawal::None,
+            offer_note,
+            offer_note_recorded,
+            tombstone: false,
         };
         self.save(&record)?;
         let mut state = TransferEntryState::from_record(record);
@@ -761,23 +899,42 @@ impl FileTransferStore {
         Ok(Some(handle))
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_outgoing(
         &self,
         snapshot: TransferSnapshot,
         sources: HashMap<u32, PathBuf>,
         tx: oneshot::Sender<OfferDecision>,
     ) -> Result<(Arc<AtomicBool>, Arc<Notify>), StorageError> {
-        self.insert(snapshot, sources, Some(tx))?
+        self.insert(snapshot, sources, Some(tx), None, vec![])?
             .ok_or_else(|| StorageError::Corrupt("duplicate transfer ID".into()))
     }
 
+    pub(crate) fn insert_outgoing_offer(
+        &self,
+        snapshot: TransferSnapshot,
+        sources: HashMap<u32, PathBuf>,
+        tx: oneshot::Sender<OfferDecision>,
+        offer_note: Option<String>,
+        source_items: Vec<Uuid>,
+    ) -> Result<(Arc<AtomicBool>, Arc<Notify>), StorageError> {
+        self.insert(snapshot, sources, Some(tx), Some(offer_note), source_items)?
+            .ok_or_else(|| StorageError::Corrupt("duplicate transfer ID".into()))
+    }
+
+    pub(crate) fn source_items(&self, id: Uuid) -> Option<Vec<Uuid>> {
+        let transfers = self.transfers.read().expect("transfers");
+        let entry = transfers.get(&id)?;
+        (!entry.tombstone && self.authorized(entry)).then(|| entry.source_items.clone())
+    }
+
     pub(crate) fn insert_incoming(&self, snapshot: TransferSnapshot) -> Result<bool, StorageError> {
-        Ok(self.insert(snapshot, HashMap::new(), None)?.is_some())
+        Ok(self.insert(snapshot, HashMap::new(), None, None, vec![])?.is_some())
     }
 
     pub(crate) fn deliver_offer_response(&self, id: Uuid, decision: OfferDecision) -> bool {
         let mut map = self.transfers.write().expect("transfers lock");
-        if let Some(entry) = map.get_mut(&id) {
+        if let Some(entry) = map.get_mut(&id).filter(|entry| !entry.tombstone) {
             if let Some(tx) = entry.response_tx.take() {
                 let _ = tx.send(decision);
                 return true;
@@ -793,7 +950,9 @@ impl FileTransferStore {
     ) -> Option<Arc<tokio::sync::Mutex<()>>> {
         let map = self.transfers.read().expect("transfers lock");
         let entry = map.get(&id)?;
-        (entry.snapshot.peer_device_id == peer
+        (!entry.tombstone
+            && self.authorized(entry)
+            && entry.snapshot.peer_device_id == peer
             && entry.snapshot.direction == TransferDirection::Incoming)
             .then(|| entry.receive_lock.clone())
     }
@@ -826,16 +985,23 @@ impl FileTransferStore {
         &self,
         id: Uuid,
         reason: Option<String>,
+        local: bool,
     ) -> Option<(DeviceId, TransferSnapshot)> {
         let (peer_id, snapshot, record_to_discard) = {
             let mut map = self.transfers.write().expect("transfers lock");
             let entry = map.get_mut(&id)?;
+            if entry.tombstone || !self.authorized(entry) {
+                return None;
+            }
             let mut next = entry.record.clone();
             if !matches!(
                 next.snapshot.status,
                 TransferStatus::Completed | TransferStatus::Declined
             ) {
                 next.snapshot.status = TransferStatus::Cancelled;
+                if local {
+                    next.withdrawal = Withdrawal::Pending;
+                }
                 next.snapshot.error = reason.clone();
                 next.snapshot.bytes_per_sec = 0;
                 next.snapshot.eta_secs = None;
@@ -872,7 +1038,7 @@ impl FileTransferStore {
     {
         let mut map = self.transfers.write().expect("transfers lock");
         let entry = map.get_mut(&id)?;
-        if !self.authorized(entry) || entry.cancel_flag.load(Ordering::Acquire) {
+        if entry.tombstone || !self.authorized(entry) || entry.cancel_flag.load(Ordering::Acquire) {
             return None;
         }
         let previous = entry.record.clone();
@@ -894,7 +1060,7 @@ impl FileTransferStore {
     ) -> Option<TransferSnapshot> {
         let mut map = self.transfers.write().expect("transfers");
         let entry = map.get_mut(&id)?;
-        if !self.authorized(entry) || entry.cancel_flag.load(Ordering::Acquire) {
+        if entry.tombstone || !self.authorized(entry) || entry.cancel_flag.load(Ordering::Acquire) {
             return None;
         }
         f(entry);
@@ -1703,6 +1869,55 @@ fn file_unix_mode(_meta: &std::fs::Metadata) -> Option<u32> {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn file_stream_progress_resets_both_idle_deadlines() {
+        let piece = STREAM_CHUNK_SIZE / 8;
+        let (mut local, mut remote) = tokio::io::duplex(piece);
+        let (mut reader, mut writer) = tokio::io::split(&mut local);
+        let source: Vec<_> = (0..STREAM_CHUNK_SIZE).map(|i| (i % 251) as u8).collect();
+        let mut received = vec![0; source.len()];
+        let echo = async {
+            let mut buffer = vec![0; piece];
+            for _ in 0..8 {
+                tokio::time::sleep(FILE_STREAM_IDLE / 4).await;
+                remote.read_exact(&mut buffer).await.unwrap();
+                remote.write_all(&buffer).await.unwrap();
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let (sent, read, ()) = tokio::join!(
+            write_file_bytes(&mut writer, &source),
+            read_file_bytes(&mut reader, &mut received),
+            echo,
+        );
+        sent.unwrap();
+        read.unwrap();
+        assert!(started.elapsed() > FILE_STREAM_IDLE);
+        assert!(received == source);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_stream_stalls_still_time_out_and_eof_is_immediate() {
+        let (mut local, mut remote) = tokio::io::duplex(1);
+        let mut bytes = [0; 2];
+        remote.write_all(&[1]).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let read = read_file_bytes(&mut local, &mut bytes).await.unwrap_err();
+        assert!(read.to_string().contains("idle timeout"));
+        assert_eq!(bytes, [1, 0]);
+        assert_eq!(started.elapsed(), FILE_STREAM_IDLE);
+
+        let write = write_file_bytes(&mut local, &[2, 3]).await.unwrap_err();
+        assert!(write.to_string().contains("idle timeout"));
+        assert_eq!(started.elapsed(), FILE_STREAM_IDLE * 2);
+        assert_eq!(remote.read_u8().await.unwrap(), 2);
+
+        remote.shutdown().await.unwrap();
+        let eof = read_file_bytes(&mut local, &mut bytes).await.unwrap_err();
+        assert!(eof.to_string().contains("incomplete transfer stream"));
+        assert_eq!(started.elapsed(), FILE_STREAM_IDLE * 2);
+    }
+
     #[test]
     fn reservations_apply_to_the_same_or_unknown_volume() {
         assert!(shares_transfer_volume(Some(1), Some(1)));
@@ -1833,6 +2048,7 @@ mod tests {
         assert!(check_transfer_space(&save_dir, u64::MAX).is_err());
 
         // Incoming transfer cancellation discards .unisync-part temp files.
+        let now = now_unix_ms();
         let in_id = Uuid::new_v4();
         let peer_id = DeviceId::from_ed25519_pub(&[7u8; 32]);
         let in_snap = TransferSnapshot {
@@ -1860,8 +2076,8 @@ mod tests {
             save_dir: None,
             saved_paths: Vec::new(),
             error: None,
-            created_at_ms: 1,
-            updated_at_ms: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
         };
         assert!(store.insert_incoming(in_snap).unwrap());
         let accepted = store
@@ -1891,7 +2107,7 @@ mod tests {
             part_path.exists(),
             "clearing history must preserve resumable data"
         );
-        store.mark_cancelled(in_id, Some("revoked".into()));
+        store.mark_cancelled(in_id, Some("revoked".into()), true);
         assert!(!part_path.exists(), "part file must be deleted on cancel");
 
         // Failed outgoing transfer can be re-armed via prepare_retry.
@@ -1923,19 +2139,52 @@ mod tests {
             save_dir: None,
             saved_paths: Vec::new(),
             error: Some("network drop".into()),
-            created_at_ms: 1,
-            updated_at_ms: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
         };
         let (tx, _rx) = oneshot::channel();
         let mut sources = HashMap::new();
         sources.insert(0, src_file);
         store.insert_outgoing(out_snap, sources, tx).unwrap();
         assert!(!store.needs_outgoing_sources(out_id));
-        store.update_state(out_id, |entry| entry.sender_accepted = true);
+        let clip_id = Uuid::now_v7();
+        store.update_state(out_id, |entry| {
+            entry.sender_accepted = true;
+            entry.source_items.push(clip_id);
+        });
         assert!(store.needs_outgoing_sources(out_id));
-        let (retried, cancel_flag, _notify, _rx2) = store.prepare_retry(out_id).unwrap();
+        assert_eq!(store.pending_clip_transfer(peer_id, clip_id).unwrap().transfer_id, out_id);
+        assert!(store.pending_clip_transfer(peer_id, Uuid::now_v7()).is_none());
+        assert!(store.pending_clip_transfer(DeviceId([0xff; 16]), clip_id).is_none());
+        let root = save_dir.parent().unwrap();
+        assert_eq!(store.retained_stages(root).unwrap(), HashSet::from([save_dir.to_path_buf()]));
+        let ((retried, cancel_flag, _notify, _rx2), offer_confirmed, _offer_note) =
+            store.prepare_retry(out_id).unwrap();
         assert_eq!(retried.status, TransferStatus::Offered);
         assert!(retried.error.is_none());
         assert!(!cancel_flag.load(Ordering::Acquire));
+        assert!(offer_confirmed);
+        assert!(store.recovered_workers(peer_id).0.is_empty());
+
+        // A reconnect triggered by Retry can claim the same failed stream
+        // before the caller reaches prepare_retry. Only one worker may win.
+        store.update_state(out_id, |entry| {
+            entry.snapshot.status = TransferStatus::Failed;
+            entry.restart_worker = true;
+        });
+        let (mut resumed, expired) = store.recovered_workers(peer_id);
+        assert!(expired.is_empty());
+        assert_eq!(resumed.len(), 1);
+        let (snapshot, _, _, mut decisions) = resumed.pop().unwrap();
+        assert_eq!(snapshot.status, TransferStatus::Transferring);
+        assert!(store.prepare_retry(out_id).is_err());
+        assert!(matches!(decisions.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(store.recovered_workers(peer_id).0.is_empty());
+        assert!(!store.clear_finished().contains(&out_id));
+        store.update_state(out_id, |entry| entry.snapshot.status = TransferStatus::Failed);
+        assert_eq!(store.clear_finished(), vec![out_id]);
+        assert!(store.clear_finished().is_empty());
+        assert!(store.pending_clip_transfer(peer_id, clip_id).is_none());
+        assert!(store.retained_stages(root).unwrap().is_empty());
     }
 }

@@ -553,6 +553,7 @@ impl McpHandler {
             origin_device_id: device_id,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type,
             content_hash: hash,
             representations: vec![PasteRepresentation {
@@ -1798,6 +1799,7 @@ mod tests {
             origin_device_id: device,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: *blake3::hash(text.as_bytes()).as_bytes(),
             representations: vec![PasteRepresentation {

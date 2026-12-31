@@ -300,14 +300,17 @@ function enrichItem(raw, fromDesktop = false) {
       expiresAtMs = expiresAtMs || detected.expiresAtMs;
     }
   }
+  const createdAt = raw.createdAt ?? raw.created ?? raw.created_ms ?? Date.now();
+  const updatedAt = raw.updatedAt ?? raw.updated ?? raw.updated_ms ?? createdAt;
   const normalized = {
     ...raw,
     kind: otpInfo ? "text" : kind,
     text: raw.text ?? raw.preview_text ?? otpInfo?.code ?? "",
     source: raw.source ?? raw.origin_device_name ?? (fromDesktop ? "UniSync Desktop" : "Browser"),
     space: itemSpace(raw),
-    createdAt: raw.createdAt ?? raw.created ?? raw.created_ms ?? Date.now(),
-    updatedAt: raw.updatedAt ?? raw.updated ?? raw.updated_ms ?? raw.createdAt ?? Date.now(),
+    createdAt,
+    updatedAt,
+    copiedAt: raw.copied_ms ?? raw.copiedAt ?? createdAt,
     otpInfo: raw.otpDismissed ? undefined : otpInfo,
     expiresAtMs: raw.otpDismissed ? undefined : expiresAtMs,
     fromDesktop: Boolean(fromDesktop || raw.fromDesktop),
@@ -357,7 +360,8 @@ function rebuildAllItems() {
   merged.sort(
     (a, b) =>
       Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
-      (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt),
+      b.copiedAt - a.copiedAt ||
+      (b.copied_logical ?? 0) - (a.copied_logical ?? 0),
   );
   all = merged;
 }
@@ -1295,7 +1299,7 @@ function render() {
       tBadge.dataset.otpExpires = String(item.expiresAtMs);
       rowR.append(tBadge);
     } else {
-      rowR.append(el("time", "row-t", formatAge(item.updatedAt ?? item.createdAt, now)));
+      rowR.append(el("time", "row-t", formatAge(item.copiedAt, now)));
     }
 
     rowR.append(buildReceiptWidget(item, receipt));

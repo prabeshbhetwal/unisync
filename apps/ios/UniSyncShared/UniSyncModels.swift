@@ -437,10 +437,13 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     public var tags: [String] = []
     public var originDeviceId: String? = nil
     public var updatedDeviceId: String? = nil
+    public var copiedDeviceId: String? = nil
     public var sourceDevice = "This device"
     public var sourceApp: String? = nil
     public var createdAt = Date()
     public var updatedAt = Date()
+    public var copiedAt = Date()
+    public var copiedLogical: UInt32 = 0
     public var cached = true
     public var keptOffline = false
     public var ackedPeerIds: [String] = []
@@ -462,8 +465,8 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     public var detectedEntities: [DetectedEntity] = []
 
     enum CodingKeys: String, CodingKey {
-        case id, type, text, pinned, tags, originDeviceId, updatedDeviceId
-        case sourceDevice, sourceApp, createdAt, updatedAt, cached, keptOffline, ackedPeerIds, gatedPeerIds
+        case id, type, text, pinned, tags, originDeviceId, updatedDeviceId, copiedDeviceId
+        case sourceDevice, sourceApp, createdAt, updatedAt, copiedAt, copiedLogical, cached, keptOffline, ackedPeerIds, gatedPeerIds
         case byteSize, data, fileName, mimeType, codeLanguage, ocrText, urlTitle
         case imageWidth, imageHeight, clipboardHTML, clipboardRTF
         case otpInfo, expiresAtMs, smartLens, detectedEntities
@@ -477,10 +480,13 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         tags: [String] = [],
         originDeviceId: String? = nil,
         updatedDeviceId: String? = nil,
+        copiedDeviceId: String? = nil,
         sourceDevice: String = "This device",
         sourceApp: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date? = nil,
+        copiedAt: Date? = nil,
+        copiedLogical: UInt32 = 0,
         cached: Bool = true,
         keptOffline: Bool = false,
         ackedPeerIds: [String] = [],
@@ -508,10 +514,13 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.tags = tags
         self.originDeviceId = originDeviceId
         self.updatedDeviceId = updatedDeviceId
+        self.copiedDeviceId = copiedDeviceId
         self.sourceDevice = sourceDevice
         self.sourceApp = sourceApp
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
+        self.copiedAt = copiedAt ?? createdAt
+        self.copiedLogical = copiedLogical
         self.cached = cached
         self.keptOffline = keptOffline
         self.ackedPeerIds = ackedPeerIds
@@ -542,11 +551,14 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         self.originDeviceId = try c.decodeIfPresent(String.self, forKey: .originDeviceId)
         self.updatedDeviceId = try c.decodeIfPresent(String.self, forKey: .updatedDeviceId)
+        self.copiedDeviceId = try c.decodeIfPresent(String.self, forKey: .copiedDeviceId)
         self.sourceDevice = try c.decodeIfPresent(String.self, forKey: .sourceDevice) ?? "This device"
         self.sourceApp = try c.decodeIfPresent(String.self, forKey: .sourceApp)
         let created = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.createdAt = created
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? created
+        self.copiedAt = try c.decodeIfPresent(Date.self, forKey: .copiedAt) ?? created
+        self.copiedLogical = try c.decodeIfPresent(UInt32.self, forKey: .copiedLogical) ?? 0
         self.cached = try c.decodeIfPresent(Bool.self, forKey: .cached) ?? true
         self.keptOffline = try c.decodeIfPresent(Bool.self, forKey: .keptOffline) ?? false
         self.gatedPeerIds = try c.decodeIfPresent([String].self, forKey: .gatedPeerIds) ?? []
@@ -689,7 +701,13 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         return parts.isEmpty ? "Token contents" : parts.joined(separator: " · ")
     }
 
-    /// Promotes a re-copied clip into canonical history order (`pinned DESC, updatedAt DESC`) without duplicates.
+    public func wasCopiedAfter(_ other: PasteItem) -> Bool {
+        if copiedAt != other.copiedAt { return copiedAt > other.copiedAt }
+        if copiedLogical != other.copiedLogical { return copiedLogical > other.copiedLogical }
+        return id.uuidString > other.id.uuidString
+    }
+
+    /// Puts a changed clip into canonical history order without duplicates.
     public static func promoteInList(_ items: [PasteItem], promoted: PasteItem) -> [PasteItem] {
         var next = items.filter { $0.id != promoted.id }
         next.insert(promoted, at: 0)
@@ -697,8 +715,47 @@ public struct PasteItem: Identifiable, Codable, Hashable, Sendable {
             if lhs.pinned != rhs.pinned {
                 return lhs.pinned && !rhs.pinned
             }
-            return lhs.updatedAt > rhs.updatedAt
+            return lhs.wasCopiedAfter(rhs)
         }
+    }
+
+    /// Advances a locally recopied item strictly past both `now` and the current
+    /// maximum `copiedAt` in `items` (so identical or future timestamps still move
+    /// the recopied clip to the top of its pinned partition without mutating `createdAt`).
+    public static func promoteRecopied(
+        in items: [PasteItem],
+        itemID: UUID,
+        pendingUndo: [PasteItem] = [],
+        now: Date = Date()
+    ) -> [PasteItem] {
+        guard var promoted = items.first(where: { $0.id == itemID }) else {
+            return items
+        }
+        let latest = (items + pendingUndo).max { lhs, rhs in
+            if lhs.copiedAt != rhs.copiedAt { return lhs.copiedAt < rhs.copiedAt }
+            return lhs.copiedLogical < rhs.copiedLogical
+        }
+        let latestCopiedAt = latest?.copiedAt ?? promoted.copiedAt
+        let nextCopiedAt: Date
+        let nextLogical: UInt32
+        if now > latestCopiedAt {
+            nextCopiedAt = now
+            nextLogical = 0
+        } else {
+            let advanced = latestCopiedAt.addingTimeInterval(0.001)
+            if advanced > latestCopiedAt {
+                nextCopiedAt = advanced
+                nextLogical = 0
+            } else {
+                nextCopiedAt = latestCopiedAt
+                let baseLogical = latest?.copiedLogical ?? promoted.copiedLogical
+                nextLogical = baseLogical < UInt32.max ? baseLogical + 1 : UInt32.max
+            }
+        }
+        promoted.copiedAt = nextCopiedAt
+        promoted.copiedLogical = nextLogical
+        promoted.updatedAt = max(promoted.updatedAt, nextCopiedAt)
+        return promoteInList(items, promoted: promoted)
     }
 }
 

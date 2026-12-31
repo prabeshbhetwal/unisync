@@ -924,6 +924,7 @@ internal data class CopiedStackUiState(
     val pickerLoading: Boolean = false,
     val pickerQuery: String = "",
     val pickerFilter: ClipFilter = ClipFilter.ALL,
+    val pickerPinnedOnly: Boolean = false,
 )
 
 /**
@@ -970,6 +971,11 @@ internal class CopiedStackController(
 
     suspend fun updatePickerFilter(filter: ClipFilter) {
         _uiState.update { it.copy(pickerFilter = filter) }
+        if (_uiState.value.pickerOpen) updatePickerQuery(_uiState.value.pickerQuery)
+    }
+
+    suspend fun togglePickerPinned() {
+        _uiState.update { it.copy(pickerPinnedOnly = !it.pickerPinnedOnly) }
         if (_uiState.value.pickerOpen) updatePickerQuery(_uiState.value.pickerQuery)
     }
 
@@ -1600,7 +1606,8 @@ internal class CopiedStackController(
         val search = searchSeq.incrementAndGet()
         // shortcut: the engine can't filter by type here, so look through its maximum of 500 clips.
         // Pass the type to the engine if people keep longer histories and miss older ones.
-        val limit = if (_uiState.value.pickerFilter == ClipFilter.ALL) 120 else 500
+        val picker = _uiState.value
+        val limit = if (picker.pickerFilter == ClipFilter.ALL && !picker.pickerPinnedOnly) 120 else 500
         val clips = historySource.searchHistory(query, limit)
         val state = _uiState.value
         if (securityEpoch.get() == expectedEpoch && searchSeq.get() == search &&
@@ -2381,10 +2388,10 @@ internal fun CopiedStackScreenBody(
     }
 
     if (ui.pickerOpen && !session.locked) {
-        val visibleHistory = remember(historyClips, pendingDeletes, ui.pickerFilter, nowMs / 1_000L) {
+        val visibleHistory = remember(historyClips, pendingDeletes, ui.pickerFilter, ui.pickerPinnedOnly, nowMs / 1_000L) {
             historyClips
                 .filter { it.id !in pendingDeletes && !it.isExpired(nowMs) }
-                .filter { ui.pickerFilter.matches(it) }
+                .filter { ui.pickerFilter.matches(it) && (!ui.pickerPinnedOnly || it.isPinned) }
         }
         ClipPickerBottomSheet(
             clips = visibleHistory,
@@ -2392,11 +2399,13 @@ internal fun CopiedStackScreenBody(
             queuedCount = session.count,
             query = ui.pickerQuery,
             filter = ui.pickerFilter,
+            pinnedOnly = ui.pickerPinnedOnly,
             loading = ui.pickerLoading,
             busy = ui.busy,
             nowMs = nowMs,
             onQueryChange = { q -> scope.launch { controller.updatePickerQuery(q) } },
             onFilterChange = { filter -> scope.launch { controller.updatePickerFilter(filter) } },
+            onTogglePinned = { scope.launch { controller.togglePickerPinned() } },
             onToggleClip = { item -> scope.launch { controller.toggleClipInStack(item.id) } },
             onCaptureNow = actions::captureNow,
             onDismiss = controller::closePicker,
@@ -2895,11 +2904,13 @@ private fun ClipPickerBottomSheet(
     queuedCount: Int,
     query: String,
     filter: ClipFilter,
+    pinnedOnly: Boolean,
     loading: Boolean,
     busy: Boolean,
     nowMs: Long,
     onQueryChange: (String) -> Unit,
     onFilterChange: (ClipFilter) -> Unit,
+    onTogglePinned: () -> Unit,
     onToggleClip: (PasteItem) -> Unit,
     onCaptureNow: () -> Unit,
     onDismiss: () -> Unit,
@@ -2959,8 +2970,8 @@ private fun ClipPickerBottomSheet(
             UniSyncFilterChips(
                 options = ClipFilter.contentFilters,
                 overflow = true,
-                pinned = filter == ClipFilter.PINNED,
-                onTogglePinned = { onFilterChange(if (filter == ClipFilter.PINNED) ClipFilter.ALL else ClipFilter.PINNED) },
+                pinned = pinnedOnly,
+                onTogglePinned = onTogglePinned,
                 selected = filter,
                 label = { it.label },
                 onSelect = onFilterChange,
@@ -2988,7 +2999,7 @@ private fun ClipPickerBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = if (query.isNotBlank() || filter != ClipFilter.ALL) {
+                        text = if (query.isNotBlank() || filter != ClipFilter.ALL || pinnedOnly) {
                             "No matching clips in clipboard history"
                         } else {
                             "No clips in clipboard history yet"
@@ -3080,7 +3091,7 @@ private fun ClipPickerBottomSheet(
                                     kind.label,
                                     item.originDeviceName.takeIf { it.isNotBlank() },
                                     if (item.isAttachment) formatBytes(item.totalSizeBytes) else null,
-                                    relativeTime(item.updatedMs, nowMs),
+                                    relativeTime(item.copiedMs, nowMs),
                                 )
                                 Text(
                                     text = subParts.joinToString(" · "),

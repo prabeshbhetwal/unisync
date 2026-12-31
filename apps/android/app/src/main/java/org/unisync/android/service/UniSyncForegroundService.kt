@@ -56,6 +56,7 @@ import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.ui.state.previewIsWholeText
 import org.unisync.android.clipboard.canReadNewScreenshots
 import org.unisync.android.clipboard.ScreenshotStatus
+import org.unisync.android.clipboard.clearRevokedScreenshotAccess
 import org.unisync.android.clipboard.watchScreenshots
 import org.unisync.android.clipboard.IncomingClipNotification
 import org.unisync.android.clipboard.IncomingPasteQueue
@@ -121,14 +122,20 @@ class UniSyncForegroundService : Service() {
     private val teamOffersGuard = Mutex()
     private var shizuku: ShizukuCapture? = null
     private var screenshots: Job? = null
+    private val screenshotObserver = Mutex()
 
     private fun canWatchScreenshots() = !destroyed.get() && screenInteractive &&
         engineState.value == EngineState.READY && !isStoppedByUser(this) &&
         UniSyncPrefs.screenshots(this) && UniSyncPrefs.automaticClipboardSync(this) &&
         canReadNewScreenshots(this)
 
+    // SCREEN_ON can precede both the interactive flag and keyguard dismissal.
+    private fun screenshotsLocked() =
+        getSystemService(PowerManager::class.java)?.isInteractive != true || isPhoneLocked(this)
+
     @Synchronized
     private fun refreshScreenshots(restart: Boolean = false, afterUnlock: Boolean = false) {
+        clearRevokedScreenshotAccess(this)
         val enabled = canWatchScreenshots()
         if (!enabled || restart || (afterUnlock && screenshotStatus.value == ScreenshotStatus.WAITING_FOR_UNLOCK)) {
             screenshots?.cancel()
@@ -136,14 +143,20 @@ class UniSyncForegroundService : Service() {
             mutableScreenshotStatus.value = ScreenshotStatus.PAUSED
         }
         if (enabled && screenshots?.isActive != true) {
-            val unlockedAt = if (isPhoneLocked(this)) null else System.currentTimeMillis()
+            val unlockedAt = if (screenshotsLocked()) null else System.currentTimeMillis()
             screenshots = scope.launch {
                 val session = coroutineContext[Job]
                 fun report(status: ScreenshotStatus) = synchronized(this@UniSyncForegroundService) {
                     if (screenshots === session) mutableScreenshotStatus.value = status
                 }
                 try {
-                    watchScreenshots(applicationContext, unlockedAt, status = ::report, enabled = ::canWatchScreenshots)
+                    // Wait for a cancelled provider read to finish before changing capture windows.
+                    screenshotObserver.withLock {
+                        watchScreenshots(
+                            applicationContext, unlockedAt, locked = ::screenshotsLocked,
+                            status = ::report, enabled = ::canWatchScreenshots
+                        )
+                    }
                 } finally {
                     report(ScreenshotStatus.PAUSED)
                 }
@@ -289,7 +302,7 @@ class UniSyncForegroundService : Service() {
                     updateMulticastLock()
                 }
                 Intent.ACTION_USER_PRESENT -> {
-                    screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive == true
+                    if (getSystemService(PowerManager::class.java)?.isInteractive == true) screenInteractive = true
                     refreshScreenshots(afterUnlock = true)
                     shizuku?.refresh()
                     refreshWifiState()
@@ -373,6 +386,10 @@ class UniSyncForegroundService : Service() {
         }
 
         UniSyncPrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener)
+
+        scope.launch(Dispatchers.Main.immediate) {
+            engineState.collect { refreshScreenshots() }
+        }
 
         scope.launch(Dispatchers.Main.immediate) {
             shizukuRequests.collect { refreshShizuku(permissionRequested.getAndSet(false)) }
@@ -563,10 +580,12 @@ class UniSyncForegroundService : Service() {
                     delay(150)
                     val transfers = SendStageManager.refreshTransfers(this@UniSyncForegroundService)
                     if (transfers == null) {
-                        powerLocks?.setDirectTransferActive(SendStageManager.hasActiveStaging())
+                        powerLocks?.setDirectTransferActive(SendStageManager.isPreparingSend())
                         return@collect
                     }
-                    val activeDirect = SendStageManager.hasActiveStaging() ||
+                    // A failed resumable send retains its originals while waiting
+                    // for reconnect, but does not need a CPU or Wi-Fi lock.
+                    val activeDirect = SendStageManager.isPreparingSend() ||
                         transfers.any { isActiveDirectTransferStatus(it.status) }
                     powerLocks?.setDirectTransferActive(activeDirect)
 
@@ -628,6 +647,7 @@ class UniSyncForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             setStoppedByUser(this, true)
+            refreshScreenshots()
             markStopped()
             cancelTaskRemovedRecovery(applicationContext)
             stopSelf(startId)
@@ -687,12 +707,18 @@ class UniSyncForegroundService : Service() {
                 mutableEngineState.compareAndSet(EngineState.STARTING, EngineState.READY)
                 launch(Dispatchers.IO) { org.unisync.android.ui.screens.MailCodes.resume(applicationContext) }
                 refreshShizuku()
-                refreshScreenshots()
                 // Initial network and resume callbacks can arrive before native startup.
                 scheduleConnectivityRefresh()
-                while (isActive) {
-                    runCatching { ClipboardCapture.cleanupImports() }
-                    delay(5 * 60 * 1_000L)
+                withContext(Dispatchers.IO) {
+                    while (isActive) {
+                        runCatching { ClipboardCapture.cleanupImports() }
+                        delay(5 * 60 * 1_000L)
+                        // An idle engine may emit no further events after a peer disappears.
+                        // Keep the staging lock, native reads and file removal off the UI thread.
+                        if (SendStageManager.hasActiveStaging()) {
+                            runCatching { SendStageManager.refreshTransfers(applicationContext) }
+                        }
+                    }
                 }
             }
         }

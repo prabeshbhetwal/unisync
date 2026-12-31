@@ -408,8 +408,10 @@ class BackgroundSurvivalTest {
     // -------------------------------------------------------------------------
 
     @Test
+    @Suppress("DEPRECATION") // turnScreenOn also sends a broadcast, which would mask the missing-event case.
     fun screenshotServiceRecoversAfterScreenOnWithoutUserPresentAndStopsWhenDisabled() {
         val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
+        val power = shadowOf(context.getSystemService(PowerManager::class.java))
         shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.READ_MEDIA_IMAGES)
         UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_SCREENSHOTS, true)
         val queries = AtomicInteger()
@@ -431,10 +433,12 @@ class BackgroundSurvivalTest {
         try {
             setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
             service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_OFF))
-            keyguard.setIsDeviceLocked(true)
+            power.setIsInteractive(false)
             service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_ON))
             awaitStatus(ScreenshotStatus.WAITING_FOR_UNLOCK)
             assertEquals(0, queries.get())
+            keyguard.setIsDeviceLocked(true)
+            power.setIsInteractive(true)
             keyguard.setKeyguardLocked(true)
             keyguard.setIsDeviceLocked(false)
             Thread.sleep(250)
@@ -521,7 +525,8 @@ class BackgroundSurvivalTest {
             service.onTaskRemoved(Intent(Intent.ACTION_MAIN))
             val scheduled = shadowOf(alarmManager).scheduledAlarms
             assertEquals(1, scheduled.size)
-            @Suppress("DEPRECATION") // Robolectric 4.14 exposes the PendingIntent only through this field.
+            // Robolectric 4.14 exposes the PendingIntent only through this field.
+            @Suppress("DEPRECATION")
             val alarmOp = requireNotNull(scheduled.single().operation)
             val alarmIntent = shadowOf(alarmOp).savedIntent
             assertEquals(ServiceRestartReceiver::class.java.name, alarmIntent.component?.className)

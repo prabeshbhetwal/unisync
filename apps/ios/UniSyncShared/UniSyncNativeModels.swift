@@ -6,17 +6,20 @@ public struct NativeResult<Value: Decodable & Sendable>: Decodable, Sendable {
     public let data: Value?
     public let error: String?
     public let unconfirmed: Bool?
+    public let attempt_id: String?
 
     public init(
         ok: Bool,
         data: Value? = nil,
         error: String? = nil,
-        unconfirmed: Bool? = nil
+        unconfirmed: Bool? = nil,
+        attempt_id: String? = nil
     ) {
         self.ok = ok
         self.data = data
         self.error = error
         self.unconfirmed = unconfirmed
+        self.attempt_id = attempt_id
     }
 }
 
@@ -26,6 +29,9 @@ struct NativeRecord: Decodable, Sendable {
     let origin_device_name: String
     let created_ms: Double
     let updated_ms: Double?
+    let copied_ms: Double?
+    let copied_logical: UInt32?
+    let copied_device_id: String?
     let updated_device_id: String?
     let primary_type: String
     let preview_text: String
@@ -72,10 +78,13 @@ struct NativeRecord: Decodable, Sendable {
             tags: tags,
             originDeviceId: origin_device_id,
             updatedDeviceId: updated_device_id,
+            copiedDeviceId: copied_device_id,
             sourceDevice: origin_device_name,
             sourceApp: source_app_name,
             createdAt: createdDate,
             updatedAt: updatedDate,
+            copiedAt: Date(timeIntervalSince1970: (copied_ms ?? created_ms) / 1000),
+            copiedLogical: copied_logical ?? 0,
             cached: blob_cached,
             keptOffline: kept_offline ?? false,
             ackedPeerIds: acked_peer_ids ?? [],

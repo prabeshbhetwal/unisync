@@ -247,12 +247,12 @@ fn apply(engine: &UniSyncEngine, op: &str, args: &Value) -> Result<Value, &'stat
                 .filter(|t| t.is_terminal())
                 .map(|t| t.transfer_id)
                 .collect();
-            engine.clear_finished_transfers();
+            let cleared = engine.clear_finished_transfers();
             let remaining = ids
                 .iter()
                 .filter(|id| engine.get_transfer(**id).is_some())
                 .count();
-            json!({"cleared_count": ids.len() - remaining, "uncleared_count": remaining})
+            json!({"cleared_count": cleared.len(), "uncleared_count": remaining, "cleared_ids": cleared})
         }
         "reset_pairing_lockout" => {
             engine.reset_pairing_lockout();

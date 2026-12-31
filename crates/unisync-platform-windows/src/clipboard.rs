@@ -2844,6 +2844,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Image,
             content_hash: [0xAB; 32],
             representations: vec![PasteRepresentation {
@@ -2889,6 +2890,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Image,
             content_hash: [0xCD; 32],
             representations: vec![PasteRepresentation {
@@ -2928,6 +2930,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Image,
             content_hash: tiff_hash,
             representations: vec![PasteRepresentation {
@@ -3006,6 +3009,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::File,
             content_hash: [0x55; 32],
             representations: vec![PasteRepresentation {
@@ -3369,6 +3373,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: [0x42; 32],
             representations: vec![PasteRepresentation {
@@ -4162,6 +4167,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: [0x77; 32],
             representations: vec![PasteRepresentation {
@@ -4319,6 +4325,7 @@ mod tests {
             origin_device_id: dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::File,
             content_hash: [0x99; 32],
             representations: vec![PasteRepresentation {
@@ -4431,6 +4438,7 @@ mod tests {
             origin_device_id: remote_dev,
             created_hlc: hlc,
             updated_hlc: hlc,
+            copied_hlc: None,
             primary_type: PasteType::Text,
             content_hash: [0x42; 32],
             representations: vec![PasteRepresentation {

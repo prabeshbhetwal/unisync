@@ -580,10 +580,39 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
 
     // MARK: - Unlimited-Size Direct File Transfer (SendAnywhere / LocalSend)
 
-    public func sendFiles(toPeerId peerId: String, filePaths: [String], note: String? = nil) -> String {
+    private struct ClipTransferSourcesPayload: Encodable, Sendable {
+        let paths: [String]
+        let item_ids: [String]
+    }
+
+    /// Encodes the `paths_json` parameter for `unisync_ffi_send_files`:
+    /// - External file sends (`sourceItemIDs` empty) pass a JSON array of paths: `["/path/a", ...]`.
+    /// - Stored clipboard clip sends and retries pass `{"item_ids":["uuid",...],"paths":["/path/a",...]}`
+    ///   so Rust core can perform fresh Space and recipient checks at offer time.
+    public static func encodeTransferSourcesJSON(filePaths: [String], sourceItemIDs: [UUID] = []) -> String {
+        var seen = Set<UUID>()
+        let uniqueIDs = sourceItemIDs
+            .filter { seen.insert($0).inserted }
+            .map { $0.uuidString.lowercased() }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        if uniqueIDs.isEmpty {
+            let data = (try? encoder.encode(filePaths)) ?? Data("[]".utf8)
+            return String(decoding: data, as: UTF8.self)
+        }
+        let payload = ClipTransferSourcesPayload(paths: filePaths, item_ids: uniqueIDs)
+        let data = (try? encoder.encode(payload)) ?? Data(#"{"item_ids":[],"paths":[]}"#.utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public func sendFiles(
+        toPeerId peerId: String,
+        filePaths: [String],
+        note: String? = nil,
+        sourceItemIDs: [UUID] = []
+    ) -> String {
         #if UNISYNC_FFI_LINKED
-        let jsonData = (try? JSONSerialization.data(withJSONObject: filePaths)) ?? Data("[]".utf8)
-        let pathsJson = String(data: jsonData, encoding: .utf8) ?? "[]"
+        let pathsJson = Self.encodeTransferSourcesJSON(filePaths: filePaths, sourceItemIDs: sourceItemIDs)
         return peerId.withCString { pPtr in
             pathsJson.withCString { jPtr in
                 if let note {

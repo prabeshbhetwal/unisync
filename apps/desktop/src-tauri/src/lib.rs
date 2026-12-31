@@ -34,6 +34,7 @@ use unisync_protocol::{
 };
 use uuid::Uuid;
 
+mod clip_send;
 mod event_pump;
 mod file_actions;
 mod hotkeys;
@@ -432,6 +433,9 @@ pub(crate) struct PasteItemDto {
     origin_device_name: String,
     created_ms: u64,
     updated_ms: u64,
+    updated_logical: u32,
+    copied_ms: u64,
+    copied_logical: u32,
     primary_type: String,
     preview_text: String,
     html_content: Option<String>,
@@ -948,6 +952,7 @@ pub(crate) struct AppState {
     pending_ui_refresh: AtomicBool,
     update_install_lock: Arc<tokio::sync::Mutex<()>>,
     recent_local_downloads: Mutex<VecDeque<PathBuf>>,
+    clip_send_staging: tokio::sync::RwLock<()>,
     local_path_selections: Mutex<HashSet<PathBuf>>,
     startup_notices: Mutex<Vec<String>>,
     last_external_paste_target: Mutex<Option<paste_target::PasteTarget>>,
@@ -3234,6 +3239,9 @@ fn record_to_dto_with_origin(
         origin_device_name,
         created_ms: rec.created_hlc.physical_ms,
         updated_ms: rec.updated_hlc.physical_ms,
+        updated_logical: rec.updated_hlc.logical,
+        copied_ms: rec.last_copied_hlc().physical_ms,
+        copied_logical: rec.last_copied_hlc().logical,
         primary_type: format!("{:?}", rec.primary_type),
         preview_text: rec.plain_text_preview().unwrap_or_default(),
         html_content,
@@ -4280,6 +4288,7 @@ fn plain_clipboard_record(device: DeviceId, value: String) -> PasteRecord {
         origin_device_id: device,
         created_hlc: stamp,
         updated_hlc: stamp,
+        copied_hlc: None,
         primary_type: PasteType::Text,
         content_hash: [0; 32],
         representations: vec![PasteRepresentation {
@@ -7170,6 +7179,7 @@ fn schedule_changed_dispatch(app: &AppHandle, state: &Arc<AppState>, immediate: 
 struct TauriEventPumpSink {
     app: AppHandle,
     state: Arc<AppState>,
+    transfer_receipts_since_ms: u64,
 }
 
 async fn supervise_event_pump(
@@ -7354,24 +7364,31 @@ impl event_pump::EventPumpSink for TauriEventPumpSink {
 
     fn on_transfer_updated(&self, snap: TransferSnapshot) {
         let dto = FileTransferDto::from(&snap);
-        let _ = self.app.emit("unisync://transfer", dto);
-    }
-
-    fn on_live_transfer_updated(&self, snap: TransferSnapshot) {
-        if snap.direction != TransferDirection::Incoming
-            || snap.status != TransferStatus::Completed
-            || snap.saved_paths.is_empty()
-        {
-            self.on_transfer_updated(snap);
+        let save_dir = snap.save_dir.as_ref().filter(|_| {
+            snap.direction == TransferDirection::Incoming
+                && snap.status == TransferStatus::Completed
+                && !snap.saved_paths.is_empty()
+                && snap.updated_at_ms >= self.transfer_receipts_since_ms
+        });
+        let Some(save_dir) = save_dir.cloned() else {
+            let _ = self.app.emit("unisync://transfer", dto);
             return;
-        }
+        };
         let app = self.app.clone();
         let dir = self.state.data_dir.clone();
-        let dto = FileTransferDto::from(&snap);
         tauri::async_runtime::spawn_blocking(move || {
             let mut could_not_mark = false;
             for path in &snap.saved_paths {
-                if file_actions::mark_received(path).is_err() {
+                // A file may have been moved or replaced between completion and lag recovery.
+                if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
+                    continue;
+                }
+                let validated = native_security::validate_local_path_in_roots(
+                    &path.to_string_lossy(),
+                    std::slice::from_ref(&save_dir),
+                    &[],
+                );
+                if validated.is_ok_and(|path| file_actions::mark_received(&path).is_err()) {
                     could_not_mark = true;
                 }
             }
@@ -7601,6 +7618,7 @@ pub fn run() {
                     );
                 }
             }
+            let transfer_receipts_since_ms = paste_stack::now_unix_ms() as u64;
             let engine = tauri::async_runtime::block_on(UniSyncEngine::start(cfg))
                 .map_err(|e| format!("failed to start UniSyncEngine: {e}"))?;
             let event_receiver = engine.subscribe();
@@ -7843,6 +7861,7 @@ pub fn run() {
                 pending_ui_refresh: AtomicBool::new(false),
                 update_install_lock: Arc::new(tokio::sync::Mutex::new(())),
                 recent_local_downloads: Mutex::new(VecDeque::new()),
+                clip_send_staging: tokio::sync::RwLock::new(()),
                 local_path_selections: Mutex::new(HashSet::new()),
                 startup_notices: Mutex::new(startup_notices),
                 last_external_paste_target: Mutex::new(None),
@@ -7931,11 +7950,14 @@ pub fn run() {
             // (24h general bundles) plus dedicated `15m` drag-staging GC (`CD-15`).
             {
                 let staging_root = data_dir.join("staging");
+                let state = Arc::downgrade(&app_state);
                 let gc_task = tauri::async_runtime::spawn(async move {
                     loop {
                         let root = staging_root.clone();
+                        let state = state.clone();
                         let pruned = tokio::task::spawn_blocking(move || {
                             native_security::prune_stale_staging_dirs(&root, STAGING_TTL)
+                                + state.upgrade().map_or(0, |state| clip_send::prune_staging(&state))
                         })
                         .await
                         .unwrap_or(0);
@@ -8071,6 +8093,7 @@ pub fn run() {
                 let sink = TauriEventPumpSink {
                     app: handle.clone(),
                     state: app_state.clone(),
+                    transfer_receipts_since_ms,
                 };
                 let ev_task =
                     tauri::async_runtime::spawn(supervise_event_pump(event_receiver, sink));
@@ -8499,6 +8522,7 @@ pub fn run() {
             list_items,
             get_item,
             sync_clip_to_peer,
+            clip_send::send_clips_to_peer,
             get_image,
             file_image_page,
             file_item_action,

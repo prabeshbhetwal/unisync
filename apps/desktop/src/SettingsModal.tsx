@@ -900,6 +900,7 @@ export interface SettingsModalProps {
   hotkeySyncManagedByHost?: boolean;
   onClipboardPolicyChange: (next: ClipboardDownloadPolicyState) => void;
   transfers: FileTransferDto[];
+  onRefreshTransfers?: () => Promise<void>;
   plugins: PluginDto[];
   onRefreshPlugins: () => Promise<void>;
   updateInfo: UpdateCheckDto | null;
@@ -966,6 +967,7 @@ export function SettingsModal({
   hotkeySyncManagedByHost = false,
   onClipboardPolicyChange,
   transfers,
+  onRefreshTransfers,
   plugins,
   onRefreshPlugins,
   updateInfo,
@@ -1173,6 +1175,20 @@ export function SettingsModal({
   useEffect(() => {
     if (isOpen) setTab(initialTab);
   }, [isOpen, initialTab]);
+
+  useEffect(() => {
+    if (isOpen && tab === "transfers") void onRefreshTransfers?.();
+  }, [isOpen, tab, onRefreshTransfers]);
+
+  async function runTransfer(action: () => Promise<unknown>) {
+    // An offer may have expired or been cancelled on the sender before the
+    // user responded. Reconcile the list even when the command was rejected.
+    try {
+      await run(action);
+    } finally {
+      await onRefreshTransfers?.();
+    }
+  }
 
   useEffect(() => { setDeviceName(status.device_name); }, [status.device_name]);
   useEffect(() => { setTtlDays(String(status.media_ttl_days)); }, [status.media_ttl_days]);
@@ -1448,8 +1464,12 @@ export function SettingsModal({
     updateProgress && updateProgress.total_bytes > 0
       ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100))
       : 0;
+  // The receiver keeps an accepted, interrupted download for resume until cancelled.
+  const interruptedDownload = (t: FileTransferDto) =>
+    t.direction === "incoming" && t.status === "failed" && t.save_dir != null && t.total_files > 0;
   const finishedTransfers = transfers.filter(
-    t => t.status === "completed" || t.status === "declined" || t.status === "cancelled" || t.status === "failed",
+    t => t.status === "completed" || t.status === "declined" || t.status === "cancelled" ||
+      (t.status === "failed" && !interruptedDownload(t)),
   ).length;
   const strength = backupMode === "export" ? passphraseStrength(backupPassphrase) : null;
 
@@ -2396,7 +2416,7 @@ export function SettingsModal({
                       <div className="ws-section-head">
                         <strong style={{ fontSize: 12 }}>Transfers ({transfers.length})</strong>
                         {finishedTransfers > 0 && (
-                          <button type="button" className="btn xs" onClick={() => void run(() => api.clearFinishedTransfers())}>
+                          <button type="button" className="btn xs" onClick={() => void runTransfer(() => api.clearFinishedTransfers())}>
                             Clear finished
                           </button>
                         )}
@@ -2431,12 +2451,12 @@ export function SettingsModal({
                               <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
                                 {t.direction === "incoming" && t.status === "offered" && (
                                   <>
-                                    <button type="button" className="btn xs pri" onClick={() => void run(() => api.acceptTransfer(t.transfer_id))}>Accept</button>
-                                    <button type="button" className="btn xs" onClick={() => void run(() => api.declineTransfer(t.transfer_id, "Declined"))}>Decline</button>
+                                    <button type="button" className="btn xs pri" onClick={() => void runTransfer(() => api.acceptTransfer(t.transfer_id))}>Accept</button>
+                                    <button type="button" className="btn xs" onClick={() => void runTransfer(() => api.declineTransfer(t.transfer_id, "Declined"))}>Decline</button>
                                   </>
                                 )}
-                                {(t.status === "transferring" || (t.direction === "outgoing" && t.status === "offered")) && (
-                                  <button type="button" className="btn xs" onClick={() => void run(() => api.cancelTransfer(t.transfer_id, "Cancelled"))}>Cancel</button>
+                                {(t.status === "transferring" || (t.direction === "outgoing" && t.status === "offered") || interruptedDownload(t)) && (
+                                  <button type="button" className="btn xs" onClick={() => void runTransfer(() => api.cancelTransfer(t.transfer_id, "Cancelled"))}>Cancel</button>
                                 )}
                                 {t.status === "completed" && firstSaved && (
                                   <>

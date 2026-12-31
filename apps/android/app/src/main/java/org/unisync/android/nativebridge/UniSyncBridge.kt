@@ -16,9 +16,11 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.unisync.android.BuildConfig
+import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.mimeForName
 import org.unisync.android.security.AndroidKeystoreVault
 import java.util.concurrent.atomic.AtomicLong
+import java.util.function.LongSupplier
 import kotlin.collections.IndexedValue
 
 data class PasteItem(
@@ -53,7 +55,10 @@ data class PasteItem(
     val imageFiles: List<IndexedValue<String>> = emptyList(),
     val updatedLogical: Long = 0,
     val textSpilled: Boolean? = null,
-    val manifestSpilled: Boolean = false
+    val manifestSpilled: Boolean = false,
+    // updatedMs tracks all changes, including pin, tag, deletion and restore.
+    val copiedMs: Long = createdMs,
+    val copiedLogical: Long = 0
 ) {
     val isAttachment: Boolean get() = primaryType == "File" || primaryType == "Image"
     val isOtp: Boolean get() = otpInfo != null
@@ -339,7 +344,12 @@ object UniSyncBridge {
     ): String
 
     private external fun nativeCaptureImage(bytes: ByteArray, mimeType: String, sourceApp: String): String
-    private external fun nativeCaptureScreenshot(bytes: ByteArray, mimeType: String, share: Boolean): String
+    private external fun nativeCaptureScreenshot(
+        bytes: ByteArray, mimeType: String, share: Boolean, previous: String?, historyAtMs: LongSupplier
+    ): String
+    private external fun nativeCaptureScreenshotFile(
+        path: String, mimeType: String, share: Boolean, thumbnail: ByteArray?, previous: String?, historyAtMs: LongSupplier
+    ): String
     private external fun nativeCaptureImageFile(path: String, mimeType: String, sourceApp: String, teamOnly: Boolean): String
     private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String, teamOnly: Boolean): String
     private external fun nativeCleanupClipboardImports(): String
@@ -537,6 +547,11 @@ object UniSyncBridge {
             nativeWorkspace(operation, args.toString())
         }
         val data = resultData(raw)
+        if (operation.trim() == "controls.clear_finished_transfers") {
+            data.optJSONArray("cleared_ids")?.let { cleared ->
+                SendStageManager.releaseCleared((0 until cleared.length()).mapTo(mutableSetOf()) { cleared.getString(it) })
+            }
+        }
         if (shouldBumpStateVersion(operation)) bumpStateVersion()
         return data
     }
@@ -580,9 +595,20 @@ object UniSyncBridge {
         return res
     }
 
-    internal fun captureScreenshot(bytes: ByteArray, mime: String, share: Boolean): JSONObject {
+    internal fun captureScreenshot(
+        bytes: ByteArray, mime: String, share: Boolean, previous: String?, historyAtMs: LongSupplier
+    ): JSONObject {
         ensureLoaded()
-        val result = JSONObject(nativeCaptureScreenshot(bytes, mime, share))
+        val result = JSONObject(nativeCaptureScreenshot(bytes, mime, share, previous, historyAtMs))
+        if (result.optBoolean("ok")) bumpStateVersion()
+        return result
+    }
+
+    internal fun captureScreenshotFile(
+        path: String, mime: String, share: Boolean, thumbnail: ByteArray?, previous: String?, historyAtMs: LongSupplier
+    ): JSONObject {
+        ensureLoaded()
+        val result = JSONObject(nativeCaptureScreenshotFile(path, mime, share, thumbnail, previous, historyAtMs))
         if (result.optBoolean("ok")) bumpStateVersion()
         return result
     }
@@ -658,12 +684,19 @@ object UniSyncBridge {
     }
 
     // Direct Any-Size File Transfers
-    fun sendFiles(peerId: String, paths: List<String>, note: String? = null): JSONObject {
+    fun sendFiles(peerId: String, paths: List<String>, note: String? = null): JSONObject =
+        sendFiles(peerId, paths, note, emptyList())
+
+    internal fun sendFiles(peerId: String, paths: List<String>, note: String?, itemIds: List<String>): JSONObject {
         ensureLoaded()
-        val jsonArr = JSONArray(paths).toString()
-        val res = JSONObject(nativeSendFiles(peerId, jsonArr, note ?: ""))
+        val res = JSONObject(nativeSendFiles(peerId, transferSources(paths, itemIds), note ?: ""))
         bumpStateVersion()
         return res
+    }
+
+    internal fun transferSources(paths: List<String>, itemIds: List<String>): String {
+        if (itemIds.isEmpty()) return JSONArray(paths).toString()
+        return JSONObject().put("paths", JSONArray(paths)).put("item_ids", JSONArray(itemIds)).toString()
     }
 
     fun listTransfers(): List<FileTransfer> {
@@ -884,11 +917,15 @@ object UniSyncBridge {
         return res
     }
 
-    fun setPinned(itemId: String, pinned: Boolean): JSONObject {
+    // A successful bridge call can still be refused, for example for a temporary Space share.
+    internal fun pinApplied(response: JSONObject): Boolean =
+        response.optBoolean("ok") && response.optJSONObject("data")?.optBoolean("changed") == true
+
+    fun setPinned(itemId: String, pinned: Boolean): Boolean {
         ensureLoaded()
         val res = JSONObject(nativeSetPinned(itemId, pinned))
         bumpStateVersion()
-        return res
+        return pinApplied(res)
     }
 
     fun revokeDevice(deviceId: String, reason: String = "revoked from Android"): JSONObject {
@@ -1019,6 +1056,8 @@ object UniSyncBridge {
             mimeType = o.optNonBlankString("mime_type"),
             clipboardHtml = o.optNonBlankString("clipboard_html"),
             createdMs = o.optLong("created_ms", o.optLong("updated_ms")),
+            copiedMs = o.optLong("copied_ms", o.optLong("created_ms", o.optLong("updated_ms"))),
+            copiedLogical = o.optLong("copied_logical"),
             keptOffline = o.optBoolean("kept_offline"),
             thumbnailB64 = o.optNonBlankString("thumbnail_b64"),
             ocrText = o.optNonBlankString("ocr_text"),

@@ -38,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,6 +67,7 @@ import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PeerAvatarCircle
 import org.unisync.android.ui.components.SettingRow
@@ -356,7 +358,7 @@ fun SendFilesScreen(
             start = UniSyncSpacing.screen,
             end = UniSyncSpacing.screen,
             top = 8.dp,
-            bottom = 32.dp
+            bottom = LocalDockInset.current + 20.dp
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {
@@ -400,7 +402,7 @@ fun SendFilesScreen(
                                 ) { Text(if (allSelected) "Clear all" else "Select all") }
                             }
                         }
-                        recipients.forEach { peer ->
+                        for (peer in recipients) key(peer.deviceId) {
                             val selected = peer.deviceId in selectedIds
                             val state = when {
                                 peer.connected -> "Online"

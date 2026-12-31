@@ -65,6 +65,16 @@ internal fun attachmentName(name: String?, fallback: String, mime: String): Stri
     return if (extension == null) base else "${base.trimEnd('.')}.$extension"
 }
 
+/** Bound total pixels and the longest edge independently for very tall scroll captures. */
+internal fun previewSampleSize(width: Int, height: Int, budgetEdge: Int, maxDimension: Int): Int {
+    val edge = maxOf(width, height).toLong()
+    val pixels = width.toLong() * height
+    val budget = budgetEdge.toLong() * budgetEdge
+    var sample = 1
+    while (edge > maxDimension.toLong() * sample || pixels / sample / sample > budget) sample *= 2
+    return sample
+}
+
 internal object ClipboardFiles {
     internal val lock = Mutex()
     private val materialized = LruCache<String, List<LocalAttachment>>(32)
@@ -252,7 +262,7 @@ internal fun Context.applyIncomingClipboard(
         when {
             previousRemote != null -> {
                 if (previousRemote > revision) return
-                if (previousRemote == revision && (current.extras?.getLong(REMOTE_CLIP_LOGICAL) ?: 0) > item.updatedLogical) return
+                if (previousRemote == revision && (current.extras?.getLong(REMOTE_CLIP_LOGICAL) ?: 0) > item.copiedLogical) return
             }
             current.timestamp > 0 -> {
                 if (current.timestamp >= revision) return

@@ -134,10 +134,25 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published var transfers: [NativeFileTransfer] = [] {
         didSet { updateCircleSyncingFlag() }
     }
+    private var pendingTextRecovery = CompanionTextRecovery(InterruptedTransferLog.loadPendingText())
     @Published private(set) var sendBatches: [SendBatchState] = [] {
+        didSet {
+            updateCircleSyncingFlag()
+            savePendingTextIfNeeded()
+        }
+    }
+
+    private func savePendingTextIfNeeded() {
+        if let entries = pendingTextRecovery.changes(for: sendBatches) {
+            InterruptedTransferLog.savePendingText(entries)
+        }
+    }
+    @Published private(set) var retryingBatchRecipients: Set<String> = [] {
         didSet { updateCircleSyncingFlag() }
     }
-    @Published private(set) var retryingBatchRecipients: Set<String> = []
+    @Published private(set) var syncingBatchTextRecipients: Set<String> = [] {
+        didSet { updateCircleSyncingFlag() }
+    }
     @Published private(set) var interruptedTransfers: [InterruptedTransferRecord] = InterruptedTransferLog.load() {
         didSet { if oldValue != interruptedTransfers { InterruptedTransferLog.save(interruptedTransfers) } }
     }
@@ -205,7 +220,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     private var queueDrainTask: Task<Void, Never>?
     private var pendingArrival: RemoteArrival?
     private var automaticPasteGeneration = 0
-    private var lastAutoAppliedRemote: (id: UUID, updatedAt: Date)?
+    private var lastAutoAppliedRemote: (id: UUID, copiedAt: Date, logical: UInt32)?
     private var pairingExpiration: Task<Void, Never>?
     /// Offer and cancel calls run off the main thread, one after another, so a cancel never withdraws a newer offer.
     private var pairingCalls: Task<Void, Never>?
@@ -281,6 +296,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         case .local, .starting, .ready:
             return transfers.contains { $0.isActive }
                 || preparingTransfers > 0 || !retryingBatchRecipients.isEmpty
+                || !syncingBatchTextRecipients.isEmpty
                 || sendBatches.contains { $0.activeCount > 0 }
         }
     }
@@ -293,6 +309,10 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func isRetryingRecipient(batchID: UUID, peerID: String) -> Bool {
         retryingBatchRecipients.contains(Self.retryKey(batchID: batchID, peerID: peerID))
+    }
+
+    func isSyncingBatchText(batchID: UUID, peerID: String) -> Bool {
+        syncingBatchTextRecipients.contains(Self.retryKey(batchID: batchID, peerID: peerID))
     }
 
     init() {
@@ -967,7 +987,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     private var hasLiveBackgroundWork: Bool {
         transfers.contains { $0.status == "transferring" } || preparingTransfers > 0
-            || !retryingBatchRecipients.isEmpty || hasLiveTeamWork || streamingTeamTransfer
+            || !retryingBatchRecipients.isEmpty || !syncingBatchTextRecipients.isEmpty
+            || hasLiveTeamWork || streamingTeamTransfer
             || !materializationTasks.isEmpty || capturing || userCopy != nil
             || pairingSession != nil || joiningPairing || queueDrainTask != nil
             || nativeState == .starting
@@ -1034,6 +1055,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
         guard let stopTask = beginEngineStop(reason: reason) else { return }
         await stopTask.value
+        await InterruptedTransferLog.flush()
         if stopEngineTask == stopTask { stopEngineTask = nil }
     }
 
@@ -1453,10 +1475,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     ) {
         #if canImport(UIKit)
         guard canAutoApplyRemotePaste(generation: generation) else { return }
-        if let localDeviceID, let sender = item.updatedDeviceId ?? item.originDeviceId, sender == localDeviceID { return }
+        if let localDeviceID, let sender = item.copiedDeviceId ?? item.updatedDeviceId ?? item.originDeviceId,
+           sender == localDeviceID { return }
         // Never auto-pull a full image or apply a file/image to system clipboard on arrival.
         guard item.type != .file, item.type != .image else { return }
-        if let last = lastAutoAppliedRemote, last.id == item.id, item.updatedAt <= last.updatedAt { return }
+        if let last = lastAutoAppliedRemote, last.id == item.id,
+           (item.copiedAt, item.copiedLogical) <= (last.copiedAt, last.logical) { return }
 
         let currentCount = UIPasteboard.general.changeCount
         if let observed = lastObservedPasteboardChangeCount,
@@ -1470,7 +1494,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return
         }
 
-        lastAutoAppliedRemote = (item.id, item.updatedAt)
+        lastAutoAppliedRemote = (item.id, item.copiedAt, item.copiedLogical)
         copyTask?.cancel()
         copyTask = Task { [weak self] in
             guard let self else { return }
@@ -2711,11 +2735,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     private func promoteRecopiedItem(_ itemID: UUID) async {
         guard nativeMode, nativeReady else {
-            if let existing = items.first(where: { $0.id == itemID }) {
-                var promoted = existing
-                promoted.updatedAt = Date()
-                items = PasteItem.promoteInList(items, promoted: promoted)
-            }
+            items = PasteItem.promoteRecopied(in: items, itemID: itemID, pendingUndo: pendingDeletes.map(\.item))
             return
         }
         do {
@@ -2905,17 +2925,66 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    private final class CancellableContinuationBox<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var completed: Result<T, Error>?
+
+        func attach(_ continuation: CheckedContinuation<T, Error>) {
+            lock.lock()
+            if let completed {
+                lock.unlock()
+                continuation.resume(with: completed)
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+
+        func finish(_ result: Result<T, Error>) {
+            lock.lock()
+            guard completed == nil else {
+                lock.unlock()
+                return
+            }
+            completed = result
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(with: result)
+        }
+    }
+
+    private nonisolated static func awaitCancellable<T: Sendable>(_ task: Task<T, Error>) async throws -> T {
+        try Task.checkCancellation()
+        let box = CancellableContinuationBox<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                box.attach(continuation)
+                Task {
+                    box.finish(await task.result)
+                }
+            }
+        } onCancel: {
+            box.finish(.failure(CancellationError()))
+        }
+    }
+
     func prepareAttachments(_ item: PasteItem) async throws -> [URL] {
+        try Task.checkCancellation()
         guard item.type == .file || item.type == .image else {
             throw NativeError(message: "This item has no attachments.")
         }
         try await requireVisible(item.id)
+        try Task.checkCancellation()
         if let urls = materializedItems[item.id], urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) {
             return urls
         }
         if let task = materializationTasks[item.id] {
-            let urls = try await task.value
+            let urls = try await Self.awaitCancellable(task)
+            try Task.checkCancellation()
             try await requireVisible(item.id)
+            try Task.checkCancellation()
             guard !task.isCancelled else { throw CancellationError() }
             return urls
         }
@@ -2923,19 +2992,27 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         let native = nativeReady
         let directory = ClipboardMaterializationCache(cacheDirectory: cacheDirectory).directory(for: item.id)
         let purge = materializationPurge
+        let itemID = item.id
         let task = Task.detached {
             await purge?.value
             try Task.checkCancellation()
             return try Self.materialize(item, native: native, at: directory)
         }
-        materializationTasks[item.id] = task
-        defer { if materializationTasks[item.id] == task { materializationTasks[item.id] = nil } }
-        let urls = try await task.value
-        try await requireVisible(item.id)
-        guard materializationTasks[item.id] == task else { throw CancellationError() }
-        materializedItems[item.id] = urls
-        itemErrors[item.id] = nil
-        if native, let index = items.firstIndex(where: { $0.id == item.id }) { items[index].cached = true }
+        materializationTasks[itemID] = task
+        Task { @MainActor [weak self] in
+            _ = await task.result
+            if self?.materializationTasks[itemID] == task {
+                self?.materializationTasks[itemID] = nil
+            }
+        }
+        let urls = try await Self.awaitCancellable(task)
+        try Task.checkCancellation()
+        try await requireVisible(itemID)
+        try Task.checkCancellation()
+        guard !task.isCancelled else { throw CancellationError() }
+        materializedItems[itemID] = urls
+        itemErrors[itemID] = nil
+        if native, let index = items.firstIndex(where: { $0.id == itemID }) { items[index].cached = true }
         return urls
     }
 
@@ -2995,6 +3072,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             self.pinUpdates.remove(id)
             do {
                 let result: NativePinUpdate = try Self.decode(response)
+                guard result.changed else {
+                    self.refresh()
+                    self.message = pinned ? "Couldn’t pin this clip." : "Couldn’t unpin this clip."
+                    return
+                }
                 if let index = self.items.firstIndex(where: { $0.id == id }) { self.items[index].pinned = result.pinned }
                 self.refresh()
             } catch { self.message = "Could not update pin: \(error.localizedDescription)" }
@@ -3307,7 +3389,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
         guard nativeMode else {
             if !items.contains(where: { $0.id == deletion.item.id }) {
-                items.insert(deletion.item, at: min(deletion.index, items.count))
+                items = PasteItem.promoteInList(items, promoted: deletion.item)
             }
             hapticSuccessCount += 1
             showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
@@ -3377,9 +3459,13 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     func startFileTransferBatch(
         toPeerIds peerIds: [String],
         urls: [URL],
-        note: String? = nil
+        note: String? = nil,
+        sourceItemIDs: [UUID] = [],
+        requireAll: Bool = false
     ) async throws -> SendBatchState {
+        let normalizedItemIDs = SendBatchState.normalizeSourceItemIDs(sourceItemIDs)
         preparingBatch = SendBatchState(
+            sourceItemIDs: normalizedItemIDs,
             fileNames: urls.map(\.lastPathComponent),
             recipients: circle.peers.filter { peerIds.contains($0.deviceId) }.map {
                 SendRecipientState(peerId: $0.deviceId, peerName: $0.name, platform: $0.platform, totalFiles: urls.count)
@@ -3391,13 +3477,126 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             urls: urls,
             note: note,
             retainBatchPin: true,
-            recordBatchOnAllFailed: true
+            recordBatchOnAllFailed: true,
+            sourceItemIDs: normalizedItemIDs,
+            requireAll: requireAll || !normalizedItemIDs.isEmpty
         )
+        if !normalizedItemIDs.isEmpty && offer.isAllFailed {
+            throw NativeError(message: offer.primaryFailureMessage)
+        }
         if offer.startedCount == 0 && offer.unconfirmedCount == 0 && offer.batch.retryablePeerIds.isEmpty {
-            let detail = offer.feedbackMessage.isEmpty ? "Could not start file transfer." : offer.feedbackMessage
+            let detail = offer.primaryFailureMessage
             throw NativeError(message: detail)
         }
         return sendBatches.first(where: { $0.id == offer.batch.id }) ?? offer.batch
+    }
+
+    func sendStoredClipsToCircle(
+        plan: CircleSharePlan,
+        clips: [PasteItem],
+        onPhaseChange: (@MainActor (String) -> Void)? = nil,
+        onOffersStarting: (@MainActor () -> Void)? = nil
+    ) async throws -> CircleShareResult {
+        return try await CircleShareExecutor.execute(
+            plan: plan,
+            clips: clips,
+            requireVisible: { [weak self] id in
+                guard let self else { throw CancellationError() }
+                try await self.requireVisible(id)
+            },
+            prepareAttachments: { [weak self] clip in
+                guard let self else { throw CancellationError() }
+                return try await self.prepareAttachments(clip)
+            },
+            textRepresentations: { [weak self] clip in
+                guard let self else { throw CancellationError() }
+                return try await self.textRepresentations(clip)
+            },
+            offerFiles: { [weak self] peerIDs, urls, note, sourceItemIDs, startHook in
+                guard let self else { throw CancellationError() }
+                self.preparingBatch = SendBatchState(
+                    sourceItemIDs: sourceItemIDs,
+                    fileNames: urls.map(\.lastPathComponent),
+                    recipients: self.circle.peers.filter { peerIDs.contains($0.deviceId) }.map {
+                        SendRecipientState(peerId: $0.deviceId, peerName: $0.name, platform: $0.platform, totalFiles: urls.count)
+                    }
+                )
+                defer { self.preparingBatch = nil }
+                return try await self.startFileTransferBatchOffer(
+                    toPeerIds: peerIDs,
+                    urls: urls,
+                    note: note,
+                    retainBatchPin: true,
+                    recordBatchOnAllFailed: true,
+                    sourceItemIDs: sourceItemIDs,
+                    companionTextIDs: plan.syncItemIDs,
+                    requireAll: true,
+                    onOffersStarting: startHook
+                )
+            },
+            syncClip: Self.syncStoredClip,
+            syncCompanion: Self.syncCompanionTextClip,
+            onPendingTextUpdate: { [weak self] batchID, peerID, transferID, remaining in
+                self?.updateBatchPendingText(
+                    batchID: batchID,
+                    peerID: peerID,
+                    transferID: transferID,
+                    remainingItemIDs: remaining
+                )
+            },
+            onPendingTextSyncingChange: { [weak self] batchID, peerID, active in
+                self?.setRecipientTextSyncing(batchID: batchID, peerID: peerID, active: active)
+            },
+            onPhaseChange: onPhaseChange,
+            onOffersStarting: onOffersStarting
+        )
+    }
+
+    private func updateBatchPendingText(
+        batchID: UUID,
+        peerID: String,
+        transferID: String,
+        remainingItemIDs: [UUID]
+    ) {
+        guard let idx = sendBatches.firstIndex(where: { $0.id == batchID }) else { return }
+        var batch = sendBatches[idx]
+        guard batch.setPendingTextItemIDs(remainingItemIDs, forPeer: peerID, expectedTransferId: transferID) else {
+            return
+        }
+        if batch != sendBatches[idx] {
+            sendBatches[idx] = batch
+        }
+    }
+
+    private func setRecipientTextSyncing(batchID: UUID, peerID: String, active: Bool) {
+        let key = Self.retryKey(batchID: batchID, peerID: peerID)
+        if active {
+            syncingBatchTextRecipients.insert(key)
+        } else {
+            syncingBatchTextRecipients.remove(key)
+        }
+    }
+
+    private static func syncStoredClip(peerID: String, itemID: UUID) async throws -> Bool {
+        let data = try await MobileWorkspace.request("workspace.sync", [
+            "device_id": peerID,
+            "item_id": itemID.uuidString
+        ])
+        return data["acknowledged"] as? Bool == true
+    }
+
+    /// Runs companion text sync in an uncancelled MainActor task once a file offer is confirmed
+    /// so leaving or dismissing the originating view after confirmation cannot abort delivery
+    /// or drop pending text updates.
+    private static func syncCompanionTextClip(peerID: String, itemID: UUID, transferID: String) async throws -> Bool {
+        try await Task { @MainActor in
+            let data = try await MobileWorkspace.request("workspace.sync", [
+                "device_id": peerID,
+                "item_id": itemID.uuidString,
+                "transfer_id": transferID
+            ])
+            return data["acknowledged"] as? Bool == true
+        }.value
     }
 
     private func startFileTransferBatchOffer(
@@ -3406,8 +3605,13 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         note: String?,
         retainBatchPin: Bool,
         recordBatchOnAllFailed: Bool,
-        queueClaim: SharedQueueEntry? = nil
+        queueClaim: SharedQueueEntry? = nil,
+        sourceItemIDs: [UUID] = [],
+        companionTextIDs: [UUID] = [],
+        requireAll: Bool = false,
+        onOffersStarting: (@MainActor () -> Void)? = nil
     ) async throws -> SendBatchOfferResult {
+        try Task.checkCancellation()
         guard nativeReady else { throw NativeError(message: "Sync isn’t running yet. Try again in a moment.") }
         guard !urls.isEmpty else { throw NativeError(message: "Choose files or folders to send.") }
         var seenPeerIDs = Set<String>()
@@ -3419,11 +3623,14 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }()
+        let normalizedSourceIDs = SendBatchState.normalizeSourceItemIDs(sourceItemIDs)
+        let mustStageAll = requireAll || !normalizedSourceIDs.isEmpty || queueClaim != nil
 
         preparingTransfers += 1
         defer { preparingTransfers -= 1 }
         let worker = Task.detached(priority: .userInitiated) { () -> (offer: SendBatchOfferResult, refreshedTransfers: [NativeFileTransfer]?, pairedPeerIDs: Set<String>) in
-            let stage = try SendStageManager.shared.stage(urls: urls, requireAll: queueClaim != nil)
+            try Task.checkCancellation()
+            let stage = try SendStageManager.shared.stage(urls: urls, requireAll: mustStageAll)
             guard !stage.stagedPaths.isEmpty else {
                 throw NativeError(message: "Couldn't read the selected files. Try picking them again.")
             }
@@ -3434,9 +3641,29 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
             let bridge = UniSyncIOSBridge.shared
             let statusJSON = bridge.status()
+            if Task.isCancelled {
+                SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
+                throw CancellationError()
+            }
             guard let status: NativeStatus = try? Self.decode(statusJSON) else {
                 SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
                 throw NativeError(message: "Couldn't check paired devices. Try again when sync is running.")
+            }
+            if Task.isCancelled {
+                SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
+                throw CancellationError()
+            }
+
+            if let onOffersStarting {
+                let cancelledBeforeOffers = await MainActor.run { () -> Bool in
+                    if Task.isCancelled { return true }
+                    onOffersStarting()
+                    return false
+                }
+                if cancelledBeforeOffers || Task.isCancelled {
+                    SendStageManager.shared.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: [:])
+                    throw CancellationError()
+                }
             }
 
             let pairedPeers = status.peers.filter { !$0.is_self }.map(\.peer)
@@ -3447,22 +3674,26 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 requestedPeerIds: uniquePeerIDs,
                 peers: pairedPeers,
                 note: cleanNote,
+                sourceItemIDs: normalizedSourceIDs,
                 stageManager: SendStageManager.shared,
-                retainBatchPin: retainBatchPin
-            ) { peerID, paths, offerNote in
-                guard !Task.isCancelled else { return #"{"ok":false,"error":"Native engine unavailable"}"# }
-                if let queueClaim {
-                    return SharedImportQueue.offerQueuedFile(claim: queueClaim, peerId: peerID) {
-                        bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
+                retainBatchPin: retainBatchPin,
+                sendWithSources: { peerID, paths, offerNote, itemIDs in
+                    guard !Task.isCancelled else { return #"{"ok":false,"error":"Native engine unavailable"}"# }
+                    if let queueClaim {
+                        return SharedImportQueue.offerQueuedFile(claim: queueClaim, peerId: peerID) {
+                            bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote, sourceItemIDs: itemIDs)
+                        }
                     }
+                    return bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote, sourceItemIDs: itemIDs)
                 }
-                return bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
-            }
-
-            let refreshed = SendStageManager.shared.refreshTransfers(
-                listTransfers: { bridge.listTransfers() },
-                fetchPairedPeerIds: { pairedPeerIDs }
             )
+
+            let refreshed = await Task {
+                SendStageManager.shared.refreshTransfers(
+                    listTransfers: { bridge.listTransfers() },
+                    fetchPairedPeerIds: { pairedPeerIDs }
+                )
+            }.value
             return (offer, refreshed, pairedPeerIDs)
         }
         let outcome = try await withTaskCancellationHandler {
@@ -3471,13 +3702,18 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             worker.cancel()
         }
 
-        let offer = outcome.offer
+        let offer: SendBatchOfferResult
+        if let refreshed = outcome.refreshedTransfers {
+            offer = outcome.offer.reconciling(with: refreshed, pairedPeerIds: outcome.pairedPeerIDs)
+        } else {
+            offer = outcome.offer
+        }
         let visibleBatch: SendBatchState?
         if queueClaim != nil {
             visibleBatch = offer.startedBatch
-        } else if offer.startedCount > 0 || offer.unconfirmedCount > 0
+        } else if !offer.isAllFailed
                     || (recordBatchOnAllFailed && !offer.batch.retryablePeerIds.isEmpty) {
-            visibleBatch = offer.batch
+            visibleBatch = offer.batchRetainingUnsentText(companionTextIDs)
         } else {
             visibleBatch = nil
         }
@@ -3555,7 +3791,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func retryFailedRecipients(in batchID: UUID) async {
         guard let batch = sendBatches.first(where: { $0.id == batchID }) else { return }
-        await retryBatchRecipients(batchID: batchID, peerIDs: batch.retryablePeerIds)
+        await retryBatchRecipients(batchID: batchID, peerIDs: batch.retryableAnyPeerIds)
     }
 
     private func retryBatchRecipients(batchID: UUID, peerIDs requestedPeerIDs: [String]) async {
@@ -3565,10 +3801,14 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return
         }
         guard let batch = sendBatches.first(where: { $0.id == batchID }) else { return }
-        let targetPeerIDs = requestedPeerIDs.filter { peerID in
-            batch.canRetry(peerId: peerID)
-                && !retryingBatchRecipients.contains(Self.retryKey(batchID: batchID, peerID: peerID))
+        let unlockedPeerIDs = requestedPeerIDs.filter { peerID in
+            let key = Self.retryKey(batchID: batchID, peerID: peerID)
+            return !retryingBatchRecipients.contains(key) && !syncingBatchTextRecipients.contains(key)
         }
+        let partition = batch.partitionRetryPeerIds(unlockedPeerIDs)
+        let fileRetryPeerIDs = partition.filePeerIds
+        let textOnlyPeerIDs = partition.textOnlyPeerIds
+        let targetPeerIDs = fileRetryPeerIDs + textOnlyPeerIDs
         guard !targetPeerIDs.isEmpty else { return }
 
         let keys = targetPeerIDs.map { Self.retryKey(batchID: batchID, peerID: $0) }
@@ -3587,14 +3827,19 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             let peers = status.peers.filter { !$0.is_self }.map(\.peer)
             let pairedIDs = Set(peers.map(\.deviceId))
 
-            // The previous failure may already be resuming, or completed, by the time
-            // the user taps Retry. Require a fresh matching receipt before re-offering.
+            // Require a fresh transfer snapshot before re-offering files or retrying companion text
+            // so a revoked device or newly failed/declined transfer never receives stale retries.
             guard let latest: [NativeFileTransfer] = try? Self.decode(bridge.listTransfers()) else {
                 return (batch, nil, nil)
             }
             var verified = batch
             verified.reconcile(with: latest, pairedPeerIds: pairedIDs)
-            let eligible = targetPeerIDs.filter { peerID in
+
+            guard !fileRetryPeerIDs.isEmpty else {
+                return (verified, latest, pairedIDs)
+            }
+
+            let eligible = fileRetryPeerIDs.filter { peerID in
                 guard let previous = batch.recipients.first(where: { $0.peerId == peerID })?.transferId else {
                     return true
                 }
@@ -3606,10 +3851,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 batch: verified,
                 peerIds: eligible,
                 peers: peers,
-                stageManager: SendStageManager.shared
-            ) { peerID, paths, offerNote in
-                bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote)
-            }
+                stageManager: SendStageManager.shared,
+                sendWithSources: { peerID, paths, offerNote, itemIDs in
+                    bridge.sendFiles(toPeerId: peerID, filePaths: paths, note: offerNote, sourceItemIDs: itemIDs)
+                }
+            )
 
             let refreshed = SendStageManager.shared.refreshTransfers(
                 listTransfers: { bridge.listTransfers() },
@@ -3618,57 +3864,177 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             return (updated, refreshed, pairedIDs)
         }.value
 
-        guard outcome.pairedPeerIDs != nil else {
+        guard let pairedPeerIDs = outcome.pairedPeerIDs else {
             showToast("Couldn’t verify transfer status. Try again when connected.", symbol: "exclamationmark.triangle.fill", kind: .warning)
             return
         }
         var startedCount = 0
         var unconfirmedCount = 0
+        var pendingText: [(peer: String, transfer: String, items: [UUID])] = []
+        let fileRetrySet = Set(fileRetryPeerIDs)
+        var previousTransferByPeer: [String: String?] = [:]
+        for peerID in fileRetryPeerIDs {
+            previousTransferByPeer[peerID] = batch.recipients.first(where: { $0.peerId == peerID })?.transferId
+        }
+
         if let idx = sendBatches.firstIndex(where: { $0.id == batchID }) {
             var current = sendBatches[idx]
-            for peerID in targetPeerIDs {
+            for peerID in fileRetryPeerIDs {
                 if let updatedRecipient = outcome.updated.recipients.first(where: { $0.peerId == peerID }),
                    let recipientIndex = current.recipients.firstIndex(where: { $0.peerId == peerID }) {
                     current.recipients[recipientIndex] = updatedRecipient
-                    let previousID = batch.recipients.first(where: { $0.peerId == peerID })?.transferId
-                    if updatedRecipient.transferId != previousID && (updatedRecipient.phase.isActive || updatedRecipient.phase.isCompleted) {
-                        startedCount += 1
-                        interruptedTransfers.removeAll { $0.batchID == batchID && $0.peerDeviceId == peerID }
-                    } else if updatedRecipient.phase.isUnconfirmed {
-                        unconfirmedCount += 1
-                    }
                 }
             }
-            if outcome.updated.stageDir == nil {
-                current.stageDir = nil
+            if !fileRetryPeerIDs.isEmpty {
+                if outcome.updated.stageDir == nil {
+                    current.stageDir = nil
+                }
+                if outcome.updated.retainToken == nil {
+                    current.retainToken = nil
+                }
             }
-            if outcome.updated.retainToken == nil {
-                current.retainToken = nil
+            for peerID in textOnlyPeerIDs where !fileRetrySet.contains(peerID) {
+                if let updatedRecipient = outcome.updated.recipients.first(where: { $0.peerId == peerID }),
+                   let recipientIndex = current.recipients.firstIndex(where: { $0.peerId == peerID }) {
+                    current.recipients[recipientIndex] = updatedRecipient
+                }
             }
             sendBatches[idx] = current
         }
 
+        // Reconcile against the freshest transfer snapshot BEFORE deciding which recipients
+        // are safely confirmed for companion text delivery.
         if let refreshed = outcome.refreshed {
-            applyTransfers(refreshed, pairedPeerIDs: outcome.pairedPeerIDs)
+            applyTransfers(refreshed, pairedPeerIDs: pairedPeerIDs)
         }
 
-        if startedCount == targetPeerIDs.count {
+        if let reconciledBatch = sendBatches.first(where: { $0.id == batchID }) {
+            for peerID in fileRetryPeerIDs {
+                guard let reconciledRecipient = reconciledBatch.recipients.first(where: { $0.peerId == peerID }) else {
+                    continue
+                }
+                let previousID = previousTransferByPeer[peerID] ?? nil
+                if reconciledRecipient.transferId != previousID && reconciledRecipient.hasConfirmedFileOffer {
+                    startedCount += 1
+                    if reconciledRecipient.canRetryPendingText, let transferID = reconciledRecipient.transferId {
+                        pendingText.append((peerID, transferID, reconciledRecipient.normalizedPendingTextItemIDs))
+                    }
+                    interruptedTransfers.removeAll { $0.batchID == batchID && $0.peerDeviceId == peerID }
+                } else if reconciledRecipient.transferId == previousID && reconciledRecipient.canRetryPendingText,
+                          let transferID = reconciledRecipient.transferId {
+                    pendingText.append((peerID, transferID, reconciledRecipient.normalizedPendingTextItemIDs))
+                } else if reconciledRecipient.phase.isUnconfirmed {
+                    unconfirmedCount += 1
+                }
+            }
+            for peerID in textOnlyPeerIDs where !fileRetrySet.contains(peerID) {
+                guard let reconciledRecipient = reconciledBatch.recipients.first(where: { $0.peerId == peerID }),
+                      reconciledRecipient.canRetryPendingText,
+                      let transferID = reconciledRecipient.transferId else {
+                    continue
+                }
+                pendingText.append((peerID, transferID, reconciledRecipient.normalizedPendingTextItemIDs))
+            }
+        }
+
+        var attemptedTextCount = 0
+        var missingTextCount = 0
+        for (peer, transfer, items) in pendingText {
+            attemptedTextCount += items.count
+            let remaining = await CircleShareExecutor.sendPendingText(
+                peerID: peer,
+                itemIDs: items,
+                syncClip: { peerID, itemID in
+                    try await Self.syncCompanionTextClip(peerID: peerID, itemID: itemID, transferID: transfer)
+                },
+                onProgress: { [weak self] currentRemaining in
+                    self?.updateBatchPendingText(
+                        batchID: batchID,
+                        peerID: peer,
+                        transferID: transfer,
+                        remainingItemIDs: currentRemaining
+                    )
+                }
+            )
+            missingTextCount += remaining.count
+            updateBatchPendingText(
+                batchID: batchID,
+                peerID: peer,
+                transferID: transfer,
+                remainingItemIDs: remaining
+            )
+        }
+
+        if fileRetryPeerIDs.isEmpty {
+            let confirmedTextCount = attemptedTextCount - missingTextCount
+            if attemptedTextCount == 0 {
+                hapticWarningCount += 1
+                showToast("Check transfer status before retrying text.", symbol: "exclamationmark.triangle.fill", kind: .warning)
+            } else if missingTextCount == 0 {
+                hapticSuccessCount += 1
+                let label = confirmedTextCount == 1 ? "Synced missing text" : "Synced \(confirmedTextCount) text clips"
+                showToast(label, symbol: "checkmark.circle.fill", kind: .success)
+            } else {
+                hapticWarningCount += 1
+                showToast(
+                    "Confirmed \(confirmedTextCount) of \(attemptedTextCount) text clips. \(missingTextCount) still waiting.",
+                    symbol: "exclamationmark.triangle.fill",
+                    kind: .warning
+                )
+            }
+        } else if missingTextCount > 0 {
+            hapticWarningCount += 1
+            showToast(
+                "Retried \(startedCount) of \(fileRetryPeerIDs.count) devices. \(missingTextCount) text deliveries unconfirmed.",
+                symbol: "exclamationmark.triangle.fill",
+                kind: .warning
+            )
+        } else if startedCount == fileRetryPeerIDs.count {
             hapticSuccessCount += 1
-            if targetPeerIDs.count == 1,
-               let name = batch.recipients.first(where: { $0.peerId == targetPeerIDs[0] })?.peerName {
+            if fileRetryPeerIDs.count == 1 && textOnlyPeerIDs.isEmpty,
+               let name = batch.recipients.first(where: { $0.peerId == fileRetryPeerIDs[0] })?.peerName {
                 showToast("Retrying transfer to \(name)", symbol: "arrow.clockwise", kind: .success)
             } else {
                 showToast("Retrying \(startedCount) \(startedCount == 1 ? "device" : "devices")", symbol: "arrow.clockwise", kind: .success)
             }
         } else if startedCount > 0 {
             hapticWarningCount += 1
-            showToast("Retried \(startedCount) of \(targetPeerIDs.count) devices", symbol: "exclamationmark.triangle.fill", kind: .warning)
+            showToast("Retried \(startedCount) of \(fileRetryPeerIDs.count) devices", symbol: "exclamationmark.triangle.fill", kind: .warning)
+        } else if attemptedTextCount > 0 {
+            hapticWarningCount += 1
+            let count = fileRetryPeerIDs.count
+            showToast(
+                "Synced missing text. Couldn’t retry \(count) \(count == 1 ? "device" : "devices").",
+                symbol: "exclamationmark.triangle.fill",
+                kind: .warning
+            )
         } else if unconfirmedCount > 0 {
             hapticWarningCount += 1
             showToast("Check active transfers before retrying", symbol: "exclamationmark.triangle.fill", kind: .warning)
         } else {
             hapticWarningCount += 1
-            showToast("Retry could not start. Check device connection.", symbol: "exclamationmark.triangle.fill", kind: .warning)
+            let latestBatch = sendBatches.first(where: { $0.id == batchID }) ?? outcome.updated
+            let failureDetail = fileRetryPeerIDs.compactMap { peerID -> String? in
+                guard let recipient = latestBatch.recipients.first(where: { $0.peerId == peerID }) else { return nil }
+                switch recipient.phase {
+                case .failed(let reason):
+                    let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? nil : trimmed
+                case .declined(let reason):
+                    let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (trimmed?.isEmpty == false) ? trimmed : "Transfer declined."
+                case .cancelled(let reason):
+                    let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (trimmed?.isEmpty == false) ? trimmed : "Transfer cancelled."
+                default:
+                    return nil
+                }
+            }.first
+            showToast(
+                failureDetail ?? "Retry could not start. Check device connection.",
+                symbol: "exclamationmark.triangle.fill",
+                kind: .warning
+            )
         }
 
         refresh()
@@ -3694,6 +4060,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func dismissBatch(_ batchID: UUID) {
         guard let idx = sendBatches.firstIndex(where: { $0.id == batchID }) else { return }
+        pendingTextRecovery.dismiss(batchID)
         let batch = sendBatches.remove(at: idx)
         if let token = batch.retainToken, let stageDir = batch.stageDir {
             let nativeAvailable = nativeReady
@@ -3723,6 +4090,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
         var tokensToRelease: [(UUID, URL)] = []
         var batches = sendBatches
+        pendingTextRecovery.restore(into: &batches, transfers: list, paired: pairedPeerIDs)
         for idx in batches.indices {
             batches[idx].reconcile(with: list, pairedPeerIds: pairedPeerIDs)
             if batches[idx].isAllCompleted,
@@ -3732,7 +4100,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 tokensToRelease.append((token, stageDir))
             }
         }
-        if batches != sendBatches { sendBatches = batches }
+        if batches != sendBatches {
+            sendBatches = batches
+        } else {
+            savePendingTextIfNeeded()
+        }
 
         if !tokensToRelease.isEmpty {
             let nativeAvailable = nativeReady

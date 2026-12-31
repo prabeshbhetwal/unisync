@@ -63,6 +63,7 @@ fn make_paste_record(text: &str, html: Option<&str>, tags: Vec<&str>) -> PasteRe
         origin_device_id: dev,
         created_hlc: hlc,
         updated_hlc: hlc,
+        copied_hlc: None,
         primary_type: if html.is_some() {
             PasteType::Html
         } else {

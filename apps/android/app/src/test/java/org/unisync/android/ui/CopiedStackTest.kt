@@ -752,6 +752,15 @@ class CopiedStackTest {
         assertEquals(120, controller.historyClips.value.size)
         controller.updatePickerFilter(ClipFilter.MEDIA)
         assertEquals(200, controller.historyClips.value.size)
+        controller.togglePickerPinned()
+        assertTrue(controller.uiState.value.pickerPinnedOnly)
+        assertEquals(ClipFilter.MEDIA, controller.uiState.value.pickerFilter)
+        controller.updatePickerFilter(ClipFilter.ALL)
+        assertTrue(controller.uiState.value.pickerPinnedOnly)
+        assertEquals(200, controller.historyClips.value.size)
+        controller.togglePickerPinned()
+        assertFalse(controller.uiState.value.pickerPinnedOnly)
+        assertEquals(120, controller.historyClips.value.size)
     }
 
     @Test

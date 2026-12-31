@@ -50,6 +50,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.ConfirmDialog
+import org.unisync.android.ui.components.ClipActionGroup
+import org.unisync.android.ui.components.ClipActionRow
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
@@ -478,7 +480,7 @@ fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
     }
     if (error != null) {
         SpaceNote(error.orEmpty(), error = true)
-        TextButton(onClick = { submit("item") }, enabled = !busy) { Text("Reload clip space") }
+        OutlinedButton(onClick = { submit("item") }, enabled = !busy) { Text("Reload clip space") }
     }
     val state = data ?: return
     if (!state.optBoolean("enabled")) return
@@ -494,8 +496,10 @@ fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
         }
     }
     val locked = state.optBoolean("work_safe")
-    SettingsGroup("Space", UniSyncIcons.Transfers) {
-        SettingRow(source.spaceLabel(), subtitle = when {
+    ClipActionGroup {
+        SettingRow("Space", modifier = Modifier.padding(horizontal = 16.dp), trailing = {
+            Text(source.spaceLabel(), color = UniSyncTheme.colors.text.secondary)
+        }, subtitle = when {
             locked -> "Work Safe is on. You can’t move or share this clip between Spaces."
             received -> "Temporary copies can’t be forwarded."
             live -> "Shared once to " + target.spaceLabel() + " until " + absoluteTime(until)
@@ -503,10 +507,14 @@ fun ClipSpaceControls(itemId: String, onDismiss: () -> Unit) {
         })
         if (!locked && !received && error == null) {
             SettingsDivider()
-            TextButton(onClick = { pending = "move" }, enabled = !busy) { Text("Move to ${target.spaceLabel()}") }
+            ClipActionRow("Move to ${target.spaceLabel()}", UniSyncIcons.Transfers, enabled = !busy) {
+                pending = "move"
+            }
             if (!live) {
-                TextButton(onClick = { pending = "bridge" }, enabled = !busy) {
-                    Text("Share once to ${target.spaceLabel()} · 15 minutes")
+                SettingsDivider()
+                ClipActionRow("Share once to ${target.spaceLabel()}", UniSyncIcons.Share,
+                    subtitle = "15 minutes", enabled = !busy) {
+                    pending = "bridge"
                 }
             }
         }

@@ -16,9 +16,13 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 
+internal val PendingDeletes = PendingDeleteQueue()
+
 /** Delete immediately. Keep the exact deletion revision for a 60 s Undo in the original Space. */
-object PendingDeletes {
-    const val UNDO_WINDOW_MS = 60_000L
+internal class PendingDeleteQueue(
+    val windowMs: Long = 60_000L,
+    private val nowMs: () -> Long = System::currentTimeMillis
+) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val restorations = mutableMapOf<String, Job>()
@@ -51,7 +55,7 @@ object PendingDeletes {
     @Synchronized
     fun schedule(itemId: String, localOnly: Boolean, confirmed: Boolean = true, space: String? = null): Removal? {
         if (itemId in _pending.value) return null
-        val deadline = System.currentTimeMillis() + UNDO_WINDOW_MS
+        val deadline = nowMs() + windowMs
         val remove = engineDelete
         val previous = restorations[itemId]
         val removed = scope.async {
@@ -62,7 +66,7 @@ object PendingDeletes {
         _pending.update { it + (itemId to offer) }
         scope.launch {
             if (removed.await() != null) {
-                delay(deadline - System.currentTimeMillis())
+                delay(deadline - nowMs())
             } else {
                 _failures.tryEmit(if (confirmed) "Couldn’t remove this clip. Check its original Space." else "Clip changed. Review it before deleting.")
             }
@@ -72,10 +76,11 @@ object PendingDeletes {
     }
 
     @Synchronized
-    fun undo(itemId: String) {
+    fun undo(itemId: String, expected: Removal? = null) {
         val offer = _pending.value[itemId] ?: return
+        if (expected != null && offer !== expected) return
         _pending.update { it - itemId }
-        if (System.currentTimeMillis() >= offer.deadlineMs) return
+        if (nowMs() >= offer.deadlineMs) return
         val restore = engineRestore
         val job = scope.launch {
             // The native delete may still be running when Undo is tapped.
@@ -84,7 +89,7 @@ object PendingDeletes {
             if (itemId in _pending.value) return@launch
             if (restored.isFailure) {
                 _pending.update {
-                    if (itemId in it || System.currentTimeMillis() >= offer.deadlineMs) it
+                    if (itemId in it || nowMs() >= offer.deadlineMs) it
                     else it + (itemId to offer)
                 }
                 _failures.tryEmit("Couldn't restore this clip. Check your Space and try again.")
@@ -94,12 +99,11 @@ object PendingDeletes {
         }
         restorations[itemId] = job
         job.invokeOnCompletion {
-            synchronized(this@PendingDeletes) { restorations.remove(itemId, job) }
+            synchronized(this@PendingDeleteQueue) { restorations.remove(itemId, job) }
         }
     }
 
     fun undoAll() {
-        val ids = _pending.value.keys.toList()
-        ids.forEach { undo(it) }
+        _pending.value.forEach { (id, offer) -> undo(id, offer) }
     }
 }

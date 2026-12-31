@@ -70,6 +70,7 @@ import org.unisync.android.testClip
 import org.unisync.android.ui.components.DockNavigationLogic
 import org.unisync.android.ui.components.DockTab
 import org.unisync.android.ui.components.FloatingDock
+import org.unisync.android.ui.components.dockClearance
 import org.unisync.android.ui.components.FloatingNavRail
 import org.unisync.android.ui.screens.ClipboardScreen
 import org.unisync.android.ui.screens.SelectionActionDock
@@ -404,7 +405,7 @@ class NavigationAndSelectionDockTest {
                         )
                     },
                     bottomBar = {
-                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).dockClearance(), contentAlignment = Alignment.Center) {
                             UniSyncBottomDock(
                                 mode = mode,
                                 dockTab = DockTab.CLIPS,
@@ -610,7 +611,7 @@ class NavigationAndSelectionDockTest {
                         modifier = Modifier
                             .fillMaxWidth()
                             .windowInsetsPadding(WindowInsets(bottom = 32.dp))
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .padding(horizontal = 16.dp).dockClearance(),
                         contentAlignment = Alignment.Center
                     ) {
                         UniSyncBottomDock(
@@ -637,8 +638,8 @@ class NavigationAndSelectionDockTest {
 
         val dockBounds = compose.onNodeWithTag("selection-action-dock").assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue(
-            "Floating dock bottom (${dockBounds.bottom}) must stay clear of 32 dp bottom gesture inset + 10 dp padding",
-            dockBounds.bottom <= 640.dp - 40.dp
+            "Floating dock bottom (${dockBounds.bottom}) must stay clear of 32 dp bottom gesture inset + 4 dp padding",
+            dockBounds.bottom <= 640.dp - 36.dp
         )
 
         // First back press exits selection mode while preserving search query.

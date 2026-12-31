@@ -16,6 +16,7 @@ import {
 import { Brand } from "./brand";
 import { useChipRoom } from "./chip-room";
 import { createCoalescer } from "./coalesce";
+import { createTransferFeed } from "./transfer-feed";
 import { ClipContextMenu } from "./ClipContextMenu";
 import { clipDisplayTitle, clipTypeLabel, contentAccentColor, ClipRow, type ClipRowHandlers } from "./ClipRow";
 import {
@@ -55,6 +56,7 @@ import {
   type FocusMainItemFiltersState,
   type PendingRemoval,
 } from "./history";
+import { lastCopiedMs } from "./types";
 import {
   AUTO_LOAD_THRESHOLD_PX,
   captureScrollAnchors,
@@ -110,6 +112,8 @@ import {
 } from "./icons";
 import { DeliveryDialog } from "./DeliveryDialog";
 import { describeError, isFailureTitle } from "./errors";
+import { describeClipSend } from "./device-send";
+import { incomingTransferLabel } from "./file-actions";
 import { opensAsProgram } from "./file-safety";
 import { InlineImagePreview } from "./InlineImagePreview";
 import { FileImageGallery } from "./FileImageGallery";
@@ -454,6 +458,7 @@ export default function App() {
   const [status, setStatus] = useState<StatusDto>();
   const [nearby, setNearby] = useState<DiscoveredPeerDto[]>([]);
   const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
+  const [transferFeed] = useState(() => createTransferFeed(api.listTransfers, api.onTransferUpdated, setTransfers));
   const [plugins, setPlugins] = useState<PluginDto[]>([]);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
   const [dismissedUpdate, setDismissedUpdate] = useState(() => {
@@ -675,7 +680,6 @@ export default function App() {
   const remoteArrivalsRef = useRef(false);
   const copyActionRef = useRef<(item: PasteItemDto, plain?: boolean, auto?: boolean) => void>(() => {});
   const statusRequest = useRef(0);
-  const transferRequest = useRef(0);
   const appearanceWrites = useRef(Promise.resolve());
   const savedAppearance = useRef<Appearance>(appearance);
   const appearanceDirtyRef = useRef(false);
@@ -1035,14 +1039,6 @@ export default function App() {
     }
   }, []);
 
-  const loadTransfers = useCallback(async () => {
-    const req = ++transferRequest.current;
-    try {
-      const fetched = await api.listTransfers();
-      if (req === transferRequest.current) setTransfers(fetched);
-    } catch { /* non-fatal */ }
-  }, []);
-
   const refreshPlugins = useCallback(async () => {
     try {
       setPlugins(await api.listPlugins());
@@ -1107,10 +1103,12 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [splitScope, activity.waiting.length, activity.requests.length, refreshTeams]);
 
+  useEffect(transferFeed.start, [transferFeed]);
+
   useEffect(() => {
     void loadStatus();
-    void loadTransfers();
-  }, [version, loadStatus, loadTransfers]);
+    if (version > 0) void transferFeed.refresh();
+  }, [version, loadStatus, transferFeed]);
 
   useEffect(() => {
     let disposed = false;
@@ -1309,17 +1307,6 @@ export default function App() {
         } else {
           setSplitScope("clips");
         }
-      }),
-      api.onTransferUpdated(dto => {
-        setTransfers(prev => {
-          const idx = prev.findIndex(t => t.transfer_id === dto.transfer_id);
-          if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = dto;
-            return copy;
-          }
-          return [dto, ...prev];
-        });
       }),
       api.onUpdateProgress(p => setUpdateProgress(p)),
       api.onShowUpdateTab(() => {
@@ -1523,14 +1510,11 @@ export default function App() {
   const visibleImageId = useRef<string | undefined>(undefined);
   visibleImageId.current = privacyVeil ? undefined : selectedItem?.id;
 
-  const syncToDevice = async (itemId: string, peer: PeerDto) => {
+  const sendToDevice = async (itemId: string, peer: PeerDto) => {
     try {
-      const confirmed = await api.syncClipToPeer(itemId, peer.device_id);
-      notify(
-        confirmed ? `Delivered to ${peer.device_name}` : `Waiting for ${peer.device_name}`,
-        confirmed ? undefined : "UniSync keeps trying until it arrives",
-        { tone: confirmed ? "em" : "amb" },
-      );
+      const results = await api.sendClipsToPeer([itemId], peer.device_id);
+      const { title, detail, tone } = describeClipSend(results, peer.device_name);
+      notify(title, detail, { tone });
       refresh();
     } catch (error) {
       notify(`Couldn't send to ${peer.device_name}`, String(error), { tone: "error" });
@@ -2679,7 +2663,7 @@ export default function App() {
     );
   }
 
-  const pendingIncomingTransfers = transfers.filter(t => t.direction === "incoming" && t.status === "offered");
+  const incomingTransfers = incomingTransferLabel(transfers);
   const filtersActive = Boolean(history.query || contentFilter !== "all" || deviceFilterId || history.pinned);
   const overflowFilterActive = overflowChips.some(c => c.id === contentFilter);
   const selectedSpaceId: SpaceId = selectedItem ? resolveClipSpace(selectedItem) : "personal";
@@ -3101,7 +3085,7 @@ export default function App() {
                             <ClipRow
                               item={item}
                               title={clipDisplayTitle(item, otpMasking.isMasked(item.id))}
-                              detail={`${item.origin_device_name} · ${timeAgo(item.updated_ms, history.now)}`}
+                              detail={`${item.origin_device_name} · ${timeAgo(lastCopiedMs(item), history.now)}`}
                               active={selectedItem?.id === item.id}
                               checked={selectedIdSet.has(item.id)}
                               selecting={history.multi.length > 0}
@@ -3161,7 +3145,7 @@ export default function App() {
                         <span style={{ fontWeight: 600, flexShrink: 0 }}>{clipTypeLabel(selectedItem)}</span>
                         <span style={{ opacity: 0.3 }}>·</span>
                         <span className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                          {[selectedItem.origin_device_name, selectedItem.source_app_name, timeAgo(selectedItem.updated_ms, history.now)].filter(Boolean).join(" · ")}
+                          {[selectedItem.origin_device_name, selectedItem.source_app_name, timeAgo(lastCopiedMs(selectedItem), history.now)].filter(Boolean).join(" · ")}
                         </span>
                       </div>
                     </div>
@@ -3510,7 +3494,7 @@ export default function App() {
                       <div className="meta-row">
                         <span className="meta-k">Copied</span>
                         <span className="meta-v" style={{ fontSize: 12 }}>
-                          {new Date(selectedItem.updated_ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+                          {new Date(lastCopiedMs(selectedItem)).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
                         </span>
                       </div>
                       <div className="meta-row">
@@ -3604,7 +3588,7 @@ export default function App() {
                             key={peer.device_id}
                             type="button"
                             className="qb-pill"
-                            onClick={() => void syncToDevice(selectedItem.id, peer)}
+                            onClick={() => void sendToDevice(selectedItem.id, peer)}
                           >
                             <span className={`dot ${peer.connected ? "" : "off"}`} role="img" aria-label={peer.connected ? "Online" : "Offline"} />
                             <span>{peer.device_name}</span>
@@ -3899,9 +3883,9 @@ export default function App() {
                       <button
                         type="button"
                         className="btn xs"
-                        onClick={() => void syncToDevice(selectedItem.id, peer)}
+                        onClick={() => void sendToDevice(selectedItem.id, peer)}
                       >
-                        {summary.online ? "Send" : "Send later"}
+                        {summary.online || selectedItem.primary_type === "Image" || selectedItem.primary_type === "File" ? "Send" : "Send later"}
                       </button>
                     )}
                   </div>
@@ -4018,7 +4002,7 @@ export default function App() {
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {history.recentRemoval && <RemovalChip batch={history.recentRemoval} onUndo={history.undo} />}
-            {pendingIncomingTransfers.length > 0 && (
+            {incomingTransfers && (
               <button
                 type="button"
                 className="btn xs accent"
@@ -4027,7 +4011,7 @@ export default function App() {
                   setSettingsOpen(true);
                 }}
               >
-                <DownloadIcon size={11} /> {pendingIncomingTransfers.length} incoming file{pendingIncomingTransfers.length === 1 ? "" : "s"}
+                <DownloadIcon size={11} /> {incomingTransfers}
               </button>
             )}
             {minimizedBeam && (
@@ -4137,6 +4121,7 @@ export default function App() {
             setStatus(current => current && { ...current, clipboard_download_policy: saved });
           }}
           transfers={transfers}
+          onRefreshTransfers={transferFeed.refresh}
           plugins={plugins}
           onRefreshPlugins={refreshPlugins}
           updateInfo={updateInfo}

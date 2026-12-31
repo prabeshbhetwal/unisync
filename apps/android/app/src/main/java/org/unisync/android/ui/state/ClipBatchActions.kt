@@ -29,11 +29,28 @@ internal fun ClipActions.copyTogether(items: List<PasteItem>) {
     }
 }
 
-internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
-    confirmFeedback()
-    scope.launch(Dispatchers.IO) {
-        items.filter { it.isPinned != pinned }.forEach {
-            runCatching { UniSyncBridge.setPinned(it.id, pinned) }
+internal fun ClipActions.pinTogether(
+    items: List<PasteItem>,
+    pinned: Boolean,
+    setPinned: (String, Boolean) -> Boolean = UniSyncBridge::setPinned
+) {
+    val changes = items.filter { it.isPinned != pinned }
+    if (changes.isEmpty()) return
+    scope.launch {
+        val failed = withContext(Dispatchers.IO) {
+            changes.count { !runCatching { setPinned(it.id, pinned) }.getOrDefault(false) }
+        }
+        if (failed == 0) {
+            confirmFeedback()
+        } else {
+            rejectFeedback()
+            val action = if (pinned) "pin" else "unpin"
+            val affected = when {
+                items.size == 1 -> "this clip"
+                failed == 1 -> "1 clip"
+                else -> "$failed clips"
+            }
+            message("Couldn't $action $affected")
         }
     }
 }
@@ -62,12 +79,12 @@ internal fun ClipActions.deleteTogether(
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
             message = if (removed.size == 1) "Clip removed" else "${removed.size} clips removed",
-            actionLabel = "Undo",
+            actionLabel = DELETE_UNDO_LABEL,
             duration = SnackbarDuration.Long
         )
         if (result == SnackbarResult.ActionPerformed && activeSpace() == space) {
             confirmFeedback()
-            removed.forEach { (id, offer) -> if (PendingDeletes.pending.value[id] === offer) PendingDeletes.undo(id) }
+            removed.forEach { (id, offer) -> PendingDeletes.undo(id, offer) }
         }
     }
 }
@@ -98,8 +115,7 @@ internal fun ClipActions.muteOtpSender(item: PasteItem) {
             return@launch
         }
         confirmFeedback()
-        snackbar.currentSnackbarData?.dismiss()
-        val result = snackbar.showSnackbar(
+        val result = snackbar.showClipResult(
             message = "Codes from $sender are muted",
             actionLabel = "Unmute",
             duration = SnackbarDuration.Long

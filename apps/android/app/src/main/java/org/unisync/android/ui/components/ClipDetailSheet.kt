@@ -1,5 +1,6 @@
 package org.unisync.android.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,7 +39,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -58,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -74,6 +76,7 @@ import org.unisync.android.ui.state.ClipImagePreview
 import org.unisync.android.ui.state.ClipKind
 import org.unisync.android.ui.state.absoluteTime
 import org.unisync.android.ui.state.canLoadImageOriginal
+import org.unisync.android.ui.state.canSampleLargeImage
 import org.unisync.android.ui.state.cleanTrackingUrl
 import org.unisync.android.ui.state.displayText
 import org.unisync.android.ui.state.formatBytes
@@ -172,7 +175,37 @@ private fun ExtractImageText(item: PasteItem, onExtracted: (String) -> Unit) {
 }
 
 @Composable
-private fun DetailImagePreview(item: PasteItem, preview: ClipImagePreview, onOpen: () -> Unit) {
+private fun ImageTextSection(item: PasteItem, onCopyValue: (String) -> Unit) {
+    val c = UniSyncTheme.colors
+    var extractedText by remember(item.id, item.ocrText) { mutableStateOf<String?>(null) }
+    val imageText = item.ocrText?.takeIf { it.isNotBlank() } ?: extractedText
+    if (!imageText.isNullOrBlank()) {
+        UniSyncCard(modifier = Modifier.fillMaxWidth(), containerColor = c.surface.raised) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(UniSyncIcons.Ocr, null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
+                Text(
+                    "Image text",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = c.text.primary,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = { onCopyValue(imageText) },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) { Text("Copy text", color = c.accent.fg) }
+            }
+            Text(imageText, style = MaterialTheme.typography.bodyMedium, color = c.text.primary)
+        }
+    } else {
+        ExtractImageText(item) { extractedText = it }
+    }
+}
+
+@Composable
+internal fun DetailImagePreview(item: PasteItem, preview: ClipImagePreview, onOpen: () -> Unit) {
     val c = UniSyncTheme.colors
     val shape = RoundedCornerShape(12.dp)
     val checkerLight = c.surface.overlay
@@ -205,7 +238,15 @@ private fun DetailImagePreview(item: PasteItem, preview: ClipImagePreview, onOpe
                 bitmap = preview.bitmap,
                 contentDescription = item.fileName ?: "Image preview",
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().clickable(onClickLabel = "View full screen", onClick = onOpen)
+                modifier = Modifier.fillMaxSize().clickable(role = Role.Button, onClickLabel = "Zoom image", onClick = onOpen)
+            )
+            // This is a visual hint inside the image's single, full-size touch target.
+            Icon(
+                UniSyncIcons.Zoom, null, tint = Color.White,
+                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)
+                    .background(Color.Black.copy(alpha = 0.68f), CircleShape)
+                    .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                    .padding(8.dp).size(20.dp)
             )
         } else if (preview.loading) {
             CircularProgressIndicator(Modifier.size(24.dp))
@@ -308,19 +349,19 @@ private fun DetailBody(
                 DetailImagePreview(previewItem, preview, openViewer)
             }
             if (fullImage != null && viewing) {
-                ClipImageViewer(fullImage, previewItem.fileName) { viewing = false }
+                ClipImageViewer(fullImage, previewItem) { viewing = false }
             }
             if (page.total > 1 && entry != null) {
                 Text(entry.value, style = MaterialTheme.typography.bodyMedium)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = { current = displayed - 1 }, enabled = displayed > 0 && current >= displayed) { Text("Previous") }
+                    OutlinedButton(onClick = { current = displayed - 1 }, enabled = displayed > 0 && current >= displayed) { Text("Previous") }
                     Text("${displayed + 1} of ${page.total}", style = UniSyncCaption)
-                    TextButton(onClick = { current = displayed + 1 }, enabled = displayed + 1 < page.total && current <= displayed) { Text("Next") }
+                    OutlinedButton(onClick = { current = displayed + 1 }, enabled = displayed + 1 < page.total && current <= displayed) { Text("Next") }
                 }
             }
             if (page.failed) {
-                TextButton(onClick = { retry++ }) { Text("Couldn’t load images. Retry") }
+                OutlinedButton(onClick = { retry++ }) { Text("Couldn’t load images. Retry") }
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -340,43 +381,14 @@ private fun DetailBody(
                         Text(formatBytes(item.totalSizeBytes), style = UniSyncCaption, color = c.text.tertiary)
                     }
                 }
-                if (fullImage != null) {
-                    TextButton(onClick = openViewer) { Text("Zoom") }
-                }
                 if (item.blobCached) {
                     UniSyncPill("On device", style = PillStyle.SUCCESS, icon = UniSyncIcons.Cached)
                 } else {
                     UniSyncPill("Download needed", style = PillStyle.INFO, icon = UniSyncIcons.Lazy)
                 }
             }
-            if (fullImage == null && !preview.loading && previewItem.canLoadImageOriginal) {
-                TextButton(onClick = { retry++ }) { Text("Retry image preview") }
-            }
-            if (!imageClip) return
-            var extractedText by remember(item.id, item.ocrText) { mutableStateOf<String?>(null) }
-            val imageText = item.ocrText?.takeIf { it.isNotBlank() } ?: extractedText
-            if (!imageText.isNullOrBlank()) {
-                UniSyncCard(modifier = Modifier.fillMaxWidth(), containerColor = c.surface.raised) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(UniSyncIcons.Ocr, null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
-                        Text(
-                            "Image text",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = c.text.primary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(
-                            onClick = { onCopyValue(imageText) },
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) { Text("Copy text", color = c.accent.fg) }
-                    }
-                    Text(imageText, style = MaterialTheme.typography.bodyMedium, color = c.text.primary)
-                }
-            } else {
-                ExtractImageText(item) { extractedText = it }
+            if (fullImage == null && !preview.loading && (previewItem.canLoadImageOriginal || previewItem.canSampleLargeImage)) {
+                OutlinedButton(onClick = { retry++ }) { Text("Retry image preview") }
             }
         }
 
@@ -436,7 +448,7 @@ private fun DetailBody(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     UniSyncPill("${jsonSummary.kind} · ${jsonSummary.count}", style = PillStyle.ACCENT, uppercase = false)
-                    TextButton(
+                    OutlinedButton(
                         onClick = { onCopyValue(jsonSummary.pretty) },
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) { Text("Copy pretty JSON", color = c.accent.fg) }
@@ -453,7 +465,7 @@ private fun DetailBody(
  * Detail / edit sheet — `ModalBottomSheet` with 28 dp top radius (DESIGN.md §10.3).
  * Text-like clips can be edited inline; rich/code clips include "Copy as plain text".
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ClipDetailSheet(
     item: PasteItem,
@@ -563,7 +575,7 @@ fun ClipDetailSheet(
                         text = listOfNotNull(
                             item.sourceAppName,
                             if (remote) "↓ ${item.originDeviceName}" else "This phone",
-                            absoluteTime(item.updatedMs)
+                            absoluteTime(item.copiedMs)
                         ).joinToString(" · "),
                         style = UniSyncCaption,
                         color = c.text.tertiary
@@ -592,7 +604,7 @@ fun ClipDetailSheet(
             )
 
             if (fullTextFailed) {
-                TextButton(
+                OutlinedButton(
                     onClick = { fullTextRetry++ },
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) { Text("Couldn't load the full text · Retry") }
@@ -604,11 +616,6 @@ fun ClipDetailSheet(
                 )
             }
 
-            if (!editing) {
-                org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
-                FlowRow { workspaceActions() }
-            }
-
             item.detectedEntities
                 .filter { it.kind == DetectedEntityKind.JWT }
                 .forEach { jwtEntity -> JwtDecodedClaimsCard(jwtEntity) }
@@ -617,10 +624,6 @@ fun ClipDetailSheet(
                 entities = item.detectedEntities,
                 onActivate = onActivateEntity
             )
-
-            if (!editing) {
-                ClipTags(item, onUpdateTags)
-            }
 
             if (editing) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -702,90 +705,27 @@ fun ClipDetailSheet(
                         Text("Copy as plain text", color = c.text.primary)
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = onShare,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                        shape = CircleShape
-                    ) {
-                        Icon(UniSyncIcons.Share, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.size(8.dp))
-                        Text("Share")
-                    }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)
+                ) {
+                    ClipTool("Share", UniSyncIcons.Share, onClick = onShare)
                     if (item.isAttachment) {
-                        OutlinedButton(
-                            onClick = onOpen,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                            shape = CircleShape
-                        ) {
-                            Text("Open")
-                        }
-                        OutlinedButton(
-                            onClick = onSave,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                            shape = CircleShape
-                        ) {
-                            Text("Save as")
-                        }
+                        ClipTool("Open", UniSyncIcons.Open, onClick = onOpen)
+                        ClipTool("Save as", UniSyncIcons.Save, onClick = onSave)
                     } else if (editable) {
-                        OutlinedButton(
-                            onClick = { edit.start(item.id, fullText) },
-                            enabled = fullTextReady,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                            shape = CircleShape
-                        ) {
-                            Icon(UniSyncIcons.Edit, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.size(8.dp))
-                            Text("Edit")
-                        }
+                        ClipTool("Edit", UniSyncIcons.Edit, enabled = fullTextReady) { edit.start(item.id, fullText) }
                     }
+                }
+                if (kind == ClipKind.IMAGE) ImageTextSection(item, onCopyValue)
+                ClipActionGroup {
+                    workspaceActions()
+                    ClipTags(item, onUpdateTags)
                 }
                 if (item.isAttachment) {
-                    when {
-                        attachmentRequest != null -> Text(
-                            "Waiting for the original from your devices…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = c.text.secondary
-                        )
-                        item.keptOffline -> UniSyncPill("Kept offline", style = PillStyle.SUCCESS)
-                        else -> Text(
-                            "Keep offline saves a copy on this device for later.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = c.text.secondary
-                        )
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!item.blobCached) {
-                            TextButton(
-                                enabled = attachmentRequest == null,
-                                onClick = { onRequestAttachment(AttachmentRequest.DOWNLOAD) },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Download now") }
-                        }
-                        if (!item.keptOffline) {
-                            TextButton(
-                                enabled = attachmentRequest == null,
-                                onClick = { onRequestAttachment(AttachmentRequest.KEEP_OFFLINE) },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Keep offline") }
-                        }
-                        if (!item.blobCached && onRaiseDownloadLimit != null) {
-                            TextButton(
-                                enabled = attachmentRequest == null,
-                                onClick = onRaiseDownloadLimit,
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text(raiseDownloadLimitLabel(item.totalSizeBytes)) }
-                        }
-                    }
+                    AttachmentControls(item, attachmentRequest, onRequestAttachment, onRaiseDownloadLimit)
                 }
+                org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
                 if (item.isOtp) {
                     if (onDismissOtp != null) {
                         OutlinedButton(
@@ -799,15 +739,20 @@ fun ClipDetailSheet(
                         }
                     }
                     if (onMuteOtpSender != null) {
-                        TextButton(
+                        OutlinedButton(
                             onClick = onMuteOtpSender,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         ) { Text("Mute this sender", color = c.text.secondary) }
                     }
                 }
                 HorizontalDivider(color = c.border.subtle)
-                TextButton(
+                OutlinedButton(
                     onClick = if (burnOtp != null) ({ confirmCodeDeletion = true }) else onDelete,
+                    border = BorderStroke(1.dp, c.status.danger.fg.copy(alpha = 0.35f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = c.status.danger.fg,
+                        containerColor = c.status.danger.fg.copy(alpha = 0.06f)
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
@@ -843,6 +788,43 @@ fun ClipDetailSheet(
     }
 }
 
+@Composable
+private fun AttachmentControls(
+    item: PasteItem,
+    request: AttachmentRequest?,
+    onRequest: (AttachmentRequest) -> Unit,
+    onRaiseLimit: (() -> Unit)?
+) {
+    val c = UniSyncTheme.colors
+    if (request != null) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            Text("Waiting for the original from your devices…", style = MaterialTheme.typography.bodySmall, color = c.text.secondary)
+        }
+    }
+    if (item.keptOffline) UniSyncPill("Kept offline", style = PillStyle.SUCCESS)
+    if (item.blobCached && item.keptOffline) return
+    ClipActionGroup {
+        if (!item.blobCached) {
+            ClipActionRow("Download now", UniSyncIcons.Lazy, enabled = request == null) {
+                onRequest(AttachmentRequest.DOWNLOAD)
+            }
+            if (onRaiseLimit != null) {
+                SettingsDivider()
+                ClipActionRow(raiseDownloadLimitLabel(item.totalSizeBytes), UniSyncIcons.Rules,
+                    enabled = request == null, onClick = onRaiseLimit)
+            }
+            if (!item.keptOffline) SettingsDivider()
+        }
+        if (!item.keptOffline) {
+            ClipActionRow(
+                "Keep offline", UniSyncIcons.Cached,
+                subtitle = "Save a copy on this device for later.", enabled = request == null
+            ) { onRequest(AttachmentRequest.KEEP_OFFLINE) }
+        }
+    }
+}
+
 internal fun parseClipTags(draft: String): List<String> =
     draft.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
@@ -853,14 +835,10 @@ private fun ClipTags(item: PasteItem, onUpdateTags: (List<String>) -> Unit) {
     var draft by remember(item.id, item.tags) { mutableStateOf<String?>(null) }
     val text = draft
     if (text == null) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            item.tags.forEach { UniSyncPill(it, uppercase = false, modifier = Modifier.align(Alignment.CenterVertically)) }
-            TextButton(onClick = { draft = item.tags.joinToString(", ") }) {
-                Icon(UniSyncIcons.Tag, null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.size(6.dp))
-                Text(if (item.tags.isEmpty()) "Add tags" else "Edit tags")
-            }
-        }
+        ClipActionRow(
+            if (item.tags.isEmpty()) "Add tags" else "Edit tags", UniSyncIcons.Tag,
+            subtitle = item.tags.joinToString(" · ")
+        ) { draft = item.tags.joinToString(", ") }
     } else {
         OutlinedTextField(
             value = text,
@@ -868,12 +846,16 @@ private fun ClipTags(item: PasteItem, onUpdateTags: (List<String>) -> Unit) {
             singleLine = true,
             label = { Text("Comma-separated tags") },
             colors = uniSyncFieldColors(),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp)
         )
         val tags = parseClipTags(text)
-        Row {
-            TextButton(onClick = { draft = null }) { Text("Cancel") }
-            TextButton(enabled = tags != item.tags, onClick = { onUpdateTags(tags) }) {
+        FlowRow(
+            Modifier.padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(onClick = { draft = null }) { Text("Cancel") }
+            Button(enabled = tags != item.tags, onClick = { onUpdateTags(tags) }) {
                 Text(if (tags.isEmpty()) "Remove all tags" else "Save tags")
             }
         }

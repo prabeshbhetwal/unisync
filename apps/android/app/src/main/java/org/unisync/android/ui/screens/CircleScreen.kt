@@ -59,6 +59,7 @@ import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.NearbyPairingPrompt
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.TransportBadge
@@ -170,7 +171,7 @@ fun CircleScreen(
             start = UniSyncSpacing.screen,
             end = UniSyncSpacing.screen,
             top = 8.dp,
-            bottom = 32.dp
+            bottom = LocalDockInset.current + 20.dp
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
     ) {

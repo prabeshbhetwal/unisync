@@ -6,16 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.15.1] - 2026-12-31
+## [0.15.2] - 2026-12-31
 
 Android now resumes screenshot capture after unlocking and asks before deleting clips.
 
 ### Fixed
 - Some phones, including the Galaxy S24 Ultra, could stop adding screenshots to Clips after the screen turned off. UniSync now waits for the lock screen to close and shows capture status in **Settings → Clipboard & sync rules**. Capture, copying and sharing remain separate choices.
-- **Delete clip** is now red and at the bottom of clip details, away from Copy and Share. Swiping and Quick Shelf use the same confirmation. You can skip it for single unpinned clips. Pinned clips and multi-clip deletions always ask.
+- **Delete clip** is now red and at the bottom of clip details, away from Copy and Share. Swiping and Quick Shelf use the same confirmation. You can skip it for single unpinned clips. The choice is saved only after a successful deletion. Pinned clips and multi-clip deletions always ask.
 - Undo waits for removal to finish and stays available when you return to the original Space within the time limit. It preserves newer deletions from paired devices.
 - **Copy code** keeps the code. Verification notifications no longer include a one-tap Delete action. Muting a sender keeps the current code’s masking and expiry.
 - Clearing the Paste Queue or a saved relay, deleting a custom code rule and resetting a Quick Shelf tab now ask for confirmation.
+
+## [0.15.1] - 2026-12-31
+
+Keep the full scrolling screenshot, send originals to the devices you choose and find older clips under their original dates.
+
+### Changed
+- Android has pill-shaped clip filters and a lower, translucent navigation bar. Image details group buttons by task. Tap the magnifier to zoom in and read long screenshots.
+- To send a full image or file, choose **Share** and select the receiving device. Accept it in **Transfers** on that device. **Sync to device** still adds a clip to history using the receiver’s download settings.
+
+### Fixed
+- Android can pick up consecutive screenshots and follow a scrolling screenshot as the phone finishes saving it. When the same capture grows, the complete image replaces its untouched first frame. UniSync keeps a frame you pinned, edited or copied again.
+- Sharing now keeps the original files available while a transfer starts. If the connection drops, UniSync can reconnect on a fresh port and resume from the receiver’s last confirmed position. Slow transfers can continue while data is moving.
+- Pinning, deleting and using Undo no longer move an old clip into Today. Restoring a backup also preserves copy dates. A deliberate copy still moves the clip to the top.
+- A device that disconnected while saving a clip can catch up on a missed deletion after reconnecting. Update both devices for this fix.
 
 ## [0.15.0] - 2026-12-30
 

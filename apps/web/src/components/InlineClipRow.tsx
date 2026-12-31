@@ -591,7 +591,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                   </>
                 ) : item.kind === "file" ? (
                   <>
-                    {(!item.lazy || item.blob) && (
+                    {item.blob && (
                       <button
                         type="button"
                         className="chip-act primary"
@@ -606,7 +606,7 @@ export const InlineClipRow = memo(function InlineClipRow({
                       className="chip-act"
                       onClick={() => onCopy(item, true)}
                     >
-                      Copy Name
+                      Copy name
                     </button>
                   </>
                 ) : item.kind === "image" ? (
@@ -614,19 +614,19 @@ export const InlineClipRow = memo(function InlineClipRow({
                     <button
                       type="button"
                       className="chip-act primary"
-                      onClick={() => onCopy(item)}
+                      onClick={runQuickAction}
                     >
                       <CopyIcon size={12} />
-                      Copy PNG
+                      {quickAction.label}
                     </button>
-                    {(!item.lazy || item.blob) && (
+                    {item.blob && (
                       <button
                         type="button"
                         className="chip-act"
                         onClick={() => download(item)}
                       >
                         <DownloadIcon size={12} />
-                        Download
+                        {item.lazy ? "Download preview" : "Download"}
                       </button>
                     )}
                   </>

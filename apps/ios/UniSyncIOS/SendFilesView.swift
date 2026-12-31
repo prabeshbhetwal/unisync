@@ -796,30 +796,48 @@ private struct SendBatchCardRow: View {
         batch.recipients.contains { $0.canCancel && $0.progressFraction > 0.5 }
     }
 
+    private var isSyncingTextAny: Bool {
+        batch.recipients.contains { store.isSyncingBatchText(batchID: batch.id, peerID: $0.peerId) }
+    }
+
+    private var showsUnpaired: Bool {
+        batch.totalTargets == 1 && batch.recipients.first?.showsUnpaired == true
+    }
+
     private var badgeText: String {
+        if showsUnpaired { return "Unpaired" }
         if batch.totalTargets == 1, let only = batch.recipients.first, only.needsSources && !only.phase.isActive {
             return "Auto-resume"
+        }
+        if batch.isAllCompleted && batch.hasPendingText && !isSyncingTextAny {
+            return "Text pending"
         }
         return batch.targetSummaryBadge
     }
 
     private var badgeVariant: UniSyncPill.Variant {
-        if batch.isAllCompleted { return .status("online") }
-        if batch.activeCount > 0 { return .status("syncing") }
-        if batch.needsAnySources || batch.failedCount > 0 || batch.unconfirmedCount > 0 { return .status("attention") }
+        if showsUnpaired { return .status("attention") }
+        if batch.isAllCompleted && !batch.hasPendingText { return .status("online") }
+        if batch.activeCount > 0 || isSyncingTextAny { return .status("syncing") }
+        if batch.needsAnySources || batch.failedCount > 0 || batch.unconfirmedCount > 0 || batch.hasPendingText {
+            return .status("attention")
+        }
         return .neutral
     }
 
     private var badgeSymbol: String {
-        if batch.isAllCompleted { return "checkmark.circle.fill" }
-        if batch.activeCount > 0 { return "arrow.up.circle.fill" }
+        if showsUnpaired { return "exclamationmark.triangle.fill" }
+        if batch.isAllCompleted && !batch.hasPendingText { return "checkmark.circle.fill" }
+        if batch.activeCount > 0 || isSyncingTextAny { return "arrow.up.circle.fill" }
         if batch.needsAnySources { return "arrow.triangle.2.circlepath" }
-        if batch.failedCount > 0 || batch.unconfirmedCount > 0 { return "exclamationmark.triangle.fill" }
+        if batch.failedCount > 0 || batch.unconfirmedCount > 0 || batch.hasPendingText {
+            return "exclamationmark.triangle.fill"
+        }
         return "paperplane.fill"
     }
 
     private var canDismiss: Bool {
-        batch.activeCount == 0 && !batch.needsAnySources && !isRetryingAny
+        batch.activeCount == 0 && !batch.needsAnySources && !isRetryingAny && !isSyncingTextAny
     }
 
     private var isRetryingAny: Bool {
@@ -864,7 +882,7 @@ private struct SendBatchCardRow: View {
                 }
             }
 
-            if !batch.retryablePeerIds.isEmpty || !batch.cancellableTransferIds.isEmpty || canDismiss {
+            if (!batch.retryableAnyPeerIds.isEmpty && !isSyncingTextAny) || !batch.cancellableTransferIds.isEmpty || canDismiss {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) { batchActionButtons }
                     VStack(alignment: .leading, spacing: 8) { batchActionButtons }
@@ -879,14 +897,16 @@ private struct SendBatchCardRow: View {
 
     @ViewBuilder
     private var batchActionButtons: some View {
-        if !batch.retryablePeerIds.isEmpty {
+        let retryablePeers = batch.retryableAnyPeerIds
+        if !retryablePeers.isEmpty && !isSyncingTextAny {
+            let textOnly = batch.retryablePeerIds.isEmpty
             Button {
                 Task { await store.retryFailedRecipients(in: batch.id) }
             } label: {
                 Label(
-                    batch.retryablePeerIds.count == 1
-                        ? "Retry"
-                        : "Retry failed (\(batch.retryablePeerIds.count))",
+                    textOnly
+                        ? (retryablePeers.count == 1 ? "Retry text" : "Retry text (\(retryablePeers.count))")
+                        : (retryablePeers.count == 1 ? "Retry" : "Retry failed (\(retryablePeers.count))"),
                     systemImage: "arrow.clockwise"
                 )
             }
@@ -951,6 +971,9 @@ private struct SendBatchRecipientRow: View {
     private var isRetrying: Bool {
         store.isRetryingRecipient(batchID: batch.id, peerID: recipient.peerId)
     }
+    private var isSyncingText: Bool {
+        store.isSyncingBatchText(batchID: batch.id, peerID: recipient.peerId)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -969,7 +992,7 @@ private struct SendBatchRecipientRow: View {
 
                 Spacer(minLength: 6)
 
-                if isRetrying || recipient.phase == .preparing || recipient.phase == .offered {
+                if isRetrying || isSyncingText || recipient.phase == .preparing || recipient.phase == .offered {
                     ProgressView()
                         .controlSize(.mini)
                 }
@@ -1002,7 +1025,11 @@ private struct SendBatchRecipientRow: View {
                     )
             }
 
-            if recipient.needsSources {
+            if recipient.showsUnpaired {
+                Text("This device is no longer paired. Check its transfers before sending again.")
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
+            } else if recipient.needsSources {
                 Text("Waiting for \(recipient.peerName) to reconnect to auto-resume.")
                     .font(.caption)
                     .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
@@ -1016,33 +1043,54 @@ private struct SendBatchRecipientRow: View {
                     .foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
             }
 
-            if recipient.canCancel, let transferID = recipient.transferId {
-                Button("Cancel", role: .destructive) {
-                    store.cancelTransfer(transferID)
+            if isSyncingText {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Syncing text…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .frame(minHeight: 44)
-                .disabled(!store.nativeReady)
-                .accessibilityIdentifier("send.recipient.\(recipient.peerId).cancel")
-            } else if batch.canRetry(peerId: recipient.peerId) {
-                if isRetrying {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("Retrying…")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+            } else if recipient.canRetryPendingText {
+                let count = recipient.normalizedPendingTextItemIDs.count
+                Text("\(count) \(count == 1 ? "text clip" : "text clips") didn’t confirm.")
+                    .font(.caption)
+                    .foregroundStyle(UniSyncTokens.color("status.warning.fg", effectiveScheme))
+            }
+
+            let canRetryFile = batch.canRetry(peerId: recipient.peerId)
+            let canRetryText = !canRetryFile && !isSyncingText && batch.canRetryPendingText(peerId: recipient.peerId)
+            if recipient.canCancel || canRetryFile || canRetryText {
+                HStack(spacing: 8) {
+                    if recipient.canCancel, let transferID = recipient.transferId {
+                        Button("Cancel", role: .destructive) {
+                            store.cancelTransfer(transferID)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .frame(minHeight: 44)
+                        .disabled(!store.nativeReady)
+                        .accessibilityIdentifier("send.recipient.\(recipient.peerId).cancel")
                     }
-                    .frame(minHeight: 36)
-                } else {
-                    Button {
-                        Task { await store.retryBatchRecipient(batchID: batch.id, peerID: recipient.peerId) }
-                    } label: {
-                        Label("Retry", systemImage: "arrow.clockwise")
+                    if canRetryFile || canRetryText {
+                        if isRetrying {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Retrying…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                            }
+                            .frame(minHeight: 36)
+                        } else {
+                            Button {
+                                Task { await store.retryBatchRecipient(batchID: batch.id, peerID: recipient.peerId) }
+                            } label: {
+                                Label(canRetryText ? "Retry text" : "Retry", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
+                            .disabled(!store.nativeReady)
+                            .accessibilityIdentifier("send.recipient.\(recipient.peerId).retry")
+                        }
                     }
-                    .buttonStyle(UniSyncSecondaryButtonStyle(schemeOverride: effectiveScheme))
-                    .disabled(!store.nativeReady)
-                    .accessibilityIdentifier("send.recipient.\(recipient.peerId).retry")
                 }
             }
         }
@@ -1059,12 +1107,14 @@ private struct SendBatchRecipientRow: View {
     }
 
     private var statusDisplayLabel: String {
+        if recipient.showsUnpaired { return "Unpaired" }
         if isRetrying { return "Retrying" }
         if recipient.needsSources && !recipient.phase.isActive { return "Auto-resume" }
         return recipient.phase.statusLabel
     }
 
     private var statusForegroundColor: Color {
+        if recipient.showsUnpaired { return UniSyncTokens.color("status.warning.fg", effectiveScheme) }
         if isRetrying { return UniSyncTokens.color("e2ee.syncing.fg", effectiveScheme) }
         if recipient.needsSources && !recipient.phase.isActive {
             return UniSyncTokens.color("status.warning.fg", effectiveScheme)
@@ -1082,6 +1132,7 @@ private struct SendBatchRecipientRow: View {
     }
 
     private var statusBackgroundColor: Color {
+        if recipient.showsUnpaired { return UniSyncTokens.color("e2ee.attention.bg", effectiveScheme) }
         if isRetrying { return UniSyncTokens.color("e2ee.syncing.bg", effectiveScheme) }
         if recipient.needsSources && !recipient.phase.isActive {
             return UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)

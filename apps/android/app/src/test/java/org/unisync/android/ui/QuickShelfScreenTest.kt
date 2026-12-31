@@ -1,5 +1,10 @@
 package org.unisync.android.ui
 
+import android.net.Uri
+import android.os.Looper
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -9,17 +14,28 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.unisync.android.clipboard.ShareBatch
+import org.unisync.android.clipboard.ShareCaptureDetails
+import org.unisync.android.finishTestTransfers
 import org.unisync.android.nativebridge.DetectedEntityKind
 import org.unisync.android.nativebridge.OtpChannel
+import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.SmartLens
+import org.unisync.android.testFileOffer
 import org.unisync.android.ui.screens.PatchField
 import org.unisync.android.ui.screens.QuickShelfCodec
 import org.unisync.android.ui.screens.QuickShelfController
+import org.unisync.android.ui.screens.QuickShelfHostModel
+import org.unisync.android.ui.screens.ShareFileTransport
+import org.unisync.android.ui.screens.ShareSheetRepository
 import org.unisync.android.ui.screens.ShelfCopyMode
 import org.unisync.android.ui.screens.ShelfDevicePrefPatch
 import org.unisync.android.ui.screens.ShelfDeviceSpaceRole
@@ -29,11 +45,14 @@ import org.unisync.android.ui.screens.ShelfSpaceScope
 import org.unisync.android.ui.screens.ShelfTabKind
 import org.unisync.android.ui.screens.ShelfTypeFilter
 import org.unisync.android.ui.screens.ShelfWorkspaceTransport
+import org.unisync.android.ui.screens.StoredShareResult
 import org.unisync.android.ui.screens.TAB_ALL
 import org.unisync.android.ui.screens.TAB_PINNED
 import org.unisync.android.ui.screens.TAB_TEAM
+import org.unisync.android.ui.screens.WorkspaceTransport
 import org.unisync.android.ui.screens.defaultShelfColorSlot
 import org.unisync.android.ui.screens.resolveShelfDeviceTint
+import java.io.File
 
 /**
  * Synthetic unit tests for Quick Shelf & Device Tabs (PRO-81).
@@ -57,6 +76,8 @@ class QuickShelfScreenTest {
         private const val CLIP_PERSONAL_URL = "00000000-0000-4000-8000-000000000002"
         private const val CLIP_OTP = "00000000-0000-4000-8000-000000000003"
         private const val CLIP_PAGE_2 = "00000000-0000-4000-8000-000000000004"
+        private const val CLIP_IMAGE = "00000000-0000-4000-8000-000000000005"
+        private const val CLIP_FILE = "00000000-0000-4000-8000-000000000006"
         private const val TEAM_ITEM_1 = "10000000-0000-4000-8000-000000000010"
         private const val DISPATCH_1 = "20000000-0000-4000-8000-000000000020"
     }
@@ -875,6 +896,287 @@ class QuickShelfScreenTest {
         assertEquals(1, QuickShelfCodec.enforceSpacesVisibility(listOf(clip), scope, 99L).size)
         assertTrue(QuickShelfCodec.enforceSpacesVisibility(listOf(clip), scope, 100L).isEmpty())
         assertTrue(QuickShelfCodec.enforceSpacesVisibility(listOf(clip), scope.copy(workSafe = true), 99L).isEmpty())
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Quick Shelf Send-to-Device Direct Original File Offers & Config Changes
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun sendToDeviceSendsOriginalBytesOnlyToSelectedPeerForImagesAndFilesWhileKeepingPureTextSync() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val macPeer = PeerInfo(DEV_WORKSTATION, "Desk Rig", "macos", isSelf = false, connected = true, transportTier = null)
+        val tabletPeer = PeerInfo(DEV_PERSONAL_TABLET, "Home Tablet", "ios", isSelf = false, connected = true, transportTier = null)
+        val sentOffers = mutableListOf<Triple<String, List<String>, List<String>>>()
+        val workspaceSyncs = mutableListOf<String>()
+        val feedback = mutableListOf<Pair<String, Boolean>>()
+        var acknowledgeText = true
+        var shelfConfirmedCount = 1
+        var unavailableId: String? = null
+        var offerResponse: JSONObject? = null
+        var workSafe = false
+
+        val shareRepo = ShareSheetRepository(
+            transport = WorkspaceTransport { op, args ->
+                check(op == "workspace.sync")
+                workspaceSyncs.add("${args.getString("item_id")}/${args.getString("device_id")}")
+                JSONObject().put("acknowledged", acknowledgeText)
+            },
+            files = ShareFileTransport(
+                paired = { listOf(macPeer, tabletPeer) },
+                originals = { ctx, item ->
+                    check(item.id != unavailableId)
+                    val dir = File(ctx.filesDir, "shelf-${item.id}").apply { mkdirs() }
+                    val name = if (item.primaryType == "Image") "Capture.png" else "Spec.pdf"
+                    listOf(Uri.fromFile(File(dir, name).apply { writeText("bytes-${item.id}") }))
+                },
+                visible = { true },
+                send = { deviceId, paths, _, itemIds ->
+                    sentOffers.add(Triple(deviceId, paths.map { File(it).readText() }, itemIds))
+                    offerResponse ?: testFileOffer(deviceId, "shelf-offer-$deviceId")
+                },
+                awaitEngine = { true }
+            )
+        )
+
+        val transport = FakeTransport { op, args ->
+            when (op) {
+                "shelf.state" -> sampleStateJson(spacesEnabled = workSafe, activeScope = if (workSafe) "work" else "both", workSafe = workSafe)
+                "teams.list" -> JSONObject().put("teams", JSONArray())
+                "shelf.query" -> sampleQueryJson(
+                    tab = args.optString("tab", TAB_ALL),
+                    spacesEnabled = workSafe,
+                    effectiveSpace = if (workSafe) "work" else "both",
+                    workSafe = workSafe,
+                    items = listOf(
+                        sampleClipJson(CLIP_IMAGE, DEV_SELF, "My Phone", primaryType = "Image", previewText = "", spaceId = "personal"),
+                        sampleClipJson(CLIP_FILE, DEV_SELF, "My Phone", primaryType = "File", previewText = "Spec.pdf", spaceId = "work"),
+                        sampleClipJson(CLIP_WORK_TEXT, DEV_SELF, "My Phone", primaryType = "Text", previewText = "Release notes", spaceId = "work")
+                    )
+                )
+                "shelf.clip.action" -> JSONObject()
+                    .put("ok", true)
+                    .put("action", args.getString("action"))
+                    .put("affected_count", 1)
+                    .put("item_ids", JSONArray(listOf(args.optString("item_id", CLIP_WORK_TEXT))))
+                    .put("confirmed_count", shelfConfirmedCount)
+                else -> JSONObject()
+            }
+        }
+
+        val controller = QuickShelfController(
+            transport = transport,
+            onFeedback = { msg, isError -> feedback.add(msg to isError) },
+            directShare = { items, peer ->
+                shareRepo.sendCircle(context, ShareBatch(items.map { ShareCaptureDetails(it, null) }), listOf(peer), "")
+            }
+        )
+        try {
+            controller.loadInitial()
+
+            // Single image goes as original bytes ONLY to the chosen peer, never via shelf sync_to_peer.
+            assertNotNull(controller.syncClipsToPeer(listOf(CLIP_IMAGE), DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertEquals(1, sentOffers.size)
+            assertEquals(DEV_WORKSTATION, sentOffers.single().first)
+            assertEquals(listOf("bytes-$CLIP_IMAGE"), sentOffers.single().second)
+            assertEquals(listOf(CLIP_IMAGE), sentOffers.single().third)
+            assertTrue(transport.calls.none { it.operation == "shelf.clip.action" && it.args.optString("action") == "sync_to_peer" })
+            assertEquals(false, feedback.last().second)
+            assertTrue(feedback.last().first.contains("Desk Rig"))
+
+            // Single file attachment also uses direct original bytes.
+            assertNotNull(controller.syncClipsToPeer(listOf(CLIP_FILE), DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertEquals(2, sentOffers.size)
+            assertEquals(listOf("bytes-$CLIP_FILE"), sentOffers.last().second)
+
+            // Pure text keeps using the existing shelf sync_to_peer path unchanged.
+            assertNotNull(controller.syncClipsToPeer(listOf(CLIP_WORK_TEXT), DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertEquals(2, sentOffers.size)
+            assertTrue(transport.calls.any { it.operation == "shelf.clip.action" && it.args.optString("action") == "sync_to_peer" })
+
+            // Mixed selection: missing original preserves BOTH image and text in selection without sending either.
+            sentOffers.clear()
+            workspaceSyncs.clear()
+            controller.toggleSelectClip(CLIP_IMAGE)
+            controller.toggleSelectClip(CLIP_WORK_TEXT)
+            unavailableId = CLIP_IMAGE
+            assertNull(controller.syncClipsToPeer(listOf(CLIP_IMAGE, CLIP_WORK_TEXT), DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertTrue(sentOffers.isEmpty())
+            assertTrue(workspaceSyncs.isEmpty())
+            assertEquals(true, feedback.last().second)
+            assertEquals(listOf(CLIP_IMAGE, CLIP_WORK_TEXT), controller.uiState.value.selectedClipIds)
+
+            // Mixed selection: image offered + companion text unacked narrows selection to ONLY missing text.
+            unavailableId = null
+            acknowledgeText = false
+            assertNull(controller.syncClipsToPeer(listOf(CLIP_IMAGE, CLIP_WORK_TEXT), DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertEquals(1, sentOffers.size)
+            assertEquals(listOf("$CLIP_WORK_TEXT/$DEV_WORKSTATION"), workspaceSyncs)
+            assertEquals(true, feedback.last().second)
+            assertEquals(listOf(CLIP_WORK_TEXT), controller.uiState.value.selectedClipIds)
+
+            // The action can succeed without an acknowledgment. Keep the text selected for another retry.
+            shelfConfirmedCount = 0
+            assertNull(controller.syncClipsToPeer(controller.uiState.value.selectedClipIds, DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertEquals(listOf(CLIP_WORK_TEXT), controller.uiState.value.selectedClipIds)
+            assertEquals(true, feedback.last().second)
+
+            // A confirmed text retry clears the selection without offering the image again.
+            shelfConfirmedCount = 1
+            assertNotNull(controller.syncClipsToPeer(controller.uiState.value.selectedClipIds, DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertEquals(1, sentOffers.size)
+            assertTrue(controller.uiState.value.selectedClipIds.isEmpty())
+
+            // Unconfirmed file offer reports honest error feedback rather than success.
+            offerResponse = JSONObject().put("ok", true).put("unconfirmed", true)
+            assertNull(controller.syncClipsToPeer(listOf(CLIP_IMAGE), DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertEquals(true, feedback.last().second)
+            assertTrue(feedback.last().first.contains("Check recent transfers before retrying"))
+
+            // Work Safe blocks sending a Personal image clip before touching file transport.
+            offerResponse = null
+            sentOffers.clear()
+            workSafe = true
+            controller.loadInitial()
+            assertNull(controller.syncClipsToPeer(listOf(CLIP_IMAGE), DEV_WORKSTATION, "Desk Rig", macPeer))
+            assertTrue(sentOffers.isEmpty())
+            assertEquals(true, feedback.last().second)
+            assertTrue(feedback.last().first.contains("Space"))
+        } finally {
+            finishTestTransfers(context)
+        }
+    }
+
+    @Test
+    fun refreshKeepsRetryableClipsOnLaterPagesInQueryOrderUntilTheyDisappear() = runBlocking {
+        val mac = PeerInfo(DEV_WORKSTATION, "Desk Rig", "macos", false, true, null)
+        var textPresent = true
+        val transport = FakeTransport { op, args ->
+            when (op) {
+                "shelf.state" -> sampleStateJson(spacesEnabled = false)
+                "teams.list" -> JSONObject().put("teams", JSONArray())
+                "shelf.query" -> if (args.optString("cursor") == "next") {
+                    sampleQueryJson(
+                        tab = TAB_ALL,
+                        items = listOfNotNull(
+                            sampleClipJson(CLIP_PAGE_2, DEV_SELF, "Phone"),
+                            sampleClipJson(CLIP_WORK_TEXT, DEV_SELF, "Phone", previewText = "Retry this").takeIf { textPresent }
+                        )
+                    )
+                } else {
+                    sampleQueryJson(
+                        tab = TAB_ALL,
+                        items = listOf(sampleClipJson(CLIP_IMAGE, DEV_SELF, "Phone", primaryType = "Image")),
+                        nextCursor = "next", hasMore = true
+                    )
+                }
+                else -> error(op)
+            }
+        }
+        val controller = QuickShelfController(transport = transport, directShare = { _, peer ->
+            StoredShareResult(
+                message = "Partial delivery",
+                offeredFilePeers = setOf(peer.deviceId),
+                unacknowledgedText = setOf(CLIP_WORK_TEXT),
+                unacknowledgedTextByPeer = mapOf(peer.deviceId to setOf(CLIP_WORK_TEXT))
+            )
+        })
+        controller.loadInitial()
+        controller.loadMore()
+        controller.toggleSelectClip(CLIP_IMAGE)
+        controller.toggleSelectClip(CLIP_WORK_TEXT)
+
+        assertNull(controller.syncClipsToPeer(listOf(CLIP_IMAGE, CLIP_WORK_TEXT), mac.deviceId, mac.deviceName, mac))
+        controller.loadInitial() // The retained controller reloads when the screen is recreated.
+        assertEquals(listOf(CLIP_WORK_TEXT), controller.uiState.value.selectedClipIds)
+        assertEquals(listOf(CLIP_IMAGE, CLIP_PAGE_2, CLIP_WORK_TEXT), controller.uiState.value.visibleClips.map { it.id })
+        assertEquals("Retry this", controller.uiState.value.visibleClips.last().pasteItem.previewText)
+
+        textPresent = false
+        controller.refresh()
+        assertTrue(controller.uiState.value.selectedClipIds.isEmpty())
+        assertEquals(listOf(CLIP_IMAGE, CLIP_PAGE_2), controller.uiState.value.visibleClips.map { it.id })
+    }
+
+    private fun settleMainLooper(done: () -> Boolean) {
+        repeat(500) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (done()) return
+            Thread.sleep(10)
+        }
+        error("Quick Shelf operation did not finish")
+    }
+
+    @Test
+    fun quickShelfHostModelPreservesInFlightImageSendAndFeedbackAcrossConfigurationChange() {
+        val context = RuntimeEnvironment.getApplication()
+        val macPeer = PeerInfo(DEV_WORKSTATION, "Desk Rig", "macos", isSelf = false, connected = true, transportTier = null)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val sentPeers = mutableListOf<String>()
+
+        val shareRepo = ShareSheetRepository(
+            transport = WorkspaceTransport { _, _ -> JSONObject().put("acknowledged", true) },
+            files = ShareFileTransport(
+                paired = { listOf(macPeer) },
+                originals = { ctx, item ->
+                    started.complete(Unit)
+                    release.await()
+                    val dir = File(ctx.filesDir, "host-${item.id}").apply { mkdirs() }
+                    listOf(Uri.fromFile(File(dir, "Capture.png").apply { writeText("original-${item.id}") }))
+                },
+                visible = { true },
+                send = { deviceId, _, _, _ ->
+                    synchronized(sentPeers) { sentPeers.add(deviceId) }
+                    testFileOffer(deviceId, "host-offer-$deviceId")
+                },
+                awaitEngine = { true }
+            )
+        )
+        val transport = FakeTransport { op, args ->
+            when (op) {
+                "shelf.state" -> sampleStateJson(spacesEnabled = false)
+                "teams.list" -> JSONObject().put("teams", JSONArray())
+                "shelf.query" -> sampleQueryJson(
+                    tab = args.optString("tab", TAB_ALL),
+                    items = listOf(sampleClipJson(CLIP_IMAGE, DEV_SELF, "My Phone", primaryType = "Image", previewText = ""))
+                )
+                else -> JSONObject()
+            }
+        }
+
+        val store = ViewModelStore()
+        fun model() = ViewModelProvider(store, object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                QuickShelfHostModel(transport = transport, shareRepository = shareRepo) as T
+        })[QuickShelfHostModel::class.java]
+
+        try {
+            val first = model()
+            first.attach(context)
+            runBlocking { first.controller.loadInitial() }
+            first.sendToPeer(listOf(CLIP_IMAGE), macPeer)
+            settleMainLooper { started.isCompleted }
+
+            // Recreate ViewModel lookup as happens on Activity configuration change.
+            val recreated = model()
+            assertSame(first.controller, recreated.controller)
+            assertTrue(recreated.controller.uiState.value.sendingToPeer)
+
+            release.complete(Unit)
+            settleMainLooper { recreated.pendingFeedback.value != null }
+            val feedback = checkNotNull(recreated.pendingFeedback.value)
+            assertFalse(feedback.isError)
+            assertTrue(feedback.message.contains("Desk Rig"))
+            assertEquals(listOf(DEV_WORKSTATION), synchronized(sentPeers) { sentPeers.toList() })
+            recreated.feedbackShown(feedback.id)
+            assertNull(recreated.pendingFeedback.value)
+        } finally {
+            release.complete(Unit)
+            store.clear()
+            finishTestTransfers(context)
+        }
     }
     // Synthetic Fixture Builders (100% Synthetic)
     // -------------------------------------------------------------------------

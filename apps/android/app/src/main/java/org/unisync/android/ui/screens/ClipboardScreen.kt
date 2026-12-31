@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -76,6 +77,9 @@ import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.ClipActionRow
+import org.unisync.android.ui.components.SettingsDivider
+import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.ClipCard
 import org.unisync.android.ui.components.ClipDetailSheet
 import org.unisync.android.ui.components.DeliveryReceiptSheet
@@ -106,13 +110,12 @@ import org.unisync.android.ui.theme.UniSyncCaption
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
-private data class FeedSection(val title: String, val items: List<PasteItem>)
+internal data class FeedSection(val title: String, val items: List<PasteItem>)
 
-private fun buildSections(items: List<PasteItem>, nowMs: Long): List<FeedSection> {
+internal fun buildSections(items: List<PasteItem>, nowMs: Long): List<FeedSection> {
     val pinned = items.filter { it.isPinned }
     val rest = items.filter { !it.isPinned }
-    val today = rest.filter { isToday(it.updatedMs, nowMs) }
-    val earlier = rest.filter { !isToday(it.updatedMs, nowMs) }
+    val (today, earlier) = rest.partition { isToday(it.copiedMs, nowMs) }
     return listOf(
         FeedSection("Pinned", pinned),
         FeedSection("Today", today),
@@ -165,6 +168,9 @@ fun ClipboardScreen(
     val share = viewModel<InAppShare>()
     LaunchedEffect(share.finished) {
         share.finished?.let {
+            share.selectionSucceeded?.let { success ->
+                if (success) actions.confirmFeedback() else actions.rejectFeedback()
+            }
             actions.message(it)
             share.messageShown()
         }
@@ -200,7 +206,7 @@ fun ClipboardScreen(
         expandedId = null
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    Box(modifier = modifier.fillMaxSize().imePadding()) {
         Column(Modifier.fillMaxSize()) {
             if (selectionActive) {
                 val summaryText = SelectionDockLogic.selectionSummary(selectedClips.size, dropState.selectedIds.size)
@@ -322,8 +328,7 @@ fun ClipboardScreen(
                         start = UniSyncSpacing.screen,
                         end = UniSyncSpacing.screen,
                         top = 8.dp,
-                        // Scaffold reserves the floating dock; keep comfortable bottom breathing room.
-                        bottom = 24.dp
+                        bottom = LocalDockInset.current + 16.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
                 ) {
@@ -527,7 +532,8 @@ fun ClipboardScreen(
         // Scroll-only Edge Timeline: appears while scrolling/scrubbing, fades ~1 s after.
         EdgeTimeline(
             listState = listState,
-            side = edgeTimelineSide
+            side = edgeTimelineSide,
+            modifier = Modifier.padding(bottom = LocalDockInset.current)
         )
     }
 
@@ -540,15 +546,17 @@ fun ClipboardScreen(
             deleteCodeAfterCopy = otpConfig.burnAfterPaste,
             thisDeviceId = thisDeviceId,
             workspaceActions = {
-                SyncClipMenu(detailItem.id, peers, actions)
-                TextButton(onClick = {
+                SyncClipMenu(detailItem, peers, actions)
+                ClipActionRow("Send to Team", UniSyncIcons.Teams) {
                     detailId = null
                     onWorkspace(WorkspacePage.DISPATCH, detailItem.id)
-                }) { Text("Send to Team") }
-                TextButton(onClick = {
+                }
+                SettingsDivider()
+                ClipActionRow("Copied Stack", UniSyncIcons.Stack) {
                     detailId = null
                     onWorkspace(WorkspacePage.STACK, detailItem.id)
-                }) { Text("Copied Stack") }
+                }
+                SettingsDivider()
             },
             onDismiss = { detailId = null },
             onCopy = {
@@ -779,7 +787,7 @@ private fun EmptyFeed(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(start = 32.dp, end = 32.dp, top = 24.dp, bottom = 24.dp),
+            .padding(start = 32.dp, end = 32.dp, top = 24.dp, bottom = LocalDockInset.current + 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {

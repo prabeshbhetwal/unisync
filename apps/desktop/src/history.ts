@@ -16,6 +16,8 @@ import {
 } from "./history-paging";
 import type { ClipKind, HistorySummary, PasteItemDto, SmartLens, SpaceId, SpaceScope } from "./types";
 
+import { compareCopyRecency, lastCopiedMs } from "./types";
+
 export const PENDING_UNDO_MS = 60_000;
 export const PENDING_REMOVALS_KEY = "unisync.pending-removals";
 const CROSS_WINDOW_COMMIT_GRACE_MS = 1_500;
@@ -803,7 +805,7 @@ export function isExpiredClip(item: Pick<PasteItemDto, "expires_at_ms">, now = D
   return Boolean(item.expires_at_ms && item.expires_at_ms <= now);
 }
 
-/** Promotes a re-copied clip into canonical history order (`is_pinned DESC, updated_ms DESC, id DESC`) without duplicates. */
+/** Puts a changed clip into canonical history order without duplicates. */
 export function promoteClipInList(
   records: readonly PasteItemDto[],
   promoted: PasteItemDto,
@@ -812,14 +814,13 @@ export function promoteClipInList(
   return next.sort(
     (a, b) =>
       Number(b.is_pinned) - Number(a.is_pinned) ||
-      b.updated_ms - a.updated_ms ||
-      (b.id > a.id ? 1 : b.id < a.id ? -1 : 0),
+      compareCopyRecency(a, b),
   );
 }
 
-/** Groups a clip into Pinned / Today / Yesterday / Earlier using its recency (`updated_ms`). */
+/** Groups a clip into Pinned / Today / Yesterday / Earlier using its last copy time. */
 export function historySectionFor(
-  item: Pick<PasteItemDto, "is_pinned" | "updated_ms">,
+  item: Pick<PasteItemDto, "is_pinned" | "copied_ms" | "created_ms">,
   now: number,
 ): HistorySectionLabel {
   if (item.is_pinned) return "Pinned";
@@ -827,8 +828,9 @@ export function historySectionFor(
   today.setHours(0, 0, 0, 0);
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
-  if (item.updated_ms >= today.getTime()) return "Today";
-  return item.updated_ms >= yesterday.getTime() ? "Yesterday" : "Earlier";
+  const copiedMs = lastCopiedMs(item);
+  if (copiedMs >= today.getTime()) return "Today";
+  return copiedMs >= yesterday.getTime() ? "Yesterday" : "Earlier";
 }
 
 /** The Space a clip belongs to. An unlabelled clip is Personal, as it is in the engine. */
@@ -1575,8 +1577,9 @@ export function useHistory({
       }
     }
     refresh();
-    if (failure) {
-      notify(nextPinned ? "Couldn't pin some clips" : "Couldn't unpin some clips", String(failure));
+    if (changedCount < toChange.length) {
+      const affected = toChange.length === 1 ? "the clip" : `${toChange.length - changedCount} of ${toChange.length} clips`;
+      notify(`Couldn't ${nextPinned ? "pin" : "unpin"} ${affected}`, failure ? String(failure) : undefined);
     } else if (changedCount > 0) {
       notify(
         nextPinned

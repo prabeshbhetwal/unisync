@@ -12,12 +12,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.PeerInfo
 import java.io.File
+import java.time.Duration
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -43,9 +45,6 @@ class SendBatchTest {
         error = null, savedPaths = emptyList()
     )
 
-    private fun accepted(id: String) =
-        JSONObject().put("ok", true).put("data", JSONObject().put("transfer_id", id))
-
     @Test
     fun togglingDoesNotReplaceOtherDevicesOrMutateOpenPickerTargets() {
         val picker = emptyList<String>().toggleRecipient("a").toggleRecipient("b")
@@ -66,7 +65,7 @@ class SendBatchTest {
             check(inFlight.await(5, TimeUnit.SECONDS))
             // A fast recipient may complete before the next offer returns.
             SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("a", "completed")))
-            accepted(id)
+            testFileOffer(id)
         }
         assertEquals(2, result.started)
         assertEquals(listOf("a", "b").map { Triple(it, batch.stagedPaths, "hello") }, sent.sortedBy { it.first })
@@ -89,7 +88,7 @@ class SendBatchTest {
         val result = batch.offerToRecipients(listOf("b", "self", "removed", "a"), peers, "") { id, _, _ ->
             attempted.add(id)
             if (id == "a") return@offerToRecipients JSONObject().put("ok", false)
-            accepted(id)
+            testFileOffer(id)
         }
         assertEquals(listOf("a", "b"), attempted.sorted())
         assertEquals(1, result.started)
@@ -114,12 +113,49 @@ class SendBatchTest {
     }
 
     @Test
+    fun confirmedClearReleasesOnlyRetiredOwnersEvenBeforeTheFirstSnapshot() = runBlocking {
+        val batch = stage()
+        batch.offerToRecipients(listOf("a", "b"), listOf(laptop, pc), "") { id, _, _ -> testFileOffer(id) }
+        SendStageManager.releaseCleared(setOf("a"))
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("b", "failed").copy(needsSources = true)))
+        assertTrue(batch.stageDir.exists())
+        assertFalse(SendStageManager.isPreparingSend())
+        SendStageManager.releaseCleared(setOf("b"))
+        assertFalse(batch.stageDir.exists())
+        assertFalse(SendStageManager.hasActiveStaging())
+    }
+
+    @Test
+    fun aClearDuringTheOfferIsRememberedUntilTheBatchBindsItsTransferId() = runBlocking {
+        val batch = stage()
+        batch.offerToRecipients(listOf("a"), listOf(laptop), "") { id, _, _ ->
+            assertTrue(SendStageManager.isPreparingSend())
+            SendStageManager.releaseCleared(setOf(id))
+            assertTrue(batch.stageDir.exists())
+            testFileOffer(id)
+        }
+        assertFalse(batch.stageDir.exists())
+        assertFalse(SendStageManager.hasActiveStaging())
+    }
+
+    @Test
     fun aMissingOwnerIsReleasedOnlyAfterConfirmedRevocation() = runBlocking {
         val batch = stage()
-        batch.offerToRecipients(listOf("a"), listOf(laptop), "") { _, _, _ -> accepted("one") }
+        batch.offerToRecipients(listOf("a"), listOf(laptop), "") { id, _, _ -> testFileOffer(id, "one") }
         SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("a") }
         assertTrue(batch.stageDir.exists())
         SendStageManager.cleanupCompletedTransfers(context, emptyList()) { null }
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("b") }
+        assertTrue(batch.stageDir.exists())
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(4))
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("a") }
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(2))
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("b") }
+        assertTrue(batch.stageDir.exists())
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(6))
+        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("b", "offered"))) { setOf("b") }
         assertTrue(batch.stageDir.exists())
         SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("b") }
         assertFalse(batch.stageDir.exists())
@@ -128,15 +164,40 @@ class SendBatchTest {
     @Test
     fun nativeInterruptionDoesNotDeleteSourcesOrPreselectADuplicateRetry() = runBlocking {
         val batch = stage()
+        val attempt = "40000000-0000-7000-8000-000000000001"
         val result = batch.offerToRecipients(listOf("a"), listOf(laptop), "") { _, _, _ ->
-            JSONObject().put("ok", false).put("unconfirmed", true)
+            JSONObject().put("ok", false).put("unconfirmed", true).put("attempt_id", attempt)
         }
         assertEquals(1, result.unconfirmed)
+        assertEquals(setOf("a"), result.unconfirmedPeers)
+        assertTrue(result.startedPeers.isEmpty())
         assertTrue(result.failed.isEmpty())
         assertTrue(batch.stageDir.exists())
-        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("recovered", "offered")))
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { emptySet() }
         assertTrue(batch.stageDir.exists())
-        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("recovered", "cancelled")))
+        val recovered = transfer(attempt, "offered").copy(peerDeviceId = "a")
+        SendStageManager.cleanupCompletedTransfers(context, listOf(recovered))
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(6))
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { emptySet() }
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, listOf(
+            recovered.copy(status = "cancelled"), recovered.copy(direction = "incoming"),
+            recovered.copy(peerDeviceId = "other")
+        ))
+        assertFalse(batch.stageDir.exists())
+    }
+
+    @Test
+    fun interruptedAttemptThatNeverReachedNativeStorageExpiresOnlyWhenIdle() = runBlocking {
+        val batch = stage()
+        batch.offerToRecipients(listOf("a"), listOf(laptop), "") { _, _, _ ->
+            JSONObject().put("ok", false).put("unconfirmed", true)
+                .put("attempt_id", "40000000-0000-7000-8000-000000000001")
+        }
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(6))
+        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("b", "offered")))
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, emptyList())
         assertFalse(batch.stageDir.exists())
     }
 
@@ -145,16 +206,91 @@ class SendBatchTest {
         val batch = stage()
         val result = batch.offerToRecipients(listOf("a", "b"), listOf(laptop, pc), "") { id, _, _ ->
             if (id == "a") error("interrupted after persisting the offer")
-            accepted(id)
+            testFileOffer(id)
         }
         assertEquals(1, result.started)
         assertEquals(1, result.unconfirmed)
+        assertEquals(setOf("b"), result.startedPeers)
+        assertEquals(setOf("a"), result.unconfirmedPeers)
         assertTrue(result.failed.isEmpty())
         SendStageManager.cleanupCompletedTransfers(
             context, listOf(transfer("b", "completed"), transfer("recovered", "offered"))
         )
         assertTrue(batch.stageDir.exists())
         SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("recovered", "completed")))
+        assertFalse(batch.stageDir.exists())
+    }
+
+    @Test
+    fun malformedIncomingAndAmbiguousRepliesWaitForTransfersWithoutRetrying() = runBlocking {
+        val replies = listOf(
+            testFileOffer("b"),
+            testFileOffer("a", direction = "incoming"),
+            testFileOffer("a", status = "unknown"),
+            testFileOffer("a", "null"),
+            testFileOffer("a", "  "),
+            testFileOffer("a").also { it.getJSONObject("data").remove("status") },
+            testFileOffer("a").also { it.getJSONObject("data").remove("peer_device_id") },
+            testFileOffer("a").also { it.getJSONObject("data").remove("direction") },
+            testFileOffer("a").also { it.getJSONObject("data").put("transfer_id", 42) },
+            testFileOffer("a").put("ok", false),
+            testFileOffer("a").put("unconfirmed", true).put("attempt_id", "40000000-0000-7000-8000-000000000001"),
+            JSONObject().put("ok", false).put("attempt_id", "unknown")
+        )
+        for (reply in replies) {
+            val batch = stage()
+            val result = batch.offerToRecipients(listOf("a"), listOf(laptop), "") { _, _, _ -> reply }
+            assertEquals(reply.toString(), setOf("a"), result.unconfirmedPeers)
+            assertTrue(result.startedPeers.isEmpty())
+            assertTrue(result.failed.isEmpty())
+            assertTrue(batch.stageDir.exists())
+            SendStageManager.cleanupCompletedTransfers(context, emptyList())
+            assertFalse(batch.stageDir.exists())
+        }
+    }
+
+    @Test
+    fun repeatedTransferIdsCannotConfirmEitherPeer() = runBlocking {
+        val batch = stage()
+        val result = batch.offerToRecipients(listOf("a", "b"), listOf(laptop, pc), "") { id, _, _ ->
+            val receipt = "40000000-0000-7000-8000-abcdef123456"
+            testFileOffer(id, if (id == "a") receipt.uppercase() else receipt)
+        }
+        assertEquals(setOf("a", "b"), result.unconfirmedPeers)
+        assertTrue(result.startedPeers.isEmpty())
+        assertTrue(result.failed.isEmpty())
+        SendStageManager.cleanupCompletedTransfers(context, emptyList())
+        assertFalse(batch.stageDir.exists())
+    }
+
+    @Test
+    fun matchingTerminalRepliesReleaseSourcesAndOnlyCompletedReportsSuccess() = runBlocking {
+        for (status in listOf("completed", "failed", "declined", "cancelled")) {
+            val batch = stage()
+            val result = batch.offerToRecipients(listOf("a"), listOf(laptop), "") { id, _, _ ->
+                testFileOffer(id, status = status)
+            }
+            assertEquals(status, status == "completed", "a" in result.startedPeers)
+            assertEquals(status, status != "completed", "a" in result.failed)
+            assertTrue(result.unconfirmedPeers.isEmpty())
+            assertFalse(batch.stageDir.exists())
+        }
+    }
+
+    @Test
+    fun interruptedTransferKeepsItsSourcesUntilItsOwnOutgoingReceiptArrives() = runBlocking {
+        val batch = stage()
+        val result = batch.offerToRecipients(listOf("a"), listOf(laptop), "") { id, _, _ ->
+            testFileOffer(id, status = "failed").also { it.getJSONObject("data").put("needs_sources", true) }
+        }
+        assertTrue(result.failed.isEmpty())
+        assertEquals(setOf("a"), result.unconfirmedPeers)
+        val done = transfer("a", "completed")
+        for (snapshot in listOf(emptyList(), listOf(done.copy(direction = "incoming")), listOf(done.copy(peerDeviceId = "b")))) {
+            SendStageManager.cleanupCompletedTransfers(context, snapshot)
+            assertTrue(batch.stageDir.exists())
+        }
+        SendStageManager.cleanupCompletedTransfers(context, listOf(done, transfer("b", "transferring")))
         assertFalse(batch.stageDir.exists())
     }
 

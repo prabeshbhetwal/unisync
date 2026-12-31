@@ -1,6 +1,7 @@
 package org.unisync.android.ui.screens
 
 import android.content.Context
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -43,7 +44,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -52,13 +56,14 @@ import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.ShareBatch
 import org.unisync.android.clipboard.StagedSendResult
+import org.unisync.android.clipboard.notEnoughSpace
 import org.unisync.android.clipboard.offerToRecipients
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.state.PendingShare
 import org.unisync.android.ui.state.stage
-import org.unisync.android.ui.state.storedForCircle
+import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.SettingsDivider
@@ -69,9 +74,190 @@ private val DefaultShareTransport = WorkspaceTransport { operation, args ->
     UniSyncBridge.workspace(operation, args)
 }
 
+/** Attachment resolution and transfer offers use the native file API, independently of clip sync. */
+internal class ShareFileTransport(
+    val paired: () -> List<PeerInfo>? = { UniSyncBridge.getStatus()?.peers },
+    val originals: suspend (Context, PasteItem) -> List<Uri> = { context, item ->
+        ClipboardFiles.get(context, item).map { it.uri(context) }
+    },
+    val visible: (String) -> Boolean = UniSyncBridge::visibleInWorkspace,
+    val send: (String, List<String>, String?, List<String>) -> JSONObject = UniSyncBridge::sendFiles,
+    val awaitEngine: suspend () -> Boolean = UniSyncForegroundService::awaitEngine
+)
+
+/**
+ * Tracks what has already been offered or delivered per peer within one Circle send session,
+ * so retries never re-offer files to peers that already received (or may have received) an offer
+ * and never re-send text clips that a peer already acknowledged.
+ */
+internal data class CircleShareProgress(
+    val offeredFilePeers: Set<String> = emptySet(),
+    val unconfirmedFilePeers: Set<String> = emptySet(),
+    val deliveredTextByPeer: Map<String, Set<String>> = emptyMap(),
+    val localNoteSaved: Boolean = false
+) {
+    /** Peers that must not receive another automatic file offer on retry. */
+    val skipFileOfferPeers: Set<String> get() = offeredFilePeers + unconfirmedFilePeers
+
+    fun textDelivered(peerId: String, clipId: String): Boolean =
+        deliveredTextByPeer[peerId]?.contains(clipId) == true
+
+    fun merge(result: StoredShareResult): CircleShareProgress {
+        val mergedText = deliveredTextByPeer.mapValues { it.value.toMutableSet() }.toMutableMap()
+        result.deliveredTextByPeer.forEach { (peerId, ids) ->
+            mergedText.getOrPut(peerId) { mutableSetOf() }.addAll(ids)
+        }
+        val offered = offeredFilePeers + result.offeredFilePeers
+        return CircleShareProgress(
+            offeredFilePeers = offered,
+            unconfirmedFilePeers = (unconfirmedFilePeers + result.unconfirmedFilePeers) - offered,
+            deliveredTextByPeer = mergedText.mapValues { it.value.toSet() },
+            localNoteSaved = localNoteSaved || result.localNoteSaved
+        )
+    }
+}
+
+internal data class StoredShareResult(
+    val message: String,
+    val unacknowledgedText: Set<String> = emptySet(),
+    val offeredFilePeers: Set<String> = emptySet(),
+    val failedFilePeers: Set<String> = emptySet(),
+    val unconfirmedFilePeers: Set<String> = emptySet(),
+    val deliveredTextByPeer: Map<String, Set<String>> = emptyMap(),
+    val unacknowledgedTextByPeer: Map<String, Set<String>> = emptyMap(),
+    val localNoteSaved: Boolean = false
+) {
+    val hasRetryableFailures: Boolean
+        get() = failedFilePeers.isNotEmpty() || unacknowledgedTextByPeer.any { it.value.isNotEmpty() }
+
+    val fullyConfirmed: Boolean
+        get() = !hasRetryableFailures && unconfirmedFilePeers.isEmpty()
+
+    /** Peers that still have definitely-failed file offers or unacknowledged text clips. */
+    val retryPeerIds: Set<String>
+        get() = failedFilePeers + unacknowledgedTextByPeer.filterValues { it.isNotEmpty() }.keys
+}
+
+private data class FileOfferResult(
+    val message: String,
+    val offeredPeerIds: Set<String>,
+    val failedPeerIds: Set<String>,
+    val unconfirmedPeerIds: Set<String>
+)
+
+private fun formatFileOfferMessage(
+    recipients: List<PeerInfo>,
+    offeredIds: Set<String>,
+    failedIds: Set<String>,
+    unconfirmedIds: Set<String>
+): String {
+    val byId = recipients.associateBy { it.deviceId }
+    val parts = mutableListOf<String>()
+    if (offeredIds.isNotEmpty()) {
+        parts += if (recipients.size == 1 && offeredIds.size == 1) {
+            "Transfer offered to ${recipients.single().deviceName}. Check Transfers on that device"
+        } else {
+            "Started sending to ${offeredIds.size} of ${recipients.size} devices"
+        }
+    }
+    if (failedIds.isNotEmpty()) {
+        parts += if (failedIds.size == 1) {
+            val name = byId[failedIds.single()]?.deviceName ?: "the selected device"
+            if (offeredIds.isEmpty() && unconfirmedIds.isEmpty()) {
+                "Couldn’t start the transfer to $name. Check that the receiving device is online and still paired"
+            } else {
+                "Couldn’t start transfer to $name"
+            }
+        } else {
+            if (offeredIds.isEmpty() && unconfirmedIds.isEmpty()) {
+                "Couldn’t start the transfer. Check that the receiving devices are online and still paired"
+            } else {
+                "Couldn’t start transfer to ${failedIds.size} devices"
+            }
+        }
+    }
+    if (unconfirmedIds.isNotEmpty()) {
+        parts += if (unconfirmedIds.size == 1) {
+            val name = byId[unconfirmedIds.single()]?.deviceName ?: "the selected device"
+            "Couldn’t confirm the transfer to $name. Check recent transfers before retrying"
+        } else {
+            "Couldn’t confirm transfer to ${unconfirmedIds.size} devices. Check recent transfers before retrying"
+        }
+    }
+    return parts.joinToString(". ")
+}
+
+private fun formatUnconfirmedOnlyMessage(recipients: List<PeerInfo>, unconfirmedIds: Set<String>): String {
+    val relevant = recipients.filter { it.deviceId in unconfirmedIds }
+    return if (relevant.size == 1) {
+        "Couldn’t confirm the transfer to ${relevant.single().deviceName}. Check recent transfers before retrying"
+    } else {
+        "Check recent transfers before retrying"
+    }
+}
+
+/** Retains per-draft Circle delivery progress across configuration changes for both in-app and system shares. */
+internal class CircleShareSession(
+    private val scope: CoroutineScope,
+    private val state: ShareDraftState,
+    private val onDone: (String) -> Unit
+) {
+    var progress by mutableStateOf(CircleShareProgress())
+        private set
+    var lastResult by mutableStateOf<StoredShareResult?>(null)
+        private set
+
+    fun restoreRetry(savedProgress: CircleShareProgress, result: StoredShareResult) {
+        progress = savedProgress
+        lastResult = result
+        state.circleDeviceIds = result.retryPeerIds
+        state.error = result.message
+    }
+
+    fun send(action: suspend (CircleShareProgress) -> StoredShareResult) {
+        if (state.busy) return
+        val currentProgress = progress
+        state.beginSend()
+        scope.launch {
+            try {
+                val result = action(currentProgress)
+                val updated = currentProgress.merge(result)
+                progress = updated
+                lastResult = result
+                val hasUnconfirmed = updated.unconfirmedFilePeers.isNotEmpty() || result.unconfirmedFilePeers.isNotEmpty()
+                when {
+                    result.hasRetryableFailures -> {
+                        state.circleDeviceIds = result.retryPeerIds
+                        state.stop(result.message)
+                    }
+                    hasUnconfirmed -> {
+                        // Never pre-select unconfirmed peers for blind re-offer; keep sheet open with honest status.
+                        state.circleDeviceIds = emptySet()
+                        val message = if (result.unconfirmedFilePeers.isEmpty() && updated.unconfirmedFilePeers.isNotEmpty()) {
+                            "${result.message}. Check recent transfers before retrying any unconfirmed device"
+                        } else {
+                            result.message
+                        }
+                        state.stop(message)
+                    }
+                    else -> {
+                        state.stop(null)
+                        onDone(result.message)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                state.stop(e.message ?: "Could not share this clip")
+            }
+        }
+    }
+}
+
 /** Thin repository over the share/dispatch FFI surface (REMOTE_AND_SHARE.md). */
 internal class ShareSheetRepository(
-    private val transport: WorkspaceTransport = DefaultShareTransport
+    private val transport: WorkspaceTransport = DefaultShareTransport,
+    private val files: ShareFileTransport = ShareFileTransport()
 ) {
     private val dispatch = TeamDispatchRepository(transport)
 
@@ -128,40 +314,136 @@ internal class ShareSheetRepository(
         context: Context,
         batch: ShareBatch,
         targets: List<PeerInfo>,
-        note: String
-    ): String = withContext(Dispatchers.IO) {
+        note: String,
+        progress: CircleShareProgress = CircleShareProgress()
+    ): StoredShareResult = withContext(Dispatchers.IO) {
         require(ShareSheetLogic.messageFits(note)) { "This note is too long" }
-        val item = batch.records.singleOrNull()?.item
-        if (item?.isAttachment == true) {
-            // Resolve the scoped record, then keep transfer-owned copies until Rust finishes.
-            val files = ClipboardFiles.get(context, item)
-            return@withContext offerFiles(context, targets, note, { UniSyncBridge.visibleInWorkspace(item.id) }) {
-                SendStageManager.stageUris(context, files.map { it.uri(context) })
+        require(!batch.teamOnly) { "This selection is for a team only." }
+        val recipients = targets.filterNot { it.isSelf }.distinctBy { it.deviceId }
+        require(recipients.isNotEmpty()) { "Choose a paired device." }
+        val (attachments, clips) = batch.records.partition { it.item.isAttachment }
+        val fileTargets = if (attachments.isEmpty()) emptyList()
+        else recipients.filter { it.deviceId !in progress.skipFileOfferPeers }
+        val pendingTextCount = recipients.sumOf { peer ->
+            clips.count { !progress.textDelivered(peer.deviceId, it.item.id) }
+        }
+        val priorUnconfirmed = recipients.map { it.deviceId }.filter { it in progress.unconfirmedFilePeers }.toSet()
+
+        if (fileTargets.isEmpty() && pendingTextCount == 0) {
+            val message = if (priorUnconfirmed.isNotEmpty()) {
+                formatUnconfirmedOnlyMessage(recipients, priorUnconfirmed)
+            } else if (recipients.size == 1) {
+                "Already sent to ${recipients.single().deviceName}"
+            } else {
+                "Already sent to these devices"
             }
+            return@withContext StoredShareResult(
+                message = message,
+                offeredFilePeers = recipients.map { it.deviceId }.filter { it in progress.offeredFilePeers }.toSet(),
+                unconfirmedFilePeers = priorUnconfirmed,
+                localNoteSaved = progress.localNoteSaved
+            )
+        }
+
+        val hasPriorProgress = progress.offeredFilePeers.isNotEmpty() ||
+            progress.unconfirmedFilePeers.isNotEmpty() ||
+            progress.deliveredTextByPeer.isNotEmpty()
+        val hasPendingTextOutsideFileTargets = recipients.any { peer ->
+            peer.deviceId !in fileTargets.map { it.deviceId } &&
+                clips.any { !progress.textDelivered(peer.deviceId, it.item.id) }
+        }
+
+        // A clipboard ACK only confirms a revision. Send the originals in one offer even for
+        // local-only screenshots, multiple selections and clips the recipient already knows.
+        val fileOffer = if (fileTargets.isNotEmpty()) {
+            val originals = attachments.flatMap { (item) ->
+                try {
+                    files.originals(context, item).also { check(it.isNotEmpty()) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    error("Couldn’t load the original. Download it on this phone and try again.")
+                }
+            }
+            notEnoughSpace(context, originals)?.let(::error)
+            offerFiles(
+                context = context,
+                targets = fileTargets,
+                note = note,
+                itemIds = attachments.map { it.item.id },
+                throwWhenNoneStarted = !hasPriorProgress || !hasPendingTextOutsideFileTargets
+            ) { checkActive ->
+                SendStageManager.stageUris(context, originals, checkActive)
+            }
+        } else null
+        if (clips.isEmpty()) {
+            val offer = checkNotNull(fileOffer)
+            return@withContext StoredShareResult(
+                message = offer.message,
+                offeredFilePeers = offer.offeredPeerIds,
+                failedFilePeers = offer.failedPeerIds,
+                unconfirmedFilePeers = offer.unconfirmedPeerIds + priorUnconfirmed,
+                localNoteSaved = progress.localNoteSaved
+            )
         }
 
         // workspace.sync carries no note. Only a fresh capture can save an explicit local note.
-        if (batch.editable && note.isNotBlank()) {
-            for ((clip, ticket) in batch.records) {
+        var savedLocalNote = progress.localNoteSaved
+        if (attachments.isEmpty() && batch.editable && note.isNotBlank() && !savedLocalNote) {
+            for ((clip, ticket) in clips) {
                 check(setMetadata(clip.id, checkNotNull(ticket), note)) { "Could not save the local note" }
             }
+            savedLocalNote = true
         }
         var sent = 0
-        for (peer in targets) {
-            for (id in batch.itemIds) {
-                try {
-                    if (sendToDevice(id, peer.deviceId)) sent++
+        var attempted = 0
+        val deliveredByPeer = linkedMapOf<String, MutableSet<String>>()
+        val unackedByPeer = linkedMapOf<String, MutableSet<String>>()
+        for (peer in recipients) {
+            for ((clip) in clips) {
+                if (progress.textDelivered(peer.deviceId, clip.id)) continue
+                attempted++
+                val acknowledged = try {
+                    sendToDevice(clip.id, peer.deviceId)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     // Continue with the remaining clips and devices.
+                    false
+                }
+                if (acknowledged) {
+                    sent++
+                    deliveredByPeer.getOrPut(peer.deviceId) { linkedSetOf() }.add(clip.id)
+                } else {
+                    unackedByPeer.getOrPut(peer.deviceId) { linkedSetOf() }.add(clip.id)
                 }
             }
         }
-        check(sent > 0) { "No device acknowledged the clip" }
-        if (batch.itemIds.size > 1) {
-            "Confirmed $sent of ${batch.itemIds.size * targets.size} clip deliveries"
-        } else if (targets.size == 1) "Sent to 1 device" else "Sent to $sent of ${targets.size} devices"
+        val unconfirmedPeers = fileOffer?.unconfirmedPeerIds.orEmpty() + priorUnconfirmed
+        check(fileOffer != null || unconfirmedPeers.isNotEmpty() || sent > 0 || attempted == 0) {
+            "No device acknowledged the clip"
+        }
+        val message = when {
+            fileOffer != null && attempted > 0 -> "${fileOffer.message}. Confirmed $sent of $attempted text clip deliveries"
+            fileOffer != null -> fileOffer.message
+            unconfirmedPeers.isNotEmpty() && attempted > 0 ->
+                "${formatUnconfirmedOnlyMessage(recipients, unconfirmedPeers)}. Confirmed $sent of $attempted text clip deliveries"
+            unconfirmedPeers.isNotEmpty() -> formatUnconfirmedOnlyMessage(recipients, unconfirmedPeers)
+            clips.size > 1 || attempted > recipients.size -> "Confirmed $sent of $attempted clip deliveries"
+            recipients.size == 1 && sent == 1 -> "Sent to 1 device"
+            attempted == recipients.size -> "Sent to $sent of ${recipients.size} devices"
+            else -> "Confirmed $sent of $attempted clip deliveries"
+        }
+        StoredShareResult(
+            message = message,
+            unacknowledgedText = unackedByPeer.values.flatten().toSet(),
+            offeredFilePeers = fileOffer?.offeredPeerIds.orEmpty(),
+            failedFilePeers = fileOffer?.failedPeerIds.orEmpty(),
+            unconfirmedFilePeers = unconfirmedPeers,
+            deliveredTextByPeer = deliveredByPeer.mapValues { it.value.toSet() },
+            unacknowledgedTextByPeer = unackedByPeer.mapValues { it.value.toSet() },
+            localNoteSaved = savedLocalNote
+        )
     }
 
     /** Sends what another app shared straight to [targets], without adding it to UniSync. */
@@ -170,32 +452,84 @@ internal class ShareSheetRepository(
         share: PendingShare,
         targets: List<PeerInfo>,
         note: String
-    ): String = withContext(Dispatchers.IO) {
+    ): String = sendCircleResult(context, share, targets, note).message
+
+    /** Structured variant of [sendCircle] for [PendingShare] that preserves per-peer partial outcomes. */
+    suspend fun sendCircleResult(
+        context: Context,
+        share: PendingShare,
+        targets: List<PeerInfo>,
+        note: String,
+        progress: CircleShareProgress = CircleShareProgress()
+    ): StoredShareResult = withContext(Dispatchers.IO) {
         require(ShareSheetLogic.messageFits(note)) { "This note is too long" }
-        check(UniSyncForegroundService.awaitEngine()) { CaptureResult.UNAVAILABLE.message }
-        offerFiles(context, targets, note, { true }) { share.stage(context) }
+        val recipients = targets.filterNot { it.isSelf }.distinctBy { it.deviceId }
+        require(recipients.isNotEmpty()) { "Choose a paired device." }
+        val fileTargets = recipients.filter { it.deviceId !in progress.skipFileOfferPeers }
+        val priorUnconfirmed = recipients.map { it.deviceId }.filter { it in progress.unconfirmedFilePeers }.toSet()
+        if (fileTargets.isEmpty()) {
+            val message = if (priorUnconfirmed.isNotEmpty()) {
+                formatUnconfirmedOnlyMessage(recipients, priorUnconfirmed)
+            } else if (recipients.size == 1) {
+                "Already sent to ${recipients.single().deviceName}"
+            } else {
+                "Already sent to these devices"
+            }
+            return@withContext StoredShareResult(
+                message = message,
+                offeredFilePeers = recipients.map { it.deviceId }.filter { it in progress.offeredFilePeers }.toSet(),
+                unconfirmedFilePeers = priorUnconfirmed
+            )
+        }
+        check(files.awaitEngine()) { CaptureResult.UNAVAILABLE.message }
+        val offer = offerFiles(context, fileTargets, note, emptyList()) { checkActive -> share.stage(context, checkActive) }
+        StoredShareResult(
+            message = offer.message,
+            offeredFilePeers = offer.offeredPeerIds,
+            failedFilePeers = offer.failedPeerIds,
+            unconfirmedFilePeers = offer.unconfirmedPeerIds + priorUnconfirmed
+        )
     }
 
     private suspend fun offerFiles(
         context: Context,
         targets: List<PeerInfo>,
         note: String,
-        stillAvailable: () -> Boolean,
-        stageFiles: () -> StagedSendResult
-    ): String {
-        val paired = checkNotNull(UniSyncBridge.getStatus()?.peers) { "Could not check paired devices" }
-        val stage = stageFiles()
-        if (stage.failedCount != 0 || stage.stagedPaths.isEmpty() || !stillAvailable()) {
+        itemIds: List<String>,
+        throwWhenNoneStarted: Boolean = true,
+        stageFiles: (() -> Unit) -> StagedSendResult
+    ): FileOfferResult {
+        val recipients = targets.filterNot { it.isSelf }.distinctBy { it.deviceId }
+        val coroutine = currentCoroutineContext()
+        coroutine.ensureActive()
+        val stage = stageFiles { coroutine.ensureActive() }
+        val paired = try {
+            coroutine.ensureActive()
+            check(stage.failedCount == 0 && stage.stagedPaths.isNotEmpty() && itemIds.all(files.visible)) {
+                "Could not prepare every attachment. Nothing was sent."
+            }
+            // A peer may have been removed while a large selection was being prepared.
+            val live = checkNotNull(files.paired()) { "Could not check paired devices" }
+            coroutine.ensureActive()
+            live
+        } catch (e: Exception) {
             SendStageManager.bindOrDiscard(stage.stageDir, emptyMap())
-            error("Could not prepare every attachment. Nothing was sent.")
+            throw e
         }
-        val offers = stage.offerToRecipients(targets.map { it.deviceId }, paired, note, UniSyncBridge::sendFiles)
+        // Keep the original clip identities through staging. Native code checks each Space
+        // against the actual connected recipient immediately before it offers the files.
+        val offers = stage.offerToRecipients(recipients.map { it.deviceId }, paired, note) { peer, paths, message ->
+            files.send(peer, paths, message, itemIds)
+        }
         SendStageManager.refreshTransfers(context)
-        check(offers.started > 0 || offers.unconfirmed > 0) { "Could not start the transfer" }
-        return buildList {
-            if (offers.started > 0) add("Started sending to ${offers.started} of ${targets.size} devices")
-            if (offers.unconfirmed > 0) add("Check recent transfers before retrying")
-        }.joinToString(". ")
+        val failedIds = offers.failed.toSet()
+        if (throwWhenNoneStarted) {
+            check(offers.started > 0 || offers.unconfirmed > 0) {
+                "Couldn’t start the transfer. Check that the receiving device is online and still paired."
+            }
+        }
+        val message = formatFileOfferMessage(recipients, offers.startedPeers, failedIds, offers.unconfirmedPeers)
+        return FileOfferResult(message, offers.startedPeers, failedIds, offers.unconfirmedPeers)
     }
 
     suspend fun sendMultiTeam(
@@ -274,14 +608,17 @@ private fun SharePayload(
     val context = LocalContext.current.applicationContext
     val state = draft.state
     val session = draft.session
+    val circleSession = draft.circleSession
     var existingDescription by remember { mutableStateOf<String?>(null) }
 
     val item = batch?.records?.singleOrNull()?.item
     val editable = batch?.editable ?: true
-    val deviceTargets = peers.filterNot { it.isSelf }
+    val deviceTargets = peers.filterNot { it.isSelf }.distinctBy { it.deviceId }
     val selectedDevices = deviceTargets.filter { it.deviceId in state.circleDeviceIds }
-    val deviceSendSavesClip = pending != null && pending.attachments.isEmpty() &&
-        (batch != null || pending.storedForCircle(selectedDevices, deviceTargets))
+    val pendingUsesFiles = pending?.let {
+        state.pendingCircleUsesFiles(it, batch != null, selectedDevices, deviceTargets)
+    } == true
+    val deviceSendSavesClip = pending != null && !pendingUsesFiles
     LaunchedEffect(item?.id) {
         if (item != null && !editable) {
             existingDescription = runCatching { repository.existingDescription(item.id) }.getOrNull()
@@ -434,18 +771,23 @@ private fun SharePayload(
                     state = state,
                     peers = deviceTargets,
                     busy = state.busy,
-                    attachment = pending?.attachments?.isNotEmpty() ?: (item?.isAttachment == true),
+                    attachment = pending?.attachments?.isNotEmpty() == true || batch?.records?.any { it.item.isAttachment } == true,
                     canSaveLocalNote = editable,
                     unsavedText = batch == null && pending?.attachments?.isEmpty() == true,
+                    textFile = pending?.attachments?.isEmpty() == true && pendingUsesFiles,
+                    progress = circleSession.progress,
+                    pendingTextByPeer = circleSession.lastResult?.unacknowledgedTextByPeer.orEmpty(),
                     onPairDevice = onPairDevice,
                     onSend = { targets ->
-                        send {
-                            if (pending != null && (pending.attachments.isNotEmpty() ||
-                                    batch == null && !pending.storedForCircle(targets, peers))
-                            ) {
-                                repository.sendCircle(context, pending, targets, state.circleNote)
+                        val sharedAsFile = pending?.takeIf {
+                            state.pendingCircleUsesFiles(it, batch != null, targets, deviceTargets)
+                        }
+                        circleSession.send { progress ->
+                            if (sharedAsFile != null) {
+                                state.keepPendingCircleFileRoute()
+                                repository.sendCircleResult(context, sharedAsFile, targets, state.circleNote, progress)
                             } else {
-                                repository.sendCircle(context, saved(), targets, state.circleNote)
+                                repository.sendCircle(context, saved(), targets, state.circleNote, progress)
                             }
                         }
                     }
@@ -521,12 +863,14 @@ private fun CircleDestination(
     attachment: Boolean,
     canSaveLocalNote: Boolean,
     unsavedText: Boolean,
+    textFile: Boolean,
+    progress: CircleShareProgress,
+    pendingTextByPeer: Map<String, Set<String>>,
     onPairDevice: () -> Unit,
     onSend: (List<PeerInfo>) -> Unit
 ) {
     val colors = LocalUniSyncColors.current
     val selectedPeers = peers.filter { it.deviceId in state.circleDeviceIds }
-    val textFile = unsavedText && selectedPeers.size < peers.size
     val transfer = attachment || textFile
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (peers.isEmpty()) {
@@ -544,14 +888,29 @@ private fun CircleDestination(
                 onToggle = { state.selectAllCircleDevices(peers.map { it.deviceId }) },
                 emphasised = true
             )
-            peers.forEach { peer ->
+            for (peer in peers) key(peer.deviceId) {
+                val hasPendingText = pendingTextByPeer[peer.deviceId]?.isNotEmpty() == true
+                val detail = when {
+                    peer.deviceId in progress.offeredFilePeers && hasPendingText -> "Files offered · text pending"
+                    peer.deviceId in progress.offeredFilePeers -> "Offered"
+                    peer.deviceId in progress.unconfirmedFilePeers && hasPendingText -> "Check Transfers · text pending"
+                    peer.deviceId in progress.unconfirmedFilePeers -> "Check Transfers"
+                    peer.connected -> "Online"
+                    else -> "Offline"
+                }
+                val detailColor = when {
+                    peer.deviceId in progress.unconfirmedFilePeers -> colors.status.warning.fg
+                    peer.deviceId in progress.offeredFilePeers && !hasPendingText -> colors.status.success.fg
+                    peer.connected -> colors.status.success.fg
+                    else -> colors.text.secondary
+                }
                 ShareCheckRow(
                     label = peer.deviceName,
                     checked = peer.deviceId in state.circleDeviceIds,
                     enabled = !busy,
                     onToggle = { state.toggleCircleDevice(peer.deviceId) },
-                    detail = if (peer.connected) "Online" else "Offline",
-                    detailColor = if (peer.connected) colors.status.success.fg else colors.text.secondary
+                    detail = detail,
+                    detailColor = detailColor
                 )
             }
         }
@@ -563,9 +922,16 @@ private fun CircleDestination(
                 enabled = !busy
             )
         }
-        if (!attachment && peers.isNotEmpty()) {
+        if (attachment && peers.isNotEmpty()) {
+            Text(
+                "Original files go only to the devices you choose. Accept the offer in Transfers on the receiving device.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.text.secondary
+            )
+        } else if (peers.isNotEmpty()) {
             Text(
                 when {
+                    textFile && state.pendingCircleFileChosen -> "Sent as a text file, only to the devices you choose."
                     textFile -> "Sent as a text file, only to the devices you choose. Choose all of them to sync it as a clip instead."
                     unsavedText -> "This saves the text to UniSync, which syncs it with all your devices. A description is saved on this phone only."
                     canSaveLocalNote -> "A description is saved on this phone only. Devices receive just the clip."

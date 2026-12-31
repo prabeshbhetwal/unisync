@@ -40,14 +40,22 @@ photo. If only an unsupported format is available, UniSync keeps it as a file.
 
 All three options start off. Capture watches the primary storage **Screenshots** folder
 while the phone is unlocked. It checks for newly saved files whose names begin with
-**Screenshot**, including Samsung JPEG and PNG files up to 16 MiB. It skips existing
+**Screenshot**, including JPEG, PNG and WebP files up to 64 MiB. For images larger than
+16 MiB it saves the full file with a smaller preview for the phone. It skips existing
 photos and pauses when background sync or automatic clipboard sync is off. Switching
 off capture resets both choices. If the photo library omits the capture time,
 UniSync checks the timestamp in a standard Android or Samsung screenshot filename.
-It skips images whose capture time cannot be established. A receiving device's download rules still apply.
+An image with an unknown capture time or a time rounded to before unlock is skipped.
+A receiving device's download rules still apply.
 After unlock, the switch says **Watching for new screenshots** when the photo library
 is available. If capture is paused, check **Background sync**, **Automatic clipboard
 sync** and full photo access. Screenshots taken while paused stay out of Clips.
+
+For a scrolling screenshot, finish expanding the page and leave the phone unlocked
+while Android saves it. UniSync waits for the image to settle and watches for
+replacements for up to three minutes after capture. If the phone saves the first frame
+before you finish scrolling, both versions may appear. Tap the image or its magnifier
+to zoom in and check the full page.
 
 ## Delete a clip
 
@@ -61,6 +69,17 @@ Use **Undo** within 60 seconds in Clips or up to two minutes in Quick Shelf.
 Delete temporarily shared clips in their original Space. Undo applies only to the
 removal you made. It preserves any newer deletion from a paired device.
 Deleting a verification code permanently is a separate action and has no Undo.
+
+## Send original images to a paired device
+
+Open a clip and tap **Share**, or select several images and tap **Share**. Choose
+the receiving device in your Circle. On that device, open **Transfers** and accept
+the offer. Keep both apps connected until the transfer finishes. If a clip only
+has a preview on this phone, use **Download now** to get the original first.
+
+**Sync to device** sends a history entry and follows the receiving device’s download
+rules. **Share** sends the original files to the selected devices, including images
+that were saved only on this phone.
 
 ## Background capture with Samsung Keyboard or another keyboard
 
@@ -93,6 +112,43 @@ desktop without opening UniSync on the phone. Check that another copy during a d
 wins, that a marked-sensitive test clip is skipped, and that disabling either sync switch
 prevents new imports. Stop Shizuku and check the notification and manual tile. Restart it
 and verify that only a fresh copy syncs. Repeat after a reboot and with permission revoked.
+
+## Run the screenshot and sharing checks on an emulator
+
+Build the Android JNI library for the emulator ABI and place it in the usual
+`app/src/main/jniLibs` directory. Use a single disposable Android 11 or newer
+emulator. The instrumentation build uses the separate package
+`org.unisync.android.isolated`. Leave its photo permissions off. The test
+publishes and removes its own MediaStore rows. It creates a JPEG with trailing
+metadata, publishes an unfinished PNG, finishes that PNG and then extends it to
+6,000 pixels in the same row. It checks the original bytes in Clips, decodes the
+bottom row using the image viewer and verifies the copy date through pin, unpin,
+delete and Undo.
+
+From `apps/android`, run `./gradlew :app:connectedIsolatedAndroidTest` for the
+local capture check. To include three explicit sends to just one of two peers,
+first start the loopback receiver from the repository root in a second terminal.
+
+```sh
+UNISYNC_ANDROID_TEST_PORT=35627 cargo test --locked -p unisync-core --test clipboard_download receive_emulator_scroll_capture -- --ignored --exact
+```
+
+While the receiver is waiting, run the Android test with the same port.
+
+```sh
+./gradlew :app:connectedIsolatedAndroidTest -Pandroid.testInstrumentationRunnerArguments.receiverPort=35627
+```
+
+The emulator reaches the host through its special loopback alias. The receiver
+uses temporary Mac and Windows profiles. The phone connects directly to each
+profile and checks that both are online before each send. It sends the scrolling
+image twice, then selects it together with the restored image. The receiver
+verifies the file extensions and compares all four saved files with the original
+SHA-256 hashes, including after the last write. The unselected peer has automatic
+acceptance enabled and must have no offers, files or new history entries.
+
+This exercises the Android MediaStore and transfer paths. Samsung's scrolling
+toolbar and a real phone-to-Mac network still require hardware checks.
 
 ## Project layout
 

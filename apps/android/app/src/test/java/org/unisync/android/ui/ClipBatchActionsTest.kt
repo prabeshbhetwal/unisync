@@ -3,6 +3,7 @@ package org.unisync.android.ui
 import android.content.Context
 import android.os.Looper
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -10,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -33,6 +35,8 @@ import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.state.copyTogether
 import org.unisync.android.ui.state.deleteTogether
 import org.unisync.android.ui.state.otpSender
+import org.unisync.android.ui.state.pinTogether
+import org.unisync.android.ui.state.showClipResult
 import org.unisync.android.ui.state.spokenSummary
 import org.unisync.android.ui.state.withSenderMuted
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -102,6 +106,93 @@ class ClipBatchActionsTest {
             Thread.sleep(5)
         }
         assertEquals("one\ntwo", clipboardManager(context).primaryClip?.getItemAt(0)?.text.toString())
+    }
+
+    @Test
+    fun pinRequiresAConfirmedMutationEvenWhenTheBridgeCallSucceeded() {
+        val response = JSONObject().put("ok", true)
+        assertFalse(UniSyncBridge.pinApplied(response))
+        val data = JSONObject().put("pinned", true).put("changed", false)
+        response.put("data", data)
+        assertFalse(UniSyncBridge.pinApplied(response))
+        data.put("changed", true)
+        assertTrue(UniSyncBridge.pinApplied(response))
+        response.put("ok", false)
+        assertFalse(UniSyncBridge.pinApplied(response))
+    }
+
+    @Test
+    fun aDelayedResultWaitsForAnActiveUndo() {
+        val snackbar = SnackbarHostState()
+        val actions = ClipActions(context, scope, snackbar, UniSyncPrefsState(context), { true }) { _, _ -> }
+        val looper = shadowOf(Looper.getMainLooper())
+        scope.launch { snackbar.showSnackbar("Clip removed", actionLabel = "Undo") }
+        looper.idle()
+        val undo = checkNotNull(snackbar.currentSnackbarData)
+        actions.message("Couldn't pin this clip")
+        looper.idle()
+        assertEquals(undo, snackbar.currentSnackbarData)
+        undo.performAction()
+        looper.idle()
+        assertEquals("Couldn't pin this clip", snackbar.currentSnackbarData?.visuals?.message)
+    }
+
+    @Test
+    fun fileSaveAndIncomingCopyWaitForUndoAndKeepTheirOwnActions() {
+        val snackbar = SnackbarHostState()
+        val looper = shadowOf(Looper.getMainLooper())
+        var deletion: SnackbarResult? = null
+        var arrival: SnackbarResult? = null
+        scope.launch { deletion = snackbar.showSnackbar("Clip removed", actionLabel = "Undo") }
+        looper.idle()
+        val undo = checkNotNull(snackbar.currentSnackbarData)
+        scope.launch { snackbar.showClipResult("File saved") }
+        scope.launch { arrival = snackbar.showClipResult("From Studio Mac", actionLabel = "Copy") }
+        looper.idle()
+        assertEquals(undo, snackbar.currentSnackbarData)
+        undo.performAction()
+        looper.idle()
+        assertEquals(SnackbarResult.ActionPerformed, deletion)
+        val saved = checkNotNull(snackbar.currentSnackbarData)
+        assertEquals("File saved", saved.visuals.message)
+        saved.dismiss()
+        looper.idle()
+        val incoming = checkNotNull(snackbar.currentSnackbarData)
+        assertEquals("Copy", incoming.visuals.actionLabel)
+        incoming.performAction()
+        looper.idle()
+        assertEquals(SnackbarResult.ActionPerformed, arrival)
+        assertEquals(null, snackbar.currentSnackbarData)
+    }
+
+    @Test
+    fun pinFailuresAreVisibleAndDoNotStopTheRestOfTheSelection() {
+        val snackbar = SnackbarHostState()
+        var confirmed = false
+        var rejected = false
+        val actions = ClipActions(
+            context, scope, snackbar, UniSyncPrefsState(context), { true },
+            hapticConfirm = { confirmed = true },
+            hapticReject = { rejected = true }
+        ) { _, _ -> }
+        val applied = mutableListOf<String>()
+        val items = listOf("failed", "already", "gone", "success").map {
+            testClip(it, id = it).copy(isPinned = it == "already")
+        }
+        actions.pinTogether(items, pinned = true) { id, pinned ->
+            applied.add(id)
+            check(id != "failed")
+            pinned && id == "success"
+        }
+        val deadline = System.currentTimeMillis() + 5_000
+        while (snackbar.currentSnackbarData == null && System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertEquals("Couldn't pin 2 clips", snackbar.currentSnackbarData?.visuals?.message)
+        assertFalse(confirmed)
+        assertTrue(rejected)
+        assertEquals(listOf("failed", "gone", "success"), applied)
     }
 
     @Test

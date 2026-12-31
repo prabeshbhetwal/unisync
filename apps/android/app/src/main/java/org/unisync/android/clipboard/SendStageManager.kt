@@ -2,7 +2,9 @@ package org.unisync.android.clipboard
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
 import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
 import java.io.File
@@ -22,15 +24,26 @@ internal object SendStageManager {
     private const val ROOT_DIR = "send-stage"
     private val TERMINAL_STATUSES = setOf("completed", "failed", "cancelled", "declined")
 
-    private data class Owners(val peersByTransfer: MutableMap<String, String>, val waitForIdle: Boolean)
+    private data class Owners(
+        val peersByTransfer: MutableMap<String, String>,
+        val waitForIdle: Boolean,
+        val attempts: MutableSet<String>,
+        val unpairedSince: MutableMap<String, Long> = mutableMapOf(),
+        val recoveryDeadline: Long = SystemClock.elapsedRealtime() + 300_000L
+    )
 
     // A null entry protects the directory while copying or offering files to more peers.
     private val pending = mutableMapOf<File, Owners?>()
+    // A transfer can finish and be cleared while its batch is still offering to another device.
+    private val clearedWhileOffering = mutableSetOf<String>()
 
     fun rootDir(context: Context): File = File(context.cacheDir, ROOT_DIR)
 
     @Synchronized
     fun hasActiveStaging(): Boolean = pending.isNotEmpty()
+
+    @Synchronized
+    fun isPreparingSend(): Boolean = pending.values.any { it == null }
 
     fun sanitizeFileName(raw: String?, fallbackPrefix: String = "unisync"): String {
         val cleaned = raw
@@ -70,19 +83,27 @@ internal object SendStageManager {
      * Copies every readable URI into a unique `cacheDir/send-stage/<uuid>/` directory with
      * collision-safe deduplicated filenames. Tracks any unreadable URIs in [StagedSendResult.failedCount].
      */
-    fun stageUris(context: Context, uris: List<Uri>): StagedSendResult {
+    fun stageUris(context: Context, uris: List<Uri>, checkActive: () -> Unit = {}): StagedSendResult {
         val stageDir = newStageDir(context)
         val staged = mutableListOf<String>()
         var failed = 0
         try {
+            val buffer = ByteArray(256 * 1024)
             for (uri in uris) {
-                val ok = runCatching {
+                checkActive()
+                val ok = try {
                     val desired = resolveUriFileName(context, uri)
                     val out = uniqueTargetFile(stageDir, desired)
-                    val input = context.contentResolver.openInputStream(uri) ?: return@runCatching false
+                    val input = checkNotNull(context.contentResolver.openInputStream(uri))
                     input.use { stream ->
                         out.outputStream().use { output ->
-                            stream.copyTo(output, bufferSize = 256 * 1024)
+                            while (true) {
+                                checkActive()
+                                val count = stream.read(buffer)
+                                if (count < 0) break
+                                check(count > 0)
+                                output.write(buffer, 0, count)
+                            }
                         }
                     }
                     if (out.isFile) {
@@ -91,9 +112,15 @@ internal object SendStageManager {
                     } else {
                         false
                     }
-                }.getOrDefault(false)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    checkActive()
+                    false
+                }
                 if (!ok) failed++
             }
+            checkActive()
             if (staged.isEmpty()) bindOrDiscard(stageDir, emptyMap())
             return StagedSendResult(stageDir, staged, failed)
         } catch (t: Throwable) {
@@ -127,12 +154,36 @@ internal object SendStageManager {
 
     /** Publish all owners atomically. A single failed offer cannot discard another peer's files. */
     @Synchronized
-    fun bindOrDiscard(stageDir: File, peersByTransfer: Map<String, String>, waitForIdle: Boolean = false) {
-        if (peersByTransfer.isNotEmpty() || waitForIdle) {
-            pending[stageDir] = Owners(peersByTransfer.toMutableMap(), waitForIdle)
+    fun bindOrDiscard(
+        stageDir: File,
+        peersByTransfer: Map<String, String>,
+        waitForIdle: Boolean = false,
+        attempts: Set<String> = emptySet()
+    ) {
+        val owners = peersByTransfer.toMutableMap().apply { keys.removeAll(clearedWhileOffering) }
+        if (owners.isNotEmpty() || waitForIdle) {
+            pending[stageDir] = Owners(owners, waitForIdle, attempts.toMutableSet())
         } else {
             pending.remove(stageDir)
             stageDir.deleteRecursively()
+        }
+        if (!isPreparingSend()) clearedWhileOffering.clear()
+    }
+
+    /** A confirmed clear is authoritative even when the terminal snapshot was never observed. */
+    @Synchronized
+    fun releaseCleared(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        if (isPreparingSend()) clearedWhileOffering.addAll(ids)
+        val entries = pending.iterator()
+        while (entries.hasNext()) {
+            val (dir, owners) = entries.next()
+            if (owners == null) continue
+            owners.peersByTransfer.keys.removeAll(ids)
+            if (owners.peersByTransfer.isEmpty() && !owners.waitForIdle) {
+                entries.remove()
+                dir.deleteRecursively()
+            }
         }
     }
 
@@ -152,8 +203,9 @@ internal object SendStageManager {
         transfers: List<FileTransfer>,
         pairedIds: () -> Set<String>? = { null }
     ) {
-        val byId = transfers.associateBy { it.transferId }
+        val outgoing = transfers.filter { it.direction == "outgoing" }.groupBy { it.transferId }
         val paired by lazy(pairedIds)
+        val now = SystemClock.elapsedRealtime()
         val idle = transfers.none {
             it.direction == "outgoing" && (it.status !in TERMINAL_STATUSES || it.needsSources)
         }
@@ -162,11 +214,29 @@ internal object SendStageManager {
             val (dir, owners) = entries.next()
             if (owners == null) continue
             owners.peersByTransfer.entries.removeAll { (id, peer) ->
-                val transfer = byId[id]
+                val matches = outgoing[id].orEmpty().filter { it.peerDeviceId == peer }
+                if (matches.isNotEmpty()) owners.unpairedSince.remove(id)
+                if (matches.size > 1) return@removeAll false
+                val transfer = matches.singleOrNull()
                 // A missing transfer alone is not proof of completion. Revocation removes
                 // its native receipt, so check current Circle membership before cleanup.
-                if (transfer == null) paired?.contains(peer) == false
-                else transfer.status in TERMINAL_STATUSES && !transfer.needsSources
+                if (transfer == null) {
+                    // A runtime interruption can leave an attempt with no transfer.
+                    // Allow recovery to finish, then retire only idle, unseen attempts.
+                    if (id in owners.attempts) {
+                        idle && now >= owners.recoveryDeadline
+                    } else if (paired?.contains(peer) == false) {
+                        // Membership and transfer snapshots can arrive out of order.
+                        val since = owners.unpairedSince.getOrPut(id) { now }
+                        idle && now - since >= 300_000L
+                    } else {
+                        owners.unpairedSince.remove(id)
+                        false
+                    }
+                } else {
+                    owners.attempts.remove(id)
+                    transfer.status in TERMINAL_STATUSES && !transfer.needsSources
+                }
             }
             if (owners.peersByTransfer.isEmpty() && (idle || !owners.waitForIdle)) {
                 entries.remove()

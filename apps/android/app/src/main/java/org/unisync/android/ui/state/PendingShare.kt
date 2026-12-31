@@ -32,7 +32,7 @@ internal fun PendingShare.storedForCircle(targets: List<PeerInfo>, peers: List<P
     attachments.isEmpty() && targets.map { it.deviceId }.containsAll(peers.filterNot { it.isSelf }.map { it.deviceId })
 
 /** Prepares the content for a transfer without adding it to the clipboard history. */
-internal fun PendingShare.stage(context: Context): StagedSendResult {
+internal fun PendingShare.stage(context: Context, checkActive: () -> Unit = {}): StagedSendResult {
     if (attachments.isEmpty()) return SendStageManager.stageTexts(context, texts)
     notEnoughSpace(context, attachments)?.let(::error)
     require(
@@ -41,5 +41,5 @@ internal fun PendingShare.stage(context: Context): StagedSendResult {
             uri.scheme == "content" && !authority.isNullOrBlank() && authority != fileProviderAuthority(context)
         }
     ) { "Couldn't read the attachment" }
-    return SendStageManager.stageUris(context, attachments)
+    return SendStageManager.stageUris(context, attachments, checkActive)
 }

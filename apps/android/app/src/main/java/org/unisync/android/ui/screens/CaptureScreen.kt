@@ -49,6 +49,7 @@ import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.service.UniSyncQuickTileService
 import org.unisync.android.shizuku.ShizukuStatus
 import org.unisync.android.shizuku.shizukuSupported
+import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.CaptureLayerCard
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.UniSyncCard
@@ -139,7 +140,7 @@ fun CaptureScreen(
             start = UniSyncSpacing.screen,
             end = UniSyncSpacing.screen,
             top = 8.dp,
-            bottom = 32.dp
+            bottom = LocalDockInset.current + 20.dp
         ),
         verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.cardGap)
     ) {

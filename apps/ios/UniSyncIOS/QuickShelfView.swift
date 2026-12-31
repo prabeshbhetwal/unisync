@@ -37,6 +37,8 @@ struct QuickShelfView: View {
         struct Clip: Equatable {
             let id: UUID
             let updated: Date
+            let copied: Date
+            let copiedLogical: UInt32
             let pinned: Bool
         }
         struct Peer: Equatable {
@@ -54,7 +56,10 @@ struct QuickShelfView: View {
     private var revision: ShelfRevision {
         ShelfRevision(
             ready: store.nativeReady,
-            clips: store.items.map { .init(id: $0.id, updated: $0.updatedAt, pinned: $0.pinned) },
+            clips: store.items.map {
+                .init(id: $0.id, updated: $0.updatedAt, copied: $0.copiedAt,
+                      copiedLogical: $0.copiedLogical, pinned: $0.pinned)
+            },
             peers: store.circle.peers.map { .init(id: $0.deviceId, name: $0.name, online: $0.online) },
             codes: store.activeOtps.map(\.id),
             summary: store.workspaceSummary
@@ -1569,7 +1574,7 @@ struct QuickShelfView: View {
 
                     Spacer(minLength: 4)
 
-                    ClipAge(date: clip.updatedAt)
+                    ClipAge(date: clip.copiedAt)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                         .lineLimit(1)
@@ -2004,15 +2009,34 @@ struct QuickShelfView: View {
 
         let onlineRemotePeers = controller.personalDevices.filter { !$0.isSelf && $0.online }
         if !onlineRemotePeers.isEmpty {
-            Menu("Sync to device") {
-                ForEach(onlineRemotePeers) { peer in
-                    Button(peer.displayName, systemImage: peer.platformSymbol) {
-                        Task {
-                            _ = await controller.performClipAction(.syncToPeer, itemId: clip.id, peerDeviceId: peer.deviceId)
-                            store.refresh()
+            let isAttachment = clip.primaryType == "Image" || clip.primaryType == "File"
+            Menu {
+                if isAttachment {
+                    Section("Syncs clipboard history and preview only. Use Share to send the full original.") {
+                        ForEach(onlineRemotePeers) { peer in
+                            Button(peer.displayName, systemImage: peer.platformSymbol) {
+                                Task {
+                                    _ = await controller.performClipAction(.syncToPeer, itemId: clip.id, peerDeviceId: peer.deviceId)
+                                    store.refresh()
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ForEach(onlineRemotePeers) { peer in
+                        Button(peer.displayName, systemImage: peer.platformSymbol) {
+                            Task {
+                                _ = await controller.performClipAction(.syncToPeer, itemId: clip.id, peerDeviceId: peer.deviceId)
+                                store.refresh()
+                            }
                         }
                     }
                 }
+            } label: {
+                Label(
+                    isAttachment ? "Sync to device (history only)" : "Sync to device",
+                    systemImage: "arrow.triangle.2.circlepath"
+                )
             }
         }
 

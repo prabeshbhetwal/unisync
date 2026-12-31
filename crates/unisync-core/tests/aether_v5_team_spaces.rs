@@ -79,6 +79,7 @@ fn make_text_paste(origin: DeviceId, text: &str, ts_ms: u64, logical: u32) -> Pa
         origin_device_id: origin,
         created_hlc: hlc,
         updated_hlc: hlc,
+        copied_hlc: None,
         primary_type: PasteType::Text,
         content_hash: hash,
         representations: vec![PasteRepresentation {

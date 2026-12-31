@@ -53,8 +53,20 @@ class SendFilesScreenTest {
         compose.onNodeWithText("Office PC").performClick()
         compose.onNodeWithText("Laptop").assertIsOn()
         compose.onNodeWithText("Choose files for 1 device").assertExists()
-        compose.runOnIdle { peers.value = listOf(self, pc) }
+        // Device discovery can reorder the rows or report the same peer twice.
+        compose.runOnIdle { peers.value = listOf(mac, self, pc, mac) }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Laptop").assertIsOn()
         compose.onNodeWithText("Office PC").assertIsOff()
+        compose.onNodeWithText("Choose files for 1 device").assertExists()
+        compose.runOnIdle { peers.value = listOf(self, pc) }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Laptop").assertDoesNotExist()
+        compose.onNodeWithText("Office PC").assertIsOff()
+        compose.onNodeWithText("Select a device to send files").assertIsNotEnabled()
+        compose.runOnIdle { peers.value = listOf(self, pc, mac) }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Laptop").assertIsOff()
         compose.onNodeWithText("Select a device to send files").assertIsNotEnabled()
     }
 }

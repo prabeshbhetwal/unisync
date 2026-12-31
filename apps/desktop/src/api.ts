@@ -1,6 +1,8 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { lastCopiedMs } from "./types";
 import type {
+  ClipSendResult,
   AmbientHudStateDto,
   Appearance,
   Arrival,
@@ -313,7 +315,8 @@ const screenCache = new Map<string, { item: PasteItemDto; findings: readonly Shi
 
 function sameScreenedContent(a: PasteItemDto, b: PasteItemDto): boolean {
   return a === b || (
-    a.updated_ms === b.updated_ms && a.preview_text === b.preview_text && a.ocr_text === b.ocr_text &&
+    a.updated_ms === b.updated_ms && a.updated_logical === b.updated_logical &&
+    a.copied_ms === b.copied_ms && a.copied_logical === b.copied_logical && a.preview_text === b.preview_text && a.ocr_text === b.ocr_text &&
     a.ocr_status === b.ocr_status && a.primary_type === b.primary_type && a.file_name === b.file_name &&
     a.file_entries === b.file_entries && a.expires_at_ms === b.expires_at_ms && a.otp_info === b.otp_info &&
     a.is_code_snippet === b.is_code_snippet && a.source_app_id === b.source_app_id &&
@@ -908,6 +911,8 @@ export const api = {
     invoke<PasteItemDto>("keep_clipboard_item_offline", { itemId }),
   syncClipToPeer: (itemId: string, deviceId: string) =>
     invoke<boolean>("sync_clip_to_peer", { itemId, deviceId }),
+  sendClipsToPeer: (itemIds: string[], deviceId: string) =>
+    invoke<ClipSendResult[]>("send_clips_to_peer", { itemIds, deviceId }),
   captureNow: () => invoke<boolean>("capture_now"),
   getItem: (itemId: string) => invoke<PasteItemDto>("get_item", { itemId }),
   fileImagePage: (itemId: string, offset: number, limit: number) =>
@@ -1172,8 +1177,9 @@ export const api = {
         for (const it of items) {
           const prev = clipCounts.get(it.origin_device_id) ?? { total: 0, recent24h: 0, lastMs: null, otp: false };
           prev.total += 1;
-          if (now - it.updated_ms <= 86_400_000) prev.recent24h += 1;
-          if (prev.lastMs == null || it.updated_ms > prev.lastMs) prev.lastMs = it.updated_ms;
+          const copiedMs = lastCopiedMs(it);
+          if (now - copiedMs <= 86_400_000) prev.recent24h += 1;
+          if (prev.lastMs == null || copiedMs > prev.lastMs) prev.lastMs = copiedMs;
           if (it.otp_info && (!it.expires_at_ms || it.expires_at_ms > now)) prev.otp = true;
           clipCounts.set(it.origin_device_id, prev);
         }
