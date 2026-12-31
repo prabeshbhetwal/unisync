@@ -295,7 +295,7 @@ fun OtpSettingsSection(
         SettingsDivider()
         SettingRow(
             title = "Delete codes after pasting",
-            subtitle = "Deletes received codes after pasting or copying from details or notifications. The Copy code button on a card keeps the code.",
+            subtitle = "Deletes received codes after keyboard insertion. In Details, Copy and delete asks first. Copy code always keeps the code.",
             modifier = Modifier
                 .fillMaxWidth()
                 .toggleable(

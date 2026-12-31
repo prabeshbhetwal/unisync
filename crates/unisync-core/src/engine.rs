@@ -3089,11 +3089,24 @@ impl UniSyncEngine {
         item_id: Uuid,
         local_only: bool,
     ) -> Result<bool, EngineError> {
+        self.delete_clip(item_id, local_only, false)
+    }
+
+    /// Single-clip opt-out cannot authorize deletion of a pinned clip or code.
+    pub fn delete_unconfirmed(&self, item_id: Uuid, local_only: bool) -> Result<bool, EngineError> {
+        self.delete_clip(item_id, local_only, true)
+    }
+
+    fn delete_clip(&self, item_id: Uuid, local_only: bool, unconfirmed: bool) -> Result<bool, EngineError> {
         let mutation = PasteMutation::Delete {
             item_id,
             hlc: self.item_mutation_timestamp(item_id)?,
         };
-        let changed = self.storage.apply_mutation(&mutation, local_only)?;
+        let changed = if unconfirmed {
+            self.storage.delete_unconfirmed(&mutation, local_only)?
+        } else {
+            self.storage.apply_mutation(&mutation, local_only)?
+        };
         if changed {
             self.remove_clipboard_bridge(item_id);
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
@@ -3389,23 +3402,28 @@ impl UniSyncEngine {
         Ok(Some(saved))
     }
 
-    /// Marks an OTP item as consumed across the Circle via CRDT `ConsumeOtp`.
-    /// When `burn` or `otp_config.burn_after_paste` is enabled, also tombstones/deletes it across the Circle.
-    pub async fn consume_otp(
-        self: &Arc<Self>,
-        item_id: Uuid,
-        burn: bool,
-    ) -> Result<bool, EngineError> {
+    /// A copy-only action marks the code used without applying a paste-time deletion preference.
+    pub fn mark_otp_used(&self, item_id: Uuid) -> Result<bool, EngineError> {
         let mutation = PasteMutation::ConsumeOtp {
             item_id,
             consumed_at_ms: now_unix_ms(),
             hlc: self.clock.tick(),
         };
-        let mut changed = self.storage.apply_mutation(&mutation, false)?;
+        let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
             self.replica_wake.notify_one();
         }
+        Ok(changed)
+    }
+
+    /// Consume a pasted OTP, applying explicit deletion or the configured paste policy.
+    pub async fn consume_otp(
+        self: &Arc<Self>,
+        item_id: Uuid,
+        burn: bool,
+    ) -> Result<bool, EngineError> {
+        let mut changed = self.mark_otp_used(item_id)?;
         if (burn || self.otp_config().burn_after_paste)
             && self.storage.get_item(item_id)?.is_some_and(|record| {
                 record.expires_at_ms.is_some()

@@ -75,14 +75,16 @@ internal suspend fun watchScreenshots(
     save: (ByteArray, String, Boolean) -> JSONObject = UniSyncBridge::captureScreenshot,
     enabled: () -> Boolean
 ) {
+    var lockChecks = 0
     while (enabled()) {
         currentCoroutineContext().ensureActive()
         if (locked()) {
             status(ScreenshotStatus.WAITING_FOR_UNLOCK)
-            delay(500)
+            delay(if (lockChecks++ < 10) 100L else 500L)
             continue
         }
         try {
+            lockChecks = 0
             // Start a fresh window only after unlock. Never import from the lock screen.
             observeScreenshots(context, status, save) { enabled() && !locked() }
         } catch (e: CancellationException) {
@@ -165,7 +167,8 @@ private suspend fun observeScreenshots(
             } catch (_: RuntimeException) {
                 status(ScreenshotStatus.RETRYING)
                 delay(2_000)
-                changes.trySend(false)
+                // A change can arrive during backoff. Keep its delayed-publication retries.
+                changes.trySend(true)
                 continue
             }
             for (row in rows.asReversed()) {

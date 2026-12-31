@@ -2375,9 +2375,13 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
     let action = parsed.action.trim().to_ascii_lowercase();
 
     match action.as_str() {
-        "delete" => {
+        "delete" | "delete_unconfirmed" => {
             let targets =
                 collect_target_uuids(parsed.item_id.as_deref(), parsed.item_ids.as_deref())?;
+            let unconfirmed = action == "delete_unconfirmed";
+            if unconfirmed && targets.len() != 1 {
+                return Err("Multiple clips require confirmation".into());
+            }
             for &id in &targets {
                 require_visible(&engine, id)?;
             }
@@ -2385,11 +2389,12 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
             for (done, &id) in targets.iter().enumerate() {
                 let partial = |e: String| partial_batch_error(e, done, targets.len());
                 require_visible(&engine, id).map_err(partial)?;
-                if engine
-                    .delete_item(id, parsed.local_only)
-                    .await
-                    .map_err(|e| partial(e.to_string()))?
-                {
+                let result = if unconfirmed {
+                    engine.delete_unconfirmed(id, parsed.local_only)
+                } else {
+                    engine.delete_item(id, parsed.local_only).await
+                };
+                if result.map_err(|e| partial(e.to_string()))? {
                     deleted.push(id.to_string());
                 }
             }
@@ -2505,11 +2510,11 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 "item": Value::Null,
             }))
         }
-        "burn_otp" => {
+        "burn_otp" | "mark_otp_used" => {
             let raw = parsed
                 .item_id
                 .as_deref()
-                .ok_or_else(|| "item_id is required for burn_otp".to_string())?;
+                .ok_or_else(|| "item_id is required for this code action".to_string())?;
             let id = parse_uuid(raw, "item_id")?;
             require_visible(&engine, id)?;
             if !engine
@@ -2520,13 +2525,14 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
             {
                 return Err("Item is not an active OTP".into());
             }
-            let changed = engine
-                .consume_otp(id, true)
-                .await
-                .map_err(|e| e.to_string())?;
+            let changed = if action == "mark_otp_used" {
+                engine.mark_otp_used(id)
+            } else {
+                engine.consume_otp(id, true).await
+            }.map_err(|e| e.to_string())?;
             Ok(json!({
                 "ok": true,
-                "action": "burn_otp",
+                "action": action,
                 "affected_count": usize::from(changed),
                 "item_ids": [id.to_string()],
                 "promoted_paste_id": Value::Null,
@@ -3505,6 +3511,30 @@ mod tests {
         assert_eq!(restored["affected_count"], 1);
         assert_eq!(restored["item"]["id"], json_rec.id.to_string());
 
+        // Simulate another device pinning the row after Android rendered it.
+        engine.set_pinned(json_rec.id, true).await.unwrap();
+        for local_only in [true, false] {
+            let guarded = handle(
+                Arc::clone(&engine),
+                "clip.action",
+                json!({"action":"delete_unconfirmed","item_id":json_rec.id,"local_only":local_only}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(guarded["affected_count"], 0);
+            assert!(require_visible(&engine, json_rec.id).is_ok());
+        }
+        assert!(handle(
+            Arc::clone(&engine),
+            "clip.action",
+            json!({"action":"delete_unconfirmed","item_ids":[color_rec.id,url_rec.id]}),
+        )
+        .await
+        .is_err());
+        assert!(require_visible(&engine, color_rec.id).is_ok());
+        assert!(engine.delete_unconfirmed(color_rec.id, true).unwrap());
+        assert!(engine.delete_unconfirmed(url_rec.id, false).unwrap());
+
         // A failed clipboard write must leave the OTP available for retry.
         let otp_rec = engine
             .capture_otp(OtpCaptureInput {
@@ -3531,6 +3561,20 @@ mod tests {
         assert_eq!(burned["sensitive"], true);
         assert_eq!(burned["burned"], false);
         assert!(require_visible(&engine, otp_rec.id).is_ok());
+        assert!(!engine.delete_unconfirmed(otp_rec.id, false).unwrap());
+        let mut config = engine.otp_config();
+        config.burn_after_paste = true;
+        engine.set_otp_config(config).unwrap();
+        handle(
+            Arc::clone(&engine),
+            "clip.action",
+            json!({"item_id":otp_rec.id, "action":"mark_otp_used"}),
+        )
+        .await
+        .unwrap();
+        let kept = engine.storage().get_item(otp_rec.id).unwrap().unwrap();
+        assert!(!kept.is_deleted);
+        assert!(kept.otp_info.unwrap().consumed_at_ms.is_some());
         let consumed = handle(
             Arc::clone(&engine),
             "clip.action",

@@ -1,6 +1,8 @@
 package org.unisync.android.ui
 
 import androidx.activity.ComponentDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -31,7 +33,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [35])
 class ClipDeletionTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = RuntimeEnvironment.getApplication()
@@ -40,20 +42,29 @@ class ClipDeletionTest {
     private val other = testClip("Other", id = "second")
     private val pinned = clip.copy(isPinned = true)
     private val removed = mutableListOf<String>()
-    private val deletion by lazy { ClipDeletion(prefs) { clips -> removed.addAll(clips.map { it.id }) } }
+    private val confirmations = mutableListOf<Boolean>()
+    private val deletion by lazy {
+        ClipDeletion(prefs) { clips, confirmed ->
+            confirmations += confirmed
+            removed.addAll(clips.map { it.id })
+        }
+    }
     private val skip get() = compose.onNodeWithText("Don’t ask again for single clips")
     private var visible by mutableStateOf(listOf(clip, other))
 
     private fun show() {
         compose.setContent {
-            UniSyncTheme(prefs.themeMode, prefs.accent) { deletion.Confirmation(visible, 60) }
+            UniSyncTheme(prefs.themeMode, prefs.accent) {
+                TextButton(onClick = { deletion.request(visible.take(1)) }) { Text("Delete first clip") }
+                deletion.Confirmation(visible, 60)
+            }
         }
     }
 
     @Test
     fun skipRequiresConfirmAndIsResetWhenScopeChanges() {
         show()
-        compose.runOnIdle { deletion.request(listOf(clip)) }
+        compose.onNodeWithText("Delete first clip").performClick()
         compose.onNodeWithText("Delete clip?").assertExists()
         compose.onNodeWithText("this device and your paired devices", substring = true).assertExists()
         skip.assertIsOff().assertHeightIsAtLeast(48.dp).performClick().assertIsOn()
@@ -61,12 +72,13 @@ class ClipDeletionTest {
         assertTrue(removed.isEmpty())
         assertTrue(UniSyncPrefsState(context).confirmClipDelete)
 
-        compose.runOnIdle { deletion.request(listOf(clip)) }
+        compose.onNodeWithText("Delete first clip").performClick()
         skip.assertIsOff().performClick()
         compose.onNodeWithText("Delete").assertHeightIsAtLeast(48.dp).performClick()
         assertFalse(UniSyncPrefsState(context).confirmClipDelete)
         compose.runOnIdle { deletion.request(listOf(other)) }
         assertEquals(listOf("first", "second"), removed)
+        assertEquals(listOf(true, false), confirmations)
         compose.runOnIdle {
             prefs.updateLocalOnlyDeletes(true)
             deletion.request(listOf(clip))
@@ -85,7 +97,7 @@ class ClipDeletionTest {
         prefs.updateConfirmClipDelete(false)
         visible = listOf(pinned, other)
         show()
-        compose.runOnIdle { deletion.request(listOf(pinned)) }
+        compose.onNodeWithText("Delete first clip").performClick()
         compose.onNodeWithText("Delete pinned clip?").assertExists()
         skip.assertDoesNotExist()
         compose.onNodeWithText("Cancel").performClick()
@@ -114,7 +126,7 @@ class ClipDeletionTest {
     @Test
     fun dialogTracksPinChangesAndDisappearsWhenTheTargetLeavesTheSpace() {
         show()
-        compose.runOnIdle { deletion.request(listOf(clip)) }
+        compose.onNodeWithText("Delete first clip").performClick()
         skip.performClick()
         compose.runOnIdle { visible = listOf(other, pinned) }
         compose.onNodeWithText("Delete pinned clip?").assertExists()
@@ -129,6 +141,29 @@ class ClipDeletionTest {
     }
 
     @Test
+    fun rejectedRestoreCanBeRetriedInItsOriginalSpace() {
+        val remove = PendingDeletes.engineDelete
+        val restore = PendingDeletes.engineRestore
+        val restored = CountDownLatch(1)
+        try {
+            PendingDeletes.engineDelete = { _, _, _ -> true }
+            PendingDeletes.engineRestore = { false }
+            PendingDeletes.schedule(clip.id, localOnly = true, confirmed = false, space = "Personal")
+            val offer = PendingDeletes.pending.value.getValue(clip.id)
+            PendingDeletes.undo(clip.id)
+            compose.waitUntil(5_000) { PendingDeletes.pending.value[clip.id] === offer }
+            assertEquals("Personal", offer.space)
+            PendingDeletes.engineRestore = { restored.countDown(); true }
+            PendingDeletes.undo(clip.id)
+            assertTrue(restored.await(5, TimeUnit.SECONDS))
+            assertFalse(clip.id in PendingDeletes.pending.value)
+        } finally {
+            PendingDeletes.engineDelete = remove
+            PendingDeletes.engineRestore = restore
+        }
+    }
+
+    @Test
     fun immediateUndoWaitsForNativeDeletionAndRestoresOnlyOnce() {
         val remove = PendingDeletes.engineDelete
         val restore = PendingDeletes.engineRestore
@@ -137,7 +172,7 @@ class ClipDeletionTest {
         val restored = CountDownLatch(1)
         val calls = mutableListOf<String>()
         try {
-            PendingDeletes.engineDelete = { id, _ ->
+            PendingDeletes.engineDelete = { id, _, _ ->
                 started.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
                 calls.add("delete $id")

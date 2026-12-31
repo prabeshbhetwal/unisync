@@ -1434,7 +1434,8 @@ internal class QuickShelfController(
     private val onFeedback: (message: String, isError: Boolean) -> Unit = { _, _ -> }
 ) {
     private val _uiState = MutableStateFlow(QuickShelfUiState())
-    private val deletedAt = mutableMapOf<String, Long>()
+    private data class Removal(val at: Long, val space: ShelfSpaceScope?)
+    private val removed = mutableMapOf<String, Removal>()
     val uiState: StateFlow<QuickShelfUiState> = _uiState.asStateFlow()
 
     private var appliedInitialDefaultTab = false
@@ -1478,6 +1479,7 @@ internal class QuickShelfController(
                 errorMessage = null
             )
         }
+        expireUndoOffers()
         runQueryInternal(resetList = true)
     }
 
@@ -1693,6 +1695,15 @@ internal class QuickShelfController(
                 val consumed = this.burnOtp(clip.id)
                 return copyResp.copy(burned = consumed?.ok == true && consumed.affectedCount > 0)
             }
+            if (clip.isOtp) {
+                val marked = runSuspendCatching {
+                    transport.request("shelf.clip.action", QuickShelfCodec.encodeActionArgs("mark_otp_used", itemId = clip.id))
+                }.isSuccess
+                if (!marked) {
+                    onFeedback("Code copied. Couldn’t mark it as used.", true)
+                    return copyResp
+                }
+            }
             val label = when {
                 mode == ShelfCopyMode.DEFAULT -> "Copied"
                 mode == ShelfCopyMode.PLAIN -> "Copied as plain text"
@@ -1716,24 +1727,30 @@ internal class QuickShelfController(
         }
     }
 
-    /** The engine restores all of these or none, so leave out what it may have cleaned up already. */
-    private fun restorable(ids: List<String>): List<String> =
-        ids.filter { id -> deletedAt[id]?.let { now() - it < UNDO_GRACE_MS } ?: true }
-
-    fun expireUndoOffers(): Int {
-        val ids = restorable(_uiState.value.lastDeletedClipIds)
-        deletedAt.keys.retainAll(ids.toSet())
-        _uiState.update { it.copy(lastDeletedClipIds = ids) }
-        val first = deletedAt.values.minOrNull() ?: return 0
+    fun undoSecondsLeft(): Int {
+        val first = _uiState.value.lastDeletedClipIds.mapNotNull { removed[it]?.at }.minOrNull() ?: return 0
         return ((first + UNDO_GRACE_MS - now() + 999) / 1000).toInt().coerceAtLeast(0)
     }
 
-    suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean): ShelfActionResponse? {
-        if (itemIds.isEmpty()) return null
-        val requestedAt = now()
+    fun expireUndoOffers(): Int {
+        val cutoff = now() - UNDO_GRACE_MS
+        removed.entries.removeAll { it.value.at <= cutoff }
+        _uiState.update { state ->
+            val ids = if (changingSpace || state.isTeamView) emptyList()
+                else removed.filterValues { it.space == state.effectiveSpaceScope }.keys.toList()
+            state.copy(lastDeletedClipIds = ids)
+        }
+        return undoSecondsLeft()
+    }
+
+    suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean, confirmed: Boolean = true): ShelfActionResponse? {
+        if (itemIds.isEmpty() || changingSpace || (!confirmed && itemIds.size != 1)) return null
+        val removal = Removal(now(), _uiState.value.effectiveSpaceScope)
         val res = runSuspendCatching {
             val args = if (itemIds.size == 1) {
-                QuickShelfCodec.encodeActionArgs("delete", itemId = itemIds.first(), localOnly = localOnly)
+                QuickShelfCodec.encodeActionArgs(
+                    if (confirmed) "delete" else "delete_unconfirmed", itemId = itemIds.first(), localOnly = localOnly
+                )
             } else {
                 QuickShelfCodec.encodeActionArgs("delete", itemIds = itemIds, localOnly = localOnly)
             }
@@ -1741,18 +1758,18 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
-                actionResp.itemIds.forEach { deletedAt[it] = requestedAt }
-                _uiState.update { current ->
-                    current.copy(
-                        selectedClipIds = current.selectedClipIds.filterNot { it in itemIds },
-                        // One Undo covers everything on offer, so a second delete keeps the first restorable.
-                        lastDeletedClipIds = restorable((current.lastDeletedClipIds + actionResp.itemIds).distinct())
-                    )
+                val ids = actionResp.itemIds.filter { it in itemIds }
+                if (!actionResp.ok || ids.isEmpty()) {
+                    onFeedback("Clip changed. Review it before deleting.", true)
+                    refresh(includeState = true)
+                    return null
                 }
-                onFeedback(
-                    if (itemIds.size == 1) "Clip removed" else "${itemIds.size} clips removed",
-                    false
-                )
+                ids.forEach { removed[it] = removal }
+                _uiState.update { current ->
+                    current.copy(selectedClipIds = current.selectedClipIds.filterNot { it in ids })
+                }
+                expireUndoOffers()
+                onFeedback(if (ids.size == 1) "Clip removed" else "${ids.size} clips removed", false)
                 refresh(includeState = true)
                 actionResp
             },
@@ -1765,8 +1782,9 @@ internal class QuickShelfController(
 
     suspend fun restoreDeletedClips(): ShelfActionResponse? {
         if (_uiState.value.lastDeletedClipIds.isEmpty()) return null
-        val ids = restorable(_uiState.value.lastDeletedClipIds)
-        val deletedAtStart = deletedAt.toMap()
+        expireUndoOffers()
+        val ids = _uiState.value.lastDeletedClipIds
+        val offers = removed.toMap()
         if (ids.isEmpty()) {
             _uiState.update { it.copy(lastDeletedClipIds = emptyList()) }
             onFeedback("It's too late to undo this", true)
@@ -1782,10 +1800,13 @@ internal class QuickShelfController(
         }
         return res.fold(
             onSuccess = { actionResp ->
-                val restored = ids.filter { deletedAt[it] == deletedAtStart[it] }.toSet()
-                _uiState.update { it.copy(lastDeletedClipIds = it.lastDeletedClipIds - restored) }
-                deletedAt.keys.removeAll(restored)
-                onFeedback("Restored ${actionResp.affectedCount.coerceAtLeast(1)} clip(s)", false)
+                if (!actionResp.ok || actionResp.affectedCount == 0) {
+                    onFeedback("Couldn’t restore these clips", true)
+                    return null
+                }
+                ids.forEach { id -> if (removed[id] === offers[id]) removed.remove(id) }
+                expireUndoOffers()
+                onFeedback(if (ids.size == 1) "Clip restored" else "${actionResp.affectedCount} clips restored", false)
                 refresh(includeState = true)
                 actionResp
             },
@@ -2380,9 +2401,9 @@ internal fun QuickShelfContent(
     var quickActionClip by remember { mutableStateOf<ShelfClip?>(null) }
     val localOnly = actions.localOnlyDeletes
     val deletion by rememberUpdatedState(remember(controller, actions, localOnly) {
-        ClipDeletion(actions.prefs) { clips ->
+        ClipDeletion(actions.prefs) { clips, confirmed ->
             val ids = clips.map { it.id }
-            scope.launch { controller.deleteClips(ids, localOnly) }
+            scope.launch { controller.deleteClips(ids, localOnly, confirmed) }
         }
     })
     var showTabPrefsSheet by remember { mutableStateOf(false) }
@@ -2528,7 +2549,7 @@ internal fun QuickShelfContent(
 
             // Undo stays above the list so it is in sight wherever the list is scrolled.
             if (ui.lastDeletedClipIds.isNotEmpty()) {
-                var secondsLeft by remember { mutableIntStateOf(0) }
+                var secondsLeft by remember(ui.lastDeletedClipIds) { mutableIntStateOf(controller.undoSecondsLeft()) }
                 LaunchedEffect(ui.lastDeletedClipIds) {
                     while (true) {
                         secondsLeft = controller.expireUndoOffers()
@@ -2536,7 +2557,7 @@ internal fun QuickShelfContent(
                         delay(1_000)
                     }
                 }
-                RecentlyRemovedChip(ui.lastDeletedClipIds.size, secondsLeft) {
+                if (secondsLeft > 0) RecentlyRemovedChip(ui.lastDeletedClipIds.size, secondsLeft) {
                     scope.launch { controller.restoreDeletedClips() }
                 }
             }
@@ -4526,26 +4547,12 @@ private fun TabPreferencesSheet(
     }
 
     if (confirmResetAll) {
-        AlertDialog(
-            onDismissRequest = { confirmResetAll = false },
-            containerColor = c.surface.floating,
-            titleContentColor = c.text.primary,
-            textContentColor = c.text.secondary,
-            shape = RoundedCornerShape(16.dp),
-            title = { Text("Reset all tab preferences?") },
-            text = { Text("Restores default tab order, shows hidden tabs, clears custom aliases and tints, and sets default tab to All.") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmResetAll = false
-                        onResetAll()
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
-                ) { Text("Reset") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmResetAll = false }) { Text("Cancel") }
-            }
+        ConfirmDialog(
+            title = "Reset all tab preferences?",
+            text = "This restores the default tab order, shows hidden tabs, clears custom names and tints, and sets the default tab to All.",
+            confirmLabel = "Reset",
+            onDismiss = { confirmResetAll = false },
+            onConfirm = onResetAll
         )
     }
 }
@@ -5294,11 +5301,15 @@ private fun DeviceTabQuickMenuSheet(
                     }
                 )
                 SettingsDivider()
-                SettingRow(
-                    title = "Reset tab preferences",
+                TextButton(
                     onClick = onResetDevice,
-                    trailing = { Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = c.status.danger.fg) }
-                )
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
+                ) {
+                    Icon(Icons.Rounded.RestartAlt, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Reset tab preferences")
+                }
             }
 
             Spacer(Modifier.height(12.dp))

@@ -36,6 +36,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.R
+import org.unisync.android.clipboard.isPhoneLocked
 import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
@@ -360,7 +361,7 @@ class UniSyncImeService : InputMethodService() {
 
     private fun captureCurrentClipboard(announce: Boolean = false) {
         if (!announce && !canAutoCaptureInService(this)) return
-        if (announce && clipsLocked(this)) return
+        if (announce && isPhoneLocked(this)) return
         if (!isUniSyncKeyboardDefault(this)) {
             if (announce) {
                 Toast.makeText(
@@ -443,7 +444,7 @@ class UniSyncImeService : InputMethodService() {
     private fun refreshItems() {
         val c = colors ?: return
         refreshJob?.cancel()
-        val locked = clipsLocked(this)
+        val locked = isPhoneLocked(this)
         grabButton?.visibility = if (locked) View.GONE else View.VISIBLE
         e2eeLabel?.text = "Checking sync…"
         e2eeLabel?.visibility = if (locked) View.GONE else View.VISIBLE
@@ -479,7 +480,7 @@ class UniSyncImeService : InputMethodService() {
                 Triple(s, list, otps)
             }
             // The phone may have locked, or the field changed, while the clips were loading.
-            if (clipsLocked(this@UniSyncImeService) || currentInputEditorInfo !== field) {
+            if (isPhoneLocked(this@UniSyncImeService) || currentInputEditorInfo !== field) {
                 refreshItems()
                 return@launch
             }
@@ -575,7 +576,7 @@ class UniSyncImeService : InputMethodService() {
     private fun insertCode(item: PasteItem) {
         val code = item.otpInfo?.normalizedCode ?: return
         // Codes may go into password fields, but only the field they were shown for.
-        if (clipsLocked(this) || currentInputEditorInfo !== shownFor) return refreshItems()
+        if (isPhoneLocked(this) || currentInputEditorInfo !== shownFor) return refreshItems()
         if (item.codeExpired()) {
             Toast.makeText(this, "This code has expired", Toast.LENGTH_SHORT).show()
             return refreshItems()

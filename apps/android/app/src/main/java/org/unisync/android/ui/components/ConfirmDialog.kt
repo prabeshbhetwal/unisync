@@ -53,7 +53,7 @@ internal fun ConfirmDialog(
                     colors = ButtonDefaults.buttonColors(c.status.danger.solid, c.status.danger.onSolid)
                 ) { Text(confirmLabel) }
             } else {
-                TextButton(onClick = confirm, enabled = enabled) { Text(confirmLabel, color = c.accent.fg) }
+                TextButton(onClick = confirm, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) { Text(confirmLabel, color = c.accent.fg) }
             }
         },
         dismissButton = {

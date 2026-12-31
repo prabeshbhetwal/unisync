@@ -287,7 +287,8 @@ class UniSyncForegroundService : Service() {
                     updateMulticastLock()
                 }
                 Intent.ACTION_USER_PRESENT -> {
-                    refreshScreenshots()
+                    screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive == true
+                    refreshScreenshots(restart = screenshotStatus.value == ScreenshotStatus.WAITING_FOR_UNLOCK)
                     shizuku?.refresh()
                     refreshWifiState()
                     updateMulticastLock()

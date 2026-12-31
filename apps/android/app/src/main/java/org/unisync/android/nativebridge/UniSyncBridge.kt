@@ -928,6 +928,10 @@ object UniSyncBridge {
         }
     }
 
+    internal fun markOtpUsed(itemId: String) {
+        workspace("shelf.clip.action", JSONObject().put("action", "mark_otp_used").put("item_id", itemId))
+    }
+
     fun consumeOtp(itemId: String, burn: Boolean = false): JSONObject {
         ensureLoaded()
         val res = JSONObject(nativeConsumeOtp(itemId, burn))

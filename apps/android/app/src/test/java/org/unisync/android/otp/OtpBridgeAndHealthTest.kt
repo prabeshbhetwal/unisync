@@ -407,9 +407,8 @@ class OtpBridgeAndHealthTest {
         val text = notif.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
         assertFalse("Masked notification must not reveal plaintext code", text.contains("482910"))
         assertTrue(text.contains("••••••"))
-        assertEquals(2, notif.actions.size)
-        assertEquals("Copy Code", notif.actions[0].title.toString())
-        assertEquals("Delete", notif.actions[1].title.toString())
+        assertEquals("Copy code", notif.actions.single().title.toString())
+        assertEquals(OtpNotificationActionReceiver.ACTION_COPY_OTP, shadowOf(notif.actions.single().actionIntent).savedIntent.action)
 
         val intent = shadowOf(notif.actions[0].actionIntent).savedIntent
         assertEquals(item.id, intent.getStringExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID))

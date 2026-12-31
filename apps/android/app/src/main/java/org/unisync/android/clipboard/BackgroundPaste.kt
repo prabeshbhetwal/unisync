@@ -80,5 +80,7 @@ internal fun Context.settleIncomingInBackground(
     return written.isSuccess
 }
 
-internal fun isPhoneLocked(context: Context): Boolean =
-    context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false
+internal fun isPhoneLocked(context: Context): Boolean {
+    val keyguard = context.getSystemService(KeyguardManager::class.java) ?: return true
+    return keyguard.isDeviceLocked || keyguard.isKeyguardLocked
+}

@@ -686,7 +686,7 @@ class QuickShelfScreenTest {
                     .put("ok", true)
                     .put("action", args.getString("action"))
                     .put("affected_count", 1)
-                    .put("item_ids", JSONArray(listOf(TEAM_ITEM_1)))
+                    .put("item_ids", JSONArray(listOf(args.getString("item_id"))))
                 else -> JSONObject()
             }
         }
@@ -735,6 +735,17 @@ class QuickShelfScreenTest {
         val refreshed = controller.refreshSpaces()
         assertEquals(ShelfSpaceScope.PERSONAL, refreshed?.effectiveScope)
         assertEquals(before + 1, transport.calls.count { it.operation == "shelf.state" })
+
+        controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true, confirmed = false)
+        assertEquals("delete_unconfirmed", transport.calls.last { it.operation == "shelf.clip.action" }.args.getString("action"))
+        assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
+        controller.setSpaces(activeScope = ShelfSpaceScope.WORK)
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
+        assertNull(controller.restoreDeletedClips())
+        controller.setSpaces(activeScope = ShelfSpaceScope.PERSONAL)
+        assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
+        controller.restoreDeletedClips()
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
     }
 
     // -------------------------------------------------------------------------

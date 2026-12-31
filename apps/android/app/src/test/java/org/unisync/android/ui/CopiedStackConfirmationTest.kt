@@ -27,7 +27,7 @@ import org.unisync.android.ui.theme.UniSyncPrefsState
 import org.unisync.android.ui.theme.UniSyncTheme
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w390dp-h840dp")
+@Config(sdk = [35], qualifiers = "w390dp-h840dp")
 class CopiedStackConfirmationTest {
     @get:Rule val compose = createComposeRule()
     private val clips = listOf(testClip("Sample one", id = "one"), testClip("Sample two", id = "two"))

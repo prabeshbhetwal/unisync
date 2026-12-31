@@ -519,6 +519,7 @@ class EveryButtonAuditTest {
         assertEquals(Triple("482910", null, true), writes.single())
         val copyOnlyReq = calls.single { it.first == "shelf.clip.copy" }.second
         assertFalse(copyOnlyReq.getBoolean("burn_otp"))
+        assertTrue(calls.any { it.first == "shelf.clip.action" && it.second.optString("action") == "mark_otp_used" })
         assertTrue(calls.none { it.first == "shelf.clip.action" && it.second.optString("action") == "burn_otp" })
 
         // OTP "Copy and delete" (burnOtp = true): copies sensitively AND burns across the Circle!
@@ -549,7 +550,9 @@ class EveryButtonAuditTest {
     @Test
     fun pendingDeletesWindowAndClipPromotionMaintainCanonicalFeedOrder() {
         val engineDelete = PendingDeletes.engineDelete
-        PendingDeletes.engineDelete = { _, _ -> true }
+        val engineRestore = PendingDeletes.engineRestore
+        PendingDeletes.engineRestore = { true }
+        PendingDeletes.engineDelete = { _, _, _ -> true }
         try {
             PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = true)
             assertTrue(ITEM_TEXT_ID in PendingDeletes.pending.value)
@@ -563,7 +566,7 @@ class EveryButtonAuditTest {
             assertTrue(PendingDeletes.pending.value.isEmpty())
 
             // A removal the engine refuses must not leave the clip hidden.
-            PendingDeletes.engineDelete = { _, _ -> false }
+            PendingDeletes.engineDelete = { _, _, _ -> false }
             PendingDeletes.schedule(ITEM_TEXT_ID, localOnly = false)
             val deadline = System.nanoTime() + 5_000_000_000L
             while (PendingDeletes.pending.value.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
@@ -571,6 +574,7 @@ class EveryButtonAuditTest {
         } finally {
             PendingDeletes.undoAll()
             PendingDeletes.engineDelete = engineDelete
+            PendingDeletes.engineRestore = engineRestore
         }
 
         val pinned = samplePasteItem(id = "p1", previewText = "Pinned", updatedMs = 1_000L, isPinned = true)

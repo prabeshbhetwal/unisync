@@ -660,6 +660,10 @@ internal fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Uni
             .background(c.accent.subtle)
             .border(1.dp, c.accent.border, CircleShape)
             .clickable(role = Role.Button, onClick = onUndo)
+            .semantics {
+                liveRegion = LiveRegionMode.Polite
+                contentDescription = if (count == 1) "One clip removed. Undo" else "$count clips removed. Undo"
+            }
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -667,13 +671,13 @@ internal fun RecentlyRemovedChip(count: Int, secondsLeft: Int, onUndo: () -> Uni
         Icon(UniSyncIcons.Syncing, null, tint = c.accent.fg, modifier = Modifier.size(16.dp))
         Text(
             text = "Removed $count · ${secondsLeft / 60}:${(secondsLeft % 60).toString().padStart(2, '0')}",
-            modifier = Modifier.weight(1f, fill = false),
+            modifier = Modifier.weight(1f, fill = false).clearAndSetSemantics {},
             style = UniSyncCaption,
             color = c.accent.fg
         )
         Text(
             "Undo",
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            modifier = Modifier.clearAndSetSemantics {},
             style = MaterialTheme.typography.labelLarge,
             color = c.accent.fg
         )

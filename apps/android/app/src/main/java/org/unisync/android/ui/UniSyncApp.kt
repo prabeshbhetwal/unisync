@@ -413,8 +413,8 @@ private fun MainScaffold(
     }
 
     val deletion = remember(actions, tab, page, summary.space, prefs.localOnlyDeletes) {
-        ClipDeletion(prefs) { clips ->
-            actions.deleteTogether(clips)
+        ClipDeletion(prefs) { clips, confirmed ->
+            actions.deleteTogether(clips, confirmed, summary.space)
             clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
             if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
         }
@@ -464,6 +464,10 @@ private fun MainScaffold(
     }
     val bridgeRelayActive by UniSyncBridge.relayConfigured.collectAsState()
     val pending by PendingDeletes.pending.collectAsState()
+    val undoable = pending.filterValues { it.space == summary.space }
+    LaunchedEffect(summary.space) {
+        snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel == "Undo" }?.dismiss()
+    }
     var query by rememberSaveable { mutableStateOf("") }
     var pinnedOnly by rememberSaveable { mutableStateOf(false) }
     var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -705,7 +709,7 @@ private fun MainScaffold(
     val hasActiveOtps = items.any { it.isOtp }
 
     // Relative times tick every 30 s; every second while an undo countdown or live OTP timer is visible.
-    val fastTick = pending.isNotEmpty() || hasActiveOtps || history.hasGrants
+    val fastTick = undoable.isNotEmpty() || hasActiveOtps || history.hasGrants
     LaunchedEffect(fastTick) {
         while (true) {
             delay(if (fastTick) 1_000L else 30_000L)
@@ -772,7 +776,7 @@ private fun MainScaffold(
 
 
     val activeOtpCount = visibleItems.count { it.isOtp }
-    val secondsLeft = pending.values.minOrNull()?.let { ((it - nowMs + 999) / 1000L).toInt().coerceIn(0, 60) } ?: 0
+    val secondsLeft = undoable.values.minOfOrNull { it.deadlineMs }?.let { ((it - nowMs + 999) / 1000L).toInt().coerceIn(0, 60) } ?: 0
     val dockTab = dockTabFor(tab, filter)
     val dropTargets = remember(status?.peers) {
         status?.peers.orEmpty()
@@ -990,13 +994,13 @@ private fun MainScaffold(
                                     loadFailed = history.failed,
                                     hasMore = history.hasMore,
                                     onLoadMore = { scope.launch { history.load(append = history.hasMore && !history.failed) } },
-                                    pendingRemovalCount = pending.size,
+                                    pendingRemovalCount = undoable.size,
                                     pendingSecondsLeft = secondsLeft,
                                     nowMs = nowMs,
                                     actions = actions,
                                     onUndoRemovals = {
                                         snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel == "Undo" }?.dismiss()
-                                        PendingDeletes.undoAll()
+                                        undoable.keys.forEach(PendingDeletes::undo)
                                     },
                                     otpConfig = otpConfig,
                                     activeOtpCount = activeOtpCount,

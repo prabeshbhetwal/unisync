@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -40,6 +41,23 @@ class SensitiveCopyTest {
     fun tearDown() {
         scope.cancel()
         UniSyncBridge.resetTestingHooks()
+    }
+
+    @Test
+    fun ordinaryCopyMarksTheCodeUsedWithoutRequestingDeletion() {
+        val used = java.util.concurrent.CountDownLatch(1)
+        UniSyncBridge.workspaceInvokerForTesting = { operation, args ->
+            if (operation == "shelf.clip.action" && JSONObject(args).getString("action") == "mark_otp_used") used.countDown()
+            """{"ok":true,"data":{"visible":true}}"""
+        }
+        actions.copy(code.copy(expiresAtMs = System.currentTimeMillis() + 60_000))
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (used.count > 0 && System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertEquals(0L, used.count)
+        assertTrue(clipboardManager(context).primaryClip!!.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true)
     }
 
     @Test

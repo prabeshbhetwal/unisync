@@ -106,6 +106,35 @@ class ScreenshotCaptureTest {
     }
 
     @Test
+    fun mediaChangeDuringAQueryFailureKeepsItsFinalizationRetries() = runBlocking {
+        var queries = 0
+        val retried = CompletableDeferred<Unit>()
+        registerProvider(context, object : FixtureProvider() {
+            override fun getType(uri: Uri) = "image/jpeg"
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?
+            ): MatrixCursor {
+                when (++queries) {
+                    1 -> {
+                        requireNotNull(context).contentResolver.notifyChange(uri, null)
+                        error("MediaStore unavailable")
+                    }
+                    2 -> Unit // Image is pending. No more notifications arrive.
+                    3 -> retried.complete(Unit)
+                }
+                return MatrixCursor(requireNotNull(projection))
+            }
+        }, MediaStore.AUTHORITY)
+        val watcher = launch { watchScreenshots(context) { true } }
+        try {
+            assertEquals(Unit, withTimeoutOrNull(6_000) { retried.await() })
+        } finally {
+            watcher.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun screenOffCancelsUnlockWaitWithoutQueryingPhotos() = runBlocking {
         var enabled = true
         var waits = 0

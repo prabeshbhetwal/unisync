@@ -638,7 +638,7 @@ impl Storage {
         local_only: bool,
         legacy_remote: bool,
     ) -> Result<bool, StorageError> {
-        self.apply_mutation_with_peer(mutation, local_only, legacy_remote, None)
+        self.apply_mutation_with_peer(mutation, local_only, legacy_remote, None, false)
     }
 
     pub(crate) fn apply_legacy_remote_mutation(
@@ -646,7 +646,15 @@ impl Storage {
         mutation: &PasteMutation,
         peer_platform: PlatformKind,
     ) -> Result<bool, StorageError> {
-        self.apply_mutation_with_peer(mutation, false, true, Some(peer_platform))
+        self.apply_mutation_with_peer(mutation, false, true, Some(peer_platform), false)
+    }
+
+    pub(crate) fn delete_unconfirmed(
+        &self,
+        mutation: &PasteMutation,
+        local_only: bool,
+    ) -> Result<bool, StorageError> {
+        self.apply_mutation_with_peer(mutation, local_only, false, None, true)
     }
 
     fn apply_mutation_with_peer(
@@ -655,6 +663,7 @@ impl Storage {
         local_only: bool,
         legacy_remote: bool,
         legacy_peer_platform: Option<PlatformKind>,
+        unconfirmed_delete: bool,
     ) -> Result<bool, StorageError> {
         if legacy_remote && matches!(mutation, PasteMutation::SetSpace { .. }) {
             return Ok(false);
@@ -664,6 +673,15 @@ impl Storage {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let id = mutation.item_id();
+        // A peer can pin an item after the UI reads it. Check inside the same write transaction.
+        if unconfirmed_delete && (!matches!(mutation, PasteMutation::Delete { .. }) || !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1 AND is_pinned = 0
+                AND is_otp = 0 AND is_deleted = 0 AND local_only_deleted = 0)",
+            [id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )?) {
+            return Ok(false);
+        }
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM replica_evictions WHERE item_id = ?1)
                AND NOT EXISTS(SELECT 1 FROM paste_items WHERE id = ?1)",

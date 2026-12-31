@@ -38,10 +38,10 @@ internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
 }
 
 /** Removes the clips from the feed now. Undo restores all of them for 60 s. */
-internal fun ClipActions.deleteTogether(items: List<PasteItem>) {
+internal fun ClipActions.deleteTogether(items: List<PasteItem>, confirmed: Boolean, space: String?) {
     if (items.isEmpty()) return
     confirmFeedback()
-    items.forEach { PendingDeletes.schedule(it.id, localOnlyDeletes) }
+    items.forEach { PendingDeletes.schedule(it.id, localOnlyDeletes, confirmed, space) }
     scope.launch {
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
@@ -66,7 +66,7 @@ internal fun OtpConfig.withSenderMuted(sender: String, muted: Boolean): OtpConfi
     return copy(suppressedSenders = if (muted) others + sender else others)
 }
 
-/** Stops later codes from this sender and dismisses this one. Settings lists muted senders. */
+/** Muting future alerts must preserve the current code’s masking and expiry. */
 internal fun ClipActions.muteOtpSender(item: PasteItem) {
     val sender = item.otpSender ?: return
     suspend fun setMuted(muted: Boolean): Boolean = withContext(Dispatchers.IO) {
@@ -82,7 +82,6 @@ internal fun ClipActions.muteOtpSender(item: PasteItem) {
             return@launch
         }
         confirmFeedback()
-        withContext(Dispatchers.IO) { runCatching { UniSyncBridge.dismissOtp(item.id) } }
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
             message = "Codes from $sender are muted",

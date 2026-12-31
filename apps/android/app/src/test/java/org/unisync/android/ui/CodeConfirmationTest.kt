@@ -29,7 +29,7 @@ import org.unisync.android.ui.components.ClipDetailSheet
 import org.unisync.android.ui.components.OtpClipCard
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w411dp-h900dp")
+@Config(sdk = [35], qualifiers = "w411dp-h900dp")
 class CodeConfirmationTest {
     @get:Rule
     val compose = createComposeRule()

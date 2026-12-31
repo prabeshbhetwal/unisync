@@ -202,7 +202,7 @@ class ClipActions internal constructor(
         }
     }
 
-    fun copyOtp(item: PasteItem, burnAfterPaste: Boolean? = null) {
+    fun copyOtp(item: PasteItem, burnAfterPaste: Boolean = false) {
         val otp = item.otpInfo ?: return copy(item)
         scope.launch {
             if (!isVisible(item)) return@launch
@@ -215,12 +215,12 @@ class ClipActions internal constructor(
                 return@launch
             }
             hapticConfirm()
-            // Explicit Copy must skip consumeOtp, which may delete even with burn=false.
-            if (burnAfterPaste == false) {
-                message("Code copied")
+            val burn = burnAfterPaste && item.codeCanBeBurned
+            if (!burn) {
+                val marked = withContext(Dispatchers.IO) { runCatching { UniSyncBridge.markOtpUsed(item.id) }.isSuccess }
+                message(if (marked) "Code copied" else "Code copied. Couldn’t mark it as used.")
                 return@launch
             }
-            val burn = burnAfterPaste == true && item.codeCanBeBurned
             val response = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.consumeOtp(item.id, burn) }.getOrNull()
             }
