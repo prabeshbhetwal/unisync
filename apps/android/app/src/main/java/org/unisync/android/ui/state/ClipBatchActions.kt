@@ -28,11 +28,28 @@ internal fun ClipActions.copyTogether(items: List<PasteItem>) {
     }
 }
 
-internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
-    confirmFeedback()
-    scope.launch(Dispatchers.IO) {
-        items.filter { it.isPinned != pinned }.forEach {
-            runCatching { UniSyncBridge.setPinned(it.id, pinned) }
+internal fun ClipActions.pinTogether(
+    items: List<PasteItem>,
+    pinned: Boolean,
+    setPinned: (String, Boolean) -> Boolean = { id, value -> UniSyncBridge.setPinned(id, value).optBoolean("ok") }
+) {
+    val changes = items.filter { it.isPinned != pinned }
+    if (changes.isEmpty()) return
+    scope.launch {
+        val failed = withContext(Dispatchers.IO) {
+            changes.count { !runCatching { setPinned(it.id, pinned) }.getOrDefault(false) }
+        }
+        if (failed == 0) {
+            confirmFeedback()
+        } else {
+            rejectFeedback()
+            val action = if (pinned) "pin" else "unpin"
+            val affected = when {
+                items.size == 1 -> "this clip"
+                failed == 1 -> "1 clip"
+                else -> "$failed clips"
+            }
+            message("Couldn't $action $affected")
         }
     }
 }

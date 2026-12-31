@@ -1054,7 +1054,7 @@ private fun MainScaffold(
                                         loadFailed = history.failed,
                                         hasMore = history.hasMore,
                                         onLoadMore = { scope.launch { history.load(append = history.hasMore && !history.failed) } },
-                                        pendingRemovalCount = pending.size,
+                                        pendingRemovalCount = pending.values.count { it > nowMs },
                                         pendingSecondsLeft = secondsLeft,
                                         nowMs = nowMs,
                                         actions = actions,

@@ -27,6 +27,7 @@ import org.unisync.android.ui.screens.canCopyTogether
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.copyTogether
 import org.unisync.android.ui.state.otpSender
+import org.unisync.android.ui.state.pinTogether
 import org.unisync.android.ui.state.spokenSummary
 import org.unisync.android.ui.state.withSenderMuted
 import org.unisync.android.ui.theme.UniSyncPrefsState
@@ -56,6 +57,36 @@ class ClipBatchActionsTest {
             Thread.sleep(5)
         }
         assertEquals("one\ntwo", clipboardManager(context).primaryClip?.getItemAt(0)?.text.toString())
+    }
+
+    @Test
+    fun pinFailuresAreVisibleAndDoNotStopTheRestOfTheSelection() {
+        val snackbar = SnackbarHostState()
+        var confirmed = false
+        var rejected = false
+        val actions = ClipActions(
+            context, scope, snackbar, UniSyncPrefsState(context), { true },
+            hapticConfirm = { confirmed = true },
+            hapticReject = { rejected = true }
+        ) { _, _ -> }
+        val applied = mutableListOf<String>()
+        val items = listOf("failed", "already", "gone", "success").map {
+            testClip(it, id = it).copy(isPinned = it == "already")
+        }
+        actions.pinTogether(items, pinned = true) { id, pinned ->
+            applied.add(id)
+            check(id != "failed")
+            pinned && id == "success"
+        }
+        val deadline = System.currentTimeMillis() + 5_000
+        while (snackbar.currentSnackbarData == null && System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertEquals("Couldn't pin 2 clips", snackbar.currentSnackbarData?.visuals?.message)
+        assertFalse(confirmed)
+        assertTrue(rejected)
+        assertEquals(listOf("failed", "gone", "success"), applied)
     }
 
     @Test

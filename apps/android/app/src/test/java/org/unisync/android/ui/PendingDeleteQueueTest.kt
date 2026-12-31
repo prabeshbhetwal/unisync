@@ -13,6 +13,7 @@ import org.unisync.android.ui.state.PendingDeleteQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class PendingDeleteQueueTest {
     @Test
@@ -94,6 +95,34 @@ class PendingDeleteQueueTest {
         assertEquals("Couldn't remove this clip", withTimeout(5_000) { error.await() })
         assertEquals(1L, restored.count)
         assertTrue(queue.pending.value.isEmpty())
+    }
+
+    @Test
+    fun expiredUndoCannotSkipADeleteWaitingForThePreviousRestore() {
+        val clock = AtomicLong(1_000)
+        val restoring = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val removed = LinkedBlockingQueue<String>()
+        val queue = PendingDeleteQueue(
+            remove = { id, _ -> removed.add(id) },
+            restore = {
+                restoring.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            },
+            nowMs = clock::get
+        )
+        val first = queue.schedule("clip", localOnly = false)
+        try {
+            assertEquals("clip", removed.poll(5, TimeUnit.SECONDS))
+            first()
+            assertTrue(restoring.await(5, TimeUnit.SECONDS))
+            val second = queue.schedule("clip", localOnly = false)
+            clock.addAndGet(60_000)
+            second()
+        } finally {
+            release.countDown()
+        }
+        assertEquals("clip", removed.poll(5, TimeUnit.SECONDS))
     }
 
     @Test

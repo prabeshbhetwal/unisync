@@ -29,7 +29,8 @@ internal val PendingDeletes = PendingDeleteQueue(
 internal class PendingDeleteQueue(
     private val remove: (String, Boolean) -> Boolean,
     private val restore: (String) -> Boolean,
-    private val windowMs: Long = 60_000L
+    private val windowMs: Long = 60_000L,
+    private val nowMs: () -> Long = System::currentTimeMillis
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private class Removal(val decision: CompletableDeferred<Boolean>, val job: Job)
@@ -51,7 +52,7 @@ internal class PendingDeleteQueue(
         val previous = latest[itemId]
         if (previous != null && !previous.decision.isCompleted) return { undo(itemId, previous) }
 
-        val deadline = System.currentTimeMillis() + windowMs
+        val deadline = nowMs() + windowMs
         val decision = CompletableDeferred<Boolean>()
         val job = scope.launch(start = CoroutineStart.LAZY) {
             previous?.job?.join()
@@ -62,7 +63,7 @@ internal class PendingDeleteQueue(
             }
             // A blocking JNI call cannot be cancelled. If Undo arrived during that call,
             // restore only after the engine has confirmed the delete.
-            withTimeoutOrNull(deadline - System.currentTimeMillis()) { decision.await() }
+            withTimeoutOrNull(deadline - nowMs()) { decision.await() }
             decision.complete(false)
             if (decision.await() && !runCatching { restore(itemId) }.getOrDefault(false)) {
                 _failures.tryEmit("Couldn't restore this clip")
@@ -80,7 +81,9 @@ internal class PendingDeleteQueue(
     private fun undo(itemId: String, removal: Removal) {
         if (latest[itemId] !== removal) return
         val deadline = _pending.value[itemId] ?: return
-        removal.decision.complete(System.currentTimeMillis() < deadline)
+        // Leave an expired removal queued even if a previous restore is still running.
+        if (nowMs() >= deadline) return
+        removal.decision.complete(true)
         _pending.value = _pending.value - itemId
     }
 
