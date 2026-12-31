@@ -797,7 +797,7 @@ fn require_movable(engine: &UniSyncEngine, id: Uuid) -> Result<ItemSpaceInfo, St
     Ok(info)
 }
 
-fn require_restorable(engine: &UniSyncEngine, id: Uuid) -> Result<(), String> {
+pub(crate) fn require_restorable(engine: &UniSyncEngine, id: Uuid) -> Result<(), String> {
     // Undo is the only action that needs a tombstone instead of a visible row.
     if !engine.item_in_active_space(id).map_err(|e| e.to_string())?
         || engine
@@ -2526,10 +2526,13 @@ async fn handle_clip_action(engine: Arc<UniSyncEngine>, args: Value) -> Result<V
                 return Err("Item is not an active OTP".into());
             }
             let changed = if action == "mark_otp_used" {
-                engine.mark_otp_used(id)
+                engine.mark_otp_used(id).map_err(|e| e.to_string())?
             } else {
-                engine.consume_otp(id, true).await
-            }.map_err(|e| e.to_string())?;
+                engine.consume_otp(id, true).await.map_err(|e| e.to_string())?;
+                // Marking a now-pinned code used is not the same as deleting it.
+                engine.storage().get_item(id).map_err(|e| e.to_string())?
+                    .is_some_and(|record| record.is_deleted)
+            };
             Ok(json!({
                 "ok": true,
                 "action": action,
@@ -3584,6 +3587,22 @@ mod tests {
         .unwrap();
         assert_eq!(consumed["affected_count"], 1);
         assert!(require_visible(&engine, otp_rec.id).is_err());
+
+        let kept_code = engine
+            .capture_local_text(
+                "Your Example verification code is 593021. Keep the rest of this note.".into(),
+                None, None, &probe("Notes"),
+            )
+            .await.unwrap().unwrap();
+        let retained = handle(
+            Arc::clone(&engine),
+            "clip.action",
+            json!({"item_id":kept_code.id, "action":"burn_otp"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retained["affected_count"], 0);
+        assert!(require_visible(&engine, kept_code.id).is_ok());
 
         engine.shutdown();
     }

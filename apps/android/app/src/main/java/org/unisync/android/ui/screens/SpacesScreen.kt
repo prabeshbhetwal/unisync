@@ -49,6 +49,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
@@ -347,17 +348,13 @@ fun SpacesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         )
     }
     deleting?.let { rule ->
-        AlertDialog(
-            onDismissRequest = { deleting = null },
-            title = { Text("Delete this rule?") },
-            text = { Text("New captures will no longer use the rule for “${rule.pattern}”.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    deleting = null
-                    request("delete_rule", JSONObject().put("rule_id", rule.id))
-                }) { Text("Delete", color = UniSyncTheme.colors.status.danger.fg) }
-            },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } }
+        ConfirmDialog(
+            title = "Delete this rule?",
+            text = "New captures will no longer use the rule for “${rule.pattern}”.",
+            confirmLabel = "Delete rule",
+            enabled = !busy,
+            onDismiss = { deleting = null },
+            onConfirm = { request("delete_rule", JSONObject().put("rule_id", rule.id)) }
         )
     }
 }

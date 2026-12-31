@@ -165,10 +165,25 @@ class ScreenshotCaptureTest {
     }
 
     @Test
-    fun oldAndroidWithoutGenerationOrTakenDateSkipsAmbiguousRowsAtOptIn() {
-        val row = samsung.copy(takenMs = 0, generation = 0)
-        assertFalse(ScreenshotWindow(now - 1, null).accepts(row, now))
-        assertTrue(ScreenshotWindow(now - 1500, null).accepts(row, now))
+    fun missingTakenDateNeedsAValidCaptureTimeEvenWhenInsertionWasAfterUnlock() {
+        val name = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("'Screenshot_'yyyyMMdd-HHmmss'.png'", java.util.Locale.ROOT))
+        val row = samsung.copy(takenMs = 0, name = name)
+        for (generation in listOf(null, 7L)) {
+            val window = ScreenshotWindow(now - 1_500, generation)
+            assertFalse(ScreenshotWindow(now - 1, generation).accepts(row, now))
+            assertTrue(window.accepts(row, now))
+            assertFalse(window.accepts(row.copy(name = "Screenshot_no_date.png"), now))
+            assertFalse(window.accepts(row.copy(name = "Screenshot_20240101_110000.jpg"), now))
+        }
+    }
+
+    @Test
+    fun screenshotIndexedBetweenVerifiedUnlockAndObserverRegistrationIsIncluded() {
+        val window = ScreenshotWindow(startedMs = now - 200, generation = 8, registeredMs = now)
+        assertTrue(window.accepts(samsung.copy(takenMs = now - 100), now))
+        assertFalse(window.accepts(samsung.copy(takenMs = now - 201), now))
+        assertFalse(window.accepts(samsung.copy(takenMs = now + 1), now + 1))
     }
 
     @Test

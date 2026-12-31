@@ -20,7 +20,6 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +59,7 @@ import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.security.AndroidKeystoreVault
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsDivider
@@ -551,19 +551,12 @@ fun MailCodesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     }
 
     if (confirmForget) {
-        AlertDialog(
-            onDismissRequest = { confirmForget = false },
-            title = { Text("Turn off email codes?") },
-            text = { Text("This stops mail checks and removes the saved account from this device. Messages in your mailbox are unchanged.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmForget = false
-                    submit(MailAction.FORGET)
-                }) {
-                    Text("Remove account", color = colors.status.danger.fg)
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } }
+        ConfirmDialog(
+            title = "Turn off email codes?",
+            text = "This stops mail checks and removes the saved account from this device. Messages in your mailbox are unchanged.",
+            confirmLabel = "Remove account",
+            onConfirm = { submit(MailAction.FORGET) },
+            onDismiss = { confirmForget = false }
         )
     }
 }

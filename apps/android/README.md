@@ -42,7 +42,9 @@ All three options start off. Capture watches the primary storage **Screenshots**
 while the phone is unlocked. It checks for newly saved files whose names begin with
 **Screenshot**, including Samsung JPEG and PNG files up to 16 MiB. It skips existing
 photos and pauses when background sync or automatic clipboard sync is off. Switching
-off capture resets both choices. A receiving device's download rules still apply.
+off capture resets both choices. If the photo library omits the capture time,
+UniSync checks the timestamp in a standard Android or Samsung screenshot filename.
+It skips images whose capture time cannot be established. A receiving device's download rules still apply.
 After unlock, the switch says **Watching for new screenshots** when the photo library
 is available. If capture is paused, check **Background sync**, **Automatic clipboard
 sync** and full photo access. Screenshots taken while paused stay out of Clips.

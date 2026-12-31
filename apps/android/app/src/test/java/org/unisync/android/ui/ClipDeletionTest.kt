@@ -164,6 +164,43 @@ class ClipDeletionTest {
     }
 
     @Test
+    fun aSecondDeleteWaitsForThePreviousUndo() {
+        val remove = PendingDeletes.engineDelete
+        val restore = PendingDeletes.engineRestore
+        val restoring = CountDownLatch(1)
+        val allowRestore = CountDownLatch(1)
+        val removedAgain = CountDownLatch(1)
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        try {
+            PendingDeletes.engineDelete = { _, _, _ ->
+                calls.add("delete")
+                if (calls.size > 1) removedAgain.countDown()
+                true
+            }
+            PendingDeletes.engineRestore = {
+                restoring.countDown()
+                check(allowRestore.await(5, TimeUnit.SECONDS))
+                calls.add("restore")
+            }
+            PendingDeletes.schedule(clip.id, true)
+            PendingDeletes.undo(clip.id)
+            assertTrue(restoring.await(5, TimeUnit.SECONDS))
+            PendingDeletes.schedule(clip.id, true)
+            assertFalse(removedAgain.await(50, TimeUnit.MILLISECONDS))
+            allowRestore.countDown()
+            assertTrue(removedAgain.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf("delete", "restore", "delete"), calls)
+            assertTrue(clip.id in PendingDeletes.pending.value)
+        } finally {
+            allowRestore.countDown()
+            PendingDeletes.engineRestore = { true }
+            PendingDeletes.undo(clip.id)
+            PendingDeletes.engineDelete = remove
+            PendingDeletes.engineRestore = restore
+        }
+    }
+
+    @Test
     fun immediateUndoWaitsForNativeDeletionAndRestoresOnlyOnce() {
         val remove = PendingDeletes.engineDelete
         val restore = PendingDeletes.engineRestore

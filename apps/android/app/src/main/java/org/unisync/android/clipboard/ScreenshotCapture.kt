@@ -21,6 +21,11 @@ import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.DataInputStream
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
+import java.util.Locale
 
 internal val screenshotPermissions: Array<String>
     get() = when {
@@ -45,19 +50,39 @@ internal data class ScreenshotRow(
     val generation: Long
 )
 
-internal class ScreenshotWindow(private val startedMs: Long, private val generation: Long?) {
+private val screenshotName = Regex("""^Screenshot[_-](\d{8})[_-](\d{6})(?:[._-]|$)""", RegexOption.IGNORE_CASE)
+private val screenshotDate = DateTimeFormatter.ofPattern("uuuuMMddHHmmss", Locale.ROOT)
+    .withResolverStyle(ResolverStyle.STRICT)
+
+// Some providers omit DATE_TAKEN. DATE_ADDED alone can describe a late lock-screen save.
+private fun captureTimeFromName(name: String): Long? {
+    val match = screenshotName.find(name) ?: return null
+    return runCatching {
+        val time = LocalDateTime.parse(match.groupValues[1] + match.groupValues[2], screenshotDate)
+        val offset = ZoneId.systemDefault().rules.getValidOffsets(time).single()
+        time.toInstant(offset).toEpochMilli()
+    }.getOrNull()
+}
+
+internal class ScreenshotWindow(
+    private val startedMs: Long,
+    private val generation: Long?,
+    private val registeredMs: Long = startedMs
+) {
     private val saved = mutableMapOf<Long, Long>()
 
     fun accepts(row: ScreenshotRow, now: Long): Boolean {
         val earliest = maxOf(startedMs, now - 60_000)
         saved.entries.removeAll { it.value < earliest / 1000 }
         if (row.id in saved || row.size !in 1..MAX_IMAGE_BYTES || row.addedSeconds !in earliest / 1000..now / 1000) return false
-        if (generation != null && row.generation <= generation) return false
-        if (row.takenMs > 0 && row.takenMs !in earliest..now) return false
-        // Older providers only report whole seconds. Skip an ambiguous pre-opt-in row.
-        if (generation == null && row.takenMs <= 0 && row.addedSeconds <= startedMs / 1000) return false
-        return row.folder.equals("Screenshots", ignoreCase = true) &&
-            row.name.startsWith("Screenshot", ignoreCase = true)
+        if (!row.folder.equals("Screenshots", ignoreCase = true) ||
+            !row.name.startsWith("Screenshot", ignoreCase = true)
+        ) return false
+        val taken = row.takenMs.takeIf { it > 0 } ?: captureTimeFromName(row.name) ?: return false
+        if (taken !in earliest..now) return false
+        // A screenshot can already be indexed when the worker obtains the generation baseline.
+        return generation == null || row.generation > generation ||
+            (row.takenMs > startedMs && row.takenMs <= registeredMs)
     }
 
     fun saved(row: ScreenshotRow) {
@@ -70,23 +95,25 @@ internal enum class ScreenshotStatus { PAUSED, WAITING_FOR_UNLOCK, WATCHING, RET
 /** SCREEN_ON can precede unlock by seconds, and some phones never deliver USER_PRESENT. */
 internal suspend fun watchScreenshots(
     context: Context,
+    unlockedAt: Long? = null,
     locked: () -> Boolean = { isPhoneLocked(context) },
     status: (ScreenshotStatus) -> Unit = {},
     save: (ByteArray, String, Boolean) -> JSONObject = UniSyncBridge::captureScreenshot,
     enabled: () -> Boolean
 ) {
-    var lockChecks = 0
+    var start = unlockedAt
     while (enabled()) {
         currentCoroutineContext().ensureActive()
         if (locked()) {
             status(ScreenshotStatus.WAITING_FOR_UNLOCK)
-            delay(if (lockChecks++ < 10) 100L else 500L)
+            start = null
+            delay(100)
             continue
         }
         try {
-            lockChecks = 0
-            // Start a fresh window only after unlock. Never import from the lock screen.
-            observeScreenshots(context, status, save) { enabled() && !locked() }
+            val startedMs = start ?: System.currentTimeMillis()
+            start = null
+            observeScreenshots(context, startedMs, status, save) { enabled() && !locked() }
         } catch (e: CancellationException) {
             throw e
         } catch (_: RuntimeException) {
@@ -99,6 +126,7 @@ internal suspend fun watchScreenshots(
 
 private suspend fun observeScreenshots(
     context: Context,
+    startedMs: Long,
     status: (ScreenshotStatus) -> Unit,
     save: (ByteArray, String, Boolean) -> JSONObject,
     active: () -> Boolean
@@ -107,11 +135,10 @@ private suspend fun observeScreenshots(
     // A preference change starts a fresh window. Never grant new permissions to an in-flight row.
     val share = UniSyncPrefs.shareScreenshots(context)
     val copy = UniSyncPrefs.copyScreenshots(context)
-    val startedMs = System.currentTimeMillis()
     val generation = if (Build.VERSION.SDK_INT >= 30) runCatching {
         MediaStore.getGeneration(context, MediaStore.VOLUME_EXTERNAL_PRIMARY)
     }.getOrNull() else null
-    val window = ScreenshotWindow(startedMs, generation)
+    val window = ScreenshotWindow(startedMs, generation, System.currentTimeMillis())
     val images = if (Build.VERSION.SDK_INT >= 29) Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         else Media.EXTERNAL_CONTENT_URI
     val columns = buildList {

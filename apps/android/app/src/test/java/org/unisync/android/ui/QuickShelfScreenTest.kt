@@ -502,6 +502,7 @@ class QuickShelfScreenTest {
         val clipboardWrites = mutableListOf<ClipboardWrite>()
         val feedbackLog = mutableListOf<Pair<String, Boolean>>()
         var pinnedState = false
+        var restoredOnPeer: String? = null
 
         val transport = FakeTransport { op, args ->
             when (op) {
@@ -541,8 +542,10 @@ class QuickShelfScreenTest {
                         .put("burned", false)
                         .put("primary_type", "Text")
                 }
+                "workspace.visible" -> JSONObject().put("visible", args.getString("item_id") == restoredOnPeer)
                 "shelf.clip.action" -> {
                     val action = args.getString("action")
+                    if (action == "restore" && args.optString("item_id") == restoredOnPeer) error("Already restored")
                     JSONObject()
                         .put("ok", true)
                         .put("action", action)
@@ -608,6 +611,17 @@ class QuickShelfScreenTest {
         controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true)
         controller.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = true)
         assertEquals(listOf(CLIP_PERSONAL_URL, CLIP_WORK_TEXT), controller.uiState.value.lastDeletedClipIds)
+
+        controller.selectTab(TAB_TEAM)
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
+        controller.selectTab(TAB_ALL)
+        assertEquals(listOf(CLIP_PERSONAL_URL, CLIP_WORK_TEXT), controller.uiState.value.lastDeletedClipIds)
+
+        restoredOnPeer = CLIP_PERSONAL_URL
+        controller.restoreDeletedClips()
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
+        assertEquals("Restored 1. 1 already in Clips." to false, feedbackLog.last())
+        restoredOnPeer = null
 
         // A removal the engine may have cleaned up already must not block Undo for a later one.
         var clock = 0L
@@ -741,7 +755,8 @@ class QuickShelfScreenTest {
         assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
         controller.setSpaces(activeScope = ShelfSpaceScope.WORK)
         assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
-        assertNull(controller.restoreDeletedClips())
+        controller.restoreDeletedClips()
+        assertFalse(transport.calls.any { it.args.optString("action") == "restore" })
         controller.setSpaces(activeScope = ShelfSpaceScope.PERSONAL)
         assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
         controller.restoreDeletedClips()

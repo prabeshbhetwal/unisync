@@ -110,6 +110,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1436,6 +1438,7 @@ internal class QuickShelfController(
     private val _uiState = MutableStateFlow(QuickShelfUiState())
     private data class Removal(val at: Long, val space: ShelfSpaceScope?)
     private val removed = mutableMapOf<String, Removal>()
+    private val removalLock = Mutex()
     val uiState: StateFlow<QuickShelfUiState> = _uiState.asStateFlow()
 
     private var appliedInitialDefaultTab = false
@@ -1515,6 +1518,7 @@ internal class QuickShelfController(
                 },
             )
         }
+        expireUndoOffers()
         runQueryInternal(resetList = true)
     }
 
@@ -1743,8 +1747,10 @@ internal class QuickShelfController(
         return undoSecondsLeft()
     }
 
-    suspend fun deleteClips(itemIds: List<String>, localOnly: Boolean, confirmed: Boolean = true): ShelfActionResponse? {
-        if (itemIds.isEmpty() || changingSpace || (!confirmed && itemIds.size != 1)) return null
+    suspend fun deleteClips(
+        itemIds: List<String>, localOnly: Boolean, confirmed: Boolean = true
+    ): ShelfActionResponse? = removalLock.withLock {
+        if (itemIds.isEmpty() || changingSpace || (!confirmed && itemIds.size != 1)) return@withLock null
         val removal = Removal(now(), _uiState.value.effectiveSpaceScope)
         val res = runSuspendCatching {
             val args = if (itemIds.size == 1) {
@@ -1756,13 +1762,13 @@ internal class QuickShelfController(
             }
             QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
         }
-        return res.fold(
+        res.fold(
             onSuccess = { actionResp ->
                 val ids = actionResp.itemIds.filter { it in itemIds }
                 if (!actionResp.ok || ids.isEmpty()) {
                     onFeedback("Clip changed. Review it before deleting.", true)
                     refresh(includeState = true)
-                    return null
+                    return@withLock null
                 }
                 ids.forEach { removed[it] = removal }
                 _uiState.update { current ->
@@ -1780,41 +1786,41 @@ internal class QuickShelfController(
         )
     }
 
-    suspend fun restoreDeletedClips(): ShelfActionResponse? {
-        if (_uiState.value.lastDeletedClipIds.isEmpty()) return null
+    suspend fun restoreDeletedClips() = removalLock.withLock {
         expireUndoOffers()
         val ids = _uiState.value.lastDeletedClipIds
-        val offers = removed.toMap()
-        if (ids.isEmpty()) {
-            _uiState.update { it.copy(lastDeletedClipIds = emptyList()) }
-            onFeedback("It's too late to undo this", true)
-            return null
+        if (ids.isEmpty()) return@withLock
+        val space = _uiState.value.effectiveSpaceScope
+        var restored = 0
+        var alreadyVisible = 0
+        for (id in ids) {
+            if (changingSpace || _uiState.value.effectiveSpaceScope != space) break
+            // A peer may already have restored one item. Keep the remaining Undo offers usable.
+            val args = QuickShelfCodec.encodeActionArgs("restore", itemId = id)
+            val response = runSuspendCatching {
+                QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
+            }.getOrNull()
+            if (response?.ok == true && response.affectedCount > 0) {
+                restored++
+            } else if (runSuspendCatching {
+                    transport.request("workspace.visible", JSONObject().put("item_id", id)).optBoolean("visible")
+                }.getOrDefault(false)
+            ) {
+                alreadyVisible++
+            } else continue
+            removed.remove(id)
         }
-        val res = runSuspendCatching {
-            val args = if (ids.size == 1) {
-                QuickShelfCodec.encodeActionArgs("restore", itemId = ids.first())
-            } else {
-                QuickShelfCodec.encodeActionArgs("restore", itemIds = ids)
-            }
-            QuickShelfCodec.parseActionResponse(transport.request("shelf.clip.action", args))
+        expireUndoOffers()
+        val failed = ids.size - restored - alreadyVisible
+        val message = when {
+            failed > 0 -> "Restored $restored. Couldn’t restore $failed."
+            alreadyVisible > 0 && restored == 0 -> "Already in Clips"
+            alreadyVisible > 0 -> "Restored $restored. $alreadyVisible already in Clips."
+            restored == 1 -> "Clip restored"
+            else -> "$restored clips restored"
         }
-        return res.fold(
-            onSuccess = { actionResp ->
-                if (!actionResp.ok || actionResp.affectedCount == 0) {
-                    onFeedback("Couldn’t restore these clips", true)
-                    return null
-                }
-                ids.forEach { id -> if (removed[id] === offers[id]) removed.remove(id) }
-                expireUndoOffers()
-                onFeedback(if (ids.size == 1) "Clip restored" else "${actionResp.affectedCount} clips restored", false)
-                refresh(includeState = true)
-                actionResp
-            },
-            onFailure = { err ->
-                onFeedback(err.message ?: "Couldn't restore clip", true)
-                null
-            }
-        )
+        onFeedback(message, failed > 0)
+        refresh(includeState = true)
     }
 
     suspend fun moveClipSpace(itemIds: List<String>, targetSpace: ShelfSpaceId): ShelfActionResponse? {

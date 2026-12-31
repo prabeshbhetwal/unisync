@@ -71,6 +71,7 @@ import org.unisync.android.nativebridge.UpdateCheckInfo
 import org.unisync.android.service.BatteryOptimizationHelper
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.components.AccentPicker
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.SegmentedControl
 import org.unisync.android.ui.components.SettingRow
@@ -140,6 +141,8 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var relayUrlDraft by remember(prefs.relayUrl) { mutableStateOf(prefs.relayUrl) }
     var relayToken by remember { mutableStateOf("") }
+    var confirmClearRelay by remember(prefs.relayUrl) { mutableStateOf(false) }
+    var relayBusy by remember { mutableStateOf(false) }
     var storageBytes by remember { mutableLongStateOf(0L) }
     var cacheBytes by remember { mutableLongStateOf(0L) }
     val updateInfo = initialUpdate
@@ -158,6 +161,36 @@ fun SettingsScreen(
         BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
     }
     val isSamsungDevice = remember { BatteryOptimizationHelper.isSamsungDevice() }
+
+    fun submitRelay(clear: Boolean) {
+        if (relayBusy) return
+        val url = relayUrlDraft.trim()
+        val token = relayToken.trim()
+        relayBusy = true
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    if (clear) clearRelay(prefs) else saveRelay(prefs, url, token)
+                }
+                relayToken = ""
+                if (clear && prefs.relayUrl.isBlank()) relayUrlDraft = ""
+                if (result.ok) actions.confirmFeedback() else actions.rejectFeedback()
+                actions.message(result.message)
+            } finally {
+                relayBusy = false
+            }
+        }
+    }
+    if (confirmClearRelay) {
+        ConfirmDialog(
+            title = "Clear saved relay?",
+            text = "This removes the relay address and saved access token from this device. You’ll need them again to reconnect.",
+            confirmLabel = "Clear relay",
+            enabled = !relayBusy,
+            onConfirm = { submitRelay(clear = true) },
+            onDismiss = { confirmClearRelay = false }
+        )
+    }
 
     fun launchVerifiedApkInstaller(apkFile: File): Boolean {
         if (!apkFile.isFile) {
@@ -718,7 +751,7 @@ fun SettingsScreen(
             }
         }
 
-        group("Advanced", "Custom relay server", "Relay URL", "Access token", "Save relay", "Self-hosted") {
+        group("Advanced", "Custom relay server", "Relay URL", "Access token", "Save relay", "Clear relay", "Self-hosted") {
             SettingsGroup("Advanced", UniSyncIcons.Settings) {
                 SettingRow(
                     title = "Custom relay server",
@@ -748,6 +781,7 @@ fun SettingsScreen(
                         )
                         OutlinedTextField(
                             value = relayUrlDraft,
+                            enabled = !relayBusy,
                             onValueChange = { relayUrlDraft = it },
                             label = { Text("Relay URL") },
                             singleLine = true,
@@ -758,6 +792,7 @@ fun SettingsScreen(
                         val reusesToken = prefs.hasRelayToken && sameRelayServer(prefs.relayUrl, relayUrlDraft)
                         OutlinedTextField(
                             value = relayToken,
+                            enabled = !relayBusy,
                             onValueChange = { relayToken = it },
                             label = { Text("Access token (optional)") },
                             placeholder = if (reusesToken) {
@@ -772,37 +807,21 @@ fun SettingsScreen(
                             colors = uniSyncFieldColors(),
                             modifier = Modifier.fillMaxWidth()
                         )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    val trimmedUrl = relayUrlDraft.trim()
-                                    val enteredToken = relayToken.trim()
-                                    scope.launch {
-                                        val saved = withContext(Dispatchers.IO) {
-                                            if (trimmedUrl.isEmpty()) clearRelay(prefs)
-                                            else saveRelay(prefs, trimmedUrl, enteredToken)
-                                        }
-                                        relayToken = ""
-                                        if (saved.ok) actions.confirmFeedback() else actions.rejectFeedback()
-                                        actions.message(saved.message)
-                                    }
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) { Text("Save relay") }
-
-                            if (prefs.relayUrl.isNotBlank() || prefs.hasRelayToken) {
-                                TextButton(
-                                    onClick = {
-                                        relayUrlDraft = ""
-                                        relayToken = ""
-                                        scope.launch {
-                                            val cleared = withContext(Dispatchers.IO) { clearRelay(prefs) }
-                                            if (!cleared.ok) actions.rejectFeedback()
-                                            actions.message(cleared.message)
-                                        }
-                                    },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) { Text("Clear", color = c.status.danger.fg) }
+                        OutlinedButton(
+                            enabled = !relayBusy && relayUrlDraft.isNotBlank(),
+                            onClick = { submitRelay(clear = false) },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) { Text("Save relay") }
+                        if (prefs.relayUrl.isNotBlank() || prefs.hasRelayToken) {
+                            SettingsDivider()
+                            TextButton(
+                                onClick = { confirmClearRelay = true },
+                                enabled = !relayBusy,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
+                            ) {
+                                Icon(UniSyncIcons.Delete, contentDescription = null)
+                                Text("Clear relay…", Modifier.padding(start = 8.dp))
                             }
                         }
                     }

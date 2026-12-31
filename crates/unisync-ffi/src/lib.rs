@@ -2059,9 +2059,7 @@ pub mod core_bridge {
             return err_str("invalid uuid");
         };
         match on_runtime(move |eng| async move {
-            if !eng.item_in_active_space(id)? {
-                return Err(unisync_core::EngineError::State("Item unavailable in the current Space".into()));
-            }
+            workspace::require_restorable(&eng, id).map_err(unisync_core::EngineError::State)?;
             eng.restore_item(id).await
         }) {
             Ok(Ok(changed)) => ok_str(serde_json::json!({ "restored": changed })),

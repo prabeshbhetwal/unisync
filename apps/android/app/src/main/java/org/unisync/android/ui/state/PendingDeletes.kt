@@ -3,6 +3,7 @@ package org.unisync.android.ui.state
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -24,7 +25,8 @@ import org.unisync.android.nativebridge.UniSyncBridge
 object PendingDeletes {
     const val UNDO_WINDOW_MS = 60_000L
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val restorations = mutableMapOf<String, Job>()
     class Removal(val deadlineMs: Long, val space: String?, internal val removed: Deferred<Boolean>)
 
     private val _pending = MutableStateFlow<Map<String, Removal>>(emptyMap())
@@ -41,8 +43,10 @@ object PendingDeletes {
         }
     }
 
-    internal var engineRestore: (String) -> Boolean =
-        { itemId -> UniSyncBridge.restoreItem(itemId).optJSONObject("data")?.optBoolean("restored") == true }
+    internal var engineRestore: (String) -> Boolean = { itemId ->
+        UniSyncBridge.restoreItem(itemId).optJSONObject("data")?.optBoolean("restored") == true ||
+            UniSyncBridge.visibleInWorkspace(itemId)
+    }
 
     private val _failures = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
@@ -54,7 +58,11 @@ object PendingDeletes {
         if (itemId in _pending.value) return
         val deadline = System.currentTimeMillis() + UNDO_WINDOW_MS
         val remove = engineDelete
-        val removed = scope.async { runCatching { remove(itemId, localOnly, confirmed) }.getOrDefault(false) }
+        val previous = restorations[itemId]
+        val removed = scope.async {
+            previous?.join()
+            runCatching { remove(itemId, localOnly, confirmed) }.getOrDefault(false)
+        }
         val offer = Removal(deadline, space, removed)
         _pending.update { it + (itemId to offer) }
         scope.launch {
@@ -73,7 +81,7 @@ object PendingDeletes {
         _pending.update { it - itemId }
         if (System.currentTimeMillis() >= offer.deadlineMs) return
         val restore = engineRestore
-        scope.launch {
+        val job = scope.launch {
             // The native delete may still be running when Undo is tapped.
             if (!offer.removed.await()) return@launch
             if (!runCatching { restore(itemId) }.getOrDefault(false)) {
@@ -83,6 +91,10 @@ object PendingDeletes {
                 }
                 _failures.tryEmit("Couldn't restore this clip. Check your Space and try again.")
             }
+        }
+        restorations[itemId] = job
+        job.invokeOnCompletion {
+            synchronized(this@PendingDeletes) { restorations.remove(itemId, job) }
         }
     }
 

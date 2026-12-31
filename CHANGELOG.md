@@ -15,7 +15,7 @@ Android now resumes screenshot capture after unlocking and asks before deleting 
 - **Delete clip** is now red and at the bottom of clip details, away from Copy and Share. Swiping and Quick Shelf use the same confirmation. You can skip it for single unpinned clips. Pinned clips and multi-clip deletions always ask.
 - Undo waits for removal to finish and stays available when you return to the original Space within the time limit.
 - **Copy code** keeps the code. Verification notifications no longer include a one-tap Delete action. Muting a sender keeps the current code’s masking and expiry.
-- Clearing the Paste Queue, deleting a custom code rule and resetting a Quick Shelf tab ask for confirmation.
+- Clearing the Paste Queue or a saved relay, deleting a custom code rule and resetting a Quick Shelf tab now ask for confirmation.
 
 ## [0.15.0] - 2026-12-30
 

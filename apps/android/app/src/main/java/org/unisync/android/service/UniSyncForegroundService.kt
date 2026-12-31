@@ -110,6 +110,7 @@ class UniSyncForegroundService : Service() {
     private var screenInteractive = true
     private var networkCallbackRegistered = false
     private var receiverRegistered = false
+    private var unlockReceiverRegistered = false
     private var clipboardRegistered = false
     private var emptyClipboardRetry: Job? = null
     private var reconnectDebounceJob: Job? = null
@@ -135,13 +136,14 @@ class UniSyncForegroundService : Service() {
             mutableScreenshotStatus.value = ScreenshotStatus.PAUSED
         }
         if (enabled && screenshots?.isActive != true) {
+            val unlockedAt = if (isPhoneLocked(this)) null else System.currentTimeMillis()
             screenshots = scope.launch {
                 val session = coroutineContext[Job]
                 fun report(status: ScreenshotStatus) = synchronized(this@UniSyncForegroundService) {
                     if (screenshots === session) mutableScreenshotStatus.value = status
                 }
                 try {
-                    watchScreenshots(applicationContext, status = ::report, enabled = ::canWatchScreenshots)
+                    watchScreenshots(applicationContext, unlockedAt, status = ::report, enabled = ::canWatchScreenshots)
                 } finally {
                     report(ScreenshotStatus.PAUSED)
                 }
@@ -307,6 +309,13 @@ class UniSyncForegroundService : Service() {
         }
     }
 
+    // Samsung System UI sends this protected broadcast from outside the system UID.
+    private val unlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT) systemStateReceiver.onReceive(context, intent)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannels()
@@ -352,10 +361,15 @@ class UniSyncForegroundService : Service() {
                 addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_USER_PRESENT)
             }
             ContextCompat.registerReceiver(this, systemStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             receiverRegistered = true
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this, unlockReceiver, IntentFilter(Intent.ACTION_USER_PRESENT), ContextCompat.RECEIVER_EXPORTED
+            )
+            unlockReceiverRegistered = true
         }
 
         UniSyncPrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener)
@@ -724,6 +738,10 @@ class UniSyncForegroundService : Service() {
         if (receiverRegistered) {
             runCatching { unregisterReceiver(systemStateReceiver) }
             receiverRegistered = false
+        }
+        if (unlockReceiverRegistered) {
+            runCatching { unregisterReceiver(unlockReceiver) }
+            unlockReceiverRegistered = false
         }
         UniSyncPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
         shizuku?.close()

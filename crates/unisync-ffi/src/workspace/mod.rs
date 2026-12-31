@@ -13,6 +13,7 @@ mod mail;
 mod remote_control;
 pub(crate) mod share;
 mod shelf;
+pub(crate) use shelf::require_restorable;
 mod spaces;
 mod stack;
 mod teams;

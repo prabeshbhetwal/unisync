@@ -14,6 +14,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import org.unisync.android.ui.theme.UniSyncTheme
 
 /** Asks once before an action that can't be taken back. */
@@ -27,11 +28,13 @@ internal fun ConfirmDialog(
     dismissLabel: String = "Cancel",
     destructive: Boolean = true,
     enabled: Boolean = true,
+    properties: DialogProperties = DialogProperties(),
     extraContent: (@Composable () -> Unit)? = null
 ) {
     val c = UniSyncTheme.colors
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = properties,
         containerColor = c.surface.floating,
         titleContentColor = c.text.primary,
         textContentColor = c.text.secondary,
