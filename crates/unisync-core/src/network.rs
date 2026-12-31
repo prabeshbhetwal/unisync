@@ -607,6 +607,16 @@ fn direct_transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(config)
 }
 
+fn fresh_client_bind(mut local: SocketAddr, peer: SocketAddr) -> SocketAddr {
+    // A wildcard listener can be dual-stack. A single outgoing socket needs
+    // only the destination's address family. Keep explicit interface bindings.
+    if local.ip().is_unspecified() && peer.is_ipv4() {
+        return SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    }
+    local.set_port(0);
+    local
+}
+
 impl QuicTransport {
     /// Binds a QUIC server+client endpoint using the device's Ed25519 identity cert.
     /// Accepts Personal ALPNs (`/unisync/sync/1`, `/unisync/pair/1`, `/unisync/pair/nearby/2`)
@@ -718,9 +728,7 @@ impl QuicTransport {
         addr: SocketAddr,
         expected_peer_ed25519: [u8; 32],
     ) -> Result<quinn::Connection, NetworkError> {
-        let mut local = self.local_addr;
-        local.set_port(0);
-        let endpoint = Endpoint::client(local)?;
+        let endpoint = Endpoint::client(fresh_client_bind(self.local_addr, addr))?;
         self.dial_trusted_peer(&endpoint, addr, expected_peer_ed25519).await
     }
 
@@ -1425,6 +1433,19 @@ impl MdnsDiscovery {
             let _ = rx.recv_timeout(grace);
         }
     }
+}
+
+#[test]
+fn reconnect_matches_ip_family_and_preserves_interface_scope() {
+    let address = |value: &str| value.parse::<SocketAddr>().unwrap();
+    let dual = address("[::]:9310");
+    let v4 = address("127.0.0.1:9100");
+    let v6 = address("[::1]:9100");
+    let scoped = address("[fe80::1%3]:9310");
+    assert_eq!(fresh_client_bind(dual, v4), address("0.0.0.0:0"));
+    assert_eq!(fresh_client_bind(dual, v6), address("[::]:0"));
+    assert_eq!(fresh_client_bind(v4, v4), address("127.0.0.1:0"));
+    assert_eq!(fresh_client_bind(scoped, v6), address("[fe80::1%3]:0"));
 }
 
 #[cfg(test)]
