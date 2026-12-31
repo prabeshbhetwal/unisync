@@ -484,6 +484,7 @@ pub struct StorageCountSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InsertOutcome {
     Inserted(PasteRecord),
+    ReplacedScreenshot(PasteRecord, PasteMutation),
     PromotedExisting(PasteRecord),
     SuppressedDuplicateImage,
     SuppressedDuplicateFile,
@@ -540,6 +541,7 @@ impl ClipboardUsage {
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(crate) enum ClipboardReadTarget {
     Item(Uuid),
+    Sharing(Uuid),
     Blob([u8; 32]),
 }
 
@@ -566,6 +568,7 @@ pub(crate) struct PasteSideIndex<'a> {
     pub component_sources: &'a [([u8; 32], PathBuf)],
     pub stored_media_bytes: Option<u64>,
     pub clipboard_image_capture: Option<ClipboardImageCapture>,
+    pub previous_screenshot: Option<Uuid>,
     /// A delayed screenshot superseded by a more recent clipboard action.
     pub history_only: bool,
     pub team_only: bool,
@@ -2350,7 +2353,7 @@ impl Storage {
                 }
                 // A late screenshot belongs at capture time. It must never move
                 // another copy of the same image to the top of history.
-                if !extra.history_only && record.tags.is_empty() {
+                if !extra.history_only && extra.previous_screenshot.is_none() && record.tags.is_empty() {
                     let cutoff = record
                         .updated_hlc
                         .physical_ms
@@ -2566,6 +2569,7 @@ impl Storage {
 
         // Persist the audience and initial revision in the same transaction.
         let mut clipboard = None;
+        let mut replaced = None;
         if is_local_capture {
             if record.primary_type.is_media_or_file() {
                 let bytes = extra.stored_media_bytes.unwrap_or({
@@ -2573,6 +2577,13 @@ impl Storage {
                 });
                 // Readers and the current clipboard cannot change while the eviction commits.
                 clipboard = Some(self.clipboard_usage.lock().expect("clipboard usage lock"));
+                if let (Some(previous), Some(usage)) = (extra.previous_screenshot, clipboard.as_deref()) {
+                    // Only free the first frame's budget in the same transaction
+                    // as its replacement. A failed import keeps the original.
+                    if !usage.readers.contains_key(&ClipboardReadTarget::Sharing(previous)) {
+                        replaced = replication::retire_screenshot(&tx, previous, record, scope, target_space_i)?;
+                    }
+                }
                 let eviction = clipboard.as_deref().map(|usage| {
                     let replacement = extra.clipboard_image_capture
                         .filter(|capture| capture.generation == usage.generation)
@@ -2611,7 +2622,10 @@ impl Storage {
         if let (Some(usage), Some(capture)) = (clipboard.as_deref_mut(), extra.clipboard_image_capture) {
             usage.finish_image_capture(capture, record.id);
         }
-        Ok(InsertOutcome::Inserted(record.clone()))
+        Ok(match replaced {
+            Some(deletion) => InsertOutcome::ReplacedScreenshot(record, deletion),
+            None => InsertOutcome::Inserted(record),
+        })
     }
 
     /// Applies a CRDT state mutation (delete tombstone, pin, tags, text edit, OCR text, space move)
@@ -4023,8 +4037,8 @@ impl Storage {
     /// Runs retention garbage collection:
     /// - Strips blobs & inline payloads from circle tombstones (`is_deleted = 1`) past the 120 s Undo grace window
     /// - Evicts locally-deleted (`local_only_deleted = 1`) rows past the 120 s Undo grace window (recording `replica_evictions`)
-    /// - Expires untagged/unpinned media & file items older than `media_ttl_ms` (default 7 days)
-    /// - Evicts oldest untagged/unpinned items when total untagged storage exceeds `max_storage_bytes` (default 2 GB)
+    /// - Expires untagged/unpinned media & file items last copied more than `media_ttl_ms` ago (default 7 days)
+    /// - Evicts the least recently copied untagged/unpinned items when total untagged storage exceeds `max_storage_bytes` (default 2 GB)
     /// - Returns BLAKE3 hashes of blobs no longer referenced by any live row so `BlobStore` can delete them.
     pub fn run_gc(
         &self,
@@ -4097,7 +4111,7 @@ impl Storage {
                    AND NOT EXISTS (SELECT 1 FROM clipboard_downloads d WHERE d.item_id = p.id AND d.kept_offline = 1)
                    AND (?2 IS NULL OR p.id != ?2 OR (p.id = ?3 AND p.primary_type = ?4))
                    AND stored > 0
-                 ORDER BY p.updated_phys_ms, p.updated_logical, p.id",
+                 ORDER BY p.copied_phys_ms, p.copied_logical, p.id",
             )?;
             let mut rows = stmt.query(params![owner.to_hex(), current, replacement, PasteType::Image.as_u8()])?;
             let mut victims = Vec::new();
@@ -4105,7 +4119,9 @@ impl Storage {
                 let Some(row) = rows.next()? else { break };
                 let id = row.get::<_, String>(0)?;
                 let uuid = Uuid::parse_str(&id).map_err(|e| StorageError::Corrupt(e.to_string()))?;
-                if clipboard.readers.contains_key(&ClipboardReadTarget::Item(uuid)) {
+                if clipboard.readers.contains_key(&ClipboardReadTarget::Item(uuid))
+                    || clipboard.readers.contains_key(&ClipboardReadTarget::Sharing(uuid))
+                {
                     continue;
                 }
                 if let Some(blobs) = blobs.as_mut() {
@@ -4166,7 +4182,7 @@ impl Storage {
                            AND ((p.is_otp != 0 AND p.received_bridge = 0 AND p.expires_at_ms <= ?2)
                                 OR NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id))
                            AND (
-                               (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1 AND p.origin_device_id != ?4)
+                               (p.primary_type IN (3, 4) AND p.copied_phys_ms < ?1 AND p.origin_device_id != ?4)
                                OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms <= ?2)
                            )
                        )
@@ -4253,7 +4269,7 @@ impl Storage {
                   AND ((p.is_otp != 0 AND p.received_bridge = 0 AND p.expires_at_ms <= ?2)
                        OR NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id))
                   AND (
-                      (p.primary_type IN (3, 4) AND p.updated_phys_ms < ?1 AND p.origin_device_id != ?3)
+                      (p.primary_type IN (3, 4) AND p.copied_phys_ms < ?1 AND p.origin_device_id != ?3)
                       OR (p.expires_at_ms IS NOT NULL AND p.expires_at_ms <= ?2)
                   )
             )",
@@ -4272,7 +4288,7 @@ impl Storage {
                AND ((is_otp != 0 AND received_bridge = 0 AND expires_at_ms <= ?2)
                     OR NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = paste_items.id))
                AND (
-                   (primary_type IN (3, 4) AND updated_phys_ms < ?1 AND origin_device_id != ?3)
+                   (primary_type IN (3, 4) AND copied_phys_ms < ?1 AND origin_device_id != ?3)
                    OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?2)
                )
              RETURNING CASE WHEN expires_at_ms <= ?2 THEN id END, is_otp",
@@ -4305,7 +4321,7 @@ impl Storage {
                  WHERE p.is_deleted = 0 AND p.is_pinned = 0 AND p.local_only_deleted = 0
                    AND COALESCE(d.kept_offline, 0) = 0
                    AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = p.id)
-                 ORDER BY d.item_id IS NULL, p.updated_phys_ms, p.updated_logical",
+                 ORDER BY d.item_id IS NULL, p.copied_phys_ms, p.copied_logical, p.id",
             )?;
             let rows = stmt.query_map(
                 params![PasteType::File.as_u8(), unisync_protocol::DEFAULT_LOCAL_REF_THRESHOLD_BYTES as i64, &owner],
@@ -7214,6 +7230,114 @@ mod tests {
         assert!(storage.get_item(text.id).unwrap().is_some());
         for protected in [&pinned, &tagged, &offline, &current] {
             assert!(storage.get_item(protected.id).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn media_copy_time_controls_remote_ttl_after_metadata_undo_and_recopy() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let local = DeviceId([2; 16]);
+        let now = now_unix_ms();
+        let aged = make_file_record(origin, "aged.bin", b"aged", false, now - 200_000, 0, None);
+        let recopied = make_file_record(origin, "recopied.bin", b"recopied", false, now - 200_000, 0, None);
+        for record in [&aged, &recopied] {
+            storage.insert_or_merge_paste(record, &[], true).unwrap();
+        }
+        let stamp = |offset: u64| HlcTimestamp::new(now - offset, 0, origin);
+        for (pinned, offset) in [(true, 400), (false, 300)] {
+            assert!(storage.apply_mutation(&PasteMutation::SetPinned {
+                item_id: aged.id, pinned, hlc: stamp(offset),
+            }, false).unwrap());
+        }
+        assert!(storage.set_clipboard_description(aged.id, aged.content_hash, Some("older file")).unwrap());
+        assert!(storage.apply_mutation(&PasteMutation::Delete {
+            item_id: aged.id, hlc: stamp(200),
+        }, false).unwrap());
+        let promoted = storage.promote_item(recopied.id, stamp(150)).unwrap().unwrap();
+        assert_eq!(promoted.last_copied_hlc(), stamp(150));
+        let grace = storage.run_gc_with_expirations(now, 1_000, u64::MAX, Some(local)).unwrap();
+        assert!(grace.orphaned.is_empty());
+        let deleted = storage.get_item(aged.id).unwrap().unwrap();
+        assert!(deleted.is_deleted);
+        assert_eq!(deleted.representations, aged.representations);
+        assert!(storage.apply_mutation(&PasteMutation::Restore {
+            item_id: aged.id, hlc: stamp(100),
+        }, false).unwrap());
+        let outcome = storage.run_gc_with_expirations(now, 1_000, u64::MAX, Some(local)).unwrap();
+        assert_eq!(outcome.orphaned, vec![aged.content_hash]);
+        assert!(outcome.expired.is_empty());
+        assert!(storage.get_item(aged.id).unwrap().is_none());
+        assert!(storage.get_item(recopied.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn media_copy_time_controls_storage_trim_and_breaks_ties() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let local = DeviceId([2; 16]);
+        let file = |name, bytes: &[u8], id, millis, logical| {
+            let mut record = make_file_record(origin, name, bytes, false, millis, logical, None);
+            record.id = Uuid::from_u128(id);
+            record
+        };
+        let oldest = file("first.bin", b"aaaa", 2, 100, 0);
+        let tied = file("second.bin", b"bbbb", 3, 100, 0);
+        let logical_next = file("third.bin", b"cccc", 1, 100, 1);
+        let recopied = file("recopied.bin", b"dddd", 4, 50, 0);
+        for record in [&tied, &logical_next, &oldest, &recopied] {
+            storage.insert_or_merge_paste(record, &[], true).unwrap();
+        }
+        assert!(storage.promote_item(recopied.id, HlcTimestamp::new(200, 0, origin)).unwrap().is_some());
+        for (pinned, millis) in [(true, 300), (false, 400)] {
+            assert!(storage.apply_mutation(&PasteMutation::SetPinned {
+                item_id: oldest.id, pinned, hlc: HlcTimestamp::new(millis, 0, origin),
+            }, false).unwrap());
+        }
+
+        // One 4-byte eviction reduces 16 bytes to the trim target of 80% of 15.
+        let first = storage.run_gc_with_expirations(500, u64::MAX, 15, Some(local)).unwrap();
+        assert_eq!(first.orphaned, vec![oldest.content_hash]);
+        assert!(storage.get_item(oldest.id).unwrap().is_none());
+        let second = storage.run_gc_with_expirations(500, u64::MAX, 10, Some(local)).unwrap();
+        assert_eq!(second.orphaned, vec![tied.content_hash]);
+        assert!(storage.get_item(tied.id).unwrap().is_none());
+        assert!(storage.get_item(logical_next.id).unwrap().is_some());
+        assert!(storage.get_item(recopied.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn media_copy_time_controls_capture_admission_after_undo_and_recopy() {
+        let storage = Arc::new(Storage::open_in_memory(&[1; 32]).unwrap());
+        let origin = DeviceId([1; 16]);
+        let recopied = make_file_record(origin, "recopied.bin", b"copy", false, 100, 0, None);
+        let undone = make_file_record(origin, "undone.bin", b"undo", false, 200, 0, None);
+        let current = make_file_record(origin, "current.bin", b"keep", false, 300, 0, None);
+        for record in [&recopied, &undone, &current] {
+            storage.insert_or_merge_paste(record, &[], true).unwrap();
+        }
+        let stamp = |millis| HlcTimestamp::new(millis, 0, origin);
+        assert!(storage.promote_item(recopied.id, stamp(400)).unwrap().is_some());
+        storage.note_current_clipboard(current.id);
+        assert!(storage.apply_mutation(&PasteMutation::Delete {
+            item_id: undone.id, hlc: stamp(500),
+        }, false).unwrap());
+        assert!(storage.apply_mutation(&PasteMutation::Restore {
+            item_id: undone.id, hlc: stamp(600),
+        }, false).unwrap());
+        assert!(storage.set_clipboard_description(undone.id, undone.content_hash, Some("restored file")).unwrap());
+        storage.set_media_capture_budget(12);
+        let next = make_file_record(origin, "next.bin", b"next", false, 700, 0, None);
+
+        // With both eligible items being read there is no safe eviction.
+        let reading_recopy = storage.protect_clipboard_read(ClipboardReadTarget::Item(recopied.id));
+        let reading_undo = storage.protect_clipboard_read(ClipboardReadTarget::Blob(undone.content_hash));
+        assert!(storage.insert_or_merge_paste(&next, &[], true).is_err());
+        drop((reading_recopy, reading_undo));
+        storage.insert_or_merge_paste(&next, &[], true).unwrap();
+        assert!(storage.get_item(undone.id).unwrap().is_none());
+        for kept in [&recopied, &current, &next] {
+            assert!(storage.get_item(kept.id).unwrap().is_some());
         }
     }
 

@@ -185,17 +185,19 @@ internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
     }
 }
 
-private fun saveScreenshot(bytes: ByteArray, mime: String, share: Boolean, historyAtMs: LongSupplier): String? {
-    val result = UniSyncBridge.captureScreenshot(bytes, mime, share, historyAtMs)
+private fun saveScreenshot(
+    bytes: ByteArray, mime: String, share: Boolean, previous: String?, historyAtMs: LongSupplier
+): String? {
+    val result = UniSyncBridge.captureScreenshot(bytes, mime, share, previous, historyAtMs)
     return if (result.optBoolean("ok")) result.optJSONObject("data")?.optString("id").orEmpty() else null
 }
 
 private fun screenshotStage(context: Context) = File(context.cacheDir, "screenshot-import")
 
 private fun saveLargeScreenshot(
-    file: File, mime: String, share: Boolean, thumbnail: ByteArray?, historyAtMs: LongSupplier
+    file: File, mime: String, share: Boolean, thumbnail: ByteArray?, previous: String?, historyAtMs: LongSupplier
 ): String? {
-    val result = UniSyncBridge.captureScreenshotFile(file.absolutePath, mime, share, thumbnail, historyAtMs)
+    val result = UniSyncBridge.captureScreenshotFile(file.absolutePath, mime, share, thumbnail, previous, historyAtMs)
     return if (result.optBoolean("ok")) result.optJSONObject("data")?.optString("id").orEmpty() else null
 }
 
@@ -204,8 +206,8 @@ internal class ScreenshotWatcher(
     private val window: ScreenshotWindow,
     private val copy: Boolean,
     private val share: Boolean,
-    private val save: (ByteArray, String, Boolean, LongSupplier) -> String? = ::saveScreenshot,
-    private val saveLarge: (File, String, Boolean, ByteArray?, LongSupplier) -> String? = ::saveLargeScreenshot,
+    private val save: (ByteArray, String, Boolean, String?, LongSupplier) -> String? = ::saveScreenshot,
+    private val saveLarge: (File, String, Boolean, ByteArray?, String?, LongSupplier) -> String? = ::saveLargeScreenshot,
     private val preview: (File) -> ByteArray? = ::screenshotPreview,
     private val visible: (String) -> Boolean = UniSyncBridge::visibleInWorkspace,
     private val wallClock: () -> Long = System::currentTimeMillis,
@@ -220,7 +222,14 @@ internal class ScreenshotWatcher(
         var probeDelay = FIRST_PROBE_MS
         var observed: ScreenshotProbe? = null
         var saved: ByteArray? = null
+        var savedId: String? = null
         var incomplete: ByteArray? = null
+
+        // A provider may reuse a numeric ID for a different insertion. Older
+        // versions have no generation, so require the same name and creation second.
+        fun sameInsertion(next: ScreenshotRow): Boolean =
+            if (original.generation > 0) original.generation == next.generation
+            else next.generation == 0L && original.addedSeconds == next.addedSeconds && original.name == next.name
 
         fun update(next: ScreenshotRow) {
             if (row == next) return
@@ -303,7 +312,9 @@ internal class ScreenshotWatcher(
         val earliestSeconds = window.earliest(now, tracked = true) / 1000
         tracked.entries.removeAll { it.value.row.addedSeconds < earliestSeconds }
         val present = rows.map { row ->
-            tracked.getOrPut(row.id) { Candidate(row, now) }.also { it.update(row) }
+            val prior = tracked[row.id]
+            if (prior != null && prior.sameInsertion(row)) prior.also { it.update(row) }
+            else Candidate(row, now).also { tracked[row.id] = it }
         }
         // A revision can change DATE_TAKEN. Keep its original position for clipboard ordering.
         present.map(Candidate::original).maxWithOrNull(captureOrder)?.let { row ->
@@ -445,12 +456,16 @@ internal class ScreenshotWatcher(
                     else -> candidate.original.captureMs
                 }
             }
-            id = if (stage != null) saveLarge(stage, mime, share, thumb, historyAtMs)
-                else save(checkNotNull(bytes), mime, share, historyAtMs)
+            id = if (stage != null) saveLarge(stage, mime, share, thumb, candidate.savedId, historyAtMs)
+                else save(checkNotNull(bytes), mime, share, candidate.savedId, historyAtMs)
         } finally {
             stage?.delete()
         }
-        if (id != null) candidate.saved = observed.digest
+        if (id != null) {
+            candidate.saved = observed.digest
+            // A suppressed duplicate has no new ID. Never retire an unrelated clip.
+            if (id.isNotBlank()) candidate.savedId = id
+        }
         candidate.probeLater(elapsedClock())
 
         currentCoroutineContext().ensureActive()

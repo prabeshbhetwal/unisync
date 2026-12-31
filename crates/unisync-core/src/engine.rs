@@ -1015,6 +1015,7 @@ impl UniSyncEngine {
                                 }
                                 sweep_eng.purge_expired_bridges();
                                 sweep_eng.purge_expired_team_state();
+                                sweep_eng.transfers.flush_failed_receipts();
                                 if prune_transfers {
                                     sweep_eng.transfers.prune_expired_incoming();
                                 }
@@ -2464,6 +2465,7 @@ impl UniSyncEngine {
             probe,
             self.evaluate_capture(probe, false),
             Some(self.storage.clipboard_image_capture()),
+            None,
             || Ok(None),
         )
         .await
@@ -2488,6 +2490,7 @@ impl UniSyncEngine {
             thumbnail_bytes,
             probe,
             self.evaluate_capture(probe, true),
+            None,
             None,
             || Ok(None),
         )
@@ -2516,6 +2519,21 @@ impl UniSyncEngine {
         preview: Option<Vec<u8>>,
         history_at_ms: impl FnOnce() -> Result<Option<u64>, EngineError>,
     ) -> Result<Option<PasteRecord>, EngineError> {
+        self.capture_screenshot_revision(bytes, mime_type, share, preview, None, history_at_ms)
+            .await
+    }
+
+    /// A scrolling capture can rewrite one MediaStore insertion repeatedly.
+    /// Only the watcher for that insertion knows its previous successful import.
+    pub async fn capture_screenshot_revision(
+        self: &Arc<Self>,
+        bytes: Vec<u8>,
+        mime_type: String,
+        share: bool,
+        preview: Option<Vec<u8>>,
+        previous: Option<Uuid>,
+        history_at_ms: impl FnOnce() -> Result<Option<u64>, EngineError>,
+    ) -> Result<Option<PasteRecord>, EngineError> {
         let probe = ClipboardProbe {
             platform: Some(PlatformKind::Android),
             source_app_name: Some("Screenshot".into()),
@@ -2525,7 +2543,7 @@ impl UniSyncEngine {
         if !share && !matches!(decision, CaptureDecision::Ignore { .. }) {
             decision = CaptureDecision::CaptureLocalOnly;
         }
-        self.capture_image_inner(bytes, mime_type, None, None, preview, &probe, decision, None, history_at_ms).await
+        self.capture_image_inner(bytes, mime_type, None, None, preview, &probe, decision, None, previous, history_at_ms).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2539,6 +2557,7 @@ impl UniSyncEngine {
         probe: &ClipboardProbe,
         decision: CaptureDecision,
         clipboard_image_capture: Option<crate::storage::ClipboardImageCapture>,
+        previous_screenshot: Option<Uuid>,
         history_at_ms: impl FnOnce() -> Result<Option<u64>, EngineError>,
     ) -> Result<Option<PasteRecord>, EngineError> {
         if matches!(decision, CaptureDecision::Ignore { .. }) {
@@ -2556,6 +2575,7 @@ impl UniSyncEngine {
         let history_at_ms = history_at_ms()?;
         let extra = crate::storage::PasteSideIndex {
             clipboard_image_capture,
+            previous_screenshot,
             history_only: history_at_ms.is_some(),
             team_only: probe.team_only,
             ..Default::default()
@@ -3021,19 +3041,32 @@ impl UniSyncEngine {
         } else {
             0
         };
-        let outcome = self.storage.insert_paste_inner(
-            &rec,
-            local_refs,
-            extra,
-            true,
-            scope,
-            &peers,
-            browser_relay_key.as_deref(),
-            dedup_window_secs,
-            Some((resolved_space, false)),
-        )?;
+        let outcome = self.transfers.with_retained_frame(extra.previous_screenshot, |retained| {
+            // A retained source must also be excluded from the storage budget trim.
+            let _retained = retained
+                .map(|id| self.storage.protect_clipboard_read(ClipboardReadTarget::Sharing(id)));
+            self.storage.insert_paste_inner(
+                &rec,
+                local_refs,
+                extra,
+                true,
+                scope,
+                &peers,
+                browser_relay_key.as_deref(),
+                dedup_window_secs,
+                Some((resolved_space, false)),
+            )
+        })?;
         let saved = match outcome {
             InsertOutcome::Inserted(r) | InsertOutcome::PromotedExisting(r) => r,
+            InsertOutcome::ReplacedScreenshot(r, deletion) => {
+                self.remove_clipboard_bridge(deletion.item_id());
+                let _ = self.events.send(EngineEvent::ItemMutated(deletion));
+                if scope != SharingScope::Local {
+                    self.request_delete_repair();
+                }
+                r
+            }
             InsertOutcome::SuppressedDuplicateImage
             | InsertOutcome::SuppressedDuplicateFile
             | InsertOutcome::SuppressedRemoteEcho
@@ -4203,6 +4236,11 @@ impl UniSyncEngine {
         if paths.is_empty() {
             return Err(EngineError::State("no files or folders selected to send".into()));
         }
+        // Cover the interval before the offer is registered, including the
+        // connection attempt and potentially slow verification of original bytes.
+        let preparing: Vec<_> = item_ids.iter()
+            .map(|&id| self.storage.protect_clipboard_read(ClipboardReadTarget::Sharing(id)))
+            .collect();
         let peer_name = self
             .active_members()
             .into_iter()
@@ -4267,6 +4305,7 @@ impl UniSyncEngine {
         let (cancel_flag, cancel_notify) = self
             .transfers
             .insert_outgoing_offer(snapshot.clone(), source_map, resp_tx, note.clone(), item_ids)?;
+        drop(preparing);
         self.emit_transfer_updated(snapshot.clone());
 
         let sender_name = self.local_profile().device_name;
@@ -4642,7 +4681,6 @@ impl UniSyncEngine {
                 }
             });
         }
-        self.transfers.notify_peer_ready(peer);
         let cancellations = self.transfers.pending_withdrawals(peer);
         if !cancellations.is_empty() {
             let engine = Arc::clone(self);
@@ -4981,19 +5019,27 @@ impl UniSyncEngine {
             };
 
             let mut start_offset = resume_map.get(&entry.file_index).copied().unwrap_or(0);
-            let mut attempt = 0;
-            let res = loop {
-                if cancel_flag.load(Ordering::Relaxed) {
+            let mut retry_budget = crate::transfer::FileRetryBudget::new(start_offset);
+            loop {
+                if cancel_flag.load(Ordering::Acquire) {
                     return;
                 }
+                let mut remote_rejected = false;
                 let mut clip_unavailable = false;
+                let attempt_peer_epoch = self.transfers.peer_ready_epoch(transfer_id);
+                let need_checkpoint = retry_budget.needs_checkpoint_query(recovering, start_offset);
+                retry_budget.start_attempt();
                 let result: Result<(), String> = async {
                     let mut resume_ready = false;
-                    if recovering || attempt > 0 || start_offset > 0 {
-                        match self
-                            .query_transfer(peer_id, transfer_id, Some(entry.file_index))
-                            .await?
-                        {
+                    if need_checkpoint {
+                        let reply = tokio::select! {
+                            biased;
+                            _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => {
+                                return Err("transfer cancelled".into());
+                            }
+                            reply = self.query_transfer(peer_id, transfer_id, Some(entry.file_index)) => reply?,
+                        };
+                        match reply {
                             WireMessage::FileTransferCheckpoint {
                                 transfer_id: id,
                                 file_index,
@@ -5007,8 +5053,20 @@ impl UniSyncEngine {
                                 if completed {
                                     return Ok(());
                                 }
+                                retry_budget.observe_confirmed_checkpoint(offset);
                                 start_offset = offset;
                                 resume_ready = peer_resume_ready;
+                            }
+                            WireMessage::FileTransferResponse {
+                                transfer_id: id,
+                                accepted: false,
+                                reason,
+                                ..
+                            } if id == transfer_id => {
+                                remote_rejected = true;
+                                return Err(reason.unwrap_or_else(|| {
+                                    "transfer cancelled by recipient".into()
+                                }));
                             }
                             _ => return Err("receiver has no checkpoint".into()),
                         }
@@ -5066,66 +5124,58 @@ impl UniSyncEngine {
                     .await
                 }
                 .await;
-                if clip_unavailable && !cancel_flag.load(Ordering::Acquire) {
-                    // Changing Spaces or deleting the clip revokes this offer. Do not
-                    // leave it resumable or the recipient waiting for a stream.
+                let Err(error) = result else { break };
+                if cancel_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let resume = if clip_unavailable {
+                    // A deleted or moved clip no longer authorizes this offer.
                     let reason = "The original clip is no longer available.".to_string();
                     if self.cancel_transfer(transfer_id, Some(reason)).await.is_ok() {
                         return;
                     }
-                    break result;
-                }
-                if result.is_ok() || cancel_flag.load(Ordering::Acquire) || attempt >= 8 {
-                    break result;
-                }
-                attempt += 1;
-                let delay_ms = (250u64 << attempt.min(5)).min(5_000);
-                tokio::select! {
-                    biased;
-                    _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => {
-                        break Err("transfer cancelled".into());
-                    }
-                    _ = peer_wake.notified() => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
-                }
-            };
-
-            match res {
-                Ok(()) => {
-                    let should_emit = last_file_snapshot.elapsed() >= std::time::Duration::from_millis(120);
-                    // The receiver journals each install. After restart the sender queries its
-                    // checkpoints, so per-file sender progress does not need another disk write.
-                    if let Some(snap) = self.transfers.progress_if(transfer_id, should_emit, |st| {
-                        st.completed_file_bytes =
-                            st.completed_file_bytes.saturating_add(entry.size_bytes);
-                        st.active_file_bytes = 0;
-                        st.snapshot.completed_files = st.snapshot.completed_files.saturating_add(1);
-                        st.snapshot.transferred_bytes =
-                            st.completed_file_bytes.min(st.snapshot.total_bytes);
-                    }) {
-                        last_file_snapshot = Instant::now();
-                        self.emit_transfer_updated(snap);
-                    }
-                }
-                Err(err) => {
-                    let is_cancel = cancel_flag.load(Ordering::Relaxed);
-                    if let Some(snap) = self.transfers.update_state(transfer_id, |st| {
-                        if !st.snapshot.is_terminal() {
-                            st.snapshot.status = if is_cancel {
-                                TransferStatus::Cancelled
-                            } else {
-                                TransferStatus::Failed
-                            };
-                            st.restart_worker = !is_cancel;
-                            st.snapshot.error = Some(err.clone());
-                            st.snapshot.bytes_per_sec = 0;
-                            st.snapshot.eta_secs = None;
+                    None
+                } else if remote_rejected {
+                    None
+                } else if let Some(delay) = retry_budget.record_failure() {
+                    let deadline = tokio::time::Instant::now() + delay;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = crate::transfer::wait_cancelled(&cancel_flag, Some(&cancel_notify)) => return,
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            _ = peer_wake.notified() => {
+                                if self.transfers.peer_ready_epoch(transfer_id) > attempt_peer_epoch {
+                                    break;
+                                }
+                            }
                         }
-                    }) {
-                        self.emit_transfer_updated(snap);
                     }
-                    return;
+                    continue;
+                } else {
+                    Some((attempt_peer_epoch, &mut retry_budget))
+                };
+                match self.transfers.finalize_outgoing_failure_or_rearm(transfer_id, &error, resume) {
+                    crate::transfer::OutgoingFailureOutcome::RetryNow => continue,
+                    crate::transfer::OutgoingFailureOutcome::Updated(snap) => self.emit_transfer_updated(*snap),
+                    crate::transfer::OutgoingFailureOutcome::Done => {}
                 }
+                return;
+            }
+
+            let should_emit = last_file_snapshot.elapsed() >= std::time::Duration::from_millis(120);
+            // The receiver journals each install. After restart the sender queries its
+            // checkpoints, so per-file sender progress does not need another disk write.
+            if let Some(snap) = self.transfers.progress_if(transfer_id, should_emit, |st| {
+                st.completed_file_bytes =
+                    st.completed_file_bytes.saturating_add(entry.size_bytes);
+                st.active_file_bytes = 0;
+                st.snapshot.completed_files = st.snapshot.completed_files.saturating_add(1);
+                st.snapshot.transferred_bytes =
+                    st.completed_file_bytes.min(st.snapshot.total_bytes);
+            }) {
+                last_file_snapshot = Instant::now();
+                self.emit_transfer_updated(snap);
             }
         }
 
@@ -8171,6 +8221,47 @@ mod transfer_recovery_tests {
     }
 
     #[tokio::test]
+    async fn screenshot_revision_is_atomic_and_preserves_deliberately_kept_frames() {
+        let dir = tempdir().unwrap();
+        let mut cfg = config(dir.path(), "Phone");
+        cfg.platform = PlatformKind::Android;
+        cfg.max_storage_bytes = 64;
+        let phone = UniSyncEngine::start(cfg).await.unwrap();
+        let frame = |value, size, previous| {
+            phone.capture_screenshot_revision(
+                vec![value; size], "image/png".into(), false, None, previous, || Ok(None),
+            )
+        };
+        let first = frame(1, 32, None).await.unwrap().unwrap();
+        assert!(frame(2, 65, Some(first.id)).await.is_err());
+        let visible = |id| phone.storage.visible_item(id).unwrap().is_some();
+        assert!(visible(first.id), "failed revision removed the initial frame");
+        let second = frame(2, 60, Some(first.id)).await.unwrap().unwrap();
+        assert!(!visible(first.id) && visible(second.id));
+        let third = frame(3, 64, Some(second.id)).await.unwrap().unwrap();
+        assert!(!visible(second.id) && visible(third.id));
+        assert_eq!(phone.search(&SearchFilter::default()).unwrap().len(), 1);
+
+        phone.set_retention_policy(86_400_000, 1024);
+        phone.set_pinned(third.id, true).await.unwrap();
+        let fourth = frame(4, 66, Some(third.id)).await.unwrap().unwrap();
+        assert!(visible(third.id) && visible(fourth.id));
+        phone.promote_item(fourth.id).await.unwrap().unwrap();
+        let fifth = frame(5, 70, Some(fourth.id)).await.unwrap().unwrap();
+        assert!(visible(fourth.id) && visible(fifth.id));
+        assert!(phone.storage.set_clipboard_description(
+            fifth.id, fifth.content_hash, Some("saved frame"),
+        ).unwrap());
+        let sixth = frame(6, 72, Some(fifth.id)).await.unwrap().unwrap();
+        assert!(visible(fifth.id) && visible(sixth.id));
+        let preparing = phone.storage.protect_clipboard_read(ClipboardReadTarget::Sharing(sixth.id));
+        let latest = frame(7, 74, Some(sixth.id)).await.unwrap().unwrap();
+        drop(preparing);
+        assert!(visible(sixth.id) && visible(latest.id));
+        phone.shutdown();
+    }
+
+    #[tokio::test]
     async fn late_scrolling_screenshot_replicates_as_history_at_its_original_time() {
         let phone_dir = tempdir().unwrap();
         let mac_dir = tempdir().unwrap();
@@ -8180,12 +8271,21 @@ mod transfer_recovery_tests {
         let mac = UniSyncEngine::start(config(mac_dir.path(), "Laptop")).await.unwrap();
         pair(&phone, &mac).await;
         let captured_at = now_unix_ms().saturating_sub(70_000);
+        let initial = phone.capture_screenshot_with_preview(
+            b"first frame".to_vec(), "image/png".into(), true, None, || Ok(Some(captured_at)),
+        ).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while mac.storage.visible_item(initial.id).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
         let mut events = mac.subscribe();
         let current = phone.capture_screenshot(b"newer".to_vec(), "image/png".into(), true)
             .await.unwrap().unwrap();
-        let late = phone.capture_screenshot_with_preview(
-            b"stitched".to_vec(), "image/png".into(), true, None, || Ok(Some(captured_at)),
+        let late = phone.capture_screenshot_revision(
+            b"stitched".to_vec(), "image/png".into(), true, None, Some(initial.id), || Ok(Some(captured_at)),
         ).await.unwrap().unwrap();
+        assert!(phone.storage.visible_item(initial.id).unwrap().is_none());
         assert!(current.last_copied_hlc() > late.last_copied_hlc());
         assert_eq!(late.last_copied_hlc().physical_ms, captured_at);
         assert!(late.updated_hlc > current.updated_hlc);
@@ -8203,6 +8303,9 @@ mod transfer_recovery_tests {
                     }
                     _ => {}
                 }
+            }
+            while mac.storage.visible_item(initial.id).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }).await.unwrap();
         mac.shutdown();

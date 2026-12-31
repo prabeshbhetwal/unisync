@@ -136,6 +136,16 @@ impl TransferJournal {
 
 #[cfg(test)]
 impl Storage {
+    pub(crate) fn set_receipt_writes_blocked(&self, blocked: bool) {
+        let sql = if blocked {
+            "CREATE TEMP TRIGGER block_receipts BEFORE INSERT ON transfer_receipts
+             BEGIN SELECT RAISE(ABORT, 'write failure'); END;"
+        } else {
+            "DROP TRIGGER block_receipts;"
+        };
+        self.conn.lock().unwrap().execute_batch(sql).unwrap();
+    }
+
     /// Fail the receipt write immediately following the install intent, leaving the
     /// exact on-disk state of a process death after publishing the verified file.
     pub(crate) fn interrupt_after_install_intent(&self) {

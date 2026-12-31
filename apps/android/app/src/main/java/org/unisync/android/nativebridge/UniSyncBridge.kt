@@ -344,9 +344,11 @@ object UniSyncBridge {
     ): String
 
     private external fun nativeCaptureImage(bytes: ByteArray, mimeType: String, sourceApp: String): String
-    private external fun nativeCaptureScreenshot(bytes: ByteArray, mimeType: String, share: Boolean, historyAtMs: LongSupplier): String
+    private external fun nativeCaptureScreenshot(
+        bytes: ByteArray, mimeType: String, share: Boolean, previous: String?, historyAtMs: LongSupplier
+    ): String
     private external fun nativeCaptureScreenshotFile(
-        path: String, mimeType: String, share: Boolean, thumbnail: ByteArray?, historyAtMs: LongSupplier
+        path: String, mimeType: String, share: Boolean, thumbnail: ByteArray?, previous: String?, historyAtMs: LongSupplier
     ): String
     private external fun nativeCaptureImageFile(path: String, mimeType: String, sourceApp: String, teamOnly: Boolean): String
     private external fun nativeCaptureFiles(pathsJson: String, sourceApp: String, teamOnly: Boolean): String
@@ -593,18 +595,20 @@ object UniSyncBridge {
         return res
     }
 
-    internal fun captureScreenshot(bytes: ByteArray, mime: String, share: Boolean, historyAtMs: LongSupplier): JSONObject {
+    internal fun captureScreenshot(
+        bytes: ByteArray, mime: String, share: Boolean, previous: String?, historyAtMs: LongSupplier
+    ): JSONObject {
         ensureLoaded()
-        val result = JSONObject(nativeCaptureScreenshot(bytes, mime, share, historyAtMs))
+        val result = JSONObject(nativeCaptureScreenshot(bytes, mime, share, previous, historyAtMs))
         if (result.optBoolean("ok")) bumpStateVersion()
         return result
     }
 
     internal fun captureScreenshotFile(
-        path: String, mime: String, share: Boolean, thumbnail: ByteArray?, historyAtMs: LongSupplier
+        path: String, mime: String, share: Boolean, thumbnail: ByteArray?, previous: String?, historyAtMs: LongSupplier
     ): JSONObject {
         ensureLoaded()
-        val result = JSONObject(nativeCaptureScreenshotFile(path, mime, share, thumbnail, historyAtMs))
+        val result = JSONObject(nativeCaptureScreenshotFile(path, mime, share, thumbnail, previous, historyAtMs))
         if (result.optBoolean("ok")) bumpStateVersion()
         return result
     }

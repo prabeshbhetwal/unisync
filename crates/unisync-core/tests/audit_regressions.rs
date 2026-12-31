@@ -389,6 +389,8 @@ async fn backup_exports_over_500_items_with_multi_file_folders_and_rejects_unkno
         .await
         .unwrap()
         .unwrap();
+    let folder_rec = src.promote_item(folder_rec.id).await.unwrap().unwrap();
+    assert!(folder_rec.last_copied_hlc() > folder_rec.created_hlc);
 
     let sealed = src.export_backup("StrongPassphrase!42").unwrap();
     let decoded = import_encrypted_backup(&sealed, "StrongPassphrase!42").unwrap();
@@ -432,6 +434,13 @@ async fn backup_exports_over_500_items_with_multi_file_folders_and_rejects_unkno
         .find(|r| r.content_hash == folder_rec.content_hash)
         .expect("folder item restored from backup");
     assert_ne!(restored_folder.id, folder_rec.id);
+    assert_ne!(restored_folder.origin_device_id, folder_rec.origin_device_id);
+    assert_eq!(restored_folder.created_hlc.physical_ms, folder_rec.created_hlc.physical_ms);
+    assert_eq!(restored_folder.last_copied_hlc().logical, folder_rec.last_copied_hlc().logical);
+    assert_eq!(
+        restored_folder.last_copied_hlc().physical_ms,
+        folder_rec.last_copied_hlc().physical_ms
+    );
     let stage_dir = dst_dir.path().join("restored-stage");
     let staged = dst
         .stage_file_bundle(&restored_folder, &stage_dir)

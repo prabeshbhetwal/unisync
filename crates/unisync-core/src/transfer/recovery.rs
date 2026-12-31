@@ -412,6 +412,16 @@ impl FileTransferStore {
         Ok(())
     }
 
+    /// Retry a failed journal write on the five-second sweep and on shutdown.
+    pub(crate) fn flush_failed_receipts(&self) {
+        let mut map = self.transfers.write().expect("transfers");
+        for state in map.values_mut().filter(|s| s.pending_failure_save) {
+            if self.save(&state.record).is_ok() {
+                state.pending_failure_save = false;
+            }
+        }
+    }
+
     pub(crate) fn prune_expired_incoming(&self) {
         let now = now_unix_ms();
         let mut discarded = Vec::new();
@@ -454,6 +464,7 @@ impl FileTransferStore {
     }
 
     pub(crate) fn stop(&self) {
+        self.flush_failed_receipts();
         let map = self.transfers.write().expect("transfers");
         self.stopped.store(true, Ordering::Release);
         for state in map.values() {
@@ -497,6 +508,23 @@ impl FileTransferStore {
             .is_some_and(|state| state.needs_outgoing_sources() && self.authorized(state))
     }
 
+    /// Serialize retirement of a frame with registering a transfer of that frame.
+    /// Ordinary captures never need the transfer lock.
+    pub(crate) fn with_retained_frame<R>(
+        &self,
+        previous: Option<Uuid>,
+        commit: impl FnOnce(Option<Uuid>) -> R,
+    ) -> R {
+        let Some(id) = previous else {
+            return commit(None);
+        };
+        let transfers = self.transfers.read().expect("transfers");
+        let retained = transfers.values().any(|state| {
+            state.needs_outgoing_sources() && state.source_items.contains(&id)
+        });
+        commit(retained.then_some(id))
+    }
+
     /// A second Send on an interrupted single-clip share must not start a
     /// second delivery alongside the worker that reconnect will resume.
     pub(crate) fn pending_clip_transfer(&self, peer: DeviceId, item: Uuid) -> Option<TransferSnapshot> {
@@ -532,10 +560,19 @@ impl FileTransferStore {
         let mut map = self.transfers.write().expect("transfers");
         let mut workers = Vec::new();
         let mut expired = Vec::new();
-        for state in map
-            .values_mut()
-            .filter(|s| s.restart_worker && s.snapshot.peer_device_id == peer && self.authorized(s))
-        {
+        for state in map.values_mut().filter(|s| {
+            !s.tombstone && s.snapshot.direction == TransferDirection::Outgoing
+                && s.snapshot.peer_device_id == peer && self.authorized(s)
+        }) {
+            // A failure racing this reconnect must either be claimed below
+            // or see a newer epoch. Do both under the same transfer lock.
+            if !state.restart_worker {
+                if !state.snapshot.is_terminal() {
+                    state.peer_ready_epoch = state.peer_ready_epoch.saturating_add(1);
+                    state.peer_wake.notify_one();
+                }
+                continue;
+            }
             if state.outgoing_offer_expired(now) {
                 let mut next = state.record.clone();
                 next.snapshot.status = TransferStatus::Failed;
@@ -564,6 +601,7 @@ impl FileTransferStore {
                     continue;
                 }
                 state.record = next;
+                state.pending_failure_save = false;
             }
             state.restart_worker = false;
             let (tx, rx) = oneshot::channel();
@@ -578,19 +616,54 @@ impl FileTransferStore {
         (workers, expired)
     }
 
-    pub(crate) fn notify_peer_ready(&self, peer: DeviceId) {
-        let map = self.transfers.read().expect("transfers");
-        for state in map.values() {
-            if !state.tombstone
-                && !state.restart_worker
-                && state.snapshot.direction == TransferDirection::Outgoing
-                && state.snapshot.peer_device_id == peer
-                && !state.snapshot.is_terminal()
-                && self.authorized(state)
-            {
-                state.peer_wake.notify_one();
-            }
+    pub(crate) fn peer_ready_epoch(&self, id: Uuid) -> u64 {
+        self.transfers
+            .read()
+            .expect("transfers")
+            .get(&id)
+            .filter(|state| !state.tombstone && self.authorized(state))
+            .map_or(0, |state| state.peer_ready_epoch)
+    }
+
+    /// A rejected offer can only be retried with fresh consent. An interrupted
+    /// stream keeps its existing checkpoint and can resume on reconnection.
+    pub(crate) fn finalize_outgoing_failure_or_rearm(
+        &self,
+        id: Uuid,
+        err: &str,
+        resume: Option<(u64, &mut FileRetryBudget)>,
+    ) -> OutgoingFailureOutcome {
+        let mut map = self.transfers.write().expect("transfers lock");
+        let Some(entry) = map.get_mut(&id) else {
+            return OutgoingFailureOutcome::Done;
+        };
+        if entry.tombstone || !self.authorized(entry) || entry.snapshot.is_terminal()
+            || entry.cancel_flag.load(Ordering::Acquire)
+        {
+            return OutgoingFailureOutcome::Done;
         }
+        if let Some((epoch, budget)) = resume {
+            if entry.peer_ready_epoch > epoch && budget.try_rearm_on_reconnect() {
+                return OutgoingFailureOutcome::RetryNow;
+            }
+            entry.restart_worker = true;
+        } else {
+            entry.restart_worker = false;
+            entry.sender_accepted = false;
+            entry.withdrawal = Withdrawal::Confirmed;
+        }
+        entry.snapshot.status = TransferStatus::Failed;
+        entry.snapshot.error = Some(err.to_owned());
+        entry.snapshot.bytes_per_sec = 0;
+        entry.snapshot.eta_secs = None;
+        entry.snapshot.updated_at_ms = now_unix_ms();
+        // The worker is exiting. A journal error must never leave its old
+        // Transferring state visible. Retry persistence in the receipt sweep.
+        entry.pending_failure_save = self.save(&entry.record).is_err();
+        if entry.pending_failure_save {
+            tracing::warn!("will retry saving failed transfer {id}");
+        }
+        OutgoingFailureOutcome::Updated(Box::new(entry.snapshot.clone()))
     }
 
     pub(crate) fn peer_wake(&self, id: Uuid) -> Option<Arc<Notify>> {
@@ -1008,6 +1081,7 @@ impl FileTransferStore {
         let offer_confirmed = next.offer_confirmed;
         let offer_note = next.wire_offer_note();
         state.record = next;
+        state.pending_failure_save = false;
         state.restart_worker = false;
         state.cancel_flag = Arc::new(AtomicBool::new(false));
         state.cancel_notify = Arc::new(Notify::new());
@@ -1405,4 +1479,169 @@ fn unsupported_windows_stream_allows_install_but_other_errors_surface() {
         );
     }
     assert!(allow_unsupported_zone_identifier(Err(std::io::Error::from_raw_os_error(5))).is_err());
+}
+
+pub(crate) enum OutgoingFailureOutcome {
+    Done,
+    RetryNow,
+    Updated(Box<TransferSnapshot>),
+}
+
+/// Bounds per-file retry attempts while resetting the consecutive failure budget
+/// whenever the receiver confirms monotonically advancing checkpoint progress.
+pub(crate) struct FileRetryBudget {
+    best_confirmed_offset: u64,
+    consecutive_failures: u32,
+    total_attempts: u32,
+    reconnect_rearms: u32,
+}
+
+impl FileRetryBudget {
+    pub(crate) const MAX_CONSECUTIVE_FAILURES: u32 = 8;
+    // Limit one active worker. A later, genuine peer reconnect can still resume.
+    pub(crate) const MAX_WORKER_ATTEMPTS: u32 = 512;
+    pub(crate) const MAX_RECONNECT_REARMS: u32 = 4;
+
+    pub(crate) fn new(initial_offset: u64) -> Self {
+        Self {
+            best_confirmed_offset: initial_offset,
+            consecutive_failures: 0,
+            total_attempts: 0,
+            reconnect_rearms: 0,
+        }
+    }
+
+    pub(crate) fn needs_checkpoint_query(&self, recovering: bool, start_offset: u64) -> bool {
+        recovering || self.total_attempts > 0 || start_offset > 0
+    }
+
+    pub(crate) fn start_attempt(&mut self) {
+        self.total_attempts = self.total_attempts.saturating_add(1);
+    }
+
+    /// Records a receiver-confirmed checkpoint offset. Resets the consecutive
+    /// failure and reconnect re-arm budgets only on strict forward progress.
+    pub(crate) fn observe_confirmed_checkpoint(&mut self, offset: u64) -> bool {
+        if offset > self.best_confirmed_offset {
+            self.best_confirmed_offset = offset;
+            self.consecutive_failures = 0;
+            self.reconnect_rearms = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `Some(backoff)` if another retry is allowed, or `None` when the
+    /// consecutive no-progress limit or hard total attempt cap is reached.
+    pub(crate) fn record_failure(&mut self) -> Option<std::time::Duration> {
+        if self.consecutive_failures >= Self::MAX_CONSECUTIVE_FAILURES
+            || self.total_attempts >= Self::MAX_WORKER_ATTEMPTS
+        {
+            return None;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay_ms = (250u64 << self.consecutive_failures.min(5)).min(5_000);
+        Some(std::time::Duration::from_millis(delay_ms))
+    }
+
+    /// Consumes one bounded re-arm when `resume_peer_transfers` raced with this
+    /// worker finishing its last failing attempt.
+    pub(crate) fn try_rearm_on_reconnect(&mut self) -> bool {
+        if self.reconnect_rearms >= Self::MAX_RECONNECT_REARMS
+            || self.total_attempts >= Self::MAX_WORKER_ATTEMPTS
+        {
+            return false;
+        }
+        self.reconnect_rearms = self.reconnect_rearms.saturating_add(1);
+        self.consecutive_failures = 0;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn best_confirmed_offset(&self) -> u64 {
+        self.best_confirmed_offset
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_attempts(&self) -> u32 {
+        self.total_attempts
+    }
+}
+
+#[cfg(test)]
+mod retry_budget_tests {
+    use super::FileRetryBudget;
+
+    #[test]
+    fn monotonic_confirmed_progress_resets_consecutive_failures() {
+        let mut budget = FileRetryBudget::new(0);
+        for step in 1..=15u64 {
+            budget.start_attempt();
+            if step > 1 {
+                assert!(budget.observe_confirmed_checkpoint((step - 1) * 100));
+                assert_eq!(budget.consecutive_failures(), 0);
+            }
+            assert!(budget.record_failure().is_some());
+            assert_eq!(budget.consecutive_failures(), 1);
+        }
+        assert_eq!(budget.best_confirmed_offset(), 1400);
+        assert_eq!(budget.total_attempts(), 15);
+    }
+
+    #[test]
+    fn stalled_or_regressing_checkpoints_remain_bounded() {
+        let mut budget = FileRetryBudget::new(500);
+        // Initial offset 500 is not forward progress.
+        assert!(!budget.observe_confirmed_checkpoint(500));
+        assert!(!budget.observe_confirmed_checkpoint(400));
+
+        // 1 initial + 8 retries = 9 attempts before stopping.
+        for expected in 1..=8 {
+            budget.start_attempt();
+            assert!(!budget.observe_confirmed_checkpoint(500));
+            assert!(budget.record_failure().is_some());
+            assert_eq!(budget.consecutive_failures(), expected);
+        }
+        // Regressing and returning to 500 must not reset.
+        budget.start_attempt();
+        assert!(!budget.observe_confirmed_checkpoint(250));
+        assert!(!budget.observe_confirmed_checkpoint(500));
+        assert!(budget.record_failure().is_none());
+    }
+
+    #[test]
+    fn total_attempt_cap_bounds_tiny_forward_progress() {
+        let mut budget = FileRetryBudget::new(0);
+        let mut offset = 0u64;
+        loop {
+            budget.start_attempt();
+            offset += 1;
+            budget.observe_confirmed_checkpoint(offset);
+            if budget.record_failure().is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            budget.total_attempts(),
+            FileRetryBudget::MAX_WORKER_ATTEMPTS
+        );
+    }
+
+    #[test]
+    fn reconnect_rearm_is_bounded_and_resets_on_progress() {
+        let mut budget = FileRetryBudget::new(0);
+        for _ in 0..FileRetryBudget::MAX_RECONNECT_REARMS {
+            assert!(budget.try_rearm_on_reconnect());
+        }
+        assert!(!budget.try_rearm_on_reconnect());
+        // Confirmed forward progress restores the reconnect re-arm budget.
+        assert!(budget.observe_confirmed_checkpoint(64));
+        assert!(budget.try_rearm_on_reconnect());
+    }
 }

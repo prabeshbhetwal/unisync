@@ -725,3 +725,242 @@ fn startup_recovers_journaled_unseen_offer_and_respects_expiry_and_cleared_tombs
         b.shutdown();
     });
 }
+
+#[tokio::test]
+async fn finalize_failure_catches_peer_ready_race_and_respects_guards() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let a = UniSyncEngine::start(config(src.path(), "sender"))
+        .await
+        .unwrap();
+    let b = UniSyncEngine::start(config(dst.path(), "receiver"))
+        .await
+        .unwrap();
+    pair(&a, &b).await;
+    let peer = b.device_id();
+
+    let insert_active = |name: &str| {
+        let id = Uuid::now_v7();
+        let path = src.path().join(name);
+        std::fs::write(&path, b"race-check-payload").unwrap();
+        let (entries, sources, total_bytes) =
+            crate::transfer::collect_transfer_entries(std::slice::from_ref(&path)).unwrap();
+        let now = now_unix_ms();
+        let snap = TransferSnapshot {
+            transfer_id: id,
+            direction: TransferDirection::Outgoing,
+            peer_device_id: peer,
+            peer_device_name: "receiver".into(),
+            entries,
+            total_files: 1,
+            completed_files: 0,
+            total_bytes,
+            transferred_bytes: 0,
+            bytes_per_sec: 0,
+            eta_secs: None,
+            current_file: None,
+            status: TransferStatus::Transferring,
+            note: None,
+            save_dir: None,
+            saved_paths: Vec::new(),
+            error: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let (tx, _rx) = oneshot::channel();
+        let _ = a.transfers.insert_outgoing(snap, sources, tx).unwrap();
+        a.transfers.update_state(id, |st| {
+            st.sender_accepted = true;
+            st.snapshot.status = TransferStatus::Transferring;
+        });
+        id
+    };
+
+    // 1. Peer returning while worker is finalizing failure must re-arm up to MAX_RECONNECT_REARMS,
+    //    then transition cleanly to Failed with restart_worker = true so future reconnects resume.
+    let id_race = insert_active("race.bin");
+    let mut budget = crate::transfer::FileRetryBudget::new(0);
+    for _ in 0..crate::transfer::FileRetryBudget::MAX_RECONNECT_REARMS {
+        let epoch = a.transfers.peer_ready_epoch(id_race);
+        a.transfers.recovered_workers(peer);
+        assert!(matches!(
+            a.transfers.finalize_outgoing_failure_or_rearm(
+                id_race,
+                "link dropped",
+                Some((epoch, &mut budget)),
+            ),
+            crate::transfer::OutgoingFailureOutcome::RetryNow
+        ));
+        assert_eq!(
+            a.get_transfer(id_race).unwrap().status,
+            TransferStatus::Transferring
+        );
+    }
+    // Exhausted re-arm cap: even another concurrent reconnect stops looping.
+    let epoch = a.transfers.peer_ready_epoch(id_race);
+    a.transfers.recovered_workers(peer);
+    assert!(matches!(
+        a.transfers.finalize_outgoing_failure_or_rearm(
+            id_race,
+            "link dropped",
+            Some((epoch, &mut budget)),
+        ),
+        crate::transfer::OutgoingFailureOutcome::Updated(snap)
+            if snap.status == TransferStatus::Failed
+    ));
+    let (workers, _) = a.transfers.recovered_workers(peer);
+    assert!(workers.iter().any(|(s, ..)| s.transfer_id == id_race));
+
+    // 2. Cancelled transfer never re-arms even if peer_ready_epoch advanced.
+    let id_cancel = insert_active("cancel.bin");
+    let mut cancel_budget = crate::transfer::FileRetryBudget::new(0);
+    let epoch = a.transfers.peer_ready_epoch(id_cancel);
+    a.transfers.recovered_workers(peer);
+    a.transfers
+        .mark_cancelled(id_cancel, Some("user cancelled".into()), true);
+    assert!(matches!(
+        a.transfers.finalize_outgoing_failure_or_rearm(
+            id_cancel,
+            "link dropped",
+            Some((epoch, &mut cancel_budget)),
+        ),
+        crate::transfer::OutgoingFailureOutcome::Done
+    ));
+    assert_eq!(
+        a.get_transfer(id_cancel).unwrap().status,
+        TransferStatus::Cancelled
+    );
+
+    // 3. Remote rejection requires a new ID and an explicit retry.
+    let id_reject = insert_active("reject.bin");
+    a.transfers.recovered_workers(peer);
+    a.storage.set_receipt_writes_blocked(true);
+    assert!(matches!(
+        a.transfers.finalize_outgoing_failure_or_rearm(
+            id_reject,
+            "transfer cancelled by recipient",
+            None,
+        ),
+        crate::transfer::OutgoingFailureOutcome::Updated(snap)
+            if snap.status == TransferStatus::Failed
+    ));
+    assert_eq!(
+        a.get_transfer(id_reject).unwrap().status,
+        TransferStatus::Failed
+    );
+    let journal = crate::storage::transfers::TransferJournal::new(
+        a.storage.clone(),
+        &a.identity,
+        a.circle.clone(),
+    )
+    .unwrap();
+    let persisted = || {
+        journal
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.snapshot.transfer_id == id_reject)
+            .unwrap()
+    };
+    assert_eq!(persisted().snapshot.status, TransferStatus::Transferring);
+    a.storage.set_receipt_writes_blocked(false);
+    a.transfers.flush_failed_receipts();
+    let failed = persisted();
+    assert_eq!(failed.snapshot.status, TransferStatus::Failed);
+    assert!(!failed.sender_accepted);
+    let (workers, _) = a.transfers.recovered_workers(peer);
+    assert!(!workers.iter().any(|(s, ..)| s.transfer_id == id_reject));
+    let ((fresh, ..), confirmed, _) = a.transfers.prepare_retry(id_reject).unwrap();
+    assert_ne!(fresh.transfer_id, id_reject);
+    assert!(!confirmed);
+    assert_eq!(fresh.status, TransferStatus::Offered);
+
+    // 4. Revoked peer transfer never re-arms.
+    let id_revoked = insert_active("revoked.bin");
+    let mut revoked_budget = crate::transfer::FileRetryBudget::new(0);
+    let epoch = a.transfers.peer_ready_epoch(id_revoked);
+    a.revoke_device(peer, "test revocation").await.unwrap();
+    assert!(matches!(
+        a.transfers.finalize_outgoing_failure_or_rearm(
+            id_revoked,
+            "revoked",
+            Some((epoch, &mut revoked_budget)),
+        ),
+        crate::transfer::OutgoingFailureOutcome::Done
+    ));
+    assert!(a.get_transfer(id_revoked).is_none());
+
+    a.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test]
+async fn worker_stops_without_restart_on_remote_rejection_during_checkpoint() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let a = UniSyncEngine::start(config(src.path(), "sender"))
+        .await
+        .unwrap();
+    let b = UniSyncEngine::start(config(dst.path(), "receiver"))
+        .await
+        .unwrap();
+    pair(&a, &b).await;
+    let peer = b.device_id();
+
+    let id = Uuid::now_v7();
+    let path = src.path().join("remote_cancelled.bin");
+    std::fs::write(&path, b"stop-on-remote-cancel").unwrap();
+    let (entries, sources, total_bytes) =
+        crate::transfer::collect_transfer_entries(std::slice::from_ref(&path)).unwrap();
+    let now = now_unix_ms();
+    let snap = TransferSnapshot {
+        transfer_id: id,
+        direction: TransferDirection::Outgoing,
+        peer_device_id: peer,
+        peer_device_name: "receiver".into(),
+        entries: entries.clone(),
+        total_files: 1,
+        completed_files: 0,
+        total_bytes,
+        transferred_bytes: 0,
+        bytes_per_sec: 0,
+        eta_secs: None,
+        current_file: None,
+        status: TransferStatus::Offered,
+        note: None,
+        save_dir: None,
+        saved_paths: Vec::new(),
+        error: None,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let (tx, rx) = oneshot::channel();
+    let (flag, notify) = a.transfers.insert_outgoing(snap, sources, tx).unwrap();
+    // Receiver already cancelled/tombstoned this offer.
+    b.transfers
+        .record_early_cancel(id, a.device_id(), Some("recipient cancelled".into()));
+    // Deliver a pre-accepted decision so the worker enters the file streaming loop
+    // and queries the file checkpoint, where the receiver responds accepted: false.
+    let _ = a.transfers.deliver_offer_response(
+        id,
+        crate::transfer::OfferDecision {
+            accepted: true,
+            reason: None,
+            resume_offsets: Vec::new(),
+        },
+    );
+
+    let start = tokio::time::Instant::now();
+    a.clone()
+        .run_outgoing_transfer_worker(id, peer, entries, flag, notify, rx, true)
+        .await;
+    // Must stop immediately without burning the 8-attempt backoff schedule.
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let final_snap = a.get_transfer(id).unwrap();
+    assert_eq!(final_snap.status, TransferStatus::Failed);
+    let (workers, _) = a.transfers.recovered_workers(peer);
+    assert!(!workers.iter().any(|(s, ..)| s.transfer_id == id));
+
+    a.shutdown();
+    b.shutdown();
+}

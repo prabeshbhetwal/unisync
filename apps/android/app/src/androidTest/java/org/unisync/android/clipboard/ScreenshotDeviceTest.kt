@@ -137,8 +137,14 @@ class ScreenshotDeviceTest {
         check(context.packageName == "org.unisync.android.isolated")
         check(screenshotPermissions.none { context.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED })
         check(!UniSyncPrefs.copyScreenshots(context) && !UniSyncPrefs.shareScreenshots(context))
-        val hostPort = InstrumentationRegistry.getArguments().getString("receiverPort")?.toInt()
-        if (hostPort != null) check(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val args = InstrumentationRegistry.getArguments()
+        val hostPort = args.getString("receiverPort")?.toInt()
+        val lan = args.getString("receiverLan")?.let {
+            val address = android.net.InetAddresses.parseNumericAddress(it)
+            check(hostPort != null && address is java.net.Inet4Address && address.isSiteLocalAddress)
+            checkNotNull(address.hostAddress)
+        }
+        if (hostPort != null && lan == null) check(Build.HARDWARE in setOf("ranchu", "goldfish"))
         Os.setenv("UNISYNC_DISABLE_MDNS", "1", true)
         Os.setenv("UNISYNC_DISABLE_IROH", "1", true)
         Os.setenv("UNISYNC_LOOPBACK_ONLY", if (hostPort == null) "1" else "0", true)
@@ -162,10 +168,11 @@ class ScreenshotDeviceTest {
                 val firstClip = awaitOriginal(first)
                 assertEquals(listOf(firstClip.id), UniSyncBridge.searchItems().map { it.id })
                 publish(second, replace = secondUri)
-                awaitOriginal(second)
+                val initial = awaitOriginal(second)
                 // Simulate an OEM extending an already saved image without inserting another row.
                 publish(scroll, replace = secondUri)
                 val complete = awaitOriginal(scroll)
+                assertTrue(UniSyncBridge.searchItems().none { it.id == initial.id })
                 val source = ClipboardFiles.get(context, complete).single().file
                 checkNotNull(ImageThumbnailCache.decodeThumbnail(complete.id, complete.thumbnailB64))
                 val preview = checkNotNull(ImageThumbnailCache.loadLargeDetail(complete) { source })
@@ -190,7 +197,7 @@ class ScreenshotDeviceTest {
                     while (UniSyncBridge.searchItems().none { it.id == firstClip.id }) delay(50)
                 }
                 val history = UniSyncBridge.searchItems()
-                assertEquals(3, history.size)
+                assertEquals(listOf(complete.id, firstClip.id), history.map { it.id })
                 assertTrue(firstClip.copiedMs > 0)
                 assertEquals(firstClip.copiedMs, history.single { it.id == firstClip.id }.copiedMs)
                 assertEquals(firstClip.id, history.last().id)
@@ -199,7 +206,7 @@ class ScreenshotDeviceTest {
             } finally {
                 watcher.cancelAndJoin()
             }
-            if (hostPort != null) sendToEmulatorHost(originals, digest(scroll) + digest(first), hostPort)
+            if (hostPort != null) sendToTestHost(originals, digest(scroll) + digest(first), hostPort, lan)
         } finally {
             UniSyncBridge.stop()
             ImageThumbnailCache.clear()
@@ -209,21 +216,21 @@ class ScreenshotDeviceTest {
         }
     }
 
-    // Optional localhost fixture in unisync-core/tests/clipboard_download.rs. Never address a LAN device.
-    private suspend fun sendToEmulatorHost(clips: List<PasteItem>, hashes: ByteArray, port: Int) {
-        val host = "10.0.2.2"
-        Socket(host, port).use { socket ->
+    // Pairing codes stay on the emulator's host alias or a temporary adb reverse
+    // mapping to the Mac's loopback socket. Only paired QUIC traffic uses the LAN.
+    private suspend fun sendToTestHost(clips: List<PasteItem>, hashes: ByteArray, port: Int, lan: String?) {
+        val host = lan ?: "10.0.2.2"
+        Socket(if (lan == null) host else "127.0.0.1", port).use { socket ->
             socket.soTimeout = 90_000
             socket.getOutputStream().write(hashes)
             val reader = socket.getInputStream().bufferedReader()
             fun pair(): String {
                 val (quic, code) = checkNotNull(reader.readLine()).split(' ')
                 val paired = UniSyncBridge.pairWithPin("$host:$quic", code)
-                check(paired.optBoolean("ok")) { "Could not pair the emulator with the local fixture" }
+                check(paired.optBoolean("ok")) { "Could not pair Android with the local fixture" }
                 return paired.getJSONObject("data").getString("peer_id")
             }
-            // The host's 127.0.0.1 is not reachable inside the emulator. Pair with each
-            // member through its loopback alias so the unselected device is online too.
+            // Pair directly with both temporary profiles so both devices are online.
             val unselected = pair()
             val selected = pair()
             check(unselected != selected)

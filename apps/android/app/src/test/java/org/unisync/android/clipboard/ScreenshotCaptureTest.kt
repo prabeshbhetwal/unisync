@@ -135,7 +135,25 @@ class ScreenshotCaptureTest {
         fixture.scan(afterMs = 2_000)
         fixture.scan(afterMs = 12_000)
         assertPayloads(fixture.captured, first, second, late, extendedFirst)
+        assertEquals(listOf(null, null, null, "import-1"), fixture.predecessors)
         assertEquals("43", clipboardId())
+    }
+
+    @Test
+    fun revisionsReplaceOnlyTheLastSuccessfulFrameOfThatInsertion() = runBlocking {
+        val fixture = CaptureFixture()
+        suspend fun saveFrame(payload: Int, generation: Long) {
+            fixture.publish(42, payload)
+            fixture.update(42) { it.copy(generation = generation, modifiedGeneration = payload.toLong()) }
+            fixture.scan(changedIds = setOf(42L))
+            fixture.scan(afterMs = 2_000)
+        }
+        saveFrame(1, 8)
+        saveFrame(2, 8)
+        saveFrame(3, 8)
+        // The same provider ID with a new insertion generation is a separate screenshot.
+        saveFrame(4, 12)
+        assertEquals(listOf(null, "import-1", "import-2", null), fixture.predecessors)
     }
 
     @Test
@@ -758,6 +776,7 @@ class ScreenshotCaptureTest {
         val provider = ScreenshotProvider()
         val captured = mutableListOf<ByteArray>()
         val shared = mutableListOf<Boolean>()
+        val predecessors = mutableListOf<String?>()
         val historyTimes = mutableListOf<Long>()
         var duringImport: () -> Unit = {}
         var saveLarge: ((File, String, Boolean, ByteArray?) -> String?)? = null
@@ -768,7 +787,8 @@ class ScreenshotCaptureTest {
 
         private fun watcher(startedMs: Long) = ScreenshotWatcher(
             context, ScreenshotWindow(startedMs, 7), copy, share,
-            save = { bytes, mime, share, historyAtMs ->
+            save = { bytes, mime, share, previous, historyAtMs ->
+                predecessors.add(previous)
                 assertEquals(expectedMime, mime)
                 captured.add(bytes)
                 shared.add(share)
@@ -776,7 +796,8 @@ class ScreenshotCaptureTest {
                 historyTimes.add(historyAtMs.asLong)
                 "import-${captured.size}"
             },
-            saveLarge = { file, mime, share, preview, historyAtMs ->
+            saveLarge = { file, mime, share, preview, previous, historyAtMs ->
+                predecessors.add(previous)
                 historyTimes.add(historyAtMs.asLong)
                 checkNotNull(saveLarge)(file, mime, share, preview)
             },

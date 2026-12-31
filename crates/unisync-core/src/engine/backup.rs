@@ -258,11 +258,19 @@ impl UniSyncEngine {
             }
             required_payloads.extend(hashes.iter().map(|(hash, _)| *hash));
             let hlc = self.clock.tick();
+            // Import is a new local revision, not a new clipboard copy. Preserve
+            // history order without restoring another device's clock identity.
+            let local_time = |mut stamp: unisync_protocol::HlcTimestamp| {
+                stamp.node_id = hlc.node_id;
+                stamp.min(hlc)
+            };
+            let created = local_time(record.created_hlc);
+            let copied = local_time(record.last_copied_hlc()).max(created);
             record.id = uuid::Uuid::now_v7();
             record.origin_device_id = self.device_id();
-            record.created_hlc = hlc;
+            record.created_hlc = created;
             record.updated_hlc = hlc;
-            record.copied_hlc = None;
+            record.copied_hlc = (copied != created).then(|| Box::new(copied));
             record.relay_seen = vec![self.device_id()];
             let original_expiry = record.expires_at_ms.take();
             if let Some(otp) = record.otp_info.as_mut() {

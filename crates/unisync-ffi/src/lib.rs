@@ -1356,12 +1356,13 @@ pub mod core_bridge {
 
     #[cfg(any(target_os = "android", test))]
     pub(super) fn capture_screenshot(
-        bytes: Vec<u8>, mime: String, share: bool, history_at_ms: impl FnOnce() -> i64 + Send + 'static,
+        bytes: Vec<u8>, mime: String, share: bool, previous: Option<Uuid>,
+        history_at_ms: impl FnOnce() -> i64 + Send + 'static,
     ) -> String {
         if bytes.is_empty() || bytes.len() > MAX_ANDROID_IMAGE_BYTES {
             return err_str("Invalid screenshot size");
         }
-        save_screenshot(bytes, mime, share, None, history_at_ms)
+        save_screenshot(bytes, mime, share, None, previous, history_at_ms)
     }
 
     /// Import a large, already verified MediaStore revision without a full JVM byte array.
@@ -1372,6 +1373,7 @@ pub mod core_bridge {
         mime: String,
         share: bool,
         preview: Option<Vec<u8>>,
+        previous: Option<Uuid>,
         history_at_ms: impl FnOnce() -> i64 + Send + 'static,
     ) -> String {
         use std::io::Read;
@@ -1389,12 +1391,13 @@ pub mod core_bridge {
         {
             return err_str("Could not read complete screenshot");
         }
-        save_screenshot(bytes, mime, share, preview, history_at_ms)
+        save_screenshot(bytes, mime, share, preview, previous, history_at_ms)
     }
 
     #[cfg(any(target_os = "android", test))]
     fn save_screenshot(
         bytes: Vec<u8>, mime: String, share: bool, preview: Option<Vec<u8>>,
+        previous: Option<Uuid>,
         history_at_ms: impl FnOnce() -> i64 + Send + 'static,
     ) -> String {
         let history_at_ms = move || match history_at_ms() {
@@ -1403,7 +1406,7 @@ pub mod core_bridge {
             ms => Ok(Some(ms as u64)),
         };
         on_runtime(move |engine| async move {
-            match engine.capture_screenshot_with_preview(bytes, mime, share, preview, history_at_ms).await {
+            match engine.capture_screenshot_revision(bytes, mime, share, preview, previous, history_at_ms).await {
                 Ok(Some(rec)) => ok_str(record_to_json(&engine, &rec)),
                 Ok(None) => ok_str(serde_json::json!({ "suppressed": true })),
                 Err(e) => err_str(e.to_string()),
@@ -3385,6 +3388,7 @@ pub extern "C" fn unisync_ffi_smart_lens_counts() -> *mut c_char {
 
 #[cfg(target_os = "android")]
 mod android_jni {
+    use uuid::Uuid;
     use super::{
         core_bridge, err_str, ffi_guard, ffi_void_guard, lock_slot, ok_str, register_secret_vault,
         VaultCipher, WrappedFileSecretVault,
@@ -3842,6 +3846,7 @@ mod android_jni {
         mime_type: JString,
         share: jboolean,
         thumbnail: JByteArray,
+        previous: JString,
         guard: JObject,
     ) -> jstring {
         let resp = ffi_guard(|| {
@@ -3866,6 +3871,7 @@ mod android_jni {
                 get_str(&mut env, mime_type),
                 share != 0,
                 preview,
+                get_opt_str(&mut env, previous).and_then(|s| Uuid::parse_str(&s).ok()),
                 history_at_ms,
             )
         });
@@ -3879,6 +3885,7 @@ mod android_jni {
         bytes: JByteArray,
         mime_type: JString,
         share: jboolean,
+        previous: JString,
         guard: JObject,
     ) -> jstring {
         let resp = ffi_guard(|| {
@@ -3896,7 +3903,10 @@ mod android_jni {
                 clear_jni_exception(&mut env);
                 return err_str("Could not read screenshot");
             };
-            core_bridge::capture_screenshot(raw, get_str(&mut env, mime_type), share != 0, history_at_ms)
+            core_bridge::capture_screenshot(
+                raw, get_str(&mut env, mime_type), share != 0,
+                get_opt_str(&mut env, previous).and_then(|s| Uuid::parse_str(&s).ok()), history_at_ms,
+            )
         });
         ret_str(&mut env, resp)
     }
@@ -5297,17 +5307,18 @@ mod clipboard_tests {
         assert_eq!(image_from_file["primary_type"], "Image");
         assert_eq!(image_from_file["mime_type"], "image/png");
         let interrupted: serde_json::Value = serde_json::from_str(&core_bridge::capture_screenshot(
-            png.clone(), "image/png".into(), true, || -1,
+            png.clone(), "image/png".into(), true, None, || -1,
         )).unwrap();
         assert_eq!(interrupted["ok"], false);
-        let local = data(core_bridge::capture_screenshot(png.clone(), "image/png".into(), false, || 0));
+        let local = data(core_bridge::capture_screenshot(png.clone(), "image/png".into(), false, None, || 0));
         assert_eq!(local["primary_type"], "Image");
         let scroll_path = dir.path().join("scroll.png");
         let mut long_scroll = png.clone();
         long_scroll.resize(MAX_ANDROID_IMAGE_BYTES + 7, 0x22);
         std::fs::write(&scroll_path, &long_scroll).unwrap();
         let scroll = data(core_bridge::capture_screenshot_file(
-            scroll_path.to_str().unwrap().into(), "image/png".into(), false, Some(png.clone()), || 1_730_000_000_000,
+            scroll_path.to_str().unwrap().into(), "image/png".into(), false, Some(png.clone()),
+            Some(Uuid::parse_str(local["id"].as_str().unwrap()).unwrap()), || 1_730_000_000_000,
         ));
         assert_eq!(scroll["copied_ms"], 1_730_000_000_000u64);
         assert_eq!(scroll["total_size_bytes"], long_scroll.len());
@@ -5319,7 +5330,7 @@ mod clipboard_tests {
         assert_eq!(std::fs::read(original).unwrap(), long_scroll);
         std::fs::File::create(&scroll_path).unwrap().set_len(MAX_FFI_IMAGE_BYTES as u64 + 1).unwrap();
         let too_large: serde_json::Value = serde_json::from_str(&core_bridge::capture_screenshot_file(
-            scroll_path.to_str().unwrap().into(), "image/png".into(), false, None, || 0,
+            scroll_path.to_str().unwrap().into(), "image/png".into(), false, None, None, || 0,
         )).unwrap();
         assert_eq!(too_large["ok"], false);
         let bundle = data(core_bridge::capture_files(vec![image_path.clone(), second_image_path], None, true));

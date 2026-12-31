@@ -516,12 +516,20 @@ async fn receive_emulator_scroll_capture() {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .unwrap();
+    // Keep fixture coordination on loopback even on physical hardware. Only
+    // bind QUIC to a specific private interface when explicitly requested.
+    let bind_ip = std::env::var("UNISYNC_ANDROID_TEST_LAN")
+        .map(|ip| ip.parse::<Ipv4Addr>().expect("invalid test interface"))
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+    assert!(bind_ip.is_loopback() || bind_ip.is_private());
     let (dst, other) = (tempdir().unwrap(), tempdir().unwrap());
     let mut receiver = config(dst.path(), PlatformKind::MacOs);
+    receiver.bind_addr = SocketAddr::from((bind_ip, 0));
     let download_dir = receiver.download_dir.clone();
     receiver.auto_accept_file_transfers = false;
     let mac = UniSyncEngine::start(receiver).await.unwrap();
     let mut bystander = config(other.path(), PlatformKind::Windows);
+    bystander.bind_addr = SocketAddr::from((bind_ip, 0));
     bystander.auto_accept_file_transfers = true;
     let other_downloads = bystander.download_dir.clone();
     std::fs::create_dir_all(&other_downloads).unwrap();
@@ -541,7 +549,7 @@ async fn receive_emulator_scroll_capture() {
             .unwrap();
     }
     assert_ne!(scroll, restored);
-    // Pair directly through the emulator's host alias for each peer. The device
+    // Pair directly over the selected test interface for each peer. The device
     // must see both online before it offers the file to just the Mac.
     let limit = Duration::from_secs(90);
     for host in [&pc, &mac] {

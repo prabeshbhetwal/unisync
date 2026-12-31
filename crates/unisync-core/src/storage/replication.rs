@@ -327,6 +327,63 @@ pub(super) fn replica_state(
     raw.as_deref().map(decode).transpose()
 }
 
+/// Retire only an untouched frame from this device. Keep a different clip ID
+/// for the next image because receivers cache immutable blobs by clip ID.
+pub(super) fn retire_screenshot(
+    tx: &Transaction<'_>,
+    previous: Uuid,
+    next: &PasteRecord,
+    scope: SharingScope,
+    space: i64,
+) -> Result<Option<PasteMutation>, StorageError> {
+    let Some(mut state) = replica_state(tx, previous)? else {
+        return Ok(None);
+    };
+    let old = &state.base;
+    if old.id == next.id
+        || old.origin_device_id != next.origin_device_id
+        || old.primary_type != PasteType::Image
+        || next.primary_type != PasteType::Image
+        || old.source_app_name.as_deref() != Some("Screenshot")
+        || old.source_app_name != next.source_app_name
+        || old.updated_hlc >= next.updated_hlc
+        || old.copied_hlc.is_some()
+        || state.scope != scope
+        || state.mutations.iter().any(|m| {
+            !matches!(m, PasteMutation::SetSpace { space_id: SpaceId::Work, hlc, .. }
+                if *hlc == old.updated_hlc)
+        })
+    {
+        return Ok(None);
+    }
+    let untouched: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM paste_items p JOIN replica_state s ON s.item_id = p.id
+            WHERE p.id = ?1 AND p.space_id = ?2 AND p.is_bridged = 0 AND p.received_bridge = 0
+              AND p.is_pinned = 0 AND p.is_deleted = 0 AND p.local_only_deleted = 0
+              AND (s.scope = 0 OR s.circle_id = COALESCE((SELECT circle_id FROM circle_state WHERE id = 1), ''))
+              AND NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = p.id)
+              AND NOT EXISTS (SELECT 1 FROM clipboard_descriptions WHERE item_id = p.id)
+              AND NOT EXISTS (SELECT 1 FROM clipboard_downloads WHERE item_id = p.id AND kept_offline = 1)
+              AND NOT EXISTS (SELECT 1 FROM team_staged_clips WHERE item_id = p.id)
+        )",
+        params![previous.to_string(), space],
+        |row| row.get(0),
+    )?;
+    if !untouched {
+        return Ok(None);
+    }
+    let deletion = PasteMutation::Delete {
+        item_id: previous,
+        hlc: next.updated_hlc,
+    };
+    merge_mutation(&mut state.mutations, &deletion)?;
+    save_state(tx, &state)?;
+    live::clear_live_offers(tx, previous)?;
+    write_mutated_record(tx, &materialize(&state), &deletion)?;
+    Ok(Some(deletion))
+}
+
 pub(super) fn prune_evicted_replicas(tx: &Transaction<'_>) -> Result<(), StorageError> {
     // Backfill may replace an evicted clip only with a later revision.
     {

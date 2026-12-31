@@ -13,6 +13,7 @@
 //!   from either sender or receiver at any moment.
 
 mod recovery;
+pub(crate) use recovery::{FileRetryBudget, OutgoingFailureOutcome};
 use crate::clock::now_unix_ms;
 #[cfg(feature = "iroh-transport")]
 use crate::iroh_transport::{read_iroh_message_within, write_iroh_message};
@@ -577,6 +578,8 @@ pub(crate) struct TransferEntryState {
     pub cancel_flag: Arc<AtomicBool>,
     pub cancel_notify: Arc<Notify>,
     pub peer_wake: Arc<Notify>,
+    pub peer_ready_epoch: u64,
+    pub pending_failure_save: bool,
     pub receive_lock: Arc<tokio::sync::Mutex<()>>,
     pub response_tx: Option<oneshot::Sender<OfferDecision>>,
     pub active_file_bytes: u64,
@@ -610,6 +613,8 @@ impl TransferEntryState {
             )),
             cancel_notify: Arc::new(Notify::new()),
             peer_wake: Arc::new(Notify::new()),
+            peer_ready_epoch: 0,
+            pending_failure_save: false,
             record,
             receive_lock: Default::default(),
             response_tx: None,
