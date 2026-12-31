@@ -526,7 +526,7 @@ final class ClipboardAndCircleTests: XCTestCase {
 
         app.buttons["dock.Settings"].tap()
         let applyCircle = app.buttons["settings.policy.applyCircle"].firstMatch
-        scrollToHittable(applyCircle, in: app)
+        scrollToSettingsControl(applyCircle, in: app)
         applyCircle.tap()
         let confirmApply = app.buttons["Apply to all"].firstMatch
         XCTAssertTrue(confirmApply.waitForExistence(timeout: 10))
@@ -557,8 +557,9 @@ final class ClipboardAndCircleTests: XCTestCase {
         XCTAssertTrue(done.isHittable)
         XCTAssertTrue(open.isHittable)
         open.tap()
-        expectation(for: NSPredicate(format: "hittable == false"), evaluatedWith: done)
-        waitForExpectations(timeout: 10)
+        // Quick Look can open while the File details Done button stays hittable.
+        let quickLook = app.navigationBars["QLPreviewControllerView"].firstMatch
+        XCTAssertTrue(quickLook.waitForExistence(timeout: 10))
     }
 
     @MainActor
