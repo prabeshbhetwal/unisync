@@ -317,6 +317,39 @@ class ScreenshotCaptureTest {
     }
 
     @Test
+    fun delayedPendingScreenshotUsesTheFinalFilenameBeforeReplacingTheClipboard() = runBlocking {
+        val fixture = CaptureFixture(copy = true, share = true)
+        val image = fixture.publish(42, 1)
+        val captured = fixture.provider.images.getValue(42).row.addedSeconds * 1_000
+        val name = java.time.Instant.ofEpochMilli(captured).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("'Screenshot_'yyyyMMdd_HHmmss'_Gallery.jpg'", java.util.Locale.ROOT))
+        fixture.update(42) { it.copy(name = "Screenshot_pending.jpg", takenMs = 0, pending = true, addedSeconds = it.addedSeconds + 3) }
+        LastLocalCopy.note(captured + 1_500)
+        fixture.scan(afterMs = 4_000)
+        fixture.update(42) { it.copy(name = name, pending = false) }
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertPayloads(fixture.captured, image)
+        assertEquals(listOf(captured), fixture.historyTimes)
+        assertEquals(null, clipboardId())
+    }
+
+    @Test
+    fun delayedPendingScreenshotCannotOutrankANewerCapture() = runBlocking {
+        val fixture = CaptureFixture(copy = true)
+        fixture.publish(42, 1)
+        val captured = fixture.provider.images.getValue(42).row.takenMs
+        fixture.update(42) { it.copy(takenMs = 0, pending = true, addedSeconds = it.addedSeconds + 3) }
+        fixture.scan(afterMs = 4_000)
+        fixture.update(42) { it.copy(takenMs = captured, pending = false) }
+        fixture.publish(43, 2, takenOffset = 1_500)
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(listOf(captured, 0L), fixture.historyTimes)
+        assertEquals("43", clipboardId())
+    }
+
+    @Test
     fun aTimestampFromALaterRewriteCannotMoveAPendingCapturePastANewerCopy() = runBlocking {
         val fixture = CaptureFixture(copy = true)
         fixture.publish(42, 1)
@@ -328,6 +361,14 @@ class ScreenshotCaptureTest {
         fixture.scan(afterMs = 3_000)
         fixture.scan(afterMs = 2_000)
         assertEquals(listOf(second), fixture.historyTimes)
+        assertEquals(null, clipboardId())
+
+        // A scrolling rewrite cannot revise the ordering decision after the first stable image.
+        fixture.publish(42, 2)
+        fixture.update(42) { it.copy(takenMs = second + 500) }
+        fixture.scan(changedId = 42L)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(listOf(second, second), fixture.historyTimes)
         assertEquals(null, clipboardId())
     }
 

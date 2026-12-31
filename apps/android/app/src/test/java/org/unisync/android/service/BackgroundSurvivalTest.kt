@@ -412,6 +412,8 @@ class BackgroundSurvivalTest {
     fun screenshotServiceRecoversAfterScreenOnWithoutUserPresentAndStopsWhenDisabled() {
         val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
         val power = shadowOf(context.getSystemService(PowerManager::class.java))
+        // Start asleep so READY cannot trigger an unlocked scan before the simulated screen-off.
+        power.setIsInteractive(false)
         shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.READ_MEDIA_IMAGES)
         UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_SCREENSHOTS, true)
         val queries = AtomicInteger()
@@ -431,9 +433,8 @@ class BackgroundSurvivalTest {
         val controller = Robolectric.buildService(UniSyncForegroundService::class.java).create()
         val service = controller.get()
         try {
-            setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
             service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_OFF))
-            power.setIsInteractive(false)
+            setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
             service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_ON))
             awaitStatus(ScreenshotStatus.WAITING_FOR_UNLOCK)
             assertEquals(0, queries.get())

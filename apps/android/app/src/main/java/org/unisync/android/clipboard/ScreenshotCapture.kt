@@ -293,11 +293,10 @@ internal class ScreenshotWatcher(
 
         fun update(next: ScreenshotRow) {
             if (row == next) return
-            // A pending placeholder can have DATE_ADDED (seconds) but no DATE_TAKEN.
-            // Refine that estimate once, without letting a subsequent scroll edit
-            // overtake a copy made after we first saw this row.
-            if (original.takenMs <= 0 && saved == null && next.takenMs in original.captureMs..firstSeenMs) {
-                original = original.copy(takenMs = next.takenMs)
+            // Replace the pending insertion time with the first verified capture time, even if
+            // it is earlier. A later scrolling edit cannot move the capture past a newer copy.
+            if (original.pending && original.takenMs <= 0 && (!next.pending || next.takenMs in 1..firstSeenMs)) {
+                original = if (next.captureMs <= firstSeenMs) next else next.copy(takenMs = original.captureMs)
             }
             row = next
             reset()
@@ -330,8 +329,8 @@ internal class ScreenshotWatcher(
         if (Build.VERSION.SDK_INT >= 30) append(" AND ${Media.IS_TRASHED} = 0")
     }
     private val tracked = LinkedHashMap<Long, Candidate>(16, 0.75f, true)
-    private val captureOrder = compareBy(ScreenshotRow::captureMs, ScreenshotRow::generation, ScreenshotRow::id)
-    private var newest: ScreenshotRow? = null
+    private val captureOrder = compareBy<Candidate>({ it.original.captureMs }, { it.original.generation }, { it.original.id })
+    private var newest: Candidate? = null
     private var ownCopyMs = 0L
 
     private fun query(now: Long, id: Long? = null): List<ScreenshotRow>? {
@@ -381,16 +380,16 @@ internal class ScreenshotWatcher(
             else Candidate(row, now).also { tracked[row.id] = it }
         }
         // A revision can change DATE_TAKEN. Keep its original position for clipboard ordering.
-        present.map(Candidate::original).maxWithOrNull(captureOrder)?.let { row ->
+        present.maxWithOrNull(captureOrder)?.let { candidate ->
             val previous = newest
-            if (previous == null || captureOrder.compare(row, previous) >= 0) newest = row
+            if (previous == null || captureOrder.compare(candidate, previous) >= 0) newest = candidate
         }
         val ready = present.filter { it.row.ready }
         // An OEM may update the bytes without touching any MediaStore column.
         // A collection-wide notification is a hint for the most recent shot.
         for (candidate in ready) {
             if (candidate.observed != null) continue
-            if (candidate.row.id in changedIds || (0L in changedIds && candidate.row.id == newest?.id)) {
+            if (candidate.row.id in changedIds || (0L in changedIds && candidate === newest)) {
                 candidate.reset()
             }
         }
@@ -438,7 +437,7 @@ internal class ScreenshotWatcher(
         // A screenshot taken during the previous one's settle period can precede our own write.
         // Never round a whole-second EXIF time forward over a more precise clipboard write.
         val cutoff = candidate.original.captureMs
-        candidate.row.id == newest?.id && LastLocalCopy.incomingWriteMs <= cutoff &&
+        candidate === newest && LastLocalCopy.incomingWriteMs <= cutoff &&
             (lastCopy <= cutoff || lastCopy == ownCopyMs)
     }
 
@@ -534,7 +533,7 @@ internal class ScreenshotWatcher(
 
         currentCoroutineContext().ensureActive()
         // Some keyboards cache the old bitmap even if the URI stays the same.
-        if (!copy || row.id != newest?.id || id.isNullOrBlank() || !active() || !visible(id)) return
+        if (!copy || candidate !== newest || id.isNullOrBlank() || !active() || !visible(id)) return
         synchronized(LastLocalCopy) {
             if (isCurrent(candidate) && active() && window.accepts(row, wallClock(), tracked = true)) {
                 context.writeOwnedClip(ClipData("Screenshot", arrayOf(mime), ClipData.Item(uri)))
