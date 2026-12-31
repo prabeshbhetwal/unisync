@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -50,6 +51,16 @@ class ScreenshotDeviceTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val owned = mutableListOf<Uri>()
     private val materialized = mutableSetOf<UUID>()
+
+    // JUnit runs this even if native shutdown fails and reports a cleanup failure
+    // alongside the original assertion. Always attempt every URI we created.
+    @After
+    fun removeTestImages() {
+        val removed = owned.map { uri ->
+            runCatching { context.contentResolver.delete(uri, null, null) }.getOrDefault(0)
+        }
+        check(removed.all { it == 1 }) { "Could not clean up every test image" }
+    }
 
     private fun imageFile(dir: File, height: Int, jpeg: Boolean = false): File {
         val extension = if (jpeg) "jpg" else "png"
@@ -192,11 +203,7 @@ class ScreenshotDeviceTest {
             ImageThumbnailCache.clear()
             materialized.forEach { File(context.cacheDir, "clipboard-items/$it").deleteRecursively() }
             SendStageManager.rootDir(context).listFiles()?.filterNot { it in previousStages }?.forEach { it.deleteRecursively() }
-            // A failure on one MediaStore row must not leave the other test images behind.
-            val removed = owned.map { uri ->
-                runCatching { context.contentResolver.delete(uri, null, null) }.getOrDefault(0)
-            }
-            check(dir.deleteRecursively() && removed.all { it == 1 }) { "Could not clean up every test image" }
+            check(dir.deleteRecursively()) { "Could not remove the temporary test profile" }
         }
     }
 
