@@ -613,7 +613,7 @@ private fun SharePayload(
 
     val item = batch?.records?.singleOrNull()?.item
     val editable = batch?.editable ?: true
-    val deviceTargets = peers.filterNot { it.isSelf }
+    val deviceTargets = peers.filterNot { it.isSelf }.distinctBy { it.deviceId }
     val selectedDevices = deviceTargets.filter { it.deviceId in state.circleDeviceIds }
     val pendingUsesFiles = pending?.let {
         state.pendingCircleUsesFiles(it, batch != null, selectedDevices, deviceTargets)
@@ -888,7 +888,7 @@ private fun CircleDestination(
                 onToggle = { state.selectAllCircleDevices(peers.map { it.deviceId }) },
                 emphasised = true
             )
-            peers.forEach { peer ->
+            for (peer in peers) key(peer.deviceId) {
                 val hasPendingText = pendingTextByPeer[peer.deviceId]?.isNotEmpty() == true
                 val detail = when {
                     peer.deviceId in progress.offeredFilePeers && hasPendingText -> "Files offered · text pending"

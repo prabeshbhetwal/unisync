@@ -38,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -401,7 +402,7 @@ fun SendFilesScreen(
                                 ) { Text(if (allSelected) "Clear all" else "Select all") }
                             }
                         }
-                        recipients.forEach { peer ->
+                        for (peer in recipients) key(peer.deviceId) {
                             val selected = peer.deviceId in selectedIds
                             val state = when {
                                 peer.connected -> "Online"
