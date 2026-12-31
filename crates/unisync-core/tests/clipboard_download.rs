@@ -492,6 +492,10 @@ async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
         assert!(!has_history(&pc, &clip));
         assert!(pc.list_transfers().is_empty());
     }
+    // Later receipts must leave the earlier downloads intact.
+    for path in paths {
+        assert!(std::fs::read(path).unwrap() == original);
+    }
     pc.shutdown();
     mac.shutdown();
     phone.shutdown();
@@ -517,9 +521,11 @@ async fn receive_emulator_scroll_capture() {
     let download_dir = receiver.download_dir.clone();
     receiver.auto_accept_file_transfers = false;
     let mac = UniSyncEngine::start(receiver).await.unwrap();
-    let pc = UniSyncEngine::start(config(other.path(), PlatformKind::Windows))
-        .await
-        .unwrap();
+    let mut bystander = config(other.path(), PlatformKind::Windows);
+    bystander.auto_accept_file_transfers = true;
+    let other_downloads = bystander.download_dir.clone();
+    std::fs::create_dir_all(&other_downloads).unwrap();
+    let pc = UniSyncEngine::start(bystander).await.unwrap();
     pair(&mac, &pc).await;
     mac.set_clipboard_download_policy(TEXT, false).unwrap();
     let (mut channel, _) = timeout(Duration::from_secs(300), listener.accept())
@@ -553,7 +559,7 @@ async fn receive_emulator_scroll_capture() {
     }
     drop(listener);
 
-    let mut received = std::collections::HashSet::new();
+    let mut received = std::collections::HashMap::new();
     for mut expected in [vec![scroll], vec![scroll], vec![scroll, restored]] {
         wait_within(limit, "Android file offer", || {
             mac.list_transfers()
@@ -577,15 +583,17 @@ async fn receive_emulator_scroll_capture() {
         assert_eq!(receipt.saved_paths.len(), expected.len());
         let mut actual = Vec::new();
         for path in &receipt.saved_paths {
-            assert!(
-                received.insert(canonical_download(&download_dir, path)),
-                "reused a saved file"
-            );
-            let bytes = std::fs::read(path).unwrap();
+            let path = canonical_download(&download_dir, path);
+            let bytes = std::fs::read(&path).unwrap();
             let hash = <[u8; 32]>::from(Sha256::digest(&bytes));
+            let extension = path.extension().and_then(|ext| ext.to_str());
             if hash == scroll {
+                assert_eq!(extension, Some("png"));
                 assert!(bytes.len() as u64 > 16 * MIB);
+            } else {
+                assert!(matches!(extension, Some("jpg" | "jpeg")));
             }
+            assert!(received.insert(path, hash).is_none(), "reused a saved file");
             actual.push(hash);
         }
         expected.sort_unstable();
@@ -595,7 +603,13 @@ async fn receive_emulator_scroll_capture() {
     let confirmed = timeout(limit, channel.read_u8()).await.unwrap().unwrap();
     assert_eq!(confirmed, 1);
     assert_eq!(mac.list_transfers().len(), 3);
+    assert_eq!(received.len(), 4);
+    for (path, expected) in received {
+        let saved = std::fs::read(path).unwrap();
+        assert_eq!(<[u8; 32]>::from(Sha256::digest(saved)), expected);
+    }
     assert!(pc.list_transfers().is_empty());
+    assert!(std::fs::read_dir(other_downloads).unwrap().next().is_none());
     for engine in [&mac, &pc] {
         assert!(engine
             .search(&SearchFilter {

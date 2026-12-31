@@ -100,9 +100,11 @@ Build the Android JNI library for the emulator ABI and place it in the usual
 `app/src/main/jniLibs` directory. Use a single disposable Android 11 or newer
 emulator. The instrumentation build uses the separate package
 `org.unisync.android.isolated`. Leave its photo permissions off. The test
-publishes and removes its own PNGs in MediaStore, including a 6,000-pixel scroll
-capture. It checks the original bytes in Clips, decodes the bottom row using the
-image viewer and verifies the copy date through the same Undo queue as the feed.
+publishes and removes its own MediaStore rows. It creates a JPEG with trailing
+metadata, publishes an unfinished PNG, finishes that PNG and then extends it to
+6,000 pixels in the same row. It checks the original bytes in Clips, decodes the
+bottom row using the image viewer and verifies the copy date through pin, unpin,
+delete and Undo.
 
 From `apps/android`, run `./gradlew :app:connectedIsolatedAndroidTest` for the
 local capture check. To include three explicit sends to just one of two peers,
@@ -122,8 +124,9 @@ The emulator reaches the host through its special loopback alias. The receiver
 uses temporary Mac and Windows profiles. The phone connects directly to each
 profile and checks that both are online before each send. It sends the scrolling
 image twice, then selects it together with the restored image. The receiver
-compares all four saved files with the original SHA-256 hashes and verifies
-that the unselected peer received no offer.
+verifies the file extensions and compares all four saved files with the original
+SHA-256 hashes, including after the last write. The unselected peer has automatic
+acceptance enabled and must have no offers, files or new history entries.
 
 This exercises the Android MediaStore and transfer paths. Samsung's scrolling
 toolbar and a real phone-to-Mac network still require hardware checks.

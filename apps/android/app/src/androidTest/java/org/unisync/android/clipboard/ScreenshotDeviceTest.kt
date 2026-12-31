@@ -35,6 +35,7 @@ import org.unisync.android.ui.state.ImageThumbnailCache
 import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.DatagramSocket
 import java.net.Socket
 import java.nio.file.Files
@@ -50,8 +51,9 @@ class ScreenshotDeviceTest {
     private val owned = mutableListOf<Uri>()
     private val materialized = mutableSetOf<UUID>()
 
-    private fun png(dir: File, height: Int): File {
-        val file = File(dir, "fixture-$height.png")
+    private fun imageFile(dir: File, height: Int, jpeg: Boolean = false): File {
+        val extension = if (jpeg) "jpg" else "png"
+        val file = File(dir, "fixture-$height.$extension")
         val image = Bitmap.createBitmap(1080, height, Bitmap.Config.ARGB_8888)
         try {
             // Distinct scan lines, including an incompressible long image over the JNI byte-array limit.
@@ -62,7 +64,10 @@ class ScreenshotDeviceTest {
                 if (y == height - 1) row.fill(0xff12834e.toInt())
                 image.setPixels(row, 0, row.size, 0, y, row.size, 1)
             }
-            file.outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            val format = if (jpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
+            file.outputStream().use { check(image.compress(format, 100, it)) }
+            // A vendor trailer can move the JPEG end marker beyond the last 64 KiB.
+            if (jpeg) file.appendBytes(ByteArray(65_536) + "SEFT".encodeToByteArray())
         } finally {
             image.recycle()
         }
@@ -73,8 +78,8 @@ class ScreenshotDeviceTest {
         val resolver = context.contentResolver
         val values = ContentValues().apply { put(Media.IS_PENDING, 1) }
         val uri = if (replace == null) {
-            values.put(Media.DISPLAY_NAME, "Screenshot_${UUID.randomUUID()}.png")
-            values.put(Media.MIME_TYPE, "image/png")
+            values.put(Media.DISPLAY_NAME, "Screenshot_${UUID.randomUUID()}.${file.extension}")
+            values.put(Media.MIME_TYPE, mimeForName(file.name))
             values.put(Media.RELATIVE_PATH, "Pictures/Screenshots/")
             values.put(Media.DATE_TAKEN, System.currentTimeMillis())
             checkNotNull(resolver.insert(Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values))
@@ -108,6 +113,7 @@ class ScreenshotDeviceTest {
         }
         val clip = UniSyncBridge.searchItems().single { it.totalSizeBytes == expected.length() }
         assertEquals("Image", clip.primaryType)
+        assertEquals(mimeForName(expected.name), clip.mimeType)
         materialized.add(UUID.fromString(clip.id))
         assertArrayEquals(digest(expected), digest(ClipboardFiles.get(context, clip).single().file))
         return clip
@@ -128,16 +134,21 @@ class ScreenshotDeviceTest {
         try {
             val port = DatagramSocket(0).use { it.localPort }
             check(UniSyncBridge.start(dir.resolve("profile").path, "Android fixture", port).optBoolean("ok"))
-            val first = png(dir, 128)
-            val second = png(dir, 256)
-            val scroll = png(dir, 6000)
+            val first = imageFile(dir, 128, jpeg = true)
+            val second = imageFile(dir, 256)
+            val partial = second.copyTo(File(dir, "partial.png"))
+            RandomAccessFile(partial, "rw").use { it.setLength(it.length() - 12) } // No IEND chunk.
+            val scroll = imageFile(dir, 6000)
             check(scroll.length() in (MAX_IMAGE_BYTES + 1)..MAX_SCREENSHOT_BYTES)
-            publish(png(dir, 64)) // Pre-existing screenshot must stay out of history.
+            publish(imageFile(dir, 64)) // Pre-existing screenshot must stay out of history.
             val watcher = launch(start = CoroutineStart.UNDISPATCHED) { watchScreenshots(context) { true } }
             val originals = try {
                 publish(first)
+                // Expose a second row as complete while the writer is still finishing the PNG.
+                val secondUri = publish(partial)
                 val firstClip = awaitOriginal(first)
-                val secondUri = publish(second)
+                assertEquals(listOf(firstClip.id), UniSyncBridge.searchItems().map { it.id })
+                publish(second, replace = secondUri)
                 awaitOriginal(second)
                 // Simulate an OEM extending an already saved image without inserting another row.
                 publish(scroll, replace = secondUri)
@@ -154,7 +165,10 @@ class ScreenshotDeviceTest {
                 assertEquals(0xff12834e.toInt(), last.getPixel(0, last.height - 1))
                 last.recycle()
                 for (pinned in listOf(true, false)) {
-                    check(UniSyncBridge.setPinned(firstClip.id, pinned).optBoolean("ok"))
+                    check(UniSyncBridge.setPinned(firstClip.id, pinned))
+                    val updated = UniSyncBridge.searchItems().single { it.id == firstClip.id }
+                    assertEquals(pinned, updated.isPinned)
+                    assertEquals(firstClip.copiedMs, updated.copiedMs)
                 }
                 val undo = PendingDeletes.schedule(firstClip.id, localOnly = false)
                 withTimeout(10_000) {
@@ -178,8 +192,11 @@ class ScreenshotDeviceTest {
             ImageThumbnailCache.clear()
             materialized.forEach { File(context.cacheDir, "clipboard-items/$it").deleteRecursively() }
             SendStageManager.rootDir(context).listFiles()?.filterNot { it in previousStages }?.forEach { it.deleteRecursively() }
-            owned.forEach { context.contentResolver.delete(it, null, null) }
-            dir.deleteRecursively()
+            // A failure on one MediaStore row must not leave the other test images behind.
+            val removed = owned.map { uri ->
+                runCatching { context.contentResolver.delete(uri, null, null) }.getOrDefault(0)
+            }
+            check(dir.deleteRecursively() && removed.all { it == 1 }) { "Could not clean up every test image" }
         }
     }
 
