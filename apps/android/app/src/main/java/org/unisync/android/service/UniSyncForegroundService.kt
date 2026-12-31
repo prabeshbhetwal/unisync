@@ -55,6 +55,7 @@ import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.ClipboardFiles
 import org.unisync.android.ui.state.previewIsWholeText
 import org.unisync.android.clipboard.canReadNewScreenshots
+import org.unisync.android.clipboard.ScreenshotStatus
 import org.unisync.android.clipboard.clearRevokedScreenshotAccess
 import org.unisync.android.clipboard.watchScreenshots
 import org.unisync.android.clipboard.IncomingClipNotification
@@ -110,6 +111,7 @@ class UniSyncForegroundService : Service() {
     private var screenInteractive = true
     private var networkCallbackRegistered = false
     private var receiverRegistered = false
+    private var unlockReceiverRegistered = false
     private var clipboardRegistered = false
     private var emptyClipboardRetry: Job? = null
     private var reconnectDebounceJob: Job? = null
@@ -125,27 +127,38 @@ class UniSyncForegroundService : Service() {
     private fun canWatchScreenshots() = !destroyed.get() && screenInteractive &&
         engineState.value == EngineState.READY && !isStoppedByUser(this) &&
         UniSyncPrefs.screenshots(this) && UniSyncPrefs.automaticClipboardSync(this) &&
-        getSystemService(PowerManager::class.java)?.isInteractive == true &&
-        canReadNewScreenshots(this) && !isPhoneLocked(this) &&
-        getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
+        canReadNewScreenshots(this)
+
+    // SCREEN_ON can precede both the interactive flag and keyguard dismissal.
+    private fun screenshotsLocked() =
+        getSystemService(PowerManager::class.java)?.isInteractive != true || isPhoneLocked(this)
 
     @Synchronized
-    private fun refreshScreenshots(restart: Boolean = false) {
+    private fun refreshScreenshots(restart: Boolean = false, afterUnlock: Boolean = false) {
         clearRevokedScreenshotAccess(this)
         val enabled = canWatchScreenshots()
-        if (!enabled || restart) {
+        if (!enabled || restart || (afterUnlock && screenshotStatus.value == ScreenshotStatus.WAITING_FOR_UNLOCK)) {
             screenshots?.cancel()
             screenshots = null
+            mutableScreenshotStatus.value = ScreenshotStatus.PAUSED
         }
         if (enabled && screenshots?.isActive != true) {
+            val unlockedAt = if (screenshotsLocked()) null else System.currentTimeMillis()
             screenshots = scope.launch {
-                // Let a cancelled watcher finish its provider call and unregister before restarting.
-                screenshotObserver.withLock {
-                    while (canWatchScreenshots()) {
-                        watchScreenshots(applicationContext, ::canWatchScreenshots)
-                        // A provider can reject observer registration transiently.
-                        if (canWatchScreenshots()) delay(5_000)
+                val session = coroutineContext[Job]
+                fun report(status: ScreenshotStatus) = synchronized(this@UniSyncForegroundService) {
+                    if (screenshots === session) mutableScreenshotStatus.value = status
+                }
+                try {
+                    // Wait for a cancelled provider read to finish before changing capture windows.
+                    screenshotObserver.withLock {
+                        watchScreenshots(
+                            applicationContext, unlockedAt, locked = ::screenshotsLocked,
+                            status = ::report, enabled = ::canWatchScreenshots
+                        )
                     }
+                } finally {
+                    report(ScreenshotStatus.PAUSED)
                 }
             }
         }
@@ -289,8 +302,8 @@ class UniSyncForegroundService : Service() {
                     updateMulticastLock()
                 }
                 Intent.ACTION_USER_PRESENT -> {
-                    screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive == true
-                    refreshScreenshots()
+                    if (getSystemService(PowerManager::class.java)?.isInteractive == true) screenInteractive = true
+                    refreshScreenshots(afterUnlock = true)
                     shizuku?.refresh()
                     refreshWifiState()
                     updateMulticastLock()
@@ -306,6 +319,13 @@ class UniSyncForegroundService : Service() {
                     scheduleConnectivityRefresh()
                 }
             }
+        }
+    }
+
+    // Samsung System UI sends this protected broadcast from outside the system UID.
+    private val unlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT) systemStateReceiver.onReceive(context, intent)
         }
     }
 
@@ -354,10 +374,15 @@ class UniSyncForegroundService : Service() {
                 addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_USER_PRESENT)
             }
             ContextCompat.registerReceiver(this, systemStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             receiverRegistered = true
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this, unlockReceiver, IntentFilter(Intent.ACTION_USER_PRESENT), ContextCompat.RECEIVER_EXPORTED
+            )
+            unlockReceiverRegistered = true
         }
 
         UniSyncPrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener)
@@ -368,6 +393,14 @@ class UniSyncForegroundService : Service() {
 
         scope.launch(Dispatchers.Main.immediate) {
             shizukuRequests.collect { refreshShizuku(permissionRequested.getAndSet(false)) }
+        }
+        scope.launch(Dispatchers.Main.immediate) {
+            mainForeground.collect { focused ->
+                if (focused) {
+                    screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive == true
+                    refreshScreenshots()
+                }
+            }
         }
 
         // The selected IME's service can be unbound while Gallery has no text field.
@@ -732,6 +765,10 @@ class UniSyncForegroundService : Service() {
             runCatching { unregisterReceiver(systemStateReceiver) }
             receiverRegistered = false
         }
+        if (unlockReceiverRegistered) {
+            runCatching { unregisterReceiver(unlockReceiver) }
+            unlockReceiverRegistered = false
+        }
         UniSyncPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
         shizuku?.close()
         shizuku = null
@@ -988,6 +1025,8 @@ class UniSyncForegroundService : Service() {
         private val nativeCleanupScope = CoroutineScope(SupervisorJob() + nativeLifecycleDispatcher)
         private val mutableEngineState = MutableStateFlow(EngineState.STOPPED)
         internal val engineState = mutableEngineState.asStateFlow()
+        private val mutableScreenshotStatus = MutableStateFlow(ScreenshotStatus.PAUSED)
+        internal val screenshotStatus = mutableScreenshotStatus.asStateFlow()
         private val mutableShizukuStatus = MutableStateFlow(ShizukuStatus.OFF)
         internal val shizukuStatus = mutableShizukuStatus.asStateFlow()
         private val shizukuRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)

@@ -170,7 +170,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- Ephemeral Incoming OTP Notification Actions (Copy Code / Burn) -->
+        <!-- Copy an incoming verification code -->
         <receiver
             android:name=".otp.OtpNotificationActionReceiver"
             android:exported="false" />

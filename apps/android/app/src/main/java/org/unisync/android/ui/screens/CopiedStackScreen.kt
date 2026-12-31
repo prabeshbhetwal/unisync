@@ -1796,6 +1796,11 @@ fun CopiedStackScreen(
     )
 }
 
+private enum class PendingStackConfirmation {
+    CLEAR_STACK,
+    LOCK_AND_CLEAR,
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun CopiedStackScreenBody(
@@ -1814,6 +1819,10 @@ internal fun CopiedStackScreenBody(
     val listState = rememberLazyListState()
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var overflowExpanded by remember { mutableStateOf(false) }
+    val session = ui.session
+    var pendingConfirmation by remember(session.sessionId, session.locked, session.entries, session.lastStagedEntry) {
+        mutableStateOf<PendingStackConfirmation?>(null)
+    }
 
     val normalizedInitialIds = remember(initialIds) { normalizeClipIds(initialIds) }
     LaunchedEffect(controller, normalizedInitialIds) {
@@ -1842,8 +1851,8 @@ internal fun CopiedStackScreenBody(
         onDispose { controller.clearSensitiveInMemoryState() }
     }
 
-    LaunchedEffect(ui.session.locked) {
-        if (ui.session.locked) overflowExpanded = false
+    LaunchedEffect(session.locked) {
+        if (session.locked) overflowExpanded = false
     }
 
     val hasLiveOtp = liveMeta.values.any { it.isOtp && !it.isExpired } || historyClips.any { it.isOtp }
@@ -1854,7 +1863,6 @@ internal fun CopiedStackScreenBody(
         }
     }
 
-    val session = ui.session
     val queuedClipPositions = remember(session.entries) {
         session.entries.associate { it.clipId.lowercase(Locale.ROOT) to it.position }
     }
@@ -2050,23 +2058,18 @@ internal fun CopiedStackScreenBody(
                                     }
                                     DropdownMenuItem(
                                         text = { Text("Clear stack", color = c.status.danger.fg) },
-                                        enabled = session.count > 0 || session.lastStagedEntry != null,
+                                        enabled = !ui.busy && (session.count > 0 || session.lastStagedEntry != null),
                                         onClick = {
                                             overflowExpanded = false
-                                            scope.launch { controller.clear(resetSession = false) }
+                                            pendingConfirmation = PendingStackConfirmation.CLEAR_STACK
                                         },
                                     )
                                     DropdownMenuItem(
                                         text = { Text("Lock & clear session", color = c.status.danger.fg) },
+                                        enabled = !ui.busy,
                                         onClick = {
                                             overflowExpanded = false
-                                            scope.launch {
-                                                controller.setLocked(
-                                                    locked = true,
-                                                    clear = true,
-                                                    reason = "Locked and cleared",
-                                                )
-                                            }
+                                            pendingConfirmation = PendingStackConfirmation.LOCK_AND_CLEAR
                                         },
                                     )
                                 }
@@ -2330,7 +2333,7 @@ internal fun CopiedStackScreenBody(
                         if (session.count > 0) {
                             TextButton(
                                 enabled = !ui.busy,
-                                onClick = { scope.launch { controller.clear(resetSession = false) } },
+                                onClick = { pendingConfirmation = PendingStackConfirmation.CLEAR_STACK },
                                 modifier = Modifier.heightIn(min = 48.dp),
                             ) {
                                 Text("Clear", color = c.status.danger.fg)
@@ -2408,6 +2411,38 @@ internal fun CopiedStackScreenBody(
             onDismiss = controller::closePicker,
         )
     }
+
+    when (pendingConfirmation) {
+        PendingStackConfirmation.CLEAR_STACK -> ConfirmDialog(
+            title = "Clear the Copied Stack?",
+            text = "Every queued clip leaves the stack. The clips stay in your history.",
+            confirmLabel = "Clear stack",
+            onConfirm = {
+                if (!ui.busy && !session.locked && (session.count > 0 || session.lastStagedEntry != null)) {
+                    scope.launch { controller.clear(resetSession = false) }
+                }
+            },
+            onDismiss = { pendingConfirmation = null },
+        )
+        PendingStackConfirmation.LOCK_AND_CLEAR -> ConfirmDialog(
+            title = "Lock and clear this session?",
+            text = "This locks the Copied Stack and clears the current queue. The clips stay in your history.",
+            confirmLabel = "Lock & clear",
+            onConfirm = {
+                if (!ui.busy && !session.locked) {
+                    scope.launch {
+                        controller.setLocked(
+                            locked = true,
+                            clear = true,
+                            reason = "Locked and cleared",
+                        )
+                    }
+                }
+            },
+            onDismiss = { pendingConfirmation = null },
+        )
+        null -> Unit
+    }
 }
 
 @Composable
@@ -2470,7 +2505,7 @@ private fun StackLockedCard(
             title = "Clear the Copied Stack?",
             text = "Every queued clip leaves the stack. The clips stay in your history.",
             confirmLabel = "Clear and reset",
-            onConfirm = onClear,
+            onConfirm = { if (!busy) onClear() },
             onDismiss = { confirmingClear = false },
         )
     }

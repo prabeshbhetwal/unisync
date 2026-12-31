@@ -18,7 +18,7 @@ import org.unisync.android.ui.theme.UniSyncPrefs
 
 /**
  * Posts high-priority ephemeral notifications when a remote OTP arrives on Android,
- * with one-tap Copy Code and Burn actions that auto-cancel on expiry via `setTimeoutAfter`.
+ * with a copy-only action. Notifications auto-cancel on expiry via `setTimeoutAfter`.
  */
 object OtpNotificationManager {
     const val OTP_CHANNEL_ID = "unisync_otp_codes"
@@ -163,7 +163,7 @@ object OtpNotificationManager {
         val serviceLabel = otp.serviceName?.takeIf { it.isNotBlank() } ?: "Verification code"
         val title = "$serviceLabel · ${otp.channel.displayLabel}"
         val body = if (masked) {
-            "Code hidden ($displayCode) from ${item.originDeviceName}. Tap Copy Code."
+            "Code hidden ($displayCode) from ${item.originDeviceName}. Tap Copy code."
         } else {
             "Code $displayCode from ${item.originDeviceName}"
         }
@@ -195,19 +195,6 @@ object OtpNotificationManager {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val burnIntent = Intent(appContext, OtpNotificationActionReceiver::class.java).apply {
-            action = OtpNotificationActionReceiver.ACTION_BURN_OTP
-            data = itemUri
-            putExtra(OtpNotificationActionReceiver.EXTRA_ITEM_ID, item.id)
-            putExtra(OtpNotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
-        }
-        val burnPi = PendingIntent.getBroadcast(
-            appContext,
-            notifId * 3 + 2,
-            burnIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
         val notification = NotificationCompat.Builder(appContext, OTP_CHANNEL_ID)
             .addExtras(Bundle().apply {
                 putString(OtpNotificationActionReceiver.EXTRA_ITEM_ID, item.id)
@@ -228,8 +215,7 @@ object OtpNotificationManager {
             .setAutoCancel(true)
             .setTimeoutAfter(remainingMs)
             .setContentIntent(openPi)
-            .addAction(unlockedAction("Copy Code", copyPi))
-            .apply { if (item.codeCanBeBurned) addAction(unlockedAction("Delete", burnPi)) }
+            .addAction(unlockedAction("Copy code", copyPi))
             .build()
 
         runCatching {

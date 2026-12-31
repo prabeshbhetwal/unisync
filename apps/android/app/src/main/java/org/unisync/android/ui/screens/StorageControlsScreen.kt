@@ -10,8 +10,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -38,6 +39,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
 import org.unisync.android.ui.components.UniSyncIcons
@@ -240,39 +242,25 @@ fun StorageControlsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     }
 
     clearPreview?.let { preview ->
-        AlertDialog(
-            onDismissRequest = { clearPreview = null },
-            containerColor = colors.surface.floating,
-            title = { Text(preview.title) },
-            text = {
-                Text("This removes history only on this device, including tagged clips and offline copies. Pinned clips, one-time codes and other devices are unaffected. This can’t be undone.")
-            },
-            dismissButton = { TextButton(onClick = { clearPreview = null }) { Text("Cancel") } },
-            confirmButton = {
-                TextButton(
-                    enabled = ready && !busy && current?.clearSpace == preview.space,
-                    onClick = { clearPreview = null; clearHistory(preview) }
-                ) { Text("Clear on this device", color = colors.status.danger.fg) }
-            }
+        ConfirmDialog(
+            title = preview.title,
+            text = "This removes history only on this device, including tagged clips and offline copies. Pinned clips, one-time codes and other devices are unaffected. This can’t be undone.",
+            confirmLabel = "Clear on this device",
+            enabled = ready && !busy && current?.clearSpace == preview.space,
+            onDismiss = { clearPreview = null },
+            onConfirm = { clearHistory(preview) }
         )
     }
 
     pending?.let { action ->
-        AlertDialog(
-            onDismissRequest = { pending = null },
-            containerColor = colors.surface.floating,
-            title = { Text("${action.title}?") },
-            text = { Text(action.warning) },
-            dismissButton = { TextButton(onClick = { pending = null }) { Text("Cancel") } },
-            confirmButton = {
-                TextButton(
-                    enabled = ready && !busy,
-                    onClick = {
-                        pending = null
-                        request(action)
-                    }
-                ) { Text(action.title) }
-            }
+        ConfirmDialog(
+            title = "${action.title}?",
+            text = action.warning,
+            confirmLabel = action.title,
+            enabled = ready && !busy,
+            destructive = action != StorageAction.SAVE,
+            onDismiss = { pending = null },
+            onConfirm = { request(action) }
         )
     }
 
@@ -332,8 +320,14 @@ fun StorageControlsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 state.clearSpace == null -> SettingRow("Select Personal or Work in Spaces to clear history.")
                 else -> {
                     SettingRow("${state.clearSpace} on this device", subtitle = "Pinned clips and one-time codes are kept.")
-                    OutlinedButton(onClick = { clearHistory() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                        Text("Clear unpinned history…")
+                    TextButton(
+                        onClick = { clearHistory() },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = colors.status.danger.fg)
+                    ) {
+                        Icon(UniSyncIcons.Delete, contentDescription = null)
+                        Text("Clear unpinned history…", Modifier.padding(start = 8.dp))
                     }
                 }
             }
@@ -371,6 +365,7 @@ private fun MaintenanceButton(action: StorageAction, enabled: Boolean, select: (
     OutlinedButton(
         onClick = { select(action) },
         enabled = enabled,
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = UniSyncTheme.colors.status.danger.fg),
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
     ) { Text(action.title) }
 }

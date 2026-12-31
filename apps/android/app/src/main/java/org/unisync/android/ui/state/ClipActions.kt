@@ -226,6 +226,11 @@ class ClipActions internal constructor(
             }
             hapticConfirm()
             val burn = burnAfterPaste && item.codeCanBeBurned
+            if (!burn) {
+                val marked = withContext(Dispatchers.IO) { runCatching { UniSyncBridge.markOtpUsed(item.id) }.isSuccess }
+                message(if (marked) "Code copied" else "Code copied. Couldn’t mark it as used.")
+                return@launch
+            }
             val response = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.consumeOtp(item.id, burn) }.getOrNull()
             }
@@ -234,8 +239,9 @@ class ClipActions internal constructor(
     }
 
     fun burnOtp(item: PasteItem) {
-        hapticConfirm()
         scope.launch {
+            if (!item.codeCanBeBurned || !isVisible(item)) return@launch
+            hapticConfirm()
             val response = withContext(Dispatchers.IO) {
                 runCatching { UniSyncBridge.consumeOtp(item.id, burn = true) }.getOrNull()
             }
@@ -287,9 +293,6 @@ class ClipActions internal constructor(
             }
         }
     }
-
-    /** Removes from the feed immediately and offers Undo for 60 seconds. */
-    fun delete(item: PasteItem) = deleteTogether(listOf(item))
 
     /** Returns true once the new text is stored. */
     suspend fun editClip(item: PasteItem, newText: String): Boolean {

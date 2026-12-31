@@ -17,6 +17,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,6 +35,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSystemClock
 import org.unisync.android.testClip
 import org.unisync.android.ui.screens.ScreenshotSettings
 import org.unisync.android.ui.state.ImageThumbnailCache
@@ -60,6 +62,147 @@ class ScreenshotCaptureTest {
 
     @After
     fun clearClipboardTimestamp() = LastLocalCopy.resetForTesting()
+
+    @Test
+    fun unlockWithoutUserPresentAndDelayedPublicationSaveOnlyTheNewScreenshot() =
+        checkDelayedPublication(notifyInsert = true)
+
+    @Test
+    fun pendingDuringRegistrationWithoutAnotherNotificationIsStillSaved() =
+        checkDelayedPublication(notifyInsert = false)
+
+    private fun checkDelayedPublication(notifyInsert: Boolean) = runBlocking {
+        val saved = CompletableDeferred<Boolean>()
+        val waiting = CompletableDeferred<Unit>()
+        val file = context.cacheDir.resolve("synthetic.jpg").apply {
+            writeBytes(byteArrayOf(-1, -40, -1, -38, 0, 2) + ByteArray(120) + byteArrayOf(-1, -39))
+        }
+        var locked = true
+        var queries = 0
+        var saves = 0
+        val publishedOnQuery = if (notifyInsert) 4 else 2
+        val whileLocked = System.currentTimeMillis()
+        registerProvider(context, object : FixtureProvider() {
+            private var taken = 0L
+            override fun getType(uri: Uri) = "image/jpeg"
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?
+            ) = MatrixCursor(requireNotNull(projection)).apply {
+                // Simulate a writer that finalizes without sending a second notification.
+                if (++queries == 1) {
+                    taken = System.currentTimeMillis()
+                    if (notifyInsert) requireNotNull(context).contentResolver.notifyChange(uri, null)
+                }
+                val lockedRow = samsung.copy(id = 41, takenMs = whileLocked, addedSeconds = whileLocked / 1000, size = 128L)
+                addRow(columnNames.map { lockedRow.value(it) })
+                if (queries < publishedOnQuery) return@apply
+                // Real coroutine delays do not advance Robolectric's elapsed-realtime clock.
+                if (queries == publishedOnQuery + 1) ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(2))
+                val row = samsung.copy(takenMs = taken, addedSeconds = taken / 1000, size = 128L)
+                addRow(columnNames.map { row.value(it) })
+            }
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+                assertEquals("42", uri.lastPathSegment)
+                return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+        }, MediaStore.AUTHORITY)
+        val watcher = launch {
+            watchScreenshots(
+                context,
+                locked = { locked },
+                status = { if (it == ScreenshotStatus.WAITING_FOR_UNLOCK) waiting.complete(Unit) },
+                save = { bytes, mime, share, _, _ ->
+                    saves++
+                    assertEquals("image/jpeg", mime)
+                    assertTrue(bytes.contentEquals(file.readBytes()))
+                    saved.complete(share)
+                    "synthetic"
+                }
+            ) { true }
+        }
+        try {
+            assertEquals(Unit, withTimeoutOrNull(2_000) { waiting.await() })
+            assertEquals(0, queries)
+            locked = false
+            assertEquals(false, withTimeoutOrNull(12_000) { saved.await() })
+            assertTrue(queries >= publishedOnQuery + 2)
+            context.contentResolver.notifyChange(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, null)
+            delay(350)
+            assertEquals(1, saves)
+            assertFalse(clipboardManager(context).hasPrimaryClip())
+        } finally {
+            watcher.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun mediaChangeDuringAQueryFailureKeepsItsFinalizationRetries() = runBlocking {
+        var queries = 0
+        val retried = CompletableDeferred<Unit>()
+        registerProvider(context, object : FixtureProvider() {
+            override fun getType(uri: Uri) = "image/jpeg"
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?
+            ): MatrixCursor {
+                when (++queries) {
+                    1 -> {
+                        requireNotNull(context).contentResolver.notifyChange(uri, null)
+                        error("MediaStore unavailable")
+                    }
+                    2 -> Unit // Image is pending. No more notifications arrive.
+                    3 -> retried.complete(Unit)
+                }
+                return MatrixCursor(requireNotNull(projection))
+            }
+        }, MediaStore.AUTHORITY)
+        val watcher = launch { watchScreenshots(context) { true } }
+        try {
+            assertEquals(Unit, withTimeoutOrNull(6_000) { retried.await() })
+        } finally {
+            watcher.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun screenOffCancelsUnlockWaitWithoutQueryingPhotos() = runBlocking {
+        var enabled = true
+        var waits = 0
+        watchScreenshots(context, locked = { true }, status = {
+            assertEquals(ScreenshotStatus.WAITING_FOR_UNLOCK, it)
+            waits++
+            enabled = false
+        }) { enabled }
+        assertEquals(1, waits)
+    }
+
+    @Test
+    fun missingTakenDateNeedsAValidCaptureTimeEvenWhenInsertionWasAfterUnlock() {
+        val name = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("'Screenshot_'yyyyMMdd-HHmmss'.png'", java.util.Locale.ROOT))
+        val row = samsung.copy(takenMs = 0, name = name)
+        val late = row.copy(addedSeconds = now / 1000 + 5)
+        assertTrue(ScreenshotWindow(now - 1_500, 8, now).accepts(row, now))
+        assertTrue(ScreenshotWindow(now - 1_500, 7).accepts(late, now + 5_000))
+        assertEquals(now / 1000 * 1000, late.captureMs)
+        assertTrue(late.captureMs < now + 100)
+        for (generation in listOf(null, 7L)) {
+            val window = ScreenshotWindow(now - 1_500, generation)
+            assertFalse(ScreenshotWindow(now - 1, generation).accepts(row, now))
+            assertTrue(window.accepts(row, now))
+            assertFalse(window.accepts(row.copy(name = "Screenshot_no_date.png"), now))
+            assertFalse(window.accepts(row.copy(name = "Screenshot_20240101_110000.jpg"), now))
+        }
+    }
+
+    @Test
+    fun screenshotIndexedBetweenVerifiedUnlockAndObserverRegistrationIsIncluded() {
+        val window = ScreenshotWindow(startedMs = now - 200, generation = 8, registeredMs = now)
+        assertTrue(window.accepts(samsung.copy(takenMs = now - 100), now))
+        assertFalse(window.accepts(samsung.copy(takenMs = now - 201), now))
+        assertFalse(window.accepts(samsung.copy(takenMs = now + 1), now + 1))
+    }
 
     @Test
     fun screenshotPublishedAfterTheOnlyNotificationIsStillRead() = runBlocking {
@@ -174,6 +317,76 @@ class ScreenshotCaptureTest {
     }
 
     @Test
+    fun delayedPendingScreenshotUsesTheFinalFilenameBeforeReplacingTheClipboard() = runBlocking {
+        val fixture = CaptureFixture(copy = true, share = true)
+        val image = fixture.publish(42, 1)
+        val captured = fixture.provider.images.getValue(42).row.addedSeconds * 1_000
+        val name = java.time.Instant.ofEpochMilli(captured).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("'Screenshot_'yyyyMMdd_HHmmss'_Gallery.jpg'", java.util.Locale.ROOT))
+        fixture.update(42) { it.copy(name = "Screenshot_pending.jpg", takenMs = 0, pending = true, addedSeconds = it.addedSeconds + 3) }
+        LastLocalCopy.note(captured + 1_500)
+        fixture.scan(afterMs = 4_000)
+        fixture.update(42) { it.copy(name = name, pending = false) }
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertPayloads(fixture.captured, image)
+        assertEquals(listOf(captured), fixture.historyTimes)
+        assertEquals(null, clipboardId())
+    }
+
+    @Test
+    fun delayedPendingScreenshotCannotOutrankANewerCapture() = runBlocking {
+        val fixture = CaptureFixture(copy = true)
+        fixture.publish(42, 1)
+        val captured = fixture.provider.images.getValue(42).row.takenMs
+        fixture.update(42) { it.copy(takenMs = 0, pending = true, addedSeconds = it.addedSeconds + 3) }
+        fixture.scan(afterMs = 4_000)
+        fixture.update(42) { it.copy(takenMs = captured, pending = false) }
+        fixture.publish(43, 2, takenOffset = 1_500)
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(listOf(captured, 0L), fixture.historyTimes)
+        assertEquals("43", clipboardId())
+    }
+
+    @Test
+    fun pendingInsertionTimeCannotSuppressANewerCompletedScreenshot() = runBlocking {
+        val fixture = CaptureFixture(copy = true, share = true)
+        val older = fixture.publish(42, 1)
+        val captured = fixture.provider.images.getValue(42).row.takenMs
+        fixture.update(42) { it.copy(takenMs = 0, pending = true, addedSeconds = it.addedSeconds + 3) }
+        val newer = fixture.publish(43, 2, takenOffset = 1_500)
+        fixture.scan(afterMs = 4_000)
+        fixture.scan(afterMs = 2_000)
+        assertEquals("43", clipboardId())
+
+        fixture.update(42) { it.copy(takenMs = captured, pending = false) }
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertPayloads(fixture.captured, newer, older)
+        assertEquals(listOf(0L, captured), fixture.historyTimes)
+        assertEquals("43", clipboardId())
+    }
+
+    @Test
+    fun pendingScreenshotWithAKnownNewerTimeStillTakesPriority() = runBlocking {
+        val fixture = CaptureFixture(copy = true)
+        fixture.publish(42, 1)
+        val captured = fixture.provider.images.getValue(42).row.takenMs
+        fixture.publish(43, 2, takenOffset = 500)
+        fixture.update(43) { it.copy(pending = true) }
+        fixture.scan()
+        fixture.scan(afterMs = 2_000)
+        assertEquals(null, clipboardId())
+
+        fixture.update(43) { it.copy(pending = false) }
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(listOf(captured, 0L), fixture.historyTimes)
+        assertEquals("43", clipboardId())
+    }
+
+    @Test
     fun aTimestampFromALaterRewriteCannotMoveAPendingCapturePastANewerCopy() = runBlocking {
         val fixture = CaptureFixture(copy = true)
         fixture.publish(42, 1)
@@ -185,6 +398,14 @@ class ScreenshotCaptureTest {
         fixture.scan(afterMs = 3_000)
         fixture.scan(afterMs = 2_000)
         assertEquals(listOf(second), fixture.historyTimes)
+        assertEquals(null, clipboardId())
+
+        // A scrolling rewrite cannot revise the ordering decision after the first stable image.
+        fixture.publish(42, 2)
+        fixture.update(42) { it.copy(takenMs = second + 500) }
+        fixture.scan(changedId = 42L)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(listOf(second, second), fixture.historyTimes)
         assertEquals(null, clipboardId())
     }
 
@@ -612,9 +833,10 @@ class ScreenshotCaptureTest {
     }
 
     @Test
-    fun roundedExifTimeRequiresAnInsertionGenerationAtTheOptInBoundary() {
+    fun roundedExifTimeCannotCrossAnUnlockBoundaryEvenWithANewInsertionGeneration() {
         val wholeSecond = samsung.copy(takenMs = now / 1000 * 1000)
-        assertTrue(ScreenshotWindow(now - 10, 7).accepts(wholeSecond, now))
+        assertTrue(ScreenshotWindow(now - 1_500, 7).accepts(wholeSecond, now))
+        assertFalse(ScreenshotWindow(now - 10, 7).accepts(wholeSecond, now))
         assertFalse(ScreenshotWindow(now - 10, 8).accepts(wholeSecond, now))
         assertFalse(ScreenshotWindow(now - 10, null).accepts(wholeSecond, now))
     }
@@ -676,7 +898,9 @@ class ScreenshotCaptureTest {
 
     @Test
     fun oldAndroidWithoutGenerationOrTakenDateSkipsAmbiguousRowsAtOptIn() {
-        val row = samsung.copy(takenMs = 0, generation = 0)
+        val name = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("'Screenshot_'yyyyMMdd_HHmmss'.jpg'", java.util.Locale.ROOT))
+        val row = samsung.copy(takenMs = 0, generation = 0, name = name)
         assertFalse(ScreenshotWindow(now - 1, null).accepts(row, now))
         assertTrue(ScreenshotWindow(now - 1500, null).accepts(row, now))
     }
@@ -700,6 +924,7 @@ class ScreenshotCaptureTest {
         val capture = compose.onNodeWithText("Add new screenshots to Clips")
         capture.assertIsOff().performClick()
         capture.assertIsOn()
+        compose.onNodeWithText("Capture paused. Check that Background sync is running.").assertExists()
         val copy = compose.onNodeWithText("Copy screenshots on this phone")
         val share = compose.onNodeWithText("Share screenshots with paired devices")
         share.assertIsOff().performClick()

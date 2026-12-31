@@ -8,6 +8,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.junit.After
@@ -28,7 +31,9 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.testClip
 import org.unisync.android.ui.screens.canCopyTogether
 import org.unisync.android.ui.state.ClipActions
+import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.state.copyTogether
+import org.unisync.android.ui.state.deleteTogether
 import org.unisync.android.ui.state.otpSender
 import org.unisync.android.ui.state.pinTogether
 import org.unisync.android.ui.state.showClipResult
@@ -47,6 +52,46 @@ class ClipBatchActionsTest {
     fun tearDown() {
         scope.cancel()
         UniSyncBridge.resetTestingHooks()
+    }
+
+    @Test
+    fun lateRemovalDoesNotShowUndoAfterNativeSpaceChange() = runBlocking {
+        val item = testClip("Temporary", id = "work-clip")
+        val snackbar = SnackbarHostState()
+        var summaryRead = false
+        UniSyncBridge.workspaceInvokerForTesting = { op, json ->
+            val args = JSONObject(json)
+            val data = when (op) {
+                "workspace.summary" -> {
+                    summaryRead = true
+                    JSONObject().put("spaces", true).put("scope", "both")
+                }
+                "shelf.clip.action" -> if (args.getString("action") == "delete_for_undo") {
+                    check(args.getString("expected_scope") == "work")
+                    JSONObject().put("undo_revisions", JSONObject().put(item.id, JSONObject()))
+                } else JSONObject().put("affected_count", 1)
+                else -> error(op)
+            }
+            JSONObject().put("ok", true).put("data", data).toString()
+        }
+        try {
+            withTimeout(5_000) {
+                coroutineScope {
+                    val actions = ClipActions(context, this, snackbar, UniSyncPrefsState(context), { true }) { _, _ -> }
+                    actions.deleteTogether(listOf(item), confirmed = true, space = "work", onRemoved = {
+                        error("The old dialog must not save its opt-out in the new Space")
+                    }) { "work" }
+                }
+            }
+            assertTrue(summaryRead)
+            assertNull(snackbar.currentSnackbarData)
+            assertEquals("work", PendingDeletes.pending.value[item.id]?.space)
+        } finally {
+            val restore = PendingDeletes.engineRestore
+            PendingDeletes.engineRestore = { _, _ -> true }
+            PendingDeletes.undo(item.id)
+            PendingDeletes.engineRestore = restore
+        }
     }
 
     @Test

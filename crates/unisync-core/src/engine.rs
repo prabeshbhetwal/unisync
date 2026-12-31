@@ -78,6 +78,20 @@ mod connectivity;
 pub use connectivity::PeerDiagnostics;
 use connectivity::Connectivity;
 
+/// A mobile Undo applies only to this clip, Space and deletion.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct DeletionRevision {
+    item_id: Uuid,
+    space: Option<unisync_protocol::SpaceId>,
+    change: DeletionChange,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum DeletionChange {
+    Local { deleted_at_ms: i64 },
+    Synced { revision: unisync_protocol::HlcTimestamp },
+}
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("crypto error: {0}")]
@@ -3197,13 +3211,80 @@ impl UniSyncEngine {
         };
         let changed = self.storage.apply_mutation(&mutation, local_only)?;
         if changed {
-            self.remove_clipboard_bridge(item_id);
-            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
-            if !local_only {
-                self.request_delete_repair();
-            } else {
-                self.replica_wake.notify_one();
+            self.record_deletion(mutation, local_only);
+        }
+        Ok(changed)
+    }
+
+    fn record_deletion(&self, mutation: PasteMutation, local_only: bool) {
+        self.remove_clipboard_bridge(mutation.item_id());
+        let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+        if local_only {
+            self.replica_wake.notify_one();
+        } else {
+            self.request_delete_repair();
+        }
+    }
+
+    pub fn delete_for_undo(
+        &self,
+        item_id: Uuid,
+        local_only: bool,
+        unconfirmed: bool,
+        expected_scope: SpaceScope,
+    ) -> Result<Option<DeletionRevision>, EngineError> {
+        let hlc = self.item_mutation_timestamp(item_id)?;
+        let mutation = PasteMutation::Delete { item_id, hlc };
+        let deleted_at_ms = now_unix_ms() as i64;
+        let state = self.spaces_runtime.state.read().expect("spaces lock");
+        let space = state.effective_space();
+        // The source Space can change between the user's tap and the background write.
+        if space != expected_scope.to_space_id() {
+            return Ok(None);
+        }
+        let changed = self.storage.delete_for_undo(&mutation, local_only, unconfirmed, space, deleted_at_ms)?;
+        drop(state);
+        if !changed {
+            return Ok(None);
+        }
+        self.record_deletion(mutation, local_only);
+        let change = if local_only {
+            DeletionChange::Local { deleted_at_ms }
+        } else {
+            DeletionChange::Synced { revision: hlc }
+        };
+        Ok(Some(DeletionRevision { item_id, space, change }))
+    }
+
+    /// Undo must never turn a local removal into a synced restore, or reverse a newer delete.
+    pub fn undo_deletion(&self, item_id: Uuid, deleted: DeletionRevision) -> Result<bool, EngineError> {
+        let mutation = PasteMutation::Restore {
+            item_id,
+            hlc: self.item_mutation_timestamp(item_id)?,
+        };
+        let state = self.spaces_runtime.state.read().expect("spaces lock");
+        let space = state.effective_space();
+        if deleted.item_id != item_id {
+            return Ok(false);
+        }
+        if deleted.space != space {
+            return Err(EngineError::State("Return to the original Space to undo".into()));
+        }
+        let changed = match deleted.change {
+            DeletionChange::Local { deleted_at_ms } => {
+                self.storage.restore_local_deletion(item_id, Some(deleted_at_ms), space)?
             }
+            DeletionChange::Synced { revision } => {
+                if revision.node_id != self.device_id() || revision.physical_ms > i64::MAX as u64 {
+                    return Ok(false);
+                }
+                self.storage.undo_synced_deletion(&mutation, revision, space)?
+            }
+        };
+        drop(state);
+        if changed {
+            let _ = self.events.send(EngineEvent::ItemMutated(mutation));
+            self.replica_wake.notify_one();
         }
         Ok(changed)
     }
@@ -3496,23 +3577,28 @@ impl UniSyncEngine {
         Ok(Some(saved))
     }
 
-    /// Marks an OTP item as consumed across the Circle via CRDT `ConsumeOtp`.
-    /// When `burn` or `otp_config.burn_after_paste` is enabled, also tombstones/deletes it across the Circle.
-    pub async fn consume_otp(
-        self: &Arc<Self>,
-        item_id: Uuid,
-        burn: bool,
-    ) -> Result<bool, EngineError> {
+    /// A copy-only action marks the code used without applying a paste-time deletion preference.
+    pub fn mark_otp_used(&self, item_id: Uuid) -> Result<bool, EngineError> {
         let mutation = PasteMutation::ConsumeOtp {
             item_id,
             consumed_at_ms: now_unix_ms(),
             hlc: self.clock.tick(),
         };
-        let mut changed = self.storage.apply_mutation(&mutation, false)?;
+        let changed = self.storage.apply_mutation(&mutation, false)?;
         if changed {
             let _ = self.events.send(EngineEvent::ItemMutated(mutation));
             self.replica_wake.notify_one();
         }
+        Ok(changed)
+    }
+
+    /// Consume a pasted OTP, applying explicit deletion or the configured paste policy.
+    pub async fn consume_otp(
+        self: &Arc<Self>,
+        item_id: Uuid,
+        burn: bool,
+    ) -> Result<bool, EngineError> {
+        let mut changed = self.mark_otp_used(item_id)?;
         if (burn || self.otp_config().burn_after_paste)
             && self.storage.get_item(item_id)?.is_some_and(|record| {
                 record.expires_at_ms.is_some()

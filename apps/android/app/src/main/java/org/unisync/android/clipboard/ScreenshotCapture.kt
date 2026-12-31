@@ -30,6 +30,11 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.lang.OutOfMemoryError
 import java.security.MessageDigest
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
+import java.util.Locale
 import java.util.function.LongSupplier
 
 // Match the native file importer. Only images up to MAX_IMAGE_BYTES cross JNI as a byte array.
@@ -81,26 +86,43 @@ internal data class ScreenshotRow(
     val modifiedSeconds: Long = 0L,
     val pending: Boolean = false
 ) {
-    val captureMs: Long get() = takenMs.takeIf { it > 0 } ?: addedSeconds * 1000
+    // Use insertion time only to track a pending row until its capture time is known.
+    val captureMs: Long = takenMs.takeIf { it > 0 } ?:
+        (if (pending) addedSeconds * 1000 else captureTimeFromName(name) ?: 0L)
     val ready: Boolean get() = !pending && size in 1..MAX_SCREENSHOT_BYTES
 }
 
-internal class ScreenshotWindow(private val startedMs: Long, private val generation: Long?) {
+private val screenshotName = Regex("""^Screenshot[_-](\d{8})[_-](\d{6})(?:[._-]|$)""", RegexOption.IGNORE_CASE)
+private val screenshotDate = DateTimeFormatter.ofPattern("uuuuMMddHHmmss", Locale.ROOT)
+    .withResolverStyle(ResolverStyle.STRICT)
+
+// Some providers omit DATE_TAKEN. DATE_ADDED alone can describe a late lock-screen save.
+private fun captureTimeFromName(name: String): Long? {
+    val match = screenshotName.find(name) ?: return null
+    return runCatching {
+        val time = LocalDateTime.parse(match.groupValues[1] + match.groupValues[2], screenshotDate)
+        val offset = ZoneId.systemDefault().rules.getValidOffsets(time).single()
+        time.toInstant(offset).toEpochMilli()
+    }.getOrNull()
+}
+
+internal class ScreenshotWindow(
+    private val startedMs: Long,
+    private val generation: Long?,
+    private val registeredMs: Long = startedMs
+) {
     fun earliest(now: Long, tracked: Boolean = false): Long =
         maxOf(startedMs, now - CAPTURE_WINDOW_MS - if (tracked) FINAL_READ_GRACE_MS else 0L)
 
     fun contains(row: ScreenshotRow, now: Long, tracked: Boolean = false): Boolean {
         val earliest = earliest(now, tracked)
         if (row.addedSeconds !in earliest / 1000..now / 1000) return false
-        val startingGeneration = generation?.takeIf { row.generation > 0 }
-        if (startingGeneration != null && row.generation <= startingGeneration) return false
-        // Some JPEG writers truncate EXIF time to a whole second. Trust a new
-        // insertion generation for that boundary, never a modified old row.
-        val rounded = startingGeneration != null && row.takenMs % 1000L == 0L
-        val lowerBound = if (rounded) earliest / 1000L * 1000L else earliest
-        if (row.takenMs > 0 && row.takenMs !in lowerBound..now) return false
-        // Older providers only report whole seconds. Skip an ambiguous pre-opt-in row.
-        if (startingGeneration == null && row.takenMs <= 0 && row.addedSeconds <= startedMs / 1000) return false
+        // A new image may already be indexed by the time the generation baseline is read.
+        // An old insertion with only a newer modification must stay out.
+        if (generation != null && row.generation in 1..generation &&
+            !(row.captureMs > startedMs && row.captureMs <= registeredMs)
+        ) return false
+        if (row.captureMs !in earliest..now) return false
         return row.folder.equals("Screenshots", ignoreCase = true) &&
             row.name.startsWith("Screenshot", ignoreCase = true)
     }
@@ -123,21 +145,60 @@ internal class ScreenshotChanges {
     fun drain(): Set<Long> = rows.toSet().also { rows.clear() }
 }
 
-/** Observe finalized MediaStore images, independent of the keyboard and clipboard reader. */
-internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
-    currentCoroutineContext().ensureActive()
-    if (!active()) return
+internal enum class ScreenshotStatus { PAUSED, WAITING_FOR_UNLOCK, STARTING, WATCHING, RETRYING }
+
+/** SCREEN_ON can precede unlock by seconds, and some phones never deliver USER_PRESENT. */
+internal suspend fun watchScreenshots(
+    context: Context,
+    unlockedAt: Long? = null,
+    locked: () -> Boolean = { isPhoneLocked(context) },
+    status: (ScreenshotStatus) -> Unit = {},
+    save: (ByteArray, String, Boolean, String?, LongSupplier) -> String? = ::saveScreenshot,
+    enabled: () -> Boolean
+) {
+    var start = unlockedAt
+    while (enabled()) {
+        currentCoroutineContext().ensureActive()
+        if (locked()) {
+            status(ScreenshotStatus.WAITING_FOR_UNLOCK)
+            start = null
+            delay(100)
+            continue
+        }
+        try {
+            // A late USER_PRESENT must not reset a window already opening after a verified unlock.
+            status(ScreenshotStatus.STARTING)
+            val startedMs = start ?: System.currentTimeMillis()
+            start = null
+            observeScreenshots(context, startedMs, status, save) { enabled() && !locked() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: RuntimeException) {
+            // MediaStore can restart or lose access between the permission check and registration.
+            status(ScreenshotStatus.RETRYING)
+            delay(5_000)
+        }
+    }
+}
+
+private suspend fun observeScreenshots(
+    context: Context,
+    startedMs: Long,
+    status: (ScreenshotStatus) -> Unit,
+    save: (ByteArray, String, Boolean, String?, LongSupplier) -> String?,
+    active: () -> Boolean
+) {
     val resolver = context.contentResolver
     // A preference change starts a fresh window. Never grant new permissions to an in-flight row.
     val share = UniSyncPrefs.shareScreenshots(context)
     val copy = UniSyncPrefs.copyScreenshots(context)
-    val startedMs = System.currentTimeMillis()
     val generation = if (Build.VERSION.SDK_INT >= 30) runCatching {
         MediaStore.getGeneration(context, MediaStore.VOLUME_EXTERNAL_PRIMARY)
     }.getOrNull() else null
+    val window = ScreenshotWindow(startedMs, generation, System.currentTimeMillis())
     // The service serializes watchers. Remove an interrupted import after process death.
     screenshotStage(context).listFiles()?.filter { it.isFile }?.forEach { it.delete() }
-    val watcher = ScreenshotWatcher(context, ScreenshotWindow(startedMs, generation), copy, share)
+    val watcher = ScreenshotWatcher(context, window, copy, share, save = save, status = status)
     val eligible = {
         active() && share == UniSyncPrefs.shareScreenshots(context) && copy == UniSyncPrefs.copyScreenshots(context)
     }
@@ -176,8 +237,6 @@ internal suspend fun watchScreenshots(context: Context, active: () -> Boolean) {
             quickRescans = if (notified != null) 2 else (quickRescans - 1).coerceAtLeast(0)
             delay(MIN_SCAN_MS)
         }
-    } catch (_: SecurityException) {
-        // Photo access can be revoked while the observer is registered.
     } finally {
         changes.close()
         if (registered) runCatching { resolver.unregisterContentObserver(observer) }
@@ -211,7 +270,8 @@ internal class ScreenshotWatcher(
     private val preview: (File) -> ByteArray? = ::screenshotPreview,
     private val visible: (String) -> Boolean = UniSyncBridge::visibleInWorkspace,
     private val wallClock: () -> Long = System::currentTimeMillis,
-    private val elapsedClock: () -> Long = SystemClock::elapsedRealtime
+    private val elapsedClock: () -> Long = SystemClock::elapsedRealtime,
+    private val status: (ScreenshotStatus) -> Unit = {}
 ) {
     private class Candidate(first: ScreenshotRow, private val firstSeenMs: Long) {
         var original = first
@@ -233,11 +293,10 @@ internal class ScreenshotWatcher(
 
         fun update(next: ScreenshotRow) {
             if (row == next) return
-            // A pending placeholder can have DATE_ADDED (seconds) but no DATE_TAKEN.
-            // Refine that estimate once, without letting a subsequent scroll edit
-            // overtake a copy made after we first saw this row.
-            if (original.takenMs <= 0 && saved == null && next.takenMs in original.captureMs..firstSeenMs) {
-                original = original.copy(takenMs = next.takenMs)
+            // Replace the pending insertion time with the first verified capture time, even if
+            // it is earlier. A later scrolling edit cannot move the capture past a newer copy.
+            if (original.pending && original.takenMs <= 0 && (!next.pending || next.takenMs in 1..firstSeenMs)) {
+                original = if (next.captureMs <= firstSeenMs) next else next.copy(takenMs = original.captureMs)
             }
             row = next
             reset()
@@ -270,8 +329,8 @@ internal class ScreenshotWatcher(
         if (Build.VERSION.SDK_INT >= 30) append(" AND ${Media.IS_TRASHED} = 0")
     }
     private val tracked = LinkedHashMap<Long, Candidate>(16, 0.75f, true)
-    private val captureOrder = compareBy(ScreenshotRow::captureMs, ScreenshotRow::generation, ScreenshotRow::id)
-    private var newest: ScreenshotRow? = null
+    private val captureOrder = compareBy<Candidate>({ it.original.captureMs }, { it.original.generation }, { it.original.id })
+    private var newest: Candidate? = null
     private var ownCopyMs = 0L
 
     private fun query(now: Long, id: Long? = null): List<ScreenshotRow>? {
@@ -303,12 +362,16 @@ internal class ScreenshotWatcher(
         if (!active()) return IDLE_SCAN_MS
         val now = wallClock()
         val rows = try {
-            query(now) ?: return IDLE_SCAN_MS
+            checkNotNull(query(now))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: SecurityException) {
             throw e
         } catch (_: RuntimeException) {
-            return IDLE_SCAN_MS
+            status(ScreenshotStatus.RETRYING)
+            return 2_000L
         }
+        status(ScreenshotStatus.WATCHING)
         val earliestSeconds = window.earliest(now, tracked = true) / 1000
         tracked.entries.removeAll { it.value.row.addedSeconds < earliestSeconds }
         val present = rows.map { row ->
@@ -316,17 +379,18 @@ internal class ScreenshotWatcher(
             if (prior != null && prior.sameInsertion(row)) prior.also { it.update(row) }
             else Candidate(row, now).also { tracked[row.id] = it }
         }
-        // A revision can change DATE_TAKEN. Keep its original position for clipboard ordering.
-        present.map(Candidate::original).maxWithOrNull(captureOrder)?.let { row ->
+        // A late insertion without a capture time must not block a completed screenshot.
+        val timed = present.asSequence().filterNot { it.original.pending && it.original.takenMs <= 0 }
+        timed.maxWithOrNull(captureOrder)?.let { candidate ->
             val previous = newest
-            if (previous == null || captureOrder.compare(row, previous) >= 0) newest = row
+            if (previous == null || captureOrder.compare(candidate, previous) >= 0) newest = candidate
         }
         val ready = present.filter { it.row.ready }
         // An OEM may update the bytes without touching any MediaStore column.
         // A collection-wide notification is a hint for the most recent shot.
         for (candidate in ready) {
             if (candidate.observed != null) continue
-            if (candidate.row.id in changedIds || (0L in changedIds && candidate.row.id == newest?.id)) {
+            if (candidate.row.id in changedIds || (0L in changedIds && candidate === newest)) {
                 candidate.reset()
             }
         }
@@ -374,7 +438,7 @@ internal class ScreenshotWatcher(
         // A screenshot taken during the previous one's settle period can precede our own write.
         // Never round a whole-second EXIF time forward over a more precise clipboard write.
         val cutoff = candidate.original.captureMs
-        candidate.row.id == newest?.id && LastLocalCopy.incomingWriteMs <= cutoff &&
+        candidate === newest && LastLocalCopy.incomingWriteMs <= cutoff &&
             (lastCopy <= cutoff || lastCopy == ownCopyMs)
     }
 
@@ -470,7 +534,7 @@ internal class ScreenshotWatcher(
 
         currentCoroutineContext().ensureActive()
         // Some keyboards cache the old bitmap even if the URI stays the same.
-        if (!copy || row.id != newest?.id || id.isNullOrBlank() || !active() || !visible(id)) return
+        if (!copy || candidate !== newest || id.isNullOrBlank() || !active() || !visible(id)) return
         synchronized(LastLocalCopy) {
             if (isCurrent(candidate) && active() && window.accepts(row, wallClock(), tracked = true)) {
                 context.writeOwnedClip(ClipData("Screenshot", arrayOf(mime), ClipData.Item(uri)))

@@ -32,7 +32,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -579,8 +578,7 @@ private fun InlineExpandedDrawer(
     onCopyFencedCode: () -> Unit,
     onTogglePin: () -> Unit,
     onShare: () -> Unit,
-    onOpenReceipts: () -> Unit,
-    onDelete: () -> Unit
+    onOpenReceipts: () -> Unit
 ) {
     val c = UniSyncTheme.colors
     val text = item.displayText()
@@ -1025,10 +1023,6 @@ private fun InlineExpandedDrawer(
                 iconSize = 18.dp
             )
         }
-        HorizontalDivider(color = c.border.subtle)
-        TextButton(onClick = onDelete, modifier = Modifier.heightIn(min = 48.dp)) {
-            Text("Delete", color = c.text.secondary)
-        }
     }
 }
 
@@ -1241,8 +1235,7 @@ fun ClipCard(
                 onCopyFencedCode = onCopyFencedCode,
                 onTogglePin = onTogglePin,
                 onShare = onShare,
-                onOpenReceipts = onOpenReceipts,
-                onDelete = onDelete
+                onOpenReceipts = onOpenReceipts
             )
         }
     }

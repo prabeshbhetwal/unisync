@@ -795,13 +795,13 @@ class CopiedStackTest {
     // Synthetic test doubles (ZERO real clipboard, ZERO disk, ZERO private data)
     // =========================================================================
 
-    private data class StagedRecord(
+    internal data class StagedRecord(
         val id: String,
         val plainTextOnly: Boolean,
         val isOtp: Boolean,
     )
 
-    private class FakeClipboardSink : StackClipboardSink {
+    internal class FakeClipboardSink : StackClipboardSink {
         val staged = mutableListOf<StagedRecord>()
         val joinedTexts = mutableListOf<String>()
         val messages = mutableListOf<String>()
@@ -839,7 +839,7 @@ class CopiedStackTest {
         }
     }
 
-    private class FakeHistorySource(
+    internal class FakeHistorySource(
         private val history: List<PasteItem>,
     ) : StackHistorySource {
         override suspend fun searchHistory(query: String, limit: Int): List<PasteItem> {
@@ -853,7 +853,7 @@ class CopiedStackTest {
     /**
      * In-memory fake mirroring `crates/unisync-ffi/src/workspace/stack.rs`'s exact JSON contract.
      */
-    private class FakeStackBackendTransport(clips: List<PasteItem>) : CopiedStackTransport {
+    internal class FakeStackBackendTransport(clips: List<PasteItem>) : CopiedStackTransport {
         private data class Entry(val entryId: String, val clipId: String, val enqueuedAtMs: Long)
         private data class Snapshot(
             val action: String,

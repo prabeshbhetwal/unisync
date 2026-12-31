@@ -49,6 +49,10 @@ class RelaySettingsTest {
     fun theSavedTokenIsOnlyReusedForTheSameServer() {
         val prefs = UniSyncPrefsState(context)
         assertTrue(saveRelay(prefs, "wss://relay.example/sync", "first-token", engine).ok)
+        assertFalse(saveRelay(prefs, " ", "", engine).ok)
+        assertTrue(prefs.hasRelayToken)
+        assertEquals("wss://relay.example/sync", prefs.relayUrl)
+        assertEquals(1, sent.size)
         assertTrue(saveRelay(prefs, "wss://RELAY.example:443/other", "", engine).ok)
         assertEquals("first-token", sent.last().second)
 

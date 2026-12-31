@@ -3,22 +3,28 @@ package org.unisync.android.service
 import android.Manifest
 import android.app.AlarmManager
 import android.app.ForegroundServiceStartNotAllowedException
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.database.MatrixCursor
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -36,6 +42,9 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
+import org.unisync.android.clipboard.FixtureProvider
+import org.unisync.android.clipboard.ScreenshotStatus
+import org.unisync.android.clipboard.registerProvider
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.theme.UniSyncPrefs
@@ -397,6 +406,62 @@ class BackgroundSurvivalTest {
     // -------------------------------------------------------------------------
     // 3. MulticastLock Retention on Screen-Off & Doze Reconnect Hygiene
     // -------------------------------------------------------------------------
+
+    @Test
+    @Suppress("DEPRECATION") // turnScreenOn also sends a broadcast, which would mask the missing-event case.
+    fun screenshotServiceRecoversAfterScreenOnWithoutUserPresentAndStopsWhenDisabled() {
+        val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
+        val power = shadowOf(context.getSystemService(PowerManager::class.java))
+        // Start asleep so READY cannot trigger an unlocked scan before the simulated screen-off.
+        power.setIsInteractive(false)
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.READ_MEDIA_IMAGES)
+        UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_SCREENSHOTS, true)
+        val queries = AtomicInteger()
+        registerProvider(context, object : FixtureProvider() {
+            override fun getType(uri: Uri) = "image/jpeg"
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?
+            ): MatrixCursor {
+                queries.incrementAndGet()
+                return MatrixCursor(requireNotNull(projection))
+            }
+        }, MediaStore.AUTHORITY)
+        fun awaitStatus(expected: ScreenshotStatus) = runBlocking {
+            withTimeout(5_000) { UniSyncForegroundService.screenshotStatus.first { it == expected } }
+        }
+        val controller = Robolectric.buildService(UniSyncForegroundService::class.java).create()
+        val service = controller.get()
+        try {
+            service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_OFF))
+            setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
+            service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_ON))
+            awaitStatus(ScreenshotStatus.WAITING_FOR_UNLOCK)
+            assertEquals(0, queries.get())
+            keyguard.setIsDeviceLocked(true)
+            power.setIsInteractive(true)
+            keyguard.setKeyguardLocked(true)
+            keyguard.setIsDeviceLocked(false)
+            Thread.sleep(250)
+            assertEquals(0, queries.get())
+            keyguard.setKeyguardLocked(false)
+            awaitStatus(ScreenshotStatus.WATCHING)
+            service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_USER_PRESENT))
+            assertEquals(ScreenshotStatus.WATCHING, UniSyncForegroundService.screenshotStatus.value)
+            assertEquals(1, queries.get())
+            service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_OFF))
+            awaitStatus(ScreenshotStatus.PAUSED)
+            service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_SCREEN_ON))
+            awaitStatus(ScreenshotStatus.WATCHING)
+            UniSyncPrefs.setBoolean(context, UniSyncPrefs.KEY_AUTOMATIC_CLIPBOARD_SYNC, false)
+            awaitStatus(ScreenshotStatus.PAUSED)
+            service.handleSystemBroadcastForTesting(Intent(Intent.ACTION_USER_PRESENT))
+            assertEquals(ScreenshotStatus.PAUSED, UniSyncForegroundService.screenshotStatus.value)
+            assertEquals(2, queries.get())
+        } finally {
+            controller.destroy()
+        }
+    }
 
     @Test
     fun multicastLockStaysHeldDuringScreenOffWhileTransferActiveAndDozeExitTriggersReconnect() {

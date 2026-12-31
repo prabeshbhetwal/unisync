@@ -21,9 +21,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,7 +71,7 @@ private fun channelIcon(channel: OtpChannel): ImageVector = when (channel) {
 /**
  * Bespoke OTP Smart Card for ephemeral verification codes:
  * service/channel badge, masked/unmasked monospace code with reveal toggle,
- * live countdown timer, and one-tap Copy, Burn, and "Not an OTP" feedback actions.
+ * live countdown timer, and a separate confirmation for copying and deleting.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -81,19 +81,19 @@ fun OtpClipCard(
     nowMs: Long,
     maskByDefault: Boolean,
     onCopyOtp: () -> Unit,
-    onBurnOtp: () -> Unit,
-    onDismissOtp: () -> Unit,
     onOpenDetail: () -> Unit,
     modifier: Modifier = Modifier,
-    onCopyAndBurnOtp: () -> Unit = onBurnOtp,
+    onCopyAndBurnOtp: (() -> Unit)? = null,
     receiptState: DeliveryReceiptState = DeliveryReceiptState.Local,
     onOpenReceipts: () -> Unit = {},
     expanded: Boolean = false,
-    onToggleExpand: () -> Unit = onCopyOtp
+    onToggleExpand: () -> Unit
 ) {
     val otp = item.otpInfo ?: return
     val c = UniSyncTheme.colors
     var revealed by remember(item.id, maskByDefault) { mutableStateOf(!maskByDefault) }
+    val canCopyAndDelete = item.codeCanBeBurned && onCopyAndBurnOtp != null
+    var confirmCopyAndDelete by remember(item.id, expanded, canCopyAndDelete) { mutableStateOf(false) }
     val remote = thisDeviceId != null && item.originDeviceId != thisDeviceId
     val serviceTitle = otp.serviceName?.takeIf { it.isNotBlank() } ?: "Verification code"
     val remainingSecs = otpRemainingSeconds(item.codeExpiresAtMs, nowMs)
@@ -112,14 +112,15 @@ fun OtpClipCard(
         append(", expires in ").append(countdownText)
     }
     val accessibilityActions = listOfNotNull(
-        CustomAccessibilityAction("Copy and delete") { onCopyAndBurnOtp(); true }.takeIf { item.codeCanBeBurned },
         CustomAccessibilityAction("Copy code") { onCopyOtp(); true },
+        CustomAccessibilityAction(if (expanded) "Fewer actions" else "More actions") { onToggleExpand(); true },
+        CustomAccessibilityAction("Copy and delete") { confirmCopyAndDelete = true; true }
+            .takeIf { expanded && canCopyAndDelete },
         CustomAccessibilityAction(if (revealed) "Hide code" else "Show code") {
             revealed = !revealed
             true
         },
         CustomAccessibilityAction("Delivery receipts") { onOpenReceipts(); true },
-        CustomAccessibilityAction("Dismiss") { onDismissOtp(); true },
         CustomAccessibilityAction("Details") { onOpenDetail(); true }
     )
     val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
@@ -268,7 +269,7 @@ fun OtpClipCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Button(
-                        onClick = if (item.codeCanBeBurned) onCopyAndBurnOtp else onCopyOtp,
+                        onClick = onCopyOtp,
                         shape = CircleShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = c.accent.solid,
@@ -277,34 +278,48 @@ fun OtpClipCard(
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Icon(
-                            if (item.codeCanBeBurned) UniSyncIcons.Burn else UniSyncIcons.Copy,
+                            UniSyncIcons.Copy,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.size(6.dp))
-                        Text(if (item.codeCanBeBurned) "Copy and delete" else "Copy code", style = MaterialTheme.typography.labelLarge)
+                        Text("Copy code", style = MaterialTheme.typography.labelLarge)
                     }
-                    if (expanded && item.codeCanBeBurned) {
-                        OutlinedButton(
-                            onClick = onCopyOtp,
-                            shape = CircleShape,
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Icon(UniSyncIcons.Copy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.size(6.dp))
-                            Text("Copy only", color = c.text.primary, style = MaterialTheme.typography.labelLarge)
-                        }
+                    TextButton(onClick = onToggleExpand, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(if (expanded) "Fewer actions" else "More actions", color = c.text.secondary)
                     }
+                    if (expanded) {
+                        UniSyncIconButton(UniSyncIcons.More, "Details", onOpenDetail)
+                    }
+                }
+                if (expanded && canCopyAndDelete) {
+                    HorizontalDivider(color = c.border.subtle)
                     TextButton(
-                        onClick = onDismissOtp,
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        onClick = { confirmCopyAndDelete = true },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     ) {
-                        Text("Dismiss", color = c.text.secondary, style = MaterialTheme.typography.labelLarge)
+                        Icon(UniSyncIcons.Delete, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(8.dp))
+                        Text("Copy and delete", color = c.status.danger.fg)
                     }
                 }
             }
         }
     }
+    if (expanded && confirmCopyAndDelete && item.codeCanBeBurned && onCopyAndBurnOtp != null) {
+        ConfirmCopyAndDeleteCode(onCopyAndBurnOtp) { confirmCopyAndDelete = false }
+    }
+}
+
+@Composable
+internal fun ConfirmCopyAndDeleteCode(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    ConfirmDialog(
+        title = "Copy and delete this code?",
+        text = "After copying, UniSync will permanently delete this code from this device and paired devices.",
+        confirmLabel = "Copy and delete code",
+        onConfirm = onConfirm,
+        onDismiss = onDismiss
+    )
 }
 
 private fun entityIcon(kind: DetectedEntityKind): ImageVector = when (kind) {

@@ -43,13 +43,32 @@ while the phone is unlocked. It checks for newly saved files whose names begin w
 **Screenshot**, including JPEG, PNG and WebP files up to 64 MiB. For images larger than
 16 MiB it saves the full file with a smaller preview for the phone. It skips existing
 photos and pauses when background sync or automatic clipboard sync is off. Switching
-off capture resets both choices. A receiving device's download rules still apply.
+off capture resets both choices. If the photo library omits the capture time,
+UniSync checks the timestamp in a standard Android or Samsung screenshot filename.
+An image with an unknown capture time or a time rounded to before unlock is skipped.
+A receiving device's download rules still apply.
+After unlock, the switch says **Watching for new screenshots** when the photo library
+is available. If capture is paused, check **Background sync**, **Automatic clipboard
+sync** and full photo access. Screenshots taken while paused stay out of Clips.
 
 For a scrolling screenshot, finish expanding the page and leave the phone unlocked
 while Android saves it. UniSync waits for the image to settle and watches for
 replacements for up to three minutes after capture. If the phone saves the first frame
 before you finish scrolling, both versions may appear. Tap the image or its magnifier
 to zoom in and check the full page.
+
+## Delete a clip
+
+Open **⋮** on a clip, scroll to **Delete clip** and check which devices are affected.
+Swipe and selection use the same confirmation. **Don’t ask again for single clips**
+applies only to ordinary unpinned clips. To restore the prompt, turn on **Settings →
+Clipboard & sync rules → Ask before deleting a clip**. Changing **Delete only on this
+device** also restores the prompt.
+
+Use **Undo** within 60 seconds in Clips or up to two minutes in Quick Shelf.
+Delete temporarily shared clips in their original Space. Undo applies only to the
+removal you made. It preserves any newer deletion from a paired device.
+Deleting a verification code permanently is a separate action and has no Undo.
 
 ## Send original images to a paired device
 

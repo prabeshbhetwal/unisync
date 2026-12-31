@@ -9,6 +9,7 @@ import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.ui.WorkspaceSummary
 
 /** Preserve selection order and never publish a partial set of attachments. */
 internal fun ClipActions.copyTogether(items: List<PasteItem>) {
@@ -55,20 +56,35 @@ internal fun ClipActions.pinTogether(
 }
 
 /** Removes the clips from the feed now. Undo restores all of them for 60 s. */
-internal fun ClipActions.deleteTogether(items: List<PasteItem>) {
-    if (items.isEmpty()) return
+internal fun ClipActions.deleteTogether(
+    items: List<PasteItem>, confirmed: Boolean, space: String?, onRemoved: () -> Unit, activeSpace: () -> String?
+) {
+    if (items.isEmpty() || activeSpace() != space) return
     confirmFeedback()
-    val undo = items.map { PendingDeletes.schedule(it.id, localOnlyDeletes) }
+    val offers = items.mapNotNull { item ->
+        PendingDeletes.schedule(item.id, localOnlyDeletes, confirmed, space)?.let { item.id to it }
+    }
     scope.launch {
+        val removed = offers.filter { (id, offer) ->
+            offer.removed.await() != null && PendingDeletes.pending.value[id] === offer
+        }
+        if (removed.isEmpty() || activeSpace() != space) return@launch
+        // A native Space switch can finish before the app bar receives the new summary.
+        val sameSpace = withContext(Dispatchers.IO) {
+            runCatching { WorkspaceSummary.from(UniSyncBridge.workspace("workspace.summary")).clipScope == space }
+                .getOrDefault(false)
+        }
+        if (!sameSpace || activeSpace() != space) return@launch
+        if (removed.size == items.size) onRemoved()
         snackbar.currentSnackbarData?.dismiss()
         val result = snackbar.showSnackbar(
-            message = if (items.size == 1) "Clip removed" else "${items.size} clips removed",
+            message = if (removed.size == 1) "Clip removed" else "${removed.size} clips removed",
             actionLabel = DELETE_UNDO_LABEL,
             duration = SnackbarDuration.Long
         )
-        if (result == SnackbarResult.ActionPerformed) {
+        if (result == SnackbarResult.ActionPerformed && activeSpace() == space) {
             confirmFeedback()
-            undo.forEach { it() }
+            removed.forEach { (id, offer) -> PendingDeletes.undo(id, offer) }
         }
     }
 }
@@ -83,7 +99,7 @@ internal fun OtpConfig.withSenderMuted(sender: String, muted: Boolean): OtpConfi
     return copy(suppressedSenders = if (muted) others + sender else others)
 }
 
-/** Stops later codes from this sender and dismisses this one. Settings lists muted senders. */
+/** Muting future alerts must preserve the current code’s masking and expiry. */
 internal fun ClipActions.muteOtpSender(item: PasteItem) {
     val sender = item.otpSender ?: return
     suspend fun setMuted(muted: Boolean): Boolean = withContext(Dispatchers.IO) {
@@ -99,7 +115,6 @@ internal fun ClipActions.muteOtpSender(item: PasteItem) {
             return@launch
         }
         confirmFeedback()
-        withContext(Dispatchers.IO) { runCatching { UniSyncBridge.dismissOtp(item.id) } }
         val result = snackbar.showClipResult(
             message = "Codes from $sender are muted",
             actionLabel = "Unmute",

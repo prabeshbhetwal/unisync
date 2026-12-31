@@ -38,6 +38,7 @@ internal fun saveRelay(
     enteredToken: String,
     configure: (String, String) -> JSONObject = UniSyncBridge::configureRelay
 ): RelayResult = synchronized(relayLock) {
+    if (url.isBlank()) return RelayResult(false, "Enter a relay address or choose Clear relay")
     val saved = prefs.readRelay()
     val keepsToken = enteredToken.isEmpty() && sameRelayServer(saved.url, url)
     if (!prefs.updateRelay(url, if (keepsToken) null else enteredToken)) {
@@ -71,7 +72,7 @@ internal fun clearRelay(
     engineRunning: Boolean? = null,
     configure: (String, String) -> JSONObject = UniSyncBridge::configureRelay
 ): RelayResult = synchronized(relayLock) {
-    prefs.updateRelay("", "")
+    if (!prefs.updateRelay("", "")) return RelayResult(false, "Couldn’t clear the saved relay")
     // Read under the lock: a start that is applying the relay must finish before this looks.
     val ok = !(engineRunning ?: engineMayRun()) || configured("", "", configure)
     if (ok) prefs.updateRelayActive(false)

@@ -464,6 +464,7 @@ class EveryButtonAuditTest {
                     .put("action", args.getString("action"))
                     .put("affected_count", 1)
                     .put("item_ids", JSONArray().put(args.optString("item_id", ITEM_TEXT_ID)))
+                    .put("undo_revisions", JSONObject().put(ITEM_TEXT_ID, JSONObject().put("revision", 99)))
                 else -> JSONObject()
             }
         }
@@ -509,7 +510,8 @@ class EveryButtonAuditTest {
         assertEquals(listOf(ITEM_TEXT_ID), controller.uiState.value.lastDeletedClipIds)
         controller.restoreDeletedClips()
         assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
-        assertTrue(calls.any { it.first == "shelf.clip.action" && it.second.getString("action") == "restore" })
+        assertTrue(calls.any { it.first == "shelf.clip.action" && it.second.getString("action") == "undo_delete" &&
+            it.second.getJSONObject("undo_revision").getInt("revision") == 99 })
 
         // OTP "Copy only" (burnOtp = false): copies sensitively, NEVER invokes burn_otp!
         calls.clear()
@@ -519,6 +521,7 @@ class EveryButtonAuditTest {
         assertEquals(Triple("482910", null, true), writes.single())
         val copyOnlyReq = calls.single { it.first == "shelf.clip.copy" }.second
         assertFalse(copyOnlyReq.getBoolean("burn_otp"))
+        assertTrue(calls.any { it.first == "shelf.clip.action" && it.second.optString("action") == "mark_otp_used" })
         assertTrue(calls.none { it.first == "shelf.clip.action" && it.second.optString("action") == "burn_otp" })
 
         // OTP "Copy and delete" (burnOtp = true): copies sensitively AND burns across the Circle!
@@ -548,10 +551,13 @@ class EveryButtonAuditTest {
 
     @Test
     fun pendingDeletesWindowAndClipPromotionMaintainCanonicalFeedOrder() {
-        val queue = PendingDeleteQueue(remove = { _, _ -> true }, restore = { true })
+        val queue = PendingDeleteQueue().apply {
+            engineDelete = { _, _, _, _ -> JSONObject() }
+            engineRestore = { _, _ -> true }
+        }
         val undo = queue.schedule(ITEM_TEXT_ID, localOnly = true)
         assertTrue(ITEM_TEXT_ID in queue.pending.value)
-        undo()
+        queue.undo(ITEM_TEXT_ID, undo)
         assertFalse(ITEM_TEXT_ID in queue.pending.value)
         queue.schedule(ITEM_TEXT_ID, localOnly = false)
         queue.schedule(ITEM_SECRET_ID, localOnly = false)
@@ -560,7 +566,7 @@ class EveryButtonAuditTest {
         assertTrue(queue.pending.value.isEmpty())
 
         // A removal the engine refuses must not leave the clip hidden.
-        val refused = PendingDeleteQueue(remove = { _, _ -> false }, restore = { true })
+        val refused = PendingDeleteQueue().apply { engineDelete = { _, _, _, _ -> null } }
         refused.schedule(ITEM_TEXT_ID, localOnly = false)
         val deadline = System.nanoTime() + 5_000_000_000L
         while (refused.pending.value.isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)

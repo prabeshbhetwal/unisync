@@ -13,19 +13,13 @@ mod mail;
 mod remote_control;
 pub(crate) mod share;
 mod shelf;
+pub(crate) use shelf::require_restorable;
 mod spaces;
 mod stack;
 mod teams;
 
 pub(crate) fn scope(engine: &UniSyncEngine) -> Option<SpaceId> {
-    let spaces = engine.get_spaces_state();
-    if !spaces.enabled {
-        None
-    } else if spaces.work_safe {
-        Some(SpaceId::Work)
-    } else {
-        spaces.active_scope.to_space_id()
-    }
+    engine.get_spaces_state().effective_space()
 }
 
 pub(crate) fn require_visible(engine: &UniSyncEngine, id: Uuid) -> Result<(), String> {

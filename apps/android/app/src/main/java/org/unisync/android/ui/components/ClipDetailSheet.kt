@@ -32,6 +32,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -493,12 +494,18 @@ fun ClipDetailSheet(
     onCopyCleanUrl: (() -> Unit)? = null,
     onRaiseDownloadLimit: (() -> Unit)? = null,
     initialImage: Int = 0,
+    deleteCodeAfterCopy: Boolean = false,
     workspaceActions: @Composable () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val kind = item.kind()
+    val burnOtp = onBurnOtp?.takeIf { item.codeCanBeBurned }
+    val deletesOnCopy = item.codeCanBeBurned && deleteCodeAfterCopy
+    var confirmCopyAndDelete by remember(item.id, deletesOnCopy) { mutableStateOf(false) }
+    var confirmCodeDeletion by remember(item.id, burnOtp != null) { mutableStateOf(false) }
+    var confirmRemoveLabel by remember(item.id, item.isOtp) { mutableStateOf(false) }
     val editable = kind == ClipKind.TEXT || kind == ClipKind.CODE || kind == ClipKind.RICH || kind == ClipKind.URL
-    val supportsPlainCopy = !item.isAttachment && (item.clipboardHtml != null || kind == ClipKind.RICH || kind == ClipKind.CODE)
+    val supportsPlainCopy = !item.isOtp && !item.isAttachment && (item.clipboardHtml != null || kind == ClipKind.RICH || kind == ClipKind.CODE)
     val edit = viewModel<ClipEditDraft>()
     val editing = editable && edit.isEditing(item.id)
     val needsFullText = remember(item.id, item.updatedMs) {
@@ -575,7 +582,7 @@ fun ClipDetailSheet(
                     )
                 }
                 DeliveryReceiptBadge(state = receiptState, onClick = onOpenReceipts)
-                UniSyncIconButton(
+                if (!item.isOtp) UniSyncIconButton(
                     icon = UniSyncIcons.Pin,
                     contentDescription = if (item.isPinned) "Unpin" else "Pin",
                     onClick = onTogglePin,
@@ -642,19 +649,32 @@ fun ClipDetailSheet(
                 }
             } else {
                 Button(
-                    onClick = onCopy,
+                    onClick = if (deletesOnCopy) ({ confirmCopyAndDelete = true }) else onCopy,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp),
                     shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = c.accent.solid,
-                        contentColor = c.accent.onSolid
-                    )
+                    colors = if (deletesOnCopy) {
+                        ButtonDefaults.buttonColors(c.surface.overlay, c.status.danger.fg)
+                    } else {
+                        ButtonDefaults.buttonColors(c.accent.solid, c.accent.onSolid)
+                    }
                 ) {
                     Icon(UniSyncIcons.Copy, null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
-                    Text(if (item.isAttachment) "Copy ${kind.label.lowercase()}" else "Copy")
+                    Text(when {
+                        deletesOnCopy -> "Copy and delete"
+                        item.isOtp -> "Copy code"
+                        item.isAttachment -> "Copy ${kind.label.lowercase()}"
+                        else -> "Copy"
+                    })
+                }
+                if (deletesOnCopy) {
+                    Text(
+                        "Your settings delete this code after copying.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.text.secondary
+                    )
                 }
                 if (kind == ClipKind.URL && hasTrackingParams(fullText)) {
                     OutlinedButton(
@@ -706,27 +726,16 @@ fun ClipDetailSheet(
                     AttachmentControls(item, attachmentRequest, onRequestAttachment, onRaiseDownloadLimit)
                 }
                 org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
-                if (item.isOtp && onDismissOtp != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (onBurnOtp != null) OutlinedButton(
-                            onClick = onBurnOtp,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                            shape = CircleShape
-                        ) {
-                            Icon(UniSyncIcons.Burn, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.size(8.dp))
-                            Text("Delete code", color = c.status.danger.fg)
-                        }
+                if (item.isOtp) {
+                    if (onDismissOtp != null) {
                         OutlinedButton(
-                            onClick = onDismissOtp,
+                            onClick = { confirmRemoveLabel = true },
                             modifier = Modifier
-                                .weight(1f)
+                                .fillMaxWidth()
                                 .heightIn(min = 48.dp),
                             shape = CircleShape
                         ) {
-                            Text("Dismiss", color = c.text.secondary)
+                            Text("Remove code label", color = c.text.secondary)
                         }
                     }
                     if (onMuteOtpSender != null) {
@@ -736,8 +745,9 @@ fun ClipDetailSheet(
                         ) { Text("Mute this sender", color = c.text.secondary) }
                     }
                 }
+                HorizontalDivider(color = c.border.subtle)
                 OutlinedButton(
-                    onClick = onDelete,
+                    onClick = if (burnOtp != null) ({ confirmCodeDeletion = true }) else onDelete,
                     border = BorderStroke(1.dp, c.status.danger.fg.copy(alpha = 0.35f)),
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = c.status.danger.fg,
@@ -749,10 +759,31 @@ fun ClipDetailSheet(
                 ) {
                     Icon(UniSyncIcons.Delete, null, tint = c.status.danger.fg, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
-                    Text("Delete", color = c.status.danger.fg)
+                    Text(if (burnOtp != null) "Delete code" else "Delete clip", color = c.status.danger.fg)
                 }
             }
             Spacer(Modifier.height(8.dp))
+        }
+        if (confirmCopyAndDelete && deletesOnCopy) {
+            ConfirmCopyAndDeleteCode(onCopy) { confirmCopyAndDelete = false }
+        }
+        if (confirmCodeDeletion && burnOtp != null) {
+            ConfirmDialog(
+                title = "Delete this code?",
+                text = "UniSync will permanently delete this code from this device and paired devices.",
+                confirmLabel = "Delete permanently",
+                onConfirm = burnOtp,
+                onDismiss = { confirmCodeDeletion = false }
+            )
+        }
+        if (confirmRemoveLabel && onDismissOtp != null) {
+            ConfirmDialog(
+                title = "Remove code label?",
+                text = "The text will appear as a regular clip without code masking or automatic expiry on your devices.",
+                confirmLabel = "Remove label",
+                onConfirm = onDismissOtp,
+                onDismiss = { confirmRemoveLabel = false }
+            )
         }
     }
 }

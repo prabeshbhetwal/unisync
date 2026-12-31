@@ -86,7 +86,7 @@ class QuickShelfScreenTest {
     private data class ClipboardWrite(val text: String, val html: String?, val sensitive: Boolean)
 
     private class FakeTransport(
-        private val handler: (operation: String, args: JSONObject) -> JSONObject
+        private val handler: suspend (operation: String, args: JSONObject) -> JSONObject
     ) : ShelfWorkspaceTransport {
         val calls = mutableListOf<RecordedCall>()
 
@@ -523,6 +523,9 @@ class QuickShelfScreenTest {
         val clipboardWrites = mutableListOf<ClipboardWrite>()
         val feedbackLog = mutableListOf<Pair<String, Boolean>>()
         var pinnedState = false
+        var restoredOnPeer: String? = null
+        var changedOnPeer: String? = null
+        var switchToTeam: (suspend () -> Unit)? = null
 
         val transport = FakeTransport { op, args ->
             when (op) {
@@ -562,13 +565,26 @@ class QuickShelfScreenTest {
                         .put("burned", false)
                         .put("primary_type", "Text")
                 }
+                "workspace.visible" -> JSONObject().put("visible", args.getString("item_id") == restoredOnPeer)
                 "shelf.clip.action" -> {
                     val action = args.getString("action")
+                    if (action == "undo_delete") {
+                        assertEquals(args.getString("item_id"), args.getJSONObject("undo_revision").getString("key"))
+                        if (args.optString("item_id") == restoredOnPeer) error("Already restored")
+                        switchToTeam?.invoke()
+                    }
+                    val ids = args.optJSONArray("item_ids") ?: JSONArray(listOf(args.optString("item_id", TEAM_ITEM_1)))
+                    val revisions = JSONObject()
+                    for (i in 0 until ids.length()) {
+                        val id = ids.getString(i)
+                        revisions.put(id, JSONObject().put("key", id))
+                    }
                     JSONObject()
                         .put("ok", true)
                         .put("action", action)
-                        .put("affected_count", 1)
-                        .put("item_ids", args.optJSONArray("item_ids") ?: JSONArray(listOf(args.optString("item_id", TEAM_ITEM_1))))
+                        .put("affected_count", if (action == "undo_delete" && args.optString("item_id") == changedOnPeer) 0 else ids.length())
+                        .put("item_ids", ids)
+                        .put("undo_revisions", revisions)
                         .put("expires_at_ms", if (action == "bridge_space") 1_700_000_900_000L else JSONObject.NULL)
                         .put("confirmed_count", if (action == "sync_to_peer") 1 else JSONObject.NULL)
                 }
@@ -594,6 +610,8 @@ class QuickShelfScreenTest {
         assertTrue(pinResp!!.pinned)
 
         // Batch pin
+        controller.toggleSelectClip(CLIP_OTP)
+        assertTrue(controller.uiState.value.selectedClipIds.isEmpty())
         controller.toggleSelectClip(CLIP_WORK_TEXT)
         controller.toggleSelectClip(CLIP_PERSONAL_URL)
         assertEquals(2, controller.uiState.value.selectedClipIds.size)
@@ -623,10 +641,21 @@ class QuickShelfScreenTest {
         assertEquals(listOf(CLIP_WORK_TEXT), controller.uiState.value.lastDeletedClipIds)
         controller.restoreDeletedClips()
         assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
-        assertEquals("restore", transport.calls.last { it.operation == "shelf.clip.action" }.args.getString("action"))
+        assertEquals("undo_delete", transport.calls.last { it.operation == "shelf.clip.action" }.args.getString("action"))
         controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true)
         controller.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = true)
         assertEquals(listOf(CLIP_PERSONAL_URL, CLIP_WORK_TEXT), controller.uiState.value.lastDeletedClipIds)
+
+        controller.selectTab(TAB_TEAM)
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
+        controller.selectTab(TAB_ALL)
+        assertEquals(listOf(CLIP_PERSONAL_URL, CLIP_WORK_TEXT), controller.uiState.value.lastDeletedClipIds)
+
+        restoredOnPeer = CLIP_PERSONAL_URL
+        controller.restoreDeletedClips()
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
+        assertEquals("Restored 1. 1 already in Clips." to false, feedbackLog.last())
+        restoredOnPeer = null
 
         // A removal the engine may have cleaned up already must not block Undo for a later one.
         var clock = 0L
@@ -636,15 +665,32 @@ class QuickShelfScreenTest {
         clock = 60_000L
         late.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = true)
         clock = 130_000L
+        assertEquals(50, late.expireUndoOffers())
+        assertEquals(listOf(CLIP_WORK_TEXT), late.uiState.value.lastDeletedClipIds)
         late.restoreDeletedClips()
         val lateUndo = transport.calls.last { it.operation == "shelf.clip.action" }.args
-        assertEquals("restore", lateUndo.getString("action"))
+        assertEquals("undo_delete", lateUndo.getString("action"))
         assertEquals(CLIP_WORK_TEXT, lateUndo.getString("item_id"))
 
         controller.deleteClips(listOf(CLIP_WORK_TEXT, CLIP_PERSONAL_URL), localOnly = true)
         val batchDelete = transport.calls.last { it.operation == "shelf.clip.action" }.args
+        assertEquals("delete_for_undo", batchDelete.getString("action"))
+        assertEquals("both", batchDelete.getString("expected_scope"))
         assertTrue(batchDelete.getBoolean("local_only"))
         assertEquals(2, batchDelete.getJSONArray("item_ids").length())
+        val beforeSwitch = transport.calls.count { it.args.optString("action") == "undo_delete" }
+        switchToTeam = {
+            controller.selectTab(TAB_TEAM)
+            controller.selectTab(TAB_ALL)
+        }
+        controller.restoreDeletedClips()
+        assertEquals(beforeSwitch + 1, transport.calls.count { it.args.optString("action") == "undo_delete" })
+        switchToTeam = null
+        assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
+        changedOnPeer = CLIP_PERSONAL_URL
+        controller.restoreDeletedClips()
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
+        assertTrue(feedbackLog.last().second)
         controller.deleteClips(listOf(CLIP_WORK_TEXT), localOnly = false)
         assertFalse(transport.calls.last { it.operation == "shelf.clip.action" }.args.getBoolean("local_only"))
 
@@ -657,7 +703,7 @@ class QuickShelfScreenTest {
         controller.setClipTags(CLIP_WORK_TEXT, listOf("release", "  notes ", "release"))
 
         val actionOps = transport.calls.filter { it.operation == "shelf.clip.action" }.map { it.args.getString("action") }
-        assertTrue(actionOps.containsAll(listOf("delete", "restore", "move_space", "bridge_space", "sync_to_peer", "keep_offline", "edit_text", "set_tags")))
+        assertTrue(actionOps.containsAll(listOf("delete_for_undo", "undo_delete", "move_space", "bridge_space", "sync_to_peer", "keep_offline", "edit_text", "set_tags")))
         val tagsCall = transport.calls.last { it.operation == "shelf.clip.action" && it.args.getString("action") == "set_tags" }
         assertEquals(2, tagsCall.args.getJSONArray("tags").length())
 
@@ -703,7 +749,8 @@ class QuickShelfScreenTest {
                     .put("ok", true)
                     .put("action", args.getString("action"))
                     .put("affected_count", 1)
-                    .put("item_ids", JSONArray(listOf(TEAM_ITEM_1)))
+                    .put("item_ids", JSONArray(listOf(args.getString("item_id"))))
+                    .put("undo_revisions", JSONObject().put(args.getString("item_id"), JSONObject()))
                 else -> JSONObject()
             }
         }
@@ -752,6 +799,23 @@ class QuickShelfScreenTest {
         val refreshed = controller.refreshSpaces()
         assertEquals(ShelfSpaceScope.PERSONAL, refreshed?.effectiveScope)
         assertEquals(before + 1, transport.calls.count { it.operation == "shelf.state" })
+
+        val beforeStale = transport.calls.size
+        assertNull(controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true, space = ShelfSpaceScope.WORK))
+        assertEquals(beforeStale, transport.calls.size)
+        controller.deleteClips(listOf(CLIP_PERSONAL_URL), localOnly = true, confirmed = false)
+        val unconfirmed = transport.calls.last { it.operation == "shelf.clip.action" }.args
+        assertEquals("delete_unconfirmed", unconfirmed.getString("action"))
+        assertEquals("personal", unconfirmed.getString("expected_scope"))
+        assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
+        controller.setSpaces(activeScope = ShelfSpaceScope.WORK)
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
+        controller.restoreDeletedClips()
+        assertFalse(transport.calls.any { it.args.optString("action") == "undo_delete" })
+        controller.setSpaces(activeScope = ShelfSpaceScope.PERSONAL)
+        assertEquals(listOf(CLIP_PERSONAL_URL), controller.uiState.value.lastDeletedClipIds)
+        controller.restoreDeletedClips()
+        assertTrue(controller.uiState.value.lastDeletedClipIds.isEmpty())
     }
 
     // -------------------------------------------------------------------------

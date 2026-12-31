@@ -12,28 +12,20 @@ import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.UniSyncBridge
-import org.unisync.android.nativebridge.codeUseMessage
-import org.unisync.android.nativebridge.codeWasBurned
-import org.unisync.android.ui.theme.UniSyncPrefs
 
-/**
- * Handles Copy Code and Burn notification actions for ephemeral synced OTP alerts.
- */
+/** A notification copy never authorizes deletion. Old burn intents are ignored. */
 class OtpNotificationActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
-        val action = intent?.action ?: return
+        if (intent?.action != ACTION_COPY_OTP) return
         val itemId = intent.getStringExtra(EXTRA_ITEM_ID)?.takeIf { it.isNotBlank() } ?: return
         val notifId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, OtpNotificationManager.notificationIdFor(itemId))
         val appContext = context.applicationContext
 
-        if (action != ACTION_COPY_OTP && action != ACTION_BURN_OTP) return
         if (notifId != OtpNotificationManager.notificationIdFor(itemId)) return
         val pending = goAsync()
         scope.launch {
             try {
-                val copy = action == ACTION_COPY_OTP
-                val burnWanted = !copy || UniSyncPrefs.otpBurnAfterPaste(appContext)
                 // An immutable notification can outlive a Space, the clip or the engine.
                 val codes = runCatching { UniSyncBridge.listActiveOtps() }.getOrNull()
                 val item = codes?.firstOrNull { it.id == itemId }
@@ -42,18 +34,11 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
                 if (!runCatching { UniSyncBridge.visibleInWorkspace(itemId) }.getOrDefault(false)) {
                     return@launch say(appContext, "This code isn’t available in the current Space")
                 }
-                if (copy && !withContext(Dispatchers.Main) { copyCode(appContext, item) }) {
+                if (!withContext(Dispatchers.Main) { copyCode(appContext, item) }) {
                     return@launch say(appContext, "This code has expired")
                 }
-                val burn = burnWanted && item.codeCanBeBurned
-                if (!copy && !burn) return@launch say(appContext, "This was copied text, so it stays in your history")
-                val burned = codeWasBurned(runCatching { UniSyncBridge.consumeOtp(itemId, burn = burn) }.getOrNull())
-                val text = when {
-                    copy -> codeUseMessage("copied", burn, burned)
-                    burned -> "Verification code deleted"
-                    else -> "Couldn’t delete this code"
-                }
-                say(appContext, text)
+                val marked = runCatching { UniSyncBridge.markOtpUsed(itemId) }.isSuccess
+                say(appContext, if (marked) "Code copied" else "Code copied. Couldn’t mark it as used.")
             } finally {
                 OtpNotificationManager.cancel(appContext, itemId, notifId)
                 pending?.finish()
@@ -73,7 +58,6 @@ class OtpNotificationActionReceiver : BroadcastReceiver() {
         }
 
         const val ACTION_COPY_OTP = "org.unisync.android.action.COPY_OTP"
-        const val ACTION_BURN_OTP = "org.unisync.android.action.BURN_OTP"
         const val EXTRA_ITEM_ID = "org.unisync.android.extra.OTP_ITEM_ID"
         const val EXTRA_NOTIFICATION_ID = "org.unisync.android.extra.OTP_NOTIFICATION_ID"
 

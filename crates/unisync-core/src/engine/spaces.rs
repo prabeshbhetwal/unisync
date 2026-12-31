@@ -158,6 +158,16 @@ pub struct SpacesState {
 static SPACES_REVISION: AtomicU64 = AtomicU64::new(0);
 
 impl SpacesState {
+    pub fn effective_space(&self) -> Option<SpaceId> {
+        if !self.enabled {
+            None
+        } else if self.work_safe {
+            Some(SpaceId::Work)
+        } else {
+            self.active_scope.to_space_id()
+        }
+    }
+
     /// Call while holding the Spaces write lock, after the change.
     fn mark_changed(&mut self) {
         self.revision = SPACES_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
@@ -819,14 +829,7 @@ impl UniSyncEngine {
     /// A bridge may be valid for replication while Work Safe still hides its source.
     pub fn item_in_active_space(&self, item_id: Uuid) -> Result<bool, EngineError> {
         let state = self.get_spaces_state();
-        if !state.enabled {
-            return Ok(true);
-        }
-        let target = if state.work_safe {
-            SpaceId::Work
-        } else if let Some(space) = state.active_scope.to_space_id() {
-            space
-        } else {
+        let Some(target) = state.effective_space() else {
             return Ok(true);
         };
         let Some((source, _)) = self.storage.get_item_space(item_id)? else {

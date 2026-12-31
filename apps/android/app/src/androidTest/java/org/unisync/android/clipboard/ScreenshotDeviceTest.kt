@@ -43,6 +43,9 @@ import java.net.DatagramSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
 
@@ -91,7 +94,9 @@ class ScreenshotDeviceTest {
         val resolver = context.contentResolver
         val values = ContentValues().apply { put(Media.IS_PENDING, 1) }
         val uri = if (replace == null) {
-            values.put(Media.DISPLAY_NAME, "Screenshot_${UUID.randomUUID()}.${file.extension}")
+            // MediaStore can discard DATE_TAKEN on close. Mirror Samsung's name with second precision.
+            val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT))
+            values.put(Media.DISPLAY_NAME, "Screenshot_${stamp}_${UUID.randomUUID()}.${file.extension}")
             values.put(Media.MIME_TYPE, mimeForName(file.name))
             values.put(Media.RELATIVE_PATH, "Pictures/Screenshots/")
             values.put(Media.DATE_TAKEN, System.currentTimeMillis())
@@ -162,6 +167,8 @@ class ScreenshotDeviceTest {
             publish(imageFile(dir, 64)) // Pre-existing screenshot must stay out of history.
             val watcher = launch(start = CoroutineStart.UNDISPATCHED) { watchScreenshots(context) { true } }
             val originals = try {
+                // Use a capture second strictly after the consent boundary, even without EXIF.
+                delay(1_000L - System.currentTimeMillis() % 1_000L)
                 publish(first)
                 // Expose a second row as complete while the writer is still finishing the PNG.
                 val secondUri = publish(partial)
@@ -190,10 +197,10 @@ class ScreenshotDeviceTest {
                     assertEquals(pinned, updated.isPinned)
                     assertEquals(firstClip.copiedMs, updated.copiedMs)
                 }
-                val undo = PendingDeletes.schedule(firstClip.id, localOnly = false)
+                val removal = checkNotNull(PendingDeletes.schedule(firstClip.id, localOnly = false))
                 withTimeout(10_000) {
                     while (UniSyncBridge.searchItems().any { it.id == firstClip.id }) delay(50)
-                    undo()
+                    PendingDeletes.undo(firstClip.id, removal)
                     while (UniSyncBridge.searchItems().none { it.id == firstClip.id }) delay(50)
                 }
                 val history = UniSyncBridge.searchItems()

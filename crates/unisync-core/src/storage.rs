@@ -4498,13 +4498,25 @@ impl Storage {
 
     /// Restores a locally-only deleted item immediately (used for 60s Undo window).
     pub fn restore_local_only_deleted(&self, item_id: Uuid) -> Result<bool, StorageError> {
+        self.restore_local_deletion(item_id, None, None)
+    }
+
+    pub(crate) fn restore_local_deletion(
+        &self,
+        item_id: Uuid,
+        expected_ms: Option<i64>,
+        space: Option<SpaceId>,
+    ) -> Result<bool, StorageError> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let id_str = item_id.to_string();
         let raw: Option<Vec<u8>> = tx
             .query_row(
-                "SELECT record_cbor FROM paste_items WHERE id = ?1 AND local_only_deleted = 1",
-                params![&id_str],
+                "SELECT record_cbor FROM paste_items WHERE id = ?1 AND local_only_deleted = 1
+                   AND (?2 IS NULL OR (deleted_at_ms = ?2 AND is_deleted = 0
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)
+                   AND (?4 IS NULL OR space_id = ?4)))",
+                params![&id_str, expected_ms, now_unix_ms() as i64, space.map(|s| s.as_u8())],
                 |r| r.get(0),
             )
             .optional()?;
@@ -7076,6 +7088,59 @@ mod tests {
         let record = storage.accept_replica(&state, None).unwrap().0.unwrap().0;
         assert!(record.is_pinned);
         assert_eq!(record.id, id);
+    }
+
+    #[test]
+    fn undo_does_not_resurrect_a_scrubbed_legacy_record() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        let mut record = make_text_record(origin, "legacy", now, 0);
+        record.is_deleted = true;
+        {
+            let mut conn = storage.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            replication::scrub_tombstone(&tx, &mut record).unwrap();
+            write_paste_row(&tx, &record, &[]).unwrap();
+            assert!(replica_state(&tx, record.id).unwrap().is_none());
+            tx.commit().unwrap();
+        }
+        let restore = PasteMutation::Restore { item_id: record.id, hlc: HlcTimestamp::new(now, 1, origin) };
+        assert!(!storage.undo_synced_deletion(&restore, record.updated_hlc, None).unwrap());
+        assert!(storage.get_item(record.id).unwrap().unwrap().is_deleted);
+    }
+
+    #[test]
+    fn mobile_undo_rejects_expired_and_purged_rows_in_the_write_transaction() {
+        let storage = Storage::open_in_memory(&[1; 32]).unwrap();
+        let origin = DeviceId([1; 16]);
+        let now = now_unix_ms();
+        for local_only in [true, false] {
+            let record = make_text_record(origin, "temporary", now, 0);
+            let item_id = record.id;
+            let space = Some(SpaceId::Personal);
+            storage.insert_paste_in_space(&record, SpaceId::Personal, false, &[], true).unwrap();
+            let hlc = HlcTimestamp::new(now, 1, origin);
+            let delete = PasteMutation::Delete { item_id, hlc };
+            assert!(storage.delete_for_undo(&delete, local_only, false, space, now as i64).unwrap());
+            let undo = || {
+                if local_only {
+                    storage.restore_local_deletion(item_id, Some(now as i64), space)
+                } else {
+                    let restore = PasteMutation::Restore { item_id, hlc: HlcTimestamp::new(now, 2, origin) };
+                    storage.undo_synced_deletion(&restore, hlc, space)
+                }
+            };
+            // Move the expiry through the cutoff without relying on a wall-clock sleep.
+            storage.conn.lock().unwrap().execute(
+                "UPDATE paste_items SET expires_at_ms = 1 WHERE id = ?1", [item_id.to_string()],
+            ).unwrap();
+            assert!(!undo().unwrap());
+            storage.conn.lock().unwrap().execute(
+                "DELETE FROM paste_items WHERE id = ?1", [item_id.to_string()],
+            ).unwrap();
+            assert!(!undo().unwrap());
+        }
     }
 
     #[test]

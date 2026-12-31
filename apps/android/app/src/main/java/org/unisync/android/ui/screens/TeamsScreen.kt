@@ -67,6 +67,7 @@ import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.components.announced
+import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PillStyle
 import org.unisync.android.ui.components.QrCodeCard
 import org.unisync.android.ui.components.SectionLabel
@@ -344,7 +345,7 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                                 submit(TeamCommand("leave", team.target().put("dissolve", false), "Left team on this device",
                                     "Leave on this device",
                                     "Leave ${team.titleText} on this device? Other devices stay in the team. Unpromoted Team Inbox items here will be deleted. Personal copies stay.", true))
-                            }, enabled = enabled) { Text("Leave on this device") }
+                            }, enabled = enabled) { Text("Leave on this device", color = MaterialTheme.colorScheme.error) }
                         }
                         if (host) {
                             TextButton(onClick = {
@@ -366,16 +367,14 @@ fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         }
     }
     if (foreground) confirmation?.let { cmd ->
-        AlertDialog(
-            onDismissRequest = { confirmation = null },
-            title = { Text(cmd.confirm.orEmpty()) },
-            text = { Text(cmd.detail) },
-            confirmButton = {
-                TextButton(onClick = { confirmation = null; run(cmd) }, enabled = enabled) {
-                    Text(cmd.confirm.orEmpty(), color = if (cmd.destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } },
+        ConfirmDialog(
+            title = cmd.confirm.orEmpty(),
+            text = cmd.detail,
+            confirmLabel = cmd.confirm.orEmpty(),
+            destructive = cmd.destructive,
+            enabled = enabled,
+            onDismiss = { confirmation = null },
+            onConfirm = { run(cmd) },
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
         )
     }

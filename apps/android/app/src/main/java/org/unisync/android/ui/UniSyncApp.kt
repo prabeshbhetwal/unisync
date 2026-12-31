@@ -47,7 +47,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -104,6 +103,7 @@ import org.unisync.android.ui.screens.NearbyPairingDialog
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.components.ClipDeletion
 import org.unisync.android.ui.components.ClipDragGhost
 import org.unisync.android.ui.components.DockNavigationLogic
 import org.unisync.android.ui.components.DockTab
@@ -136,6 +136,7 @@ import org.unisync.android.ui.state.ClipFilter
 import org.unisync.android.ui.state.DropTarget
 import org.unisync.android.ui.state.DropTargetKind
 import org.unisync.android.ui.state.FileAction
+import org.unisync.android.ui.state.DELETE_UNDO_LABEL
 import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.state.UniSyncHaptics
 import org.unisync.android.ui.state.buildE2eeChip
@@ -330,7 +331,6 @@ private fun MainScaffold(
     DisposableEffect(dropState) {
         onDispose { dropState.endDrag() }
     }
-    var confirmPinned by remember { mutableStateOf(emptyList<PasteItem>()) }
 
     val clipboardListState = rememberLazyListState()
     val sendListState = rememberLazyListState()
@@ -425,6 +425,16 @@ private fun MainScaffold(
         }
     }
 
+    val clipScope = summary.clipScope
+    val localOnly = prefs.localOnlyDeletes
+    val deletion = remember(actions, tab, page, summary.space, clipScope, localOnly) {
+        ClipDeletion(prefs, isCurrent = { summary.clipScope == clipScope && prefs.localOnlyDeletes == localOnly }) { clips, confirmed, onRemoved ->
+            actions.deleteTogether(clips, confirmed, clipScope, onRemoved) { summary.clipScope }
+            clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
+            if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
+        }
+    }
+
     if (fileChoices.isNotEmpty()) {
         AlertDialog(
             onDismissRequest = { fileChoices = emptyList() },
@@ -469,6 +479,10 @@ private fun MainScaffold(
     }
     val bridgeRelayActive by UniSyncBridge.relayConfigured.collectAsState()
     val pending by PendingDeletes.pending.collectAsState()
+    val undoable = pending.filterValues { it.space == summary.clipScope }
+    LaunchedEffect(summary.space) {
+        snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel == DELETE_UNDO_LABEL }?.dismiss()
+    }
     var query by rememberSaveable { mutableStateOf("") }
     var pinnedOnly by rememberSaveable { mutableStateOf(false) }
     var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -558,7 +572,7 @@ private fun MainScaffold(
 
     UpgradeGuide(
         blocked = status == null || status?.nearbyPairing?.incoming == true || showEncryption ||
-            fileChoices.isNotEmpty() || confirmPinned.isNotEmpty(),
+            fileChoices.isNotEmpty() || deletion.confirming,
         onOpenSettings = { onTabChange(AppTab.SETTINGS) }
     )
 
@@ -714,7 +728,7 @@ private fun MainScaffold(
     val hasActiveOtps = items.any { it.isOtp }
 
     // Relative times tick every 30 s; every second while an undo countdown or live OTP timer is visible.
-    val fastTick = pending.isNotEmpty() || hasActiveOtps || history.hasGrants
+    val fastTick = undoable.isNotEmpty() || hasActiveOtps || history.hasGrants
     LaunchedEffect(fastTick) {
         while (true) {
             delay(if (fastTick) 1_000L else 30_000L)
@@ -781,7 +795,7 @@ private fun MainScaffold(
 
 
     val activeOtpCount = visibleItems.count { it.isOtp }
-    val secondsLeft = pending.values.maxOrNull()?.let { ((it - nowMs) / 1000L).toInt() } ?: 0
+    val secondsLeft = undoable.values.minOfOrNull { it.deadlineMs }?.let { ((it - nowMs + 999) / 1000L).toInt().coerceIn(0, 60) } ?: 0
     val dockTab = dockTabFor(tab, filter)
     val dropTargets = remember(status?.peers) {
         status?.peers.orEmpty()
@@ -790,48 +804,7 @@ private fun MainScaffold(
             .plus(DropTarget(DropTargetKind.PASTE_QUEUE, "Paste Queue"))
     }
 
-    fun requestDelete(clips: List<PasteItem>) {
-        if (clips.any { it.isPinned }) {
-            confirmPinned = clips
-        } else {
-            actions.deleteTogether(clips)
-            clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
-            if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
-        }
-    }
-
-    confirmPinned.takeIf { it.isNotEmpty() }?.let { clips ->
-        val pinnedCount = clips.count { it.isPinned }
-        AlertDialog(
-            onDismissRequest = { confirmPinned = emptyList() },
-            containerColor = c.surface.floating,
-            titleContentColor = c.text.primary,
-            textContentColor = c.text.secondary,
-            shape = RoundedCornerShape(16.dp),
-            title = { Text(if (clips.size == 1) "Delete pinned clip?" else "Delete ${clips.size} clips?") },
-            text = {
-                val where = if (actions.localOnlyDeletes) "this device" else "all your paired devices"
-                Text(
-                    if (clips.size == 1) "It will disappear from $where. You can undo for 60 seconds."
-                    else "$pinnedCount pinned. They will disappear from $where. You can undo for 60 seconds."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmPinned = emptyList()
-                        actions.deleteTogether(clips)
-                        clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
-                        if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = c.status.danger.fg)
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmPinned = emptyList() }) { Text("Cancel") }
-            }
-        )
-    }
+    deletion.Confirmation(visibleItems, PendingDeletes.windowMs / 1000)
 
     // Confirm before sending dragged clips to a paired device; cancel keeps the selection.
     dropState.pendingConfirm?.let { target ->
@@ -943,7 +916,7 @@ private fun MainScaffold(
                                 onCopySelected = { actions.copyTogether(selectedClips) },
                                 onShareSelected = { share.open(selectedClips, fromSelection = true) },
                                 onSetPinnedSelected = { actions.pinTogether(selectedClips, it) },
-                                onDeleteSelected = { requestDelete(selectedClips) },
+                                onDeleteSelected = { deletion.request(selectedClips) },
                                 onSendSelectedTo = ::onDropTarget,
                                 onSendSelectedToTeam = {
                                     val ids = selectedClips.joinToString(",") { it.id }
@@ -1047,11 +1020,14 @@ private fun MainScaffold(
                                         loadFailed = history.failed,
                                         hasMore = history.hasMore,
                                         onLoadMore = { scope.launch { history.load(append = history.hasMore && !history.failed) } },
-                                        pendingRemovalCount = pending.values.count { it > nowMs },
+                                        pendingRemovalCount = undoable.values.count { it.deadlineMs > nowMs },
                                         pendingSecondsLeft = secondsLeft,
                                         nowMs = nowMs,
                                         actions = actions,
-                                        onUndoRemovals = PendingDeletes::undoAll,
+                                        onUndoRemovals = {
+                                            snackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel == DELETE_UNDO_LABEL }?.dismiss()
+                                            undoable.forEach { (id, offer) -> PendingDeletes.undo(id, offer) }
+                                        },
                                         otpConfig = otpConfig,
                                         activeOtpCount = activeOtpCount,
                                         onWorkspace = { target, id -> sourceId = id; page = target },
@@ -1061,7 +1037,7 @@ private fun MainScaffold(
                                         onDrop = ::onDropTarget,
                                         onPairDevice = { openDevices(AppTab.CLIPBOARD) },
                                         edgeTimelineSide = prefs.edgeTimelineSide,
-                                        onRequestDelete = ::requestDelete
+                                        onRequestDelete = deletion::request
                                     )
                                     AppTab.SEND -> SendFilesScreen(
                                         prefs = prefs,
