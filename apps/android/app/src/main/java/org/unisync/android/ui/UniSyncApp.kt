@@ -412,9 +412,11 @@ private fun MainScaffold(
         }
     }
 
-    val deletion = remember(actions, tab, page, summary.space, prefs.localOnlyDeletes) {
-        ClipDeletion(prefs) { clips, confirmed ->
-            actions.deleteTogether(clips, confirmed) { summary.clipScope }
+    val clipScope = summary.clipScope
+    val localOnly = prefs.localOnlyDeletes
+    val deletion = remember(actions, tab, page, summary.space, clipScope, localOnly) {
+        ClipDeletion(prefs, isCurrent = { summary.clipScope == clipScope && prefs.localOnlyDeletes == localOnly }) { clips, confirmed ->
+            actions.deleteTogether(clips, confirmed, clipScope) { summary.clipScope }
             clips.filter { it.id in dropState.selectedIds }.forEach { dropState.toggle(it.id) }
             if (dropState.selectionArmed && dropState.selectedIds.isEmpty()) dropState.clear()
         }

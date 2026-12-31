@@ -23,13 +23,14 @@ import org.unisync.android.ui.theme.UniSyncPrefsState
 /** Swipe, TalkBack, detail and selection actions share the same confirmation policy. */
 internal class ClipDeletion(
     private val prefs: UniSyncPrefsState,
+    private val isCurrent: () -> Boolean = { true },
     private val delete: (List<PasteItem>, confirmed: Boolean) -> Unit
 ) {
     private var pending by mutableStateOf(emptySet<String>())
     val confirming get() = pending.isNotEmpty()
 
     fun request(clips: List<PasteItem>) {
-        if (confirming || clips.isEmpty() || clips.any { it.codeCanBeBurned }) return
+        if (confirming || !isCurrent() || clips.isEmpty() || clips.any { it.codeCanBeBurned }) return
         if (clips.size == 1 && !clips.first().isPinned && !clips.first().isOtp && !prefs.confirmClipDelete) {
             delete(clips, false)
         } else {
@@ -66,6 +67,8 @@ internal class ClipDeletion(
             },
             confirmLabel = if (count == 1) "Delete" else "Delete $count",
             onConfirm = {
+                // The previous dialog can still receive a click before the next composition.
+                if (!isCurrent()) return@ConfirmDialog
                 if (single && skip) prefs.updateConfirmClipDelete(false)
                 delete(targets, true)
             },

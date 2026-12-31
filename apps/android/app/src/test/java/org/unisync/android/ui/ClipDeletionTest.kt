@@ -45,8 +45,10 @@ class ClipDeletionTest {
     private val pinned = clip.copy(isPinned = true)
     private val removed = mutableListOf<String>()
     private val confirmations = mutableListOf<Boolean>()
+    private var currentSpace = "work"
     private val deletion by lazy {
-        ClipDeletion(prefs) { clips, confirmed ->
+        val requestedSpace = currentSpace
+        ClipDeletion(prefs, isCurrent = { currentSpace == requestedSpace }) { clips, confirmed ->
             confirmations += confirmed
             removed.addAll(clips.map { it.id })
         }
@@ -92,6 +94,22 @@ class ClipDeletionTest {
         }
         compose.onNodeWithText("Delete clip?").assertDoesNotExist()
         assertEquals(2, removed.size)
+    }
+
+    @Test
+    fun staleWorkConfirmationCannotDeleteOrSaveAnOptOutInBothSpaces() {
+        show()
+        compose.onNodeWithText("Delete first clip").performClick()
+        skip.performClick().assertIsOn()
+        // Keep the old dialog rendered to exercise a switch just before recomposition.
+        currentSpace = "both"
+        compose.onNodeWithText("Delete").performClick()
+        compose.onNodeWithText("Delete clip?").assertDoesNotExist()
+        assertTrue(removed.isEmpty())
+        assertTrue(UniSyncPrefsState(context).confirmClipDelete)
+        prefs.updateConfirmClipDelete(false)
+        compose.runOnIdle { deletion.request(listOf(other)) }
+        assertTrue(removed.isEmpty())
     }
 
     @Test

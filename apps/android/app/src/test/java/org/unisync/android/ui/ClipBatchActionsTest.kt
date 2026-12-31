@@ -74,7 +74,7 @@ class ClipBatchActionsTest {
             withTimeout(5_000) {
                 coroutineScope {
                     val actions = ClipActions(context, this, snackbar, UniSyncPrefsState(context), { true }) { _, _ -> }
-                    actions.deleteTogether(listOf(item), confirmed = true) { "work" }
+                    actions.deleteTogether(listOf(item), confirmed = true, space = "work") { "work" }
                 }
             }
             assertTrue(summaryRead)

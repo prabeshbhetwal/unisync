@@ -2439,11 +2439,16 @@ internal fun QuickShelfContent(
     var receiptClipId by remember { mutableStateOf<String?>(null) }
     var quickActionClip by remember { mutableStateOf<ShelfClip?>(null) }
     val localOnly = actions.localOnlyDeletes
-    val deletion by rememberUpdatedState(remember(controller, actions, localOnly) {
-        ClipDeletion(actions.prefs) { clips, confirmed ->
+    val deletionSpace = ui.effectiveSpaceScope
+    val deletionTab = ui.activeTab
+    val deletion by rememberUpdatedState(remember(controller, actions, localOnly, deletionSpace, deletionTab) {
+        ClipDeletion(actions.prefs, isCurrent = {
+            val current = controller.uiState.value
+            current.effectiveSpaceScope == deletionSpace && current.activeTab == deletionTab &&
+                !current.isTeamView && actions.localOnlyDeletes == localOnly
+        }) { clips, confirmed ->
             val ids = clips.map { it.id }
-            val space = controller.uiState.value.effectiveSpaceScope
-            scope.launch { controller.deleteClips(ids, localOnly, confirmed, space) }
+            scope.launch { controller.deleteClips(ids, localOnly, confirmed, deletionSpace) }
         }
     })
     var showTabPrefsSheet by remember { mutableStateOf(false) }

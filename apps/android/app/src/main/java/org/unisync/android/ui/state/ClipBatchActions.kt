@@ -39,9 +39,10 @@ internal fun ClipActions.pinTogether(items: List<PasteItem>, pinned: Boolean) {
 }
 
 /** Removes the clips from the feed now. Undo restores all of them for 60 s. */
-internal fun ClipActions.deleteTogether(items: List<PasteItem>, confirmed: Boolean, activeSpace: () -> String?) {
-    if (items.isEmpty()) return
-    val space = activeSpace()
+internal fun ClipActions.deleteTogether(
+    items: List<PasteItem>, confirmed: Boolean, space: String?, activeSpace: () -> String?
+) {
+    if (items.isEmpty() || activeSpace() != space) return
     confirmFeedback()
     val offers = items.mapNotNull { item ->
         PendingDeletes.schedule(item.id, localOnlyDeletes, confirmed, space)?.let { item.id to it }
