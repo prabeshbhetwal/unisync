@@ -29,8 +29,10 @@ import org.unisync.android.nativebridge.PeerInfo
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.ClipZoom
 import org.unisync.android.ui.components.decodeZoomRegion
-import org.unisync.android.ui.screens.ShareFileTransport
 import org.unisync.android.ui.screens.ShareSheetRepository
+import org.unisync.android.ui.screens.buildSections
+import org.unisync.android.ui.state.ImageThumbnailCache
+import org.unisync.android.ui.state.PendingDeletes
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.File
 import java.net.DatagramSocket
@@ -46,6 +48,7 @@ import kotlin.random.Random
 class ScreenshotDeviceTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val owned = mutableListOf<Uri>()
+    private val materialized = mutableSetOf<UUID>()
 
     private fun png(dir: File, height: Int): File {
         val file = File(dir, "fixture-$height.png")
@@ -105,6 +108,7 @@ class ScreenshotDeviceTest {
         }
         val clip = UniSyncBridge.searchItems().single { it.totalSizeBytes == expected.length() }
         assertEquals("Image", clip.primaryType)
+        materialized.add(UUID.fromString(clip.id))
         assertArrayEquals(digest(expected), digest(ClipboardFiles.get(context, clip).single().file))
         return clip
     }
@@ -120,6 +124,7 @@ class ScreenshotDeviceTest {
         Os.setenv("UNISYNC_DISABLE_IROH", "1", true)
         Os.setenv("UNISYNC_LOOPBACK_ONLY", if (hostPort == null) "1" else "0", true)
         val dir = Files.createTempDirectory(context.filesDir.toPath(), "capture-").toFile()
+        val previousStages = SendStageManager.rootDir(context).listFiles().orEmpty().toSet()
         try {
             val port = DatagramSocket(0).use { it.localPort }
             check(UniSyncBridge.start(dir.resolve("profile").path, "Android fixture", port).optBoolean("ok"))
@@ -137,10 +142,13 @@ class ScreenshotDeviceTest {
                 // Simulate an OEM extending an already saved image without inserting another row.
                 publish(scroll, replace = secondUri)
                 val complete = awaitOriginal(scroll)
-                val last = checkNotNull(decodeZoomRegion(
-                    ClipboardFiles.get(context, complete).single().file,
-                    IntSize(1080, 2000), IntSize(540, 3000), ClipZoom(3f, Offset(0f, -2000f))
-                )).bitmap
+                val source = ClipboardFiles.get(context, complete).single().file
+                checkNotNull(ImageThumbnailCache.decodeThumbnail(complete.id, complete.thumbnailB64))
+                val preview = checkNotNull(ImageThumbnailCache.loadLargeDetail(complete) { source })
+                val view = IntSize(1080, 2000)
+                val size = IntSize(preview.width, preview.height)
+                val zoom = ClipZoom().transform(view, size, Offset(540f, 2000f), Offset.Zero, 3f)
+                val last = checkNotNull(decodeZoomRegion(source, view, size, zoom)).bitmap
                 assertEquals(1080, last.width)
                 assertEquals(2000, last.height)
                 assertEquals(0xff12834e.toInt(), last.getPixel(0, last.height - 1))
@@ -148,11 +156,18 @@ class ScreenshotDeviceTest {
                 for (pinned in listOf(true, false)) {
                     check(UniSyncBridge.setPinned(firstClip.id, pinned).optBoolean("ok"))
                 }
-                check(UniSyncBridge.deleteItem(firstClip.id).optBoolean("ok"))
-                check(UniSyncBridge.restoreItem(firstClip.id).optBoolean("ok"))
+                val undo = PendingDeletes.schedule(firstClip.id, localOnly = false)
+                withTimeout(10_000) {
+                    while (UniSyncBridge.searchItems().any { it.id == firstClip.id }) delay(50)
+                    undo()
+                    while (UniSyncBridge.searchItems().none { it.id == firstClip.id }) delay(50)
+                }
                 val history = UniSyncBridge.searchItems()
                 assertEquals(3, history.size)
+                assertTrue(firstClip.copiedMs > 0)
                 assertEquals(firstClip.copiedMs, history.single { it.id == firstClip.id }.copiedMs)
+                assertEquals(firstClip.id, history.last().id)
+                assertEquals("Earlier", buildSections(history, System.currentTimeMillis() + 172_800_000L).single().title)
                 complete
             } finally {
                 watcher.cancelAndJoin()
@@ -160,6 +175,9 @@ class ScreenshotDeviceTest {
             if (hostPort != null) sendToEmulatorHost(original, digest(scroll), hostPort)
         } finally {
             UniSyncBridge.stop()
+            ImageThumbnailCache.clear()
+            materialized.forEach { File(context.cacheDir, "clipboard-items/$it").deleteRecursively() }
+            SendStageManager.rootDir(context).listFiles()?.filterNot { it in previousStages }?.forEach { it.deleteRecursively() }
             owned.forEach { context.contentResolver.delete(it, null, null) }
             dir.deleteRecursively()
         }
@@ -169,32 +187,50 @@ class ScreenshotDeviceTest {
     private suspend fun sendToEmulatorHost(clip: PasteItem, hash: ByteArray, port: Int) {
         val host = "10.0.2.2"
         Socket(host, port).use { socket ->
-            socket.soTimeout = 10_000
+            socket.soTimeout = 90_000
             socket.getOutputStream().write(hash)
-            val (quic, code) = socket.getInputStream().bufferedReader().readLine().split(' ')
-            val paired = UniSyncBridge.pairWithPin("$host:$quic", code)
-            check(paired.optBoolean("ok")) { "Could not pair the emulator with the local fixture" }
-            val selected = paired.getJSONObject("data").getString("peer_id")
-            val peers = checkNotNull(UniSyncBridge.getStatus()).peers.filterNot { it.isSelf }
-            assertEquals(2, peers.size)
-            sendTwice(clip, peers.single { it.deviceId == selected })
+            val reader = socket.getInputStream().bufferedReader()
+            fun pair(): String {
+                val (quic, code) = checkNotNull(reader.readLine()).split(' ')
+                val paired = UniSyncBridge.pairWithPin("$host:$quic", code)
+                check(paired.optBoolean("ok")) { "Could not pair the emulator with the local fixture" }
+                return paired.getJSONObject("data").getString("peer_id")
+            }
+            // The host's 127.0.0.1 is not reachable inside the emulator. Pair with each
+            // member through its loopback alias so the unselected device is online too.
+            val unselected = pair()
+            val selected = pair()
+            check(unselected != selected)
+            sendTwice(clip, selected, unselected)
             socket.getOutputStream().write(1) // Keep the receiver online until the phone confirms both sends.
         }
     }
 
-    private suspend fun sendTwice(clip: PasteItem, mac: PeerInfo) {
-        val selected = mac.deviceId
-        val repository = ShareSheetRepository(files = ShareFileTransport(awaitEngine = { UniSyncBridge.getStatus() != null }))
+    private suspend fun sendTwice(clip: PasteItem, selected: String, unselected: String) {
+        val repository = ShareSheetRepository()
         val batch = ShareBatch(listOf(ShareCaptureDetails(clip, null)))
         repeat(2) { index ->
+            val mac = withTimeout(45_000) {
+                fun online(): List<PeerInfo> = UniSyncBridge.getStatus()?.peers.orEmpty()
+                    .filter { !it.isSelf && it.connected }
+                var peers = online()
+                while (peers.map { it.deviceId }.toSet() != setOf(selected, unselected)) {
+                    delay(200)
+                    peers = online()
+                }
+                peers.single { it.deviceId == selected }
+            }
             val result = repository.sendCircle(context, batch, listOf(mac), "")
+            assertTrue(result.message, result.fullyConfirmed)
             assertEquals(result.message, setOf(selected), result.offeredFilePeers)
-            withTimeout(45_000) {
+            withTimeout(90_000) {
                 while (UniSyncBridge.listTransfers().count {
                     it.peerDeviceId == selected && it.direction == "outgoing" && it.status == "completed"
                 } != index + 1) delay(200)
             }
             assertEquals(index + 1, UniSyncBridge.listTransfers().size)
+            SendStageManager.refreshTransfers(context)
+            check(!SendStageManager.hasActiveStaging())
         }
     }
 }

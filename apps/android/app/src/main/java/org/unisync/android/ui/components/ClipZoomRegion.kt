@@ -93,6 +93,7 @@ internal fun ZoomDetail(item: PasteItem, view: IntSize, preview: IntSize, zoom: 
             region = withContext(ImageThumbnailCache.previewIo) {
                 try {
                     val file = ClipboardFiles.get(context, item).singleOrNull()?.file ?: return@withContext null
+                    if (file.length() != item.totalSizeBytes) return@withContext null
                     decodeZoomRegion(file, view, preview, position)
                 } catch (cancelled: CancellationException) {
                     throw cancelled

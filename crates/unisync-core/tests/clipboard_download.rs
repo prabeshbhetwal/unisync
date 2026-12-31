@@ -44,8 +44,12 @@ async fn pair(host: &Arc<UniSyncEngine>, joiner: &Arc<UniSyncEngine>) {
         .unwrap();
 }
 
-async fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(20), async {
+async fn wait_for(description: &str, ready: impl FnMut() -> bool) {
+    wait_within(Duration::from_secs(20), description, ready).await;
+}
+
+async fn wait_within(limit: Duration, description: &str, mut ready: impl FnMut() -> bool) {
+    timeout(limit, async {
         while !ready() {
             sleep(Duration::from_millis(50)).await;
         }
@@ -396,17 +400,16 @@ async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
     let pc = UniSyncEngine::start(config(other.path(), PlatformKind::Windows))
         .await
         .unwrap();
-    pair(&phone, &mac).await;
-    pair(&phone, &pc).await;
+    let large = std::env::var_os("UNISYNC_QA_LARGE_FILES").is_some();
+    if !large {
+        pair(&phone, &mac).await;
+        pair(&phone, &pc).await;
+    }
     mac.set_clipboard_download_policy(TEXT, false).unwrap();
 
     // Exercise the original and its smaller inline preview independently. The
     // large-file run also crosses the Android byte-array limit.
-    let mib = if std::env::var_os("UNISYNC_QA_LARGE_FILES").is_some() {
-        17
-    } else {
-        1
-    };
+    let mib = if large { 17 } else { 1 };
     let mut original = vec![17; (mib * MIB) as usize];
     original.extend_from_slice(b"last line of the scrolling screenshot");
     let clip = phone
@@ -431,6 +434,21 @@ async fn repeated_android_shares_send_the_original_only_to_the_selected_mac() {
         )
         .await
         .unwrap();
+    if large {
+        // Match the emulator fixture: a local screenshot predates joining, and the
+        // phone learns a direct address for both existing members of the Circle.
+        pair(&mac, &pc).await;
+        pair(&pc, &phone).await;
+        wait_for("Mac knows about the phone", || mac.active_members().len() == 3).await;
+        pair(&mac, &phone).await;
+    }
+    timeout(Duration::from_secs(20), async {
+        while phone.connected_peers().await.len() != 2 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both devices must be online");
     let mut paths = std::collections::HashSet::new();
     for _ in 0..2 {
         let offer = phone
@@ -498,22 +516,40 @@ async fn receive_emulator_scroll_capture() {
         .await
         .unwrap()
         .unwrap();
-    let offer = mac.start_pairing_acceptor(PairingMode::Pin6, 120).unwrap();
-    let reply = format!("{} {}\n", mac.local_quic_addr().port(), offer.pin6.unwrap());
-    channel.write_all(reply.as_bytes()).await.unwrap();
+    // Pair directly through the emulator's host alias for each peer. The device
+    // must see both online before it offers the file to just the Mac.
+    let limit = Duration::from_secs(90);
+    for host in [&pc, &mac] {
+        let offer = host.start_pairing_acceptor(PairingMode::Pin6, 120).unwrap();
+        let reply = format!("{} {}\n", host.local_quic_addr().port(), offer.pin6.unwrap());
+        channel.write_all(reply.as_bytes()).await.unwrap();
+        wait_within(limit, "all devices in one Circle", || {
+            mac.active_members().len() == 3 && pc.active_members().len() == 3
+        })
+        .await;
+    }
     drop(listener);
 
     let mut received = std::collections::HashSet::new();
     for _ in 0..2 {
-        wait_for("Android file offer", || {
-            mac.list_transfers().iter().any(|t| t.status == TransferStatus::Offered)
-        }).await;
-        let id = mac.list_transfers().into_iter()
-            .find(|t| t.status == TransferStatus::Offered).unwrap().transfer_id;
+        wait_within(limit, "Android file offer", || {
+            mac.list_transfers()
+                .iter()
+                .any(|t| t.status == TransferStatus::Offered)
+        })
+        .await;
+        let id = mac
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.status == TransferStatus::Offered)
+            .unwrap()
+            .transfer_id;
         mac.accept_transfer(id, None).await.unwrap();
-        wait_for("original at the selected Mac", || {
-            mac.get_transfer(id).is_some_and(|t| t.status == TransferStatus::Completed)
-        }).await;
+        wait_within(limit, "original at the selected Mac", || {
+            mac.get_transfer(id)
+                .is_some_and(|t| t.status == TransferStatus::Completed)
+        })
+        .await;
         let receipt = mac.get_transfer(id).unwrap();
         assert_eq!(receipt.saved_paths.len(), 1);
         let path = &receipt.saved_paths[0];
@@ -522,12 +558,15 @@ async fn receive_emulator_scroll_capture() {
         assert!(bytes.len() as u64 > 16 * MIB);
         assert_eq!(<[u8; 32]>::from(Sha256::digest(bytes)), expected);
     }
-    let confirmed = timeout(Duration::from_secs(45), channel.read_u8()).await.unwrap().unwrap();
+    let confirmed = timeout(limit, channel.read_u8()).await.unwrap().unwrap();
     assert_eq!(confirmed, 1);
     assert_eq!(mac.list_transfers().len(), 2);
     assert!(pc.list_transfers().is_empty());
     for engine in [&mac, &pc] {
-        assert!(engine.search(&SearchFilter { limit: 10, ..Default::default() }).unwrap().is_empty());
+        assert!(engine
+            .search(&SearchFilter { limit: 10, ..Default::default() })
+            .unwrap()
+            .is_empty());
         engine.shutdown();
     }
 }
