@@ -139,6 +139,38 @@ class ScreenshotCaptureTest {
     }
 
     @Test
+    fun pendingRowUsesThePreciseCaptureTimeOncePublished() = runBlocking {
+        val fixture = CaptureFixture(copy = true)
+        fixture.publish(42, 1)
+        fixture.publish(43, 2)
+        val second = fixture.provider.images.getValue(42).row.addedSeconds * 1_000
+        fixture.update(42) { it.copy(takenMs = second + 100) }
+        fixture.update(43) { it.copy(takenMs = 0, pending = true) }
+        LastLocalCopy.note(second + 400)
+        fixture.scan()
+        fixture.update(43) { it.copy(takenMs = second + 800, pending = false) }
+        fixture.scan(afterMs = 400)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(listOf(second + 100, 0L), fixture.historyTimes)
+        assertEquals("43", clipboardId())
+    }
+
+    @Test
+    fun aTimestampFromALaterRewriteCannotMoveAPendingCapturePastANewerCopy() = runBlocking {
+        val fixture = CaptureFixture(copy = true)
+        fixture.publish(42, 1)
+        val second = fixture.provider.images.getValue(42).row.addedSeconds * 1_000
+        fixture.update(42) { it.copy(takenMs = 0, pending = true) }
+        fixture.scan()
+        LastLocalCopy.note(second + 2_100)
+        fixture.update(42) { it.copy(takenMs = second + 2_500, pending = false) }
+        fixture.scan(afterMs = 3_000)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(listOf(second), fixture.historyTimes)
+        assertEquals(null, clipboardId())
+    }
+
+    @Test
     fun burstImportsEveryStableImageAcrossBoundedScans() = runBlocking {
         val fixture = CaptureFixture(copy = true)
         val expected = (42L..47L).map { id -> fixture.publish(id, id.toInt(), takenOffset = id) }
@@ -470,6 +502,79 @@ class ScreenshotCaptureTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun realJpegWithAVendorTrailerPreservesTheLastPixelAndAllMetadata() = runBlocking {
+        val fixture = CaptureFixture()
+        fixture.publish(42, 1)
+        val file = fixture.provider.images.getValue(42).file
+        val bitmap = Bitmap.createBitmap(108, 2_400, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(Color.WHITE)
+        file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)) }
+        bitmap.recycle()
+        file.appendBytes(ByteArray(65_536) + "SEFT".encodeToByteArray())
+        fixture.scan()
+        fixture.scan(afterMs = 2_000)
+        assertPayloads(fixture.captured, file.readBytes())
+        val image = checkNotNull(BitmapFactory.decodeStream(fixture.captured.single().inputStream()))
+        assertEquals(Color.WHITE, image.getPixel(107, 2_399))
+        image.recycle()
+    }
+
+    @Test
+    fun nonLeadingJpegThumbnailsAndFillBytesAreNotTheMainImage() = runBlocking {
+        val fixture = CaptureFixture(share = true)
+        fixture.publish(42, 0)
+        val source = fixture.provider.images.getValue(42).file
+        val header = byteArrayOf(
+            -1, -40, -1, -37, 0, 4, 1, 2, // SOI, DQT
+            -1, -1, -31, 0, 8, 0, 1, -1, -40, -1, -39 // fill byte, APP1 with nested EOI
+        )
+        source.writeBytes(header)
+        fixture.scan()
+        fixture.scan(afterMs = 2_000)
+        assertTrue(fixture.shared.isEmpty())
+        val scan = byteArrayOf(-1, -38, 0, 2, 1, -1, 0, -39, 2, -1, -47, 3)
+        // Progressive images can also have length-delimited segments between scans.
+        val partial = header + scan + byteArrayOf(-1, -2, 0, 4, -1, -39) + scan
+        source.writeBytes(partial)
+        fixture.scan(changedId = 42)
+        fixture.scan(afterMs = 2_000)
+        assertTrue(fixture.shared.isEmpty())
+        val finished = partial + byteArrayOf(-1, -39) + "SEFT".encodeToByteArray()
+        source.writeBytes(finished)
+        fixture.scan(changedId = 42)
+        fixture.scan(afterMs = 2_000)
+        assertPayloads(fixture.captured, finished)
+    }
+
+    @Test
+    fun largeJpegNeedsAnEndMarkerOutsideMetadataAcrossBufferBoundaries() = runBlocking {
+        val fixture = CaptureFixture(share = true, preview = { null })
+        fixture.publish(42, 1)
+        val source = fixture.provider.images.getValue(42).file
+        RandomAccessFile(source, "rw").use {
+            it.setLength(0)
+            it.write(byteArrayOf(-1, -40, -1, -38, 0, 2))
+            it.seek(MAX_IMAGE_BYTES + 65_535L)
+            it.write(byteArrayOf(-1, -2, 0, 4, -1, -39, -1, -38, 0, 2, 1, 2))
+        }
+        var saves = 0
+        fixture.saveLarge = { file, mime, _, _ ->
+            assertEquals(source.length(), file.length())
+            assertEquals("image/jpeg", mime)
+            saves++
+            "large"
+        }
+        fixture.scan()
+        fixture.scan(afterMs = 2_000)
+        assertEquals(0, saves)
+        source.appendBytes(byteArrayOf(-1, -39))
+        fixture.scan(changedId = 42)
+        fixture.scan(afterMs = 2_000)
+        assertEquals(1, saves)
+    }
+
+    @Test
     fun onlyAStableFinishedImageIsSharedWhenScrollCaptureReplacesTheInitialFrame() = runBlocking {
         val fixture = CaptureFixture(share = true)
         fixture.publish(42, 1)
@@ -685,9 +790,8 @@ class ScreenshotCaptureTest {
         ): ByteArray {
             val taken = start + takenOffset
             val bytes = ByteArray(size) { payload.toByte() }.apply {
-                this[0] = -1
-                this[1] = -40
-                this[2] = -1
+                // Synthetic scan payload framed by JPEG SOI, SOS and EOI markers.
+                byteArrayOf(-1, -40, -1, -38, 0, 2).copyInto(this)
                 this[lastIndex - 1] = -1
                 this[lastIndex] = -39
             }

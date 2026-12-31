@@ -25,6 +25,7 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.lang.OutOfMemoryError
@@ -210,13 +211,28 @@ internal class ScreenshotWatcher(
     private val wallClock: () -> Long = System::currentTimeMillis,
     private val elapsedClock: () -> Long = SystemClock::elapsedRealtime
 ) {
-    private class Candidate(val original: ScreenshotRow) {
-        var row = original
+    private class Candidate(first: ScreenshotRow, private val firstSeenMs: Long) {
+        var original = first
+            private set
+        var row = first
+            private set
         var nextReadAt = 0L
         var probeDelay = FIRST_PROBE_MS
         var observed: ScreenshotProbe? = null
         var saved: ByteArray? = null
         var incomplete: ByteArray? = null
+
+        fun update(next: ScreenshotRow) {
+            if (row == next) return
+            // A pending placeholder can have DATE_ADDED (seconds) but no DATE_TAKEN.
+            // Refine that estimate once, without letting a subsequent scroll edit
+            // overtake a copy made after we first saw this row.
+            if (original.takenMs <= 0 && saved == null && next.takenMs in original.captureMs..firstSeenMs) {
+                original = original.copy(takenMs = next.takenMs)
+            }
+            row = next
+            reset()
+        }
 
         fun reset() {
             observed = null
@@ -287,12 +303,7 @@ internal class ScreenshotWatcher(
         val earliestSeconds = window.earliest(now, tracked = true) / 1000
         tracked.entries.removeAll { it.value.row.addedSeconds < earliestSeconds }
         val present = rows.map { row ->
-            val candidate = tracked.getOrPut(row.id) { Candidate(row) }
-            if (candidate.row != row) {
-                candidate.row = row
-                candidate.reset()
-            }
-            candidate
+            tracked.getOrPut(row.id) { Candidate(row, now) }.also { it.update(row) }
         }
         // A revision can change DATE_TAKEN. Keep its original position for clipboard ordering.
         present.map(Candidate::original).maxWithOrNull(captureOrder)?.let { row ->
@@ -497,13 +508,14 @@ private suspend fun readStableScreenshot(context: Context, uri: Uri, probe: Scre
 
 private fun completeFileMime(file: File): String? = RandomAccessFile(file, "r").use { source ->
     val header = ByteArray(16).also(source::readFully)
-    source.seek(source.length() - 64 * 1024)
-    val tail = ByteArray(64 * 1024).also(source::readFully)
-    completeScreenshotMime(header, tail, source.length().toInt())
+    source.seek(source.length() - 8)
+    val tail = ByteArray(8).also(source::readFully)
+    completeScreenshotMime(header, tail, source.length().toInt()) { file.inputStream() }
 }
 
 private fun completeScreenshotMime(
-    header: ByteArray, bytes: ByteArray = header, size: Int = bytes.size
+    header: ByteArray, bytes: ByteArray = header, size: Int = bytes.size,
+    openJpeg: () -> InputStream = { header.inputStream() }
 ): String? {
     // Some Android vendors use WebP. The RIFF length excludes the first eight bytes.
     if (header.size >= 16 && header.decodeToString(0, 4) == "RIFF" && header.decodeToString(8, 12) == "WEBP") {
@@ -514,7 +526,7 @@ private fun completeScreenshotMime(
     // A screenshot writer can pause with a valid header but no end marker.
     // Samsung may append extra metadata after JPEG's end-of-image marker.
     return when (mime) {
-        "image/jpeg" -> mime.takeIf { hasJpegEnd(bytes, wholeFile = size == bytes.size) }
+        "image/jpeg" -> mime.takeIf { openJpeg().use(::hasJpegEnd) }
         "image/png" -> mime.takeIf {
             size >= 20 && bytes.copyOfRange(bytes.size - 8, bytes.size)
                 .contentEquals(byteArrayOf(73, 69, 78, 68, -82, 66, 96, -126))
@@ -523,22 +535,50 @@ private fun completeScreenshotMime(
     }
 }
 
-private fun hasJpegEnd(bytes: ByteArray, wholeFile: Boolean): Boolean {
-    // A writer can pause after the Exif thumbnail, which has its own end marker.
-    // Skip leading APP and comment segments. Large imports supply just the tail.
-    var start = 0
-    if (wholeFile) {
-        start = 2 // SOI
-        while (start + 3 < bytes.size && bytes[start] == 0xff.toByte()) {
-            val marker = bytes[start + 1].toInt() and 255
-            if (marker !in 0xe0..0xef && marker != 0xfe) break
-            val length = ((bytes[start + 2].toInt() and 255) shl 8) or (bytes[start + 3].toInt() and 255)
-            if (length < 2) return false
-            start += 2 + length
+/** Follow the outer JPEG markers. Metadata and thumbnails can contain their own FF D9. */
+private fun hasJpegEnd(input: InputStream): Boolean {
+    val buffer = ByteArray(64 * 1024)
+    var offset = 0
+    var count = 0
+    fun next(): Int {
+        if (offset >= count) {
+            count = input.read(buffer)
+            if (count <= 0) return -1
+            offset = 0
         }
+        return buffer[offset++].toInt() and 255
     }
-    return (bytes.lastIndex downTo maxOf(start + 1, bytes.size - 64 * 1024)).any { i ->
-        bytes[i - 1] == 0xff.toByte() && bytes[i] == 0xd9.toByte()
+    if (next() != 0xff || next() != 0xd8) return false
+    var inScan = false
+    var sawScan = false
+    while (true) {
+        // Skip compressed data in memory, including on the staged large-file path.
+        if (inScan) while (offset < count && buffer[offset] != (-1).toByte()) offset++
+        val prefix = next()
+        if (prefix < 0) return false
+        if (prefix != 0xff) {
+            if (!inScan) return false
+            continue
+        }
+        var marker = next()
+        while (marker == 0xff) marker = next() // fill bytes
+        when (marker) {
+            -1, 0xd8 -> return false
+            0xd9 -> return sawScan // vendor metadata may follow the image
+            0x01 -> continue
+            0x00, in 0xd0..0xd7 -> { // stuffed FF or restart marker
+                if (!inScan) return false
+                continue
+            }
+        }
+        val high = next()
+        val low = next()
+        if (high < 0 || low < 0) return false
+        val length = (high shl 8) or low
+        if (length < 2) return false
+        repeat(length - 2) { if (next() < 0) return false }
+        inScan = marker == 0xda || (inScan && marker == 0xdc) // start of scan or define number of lines
+        if (inScan) sawScan = true
     }
 }
 
