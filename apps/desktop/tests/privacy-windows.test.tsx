@@ -1647,7 +1647,7 @@ test("the stack reports a pin the engine refused even if refreshing the list fai
   try {
     await openOverlay("stack");
     const row = document.querySelector<HTMLElement>('[data-clip-id="sample"]')!;
-    row.focus();
+    await act(async () => row.focus());
     rejected = { list_items: "Offline" };
     await press("p", { ctrlKey: true }, row);
     expect(callsWithArgs).toContainEqual({ command: "set_pinned", args: { itemId: "sample", pinned: true } });
@@ -1668,7 +1668,7 @@ test("Quick Shelf does not report a successful batch when a pin is refused", asy
   try {
     await openOverlay("shelf");
     const row = document.querySelector<HTMLElement>('[data-clip-id="newest"]')!;
-    row.focus();
+    await act(async () => row.focus());
     await press("a", { ctrlKey: true }, row);
     await act(async () => document.querySelector<HTMLButtonElement>('[title="Pin or unpin selected clips"]')!.click());
     expect(callsWithArgs.filter(c => c.command === "set_pinned")).toHaveLength(clips.length);
