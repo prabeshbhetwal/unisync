@@ -148,6 +148,16 @@ class SendBatchTest {
         SendStageManager.cleanupCompletedTransfers(context, emptyList()) { null }
         assertTrue(batch.stageDir.exists())
         SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("b") }
+        assertTrue(batch.stageDir.exists())
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(4))
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("a") }
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(2))
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("b") }
+        assertTrue(batch.stageDir.exists())
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(6))
+        SendStageManager.cleanupCompletedTransfers(context, listOf(transfer("b", "offered"))) { setOf("b") }
+        assertTrue(batch.stageDir.exists())
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { setOf("b") }
         assertFalse(batch.stageDir.exists())
     }
 
@@ -168,7 +178,7 @@ class SendBatchTest {
         val recovered = transfer(attempt, "offered").copy(peerDeviceId = "a")
         SendStageManager.cleanupCompletedTransfers(context, listOf(recovered))
         ShadowSystemClock.advanceBy(Duration.ofMinutes(6))
-        SendStageManager.cleanupCompletedTransfers(context, emptyList())
+        SendStageManager.cleanupCompletedTransfers(context, emptyList()) { emptySet() }
         assertTrue(batch.stageDir.exists())
         SendStageManager.cleanupCompletedTransfers(context, listOf(
             recovered.copy(status = "cancelled"), recovered.copy(direction = "incoming"),

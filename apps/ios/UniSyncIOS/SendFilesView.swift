@@ -800,8 +800,12 @@ private struct SendBatchCardRow: View {
         batch.recipients.contains { store.isSyncingBatchText(batchID: batch.id, peerID: $0.peerId) }
     }
 
+    private var showsUnpaired: Bool {
+        batch.totalTargets == 1 && batch.recipients.first?.showsUnpaired == true
+    }
+
     private var badgeText: String {
-        if batch.totalTargets == 1, batch.recipients.first?.showsUnpaired == true { return "Unpaired" }
+        if showsUnpaired { return "Unpaired" }
         if batch.totalTargets == 1, let only = batch.recipients.first, only.needsSources && !only.phase.isActive {
             return "Auto-resume"
         }
@@ -812,6 +816,7 @@ private struct SendBatchCardRow: View {
     }
 
     private var badgeVariant: UniSyncPill.Variant {
+        if showsUnpaired { return .status("attention") }
         if batch.isAllCompleted && !batch.hasPendingText { return .status("online") }
         if batch.activeCount > 0 || isSyncingTextAny { return .status("syncing") }
         if batch.needsAnySources || batch.failedCount > 0 || batch.unconfirmedCount > 0 || batch.hasPendingText {
@@ -821,6 +826,7 @@ private struct SendBatchCardRow: View {
     }
 
     private var badgeSymbol: String {
+        if showsUnpaired { return "exclamationmark.triangle.fill" }
         if batch.isAllCompleted && !batch.hasPendingText { return "checkmark.circle.fill" }
         if batch.activeCount > 0 || isSyncingTextAny { return "arrow.up.circle.fill" }
         if batch.needsAnySources { return "arrow.triangle.2.circlepath" }
@@ -1101,8 +1107,8 @@ private struct SendBatchRecipientRow: View {
     }
 
     private var statusDisplayLabel: String {
-        if isRetrying { return "Retrying" }
         if recipient.showsUnpaired { return "Unpaired" }
+        if isRetrying { return "Retrying" }
         if recipient.needsSources && !recipient.phase.isActive { return "Auto-resume" }
         return recipient.phase.statusLabel
     }
@@ -1126,6 +1132,7 @@ private struct SendBatchRecipientRow: View {
     }
 
     private var statusBackgroundColor: Color {
+        if recipient.showsUnpaired { return UniSyncTokens.color("e2ee.attention.bg", effectiveScheme) }
         if isRetrying { return UniSyncTokens.color("e2ee.syncing.bg", effectiveScheme) }
         if recipient.needsSources && !recipient.phase.isActive {
             return UniSyncTokens.color("e2ee.attention.bg", effectiveScheme)

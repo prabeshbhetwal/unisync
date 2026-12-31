@@ -28,6 +28,7 @@ internal object SendStageManager {
         val peersByTransfer: MutableMap<String, String>,
         val waitForIdle: Boolean,
         val attempts: MutableSet<String>,
+        val unpairedSince: MutableMap<String, Long> = mutableMapOf(),
         val recoveryDeadline: Long = SystemClock.elapsedRealtime() + 300_000L
     )
 
@@ -204,6 +205,7 @@ internal object SendStageManager {
     ) {
         val outgoing = transfers.filter { it.direction == "outgoing" }.groupBy { it.transferId }
         val paired by lazy(pairedIds)
+        val now = SystemClock.elapsedRealtime()
         val idle = transfers.none {
             it.direction == "outgoing" && (it.status !in TERMINAL_STATUSES || it.needsSources)
         }
@@ -213,6 +215,7 @@ internal object SendStageManager {
             if (owners == null) continue
             owners.peersByTransfer.entries.removeAll { (id, peer) ->
                 val matches = outgoing[id].orEmpty().filter { it.peerDeviceId == peer }
+                if (matches.isNotEmpty()) owners.unpairedSince.remove(id)
                 if (matches.size > 1) return@removeAll false
                 val transfer = matches.singleOrNull()
                 // A missing transfer alone is not proof of completion. Revocation removes
@@ -221,9 +224,14 @@ internal object SendStageManager {
                     // A runtime interruption can leave an attempt with no transfer.
                     // Allow recovery to finish, then retire only idle, unseen attempts.
                     if (id in owners.attempts) {
-                        idle && SystemClock.elapsedRealtime() >= owners.recoveryDeadline
+                        idle && now >= owners.recoveryDeadline
+                    } else if (paired?.contains(peer) == false) {
+                        // Membership and transfer snapshots can arrive out of order.
+                        val since = owners.unpairedSince.getOrPut(id) { now }
+                        idle && now - since >= 300_000L
                     } else {
-                        paired?.contains(peer) == false
+                        owners.unpairedSince.remove(id)
+                        false
                     }
                 } else {
                     owners.attempts.remove(id)

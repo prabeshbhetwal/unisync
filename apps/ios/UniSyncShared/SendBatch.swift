@@ -356,6 +356,11 @@ public struct SendRecipientState: Identifiable, Equatable, Sendable, Codable {
         !isPaired && (phase.isUnconfirmed || phase.isActive || needsSources || hasPendingText)
     }
 
+    /// An outstanding native offer can be neither safe to repeat nor ready for its companion text.
+    fileprivate var requiresTransferCheck: Bool {
+        phase.isUnconfirmed || (needsSources && !hasConfirmedFileOffer) || (!isPaired && hasConfirmedFileOffer)
+    }
+
     public var isRetryEligible: Bool {
         isPaired && phase.isRetryableFailure && !needsSources
     }
@@ -695,7 +700,7 @@ public struct SendBatchState: Identifiable, Equatable, Sendable, Codable {
 
 /// Persist just the identities needed to retry missing companion text. Names,
 /// notes, file paths and clipboard contents stay out of this checkpoint.
-struct CompanionTextCheckpoint: Equatable, Sendable, Codable {
+struct CompanionTextCheckpoint: Hashable, Sendable, Codable {
     let batchID: UUID
     let createdAt: Date
     let transferID: String
@@ -750,7 +755,7 @@ struct CompanionTextCheckpoint: Equatable, Sendable, Codable {
 struct CompanionTextRecovery {
     private var waiting: [CompanionTextCheckpoint]
     private var saved: [CompanionTextCheckpoint]
-    private var firstSnapshot: Date?
+    private var missingSince: [CompanionTextCheckpoint: Date] = [:]
 
     init(_ entries: [CompanionTextCheckpoint]) {
         waiting = entries
@@ -769,21 +774,27 @@ struct CompanionTextRecovery {
                 batches.append(batch)
             }
         }
-        // Missing, ambiguous and unknown-status receipts may resolve after
-        // startup. Keep the IDs for five minutes without offering a retry.
-        if firstSnapshot == nil { firstSnapshot = now }
-        let graceElapsed = now.timeIntervalSince(firstSnapshot ?? now) >= 300
+        // Only a continuously missing receipt can age out. A known transfer may
+        // stay active across several refreshes before membership is available.
         let live = OutgoingReceipts(transfers)
+        var missing: [CompanionTextCheckpoint: Date] = [:]
+        let previous = missingSince
         waiting.removeAll { entry in
-            if graceElapsed { return true }
-            guard let receipt = live.receipt(entry.transferID, peer: entry.peerID) else { return false }
+            guard let receipt = live.receipt(entry.transferID, peer: entry.peerID) else {
+                let since = previous[entry] ?? now
+                if now.timeIntervalSince(since) >= 300 { return true }
+                missing[entry] = since
+                return false
+            }
             if !entry.matches(receipt) { return receipt.isTerminal }
             return paired?.contains(entry.peerID) == true
         }
+        missingSince = missing
     }
 
     mutating func dismiss(_ id: UUID) {
         waiting.removeAll { $0.batchID == id }
+        missingSince = missingSince.filter { $0.key.batchID != id }
     }
 
     mutating func changes(for batches: [SendBatchState]) -> [CompanionTextCheckpoint]? {
@@ -890,9 +901,9 @@ public struct SendBatchOfferResult: Equatable, Sendable {
         reconciled.reconcile(with: transfers, pairedPeerIds: pairedPeerIds)
         let reconciledStarted = reconciled.recipients.filter { $0.isPaired && $0.hasConfirmedFileOffer }.count
         let reconciledFailed = reconciled.recipients.filter {
-            !$0.phase.isUnconfirmed && ($0.phase.isRetryableFailure || !$0.isPaired)
+            !$0.requiresTransferCheck && ($0.phase.isRetryableFailure || !$0.isPaired)
         }.map(\.peerId)
-        let reconciledUnconfirmed = reconciled.unconfirmedCount
+        let reconciledUnconfirmed = reconciled.recipients.filter(\.requiresTransferCheck).count
         return SendBatchOfferResult(
             batch: reconciled,
             startedCount: reconciledStarted,
@@ -1073,7 +1084,11 @@ public enum SendBatchCoordinator {
                         totalBytes: stage.totalBytes
                     )
                     recipient.apply(transfer)
-                    if recipient.phase.isRetryableFailure { failedPeerIds.append(peerId) }
+                    if recipient.requiresTransferCheck {
+                        unconfirmedCount += 1
+                    } else if recipient.phase.isRetryableFailure {
+                        failedPeerIds.append(peerId)
+                    }
                     recipients.append(recipient)
 
                 case .failed(let reason):
@@ -1110,7 +1125,7 @@ public enum SendBatchCoordinator {
 
             let shouldPinBatch = retainBatchPin && (!peersByTransfer.isEmpty || !retryableFailedIds.isEmpty || unconfirmedCount > 0)
             let retainToken: UUID? = shouldPinBatch ? UUID() : nil
-            let waitForIdle = unconfirmedCount > attemptIDs.count
+            let waitForIdle = recipients.contains { $0.phase.isUnconfirmed && $0.transferId == nil }
 
             stageManager.bindOrDiscard(
                 stageDir: stage.stageDir,

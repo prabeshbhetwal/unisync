@@ -225,18 +225,20 @@ final class SendBatchAndStageTests: XCTestCase {
         var delayedStatus = CompanionTextRecovery(entries)
         let unknown = try receipt(attempt, "mac", "future-state")
         delayedStatus.restore(into: &visible, transfers: [unknown], paired: ["mac"], now: launch)
+        delayedStatus.restore(into: &visible, transfers: [unknown], paired: ["mac"], now: launch.addingTimeInterval(301))
+        delayedStatus.restore(into: &visible, transfers: [], paired: ["mac"], now: launch.addingTimeInterval(302))
         XCTAssertTrue(visible.isEmpty)
         XCTAssertNil(delayedStatus.changes(for: visible))
         let unrelated = try receipt(attempt, "other", "completed")
-        delayedStatus.restore(into: &visible, transfers: [completed, unrelated], paired: ["mac"], now: launch)
+        delayedStatus.restore(into: &visible, transfers: [completed, unrelated], paired: ["mac"], now: launch.addingTimeInterval(303))
         XCTAssertEqual(visible.first?.retryableTextPeerIds, ["mac"])
         visible.removeAll()
         var membershipLag = CompanionTextRecovery(entries)
         membershipLag.restore(into: &visible, transfers: [completed], paired: nil, now: launch)
-        membershipLag.restore(into: &visible, transfers: [completed], paired: [], now: launch)
+        membershipLag.restore(into: &visible, transfers: [completed], paired: [], now: launch.addingTimeInterval(301))
         XCTAssertTrue(visible.isEmpty)
         XCTAssertNil(membershipLag.changes(for: visible))
-        membershipLag.restore(into: &visible, transfers: [completed], paired: ["mac"], now: launch.addingTimeInterval(1))
+        membershipLag.restore(into: &visible, transfers: [completed], paired: ["mac"], now: launch.addingTimeInterval(302))
         XCTAssertEqual(visible.first?.retryableTextPeerIds, ["mac"])
         visible.removeAll()
         recovery.restore(into: &visible, transfers: [], paired: [], now: launch)
@@ -340,6 +342,35 @@ final class SendBatchAndStageTests: XCTestCase {
         batch.reconcile(with: [], pairedPeerIds: [])
         XCTAssertTrue(batch.cancellableTransferIds.isEmpty)
         XCTAssertEqual(batch.unconfirmedCount, 1)
+    }
+
+    @MainActor
+    func testLiveOrResumableOfferIsNotReportedAsAnAllFailedShare() async throws {
+        let recipient = SendRecipientState(peerId: "mac", peerName: "Mac", transferId: "one", phase: .offered)
+        let initial = SendBatchOfferResult(
+            batch: SendBatchState(recipients: [recipient]), startedCount: 1,
+            failedPeerIds: [], unconfirmedCount: 0, feedbackMessage: "Started"
+        )
+        let text = UUID()
+        for status in ["offered", "transferring", "completed", "failed"] {
+            let resuming = status == "failed"
+            let receipt = NativeFileTransfer(
+                transfer_id: "one", direction: "outgoing", peer_device_id: "mac", peer_device_name: "Mac",
+                total_files: 1, completed_files: 0, total_bytes: 6, transferred_bytes: 0,
+                bytes_per_sec: 0, status: status, needs_sources: resuming
+            )
+            let offer = initial.reconciling(with: [receipt], pairedPeerIds: resuming ? ["mac"] : [])
+            XCTAssertFalse(offer.isAllFailed)
+            XCTAssertEqual(offer.unconfirmedCount, 1)
+            XCTAssertTrue(offer.failedPeerIds.isEmpty)
+            XCTAssertTrue(offer.confirmedRecipients.isEmpty)
+            let batch = offer.batchRetainingUnsentText([text])
+            XCTAssertTrue(batch.retryableAnyPeerIds.isEmpty)
+            XCTAssertEqual(batch.recipients.first?.normalizedPendingTextItemIDs, [text])
+            let outcome = try CircleShareExecutor.evaluateOfferResult(offer, totalPeers: 1)
+            XCTAssertFalse(outcome.fullyConfirmed)
+            XCTAssertTrue(outcome.message.contains("Check Transfers"))
+        }
     }
 
     func testRetryCannotTakeAnotherRecipientsReceipt() async throws {
@@ -596,10 +627,38 @@ final class SendBatchAndStageTests: XCTestCase {
         manager.cleanupCompletedTransfers([], pairedPeerIds: { Set(["peer-a", "peer-b"]) })
         XCTAssertTrue(FileManager.default.fileExists(atPath: staged.stageDir.path))
 
-        // 4. Peer B confirmed revoked from Circle -> safe to delete!
-        manager.cleanupCompletedTransfers([], pairedPeerIds: { Set(["peer-a"]) })
+        // 4. An empty refresh can precede rejoining. A later loss starts a fresh timer.
+        let now = Date()
+        manager.cleanupCompletedTransfers([], now: now, pairedPeerIds: { [] })
+        XCTAssertTrue(manager.isTracked(staged.stageDir))
+        manager.cleanupCompletedTransfers([], now: now.addingTimeInterval(240), pairedPeerIds: { ["peer-b"] })
+        manager.cleanupCompletedTransfers([], now: now.addingTimeInterval(360), pairedPeerIds: { ["peer-a"] })
+        XCTAssertTrue(manager.isTracked(staged.stageDir))
+        manager.cleanupCompletedTransfers([], now: now.addingTimeInterval(661), pairedPeerIds: { ["peer-a"] })
         XCTAssertFalse(FileManager.default.fileExists(atPath: staged.stageDir.path))
         XCTAssertFalse(manager.hasActiveStaging)
+    }
+
+    func testDismissalDoesNotDropLiveSourceWhenMembershipAndReceiptsBrieflyDisappear() throws {
+        let manager = SendStageManager(rootDirectory: tempRoot.appending(path: "disconnected-stage"))
+        let file = try makeFile(named: "mobile.png", content: "pixels")
+        for wasInterrupted in [true, false] {
+            let stage = try manager.stage(urls: [file])
+            let token = UUID()
+            manager.bindOrDiscard(stageDir: stage.stageDir, peersByTransfer: ["a": "mac"],
+                                  retainToken: token, attemptIDs: wasInterrupted ? ["a"] : [])
+            func receipt(_ status: String) -> NativeFileTransfer {
+                NativeFileTransfer(transfer_id: "a", direction: "outgoing", peer_device_id: "mac",
+                                   peer_device_name: "Mac", total_files: 1, completed_files: 0,
+                                   total_bytes: 6, transferred_bytes: 0, bytes_per_sec: 0, status: status)
+            }
+            manager.cleanupCompletedTransfers([receipt("transferring")])
+            manager.releaseRetainToken(token, for: stage.stageDir, transfers: [], pairedPeerIds: { [] })
+            XCTAssertTrue(manager.isTracked(stage.stageDir))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: stage.stagedPaths[0]))
+            manager.cleanupCompletedTransfers([receipt("completed")], pairedPeerIds: { ["mac"] })
+            XCTAssertFalse(manager.isTracked(stage.stageDir))
+        }
     }
 
     func testOrphanSweepAndUnconfirmedWaitForIdleSurviveActiveOffersAndFailedRefresh() throws {
