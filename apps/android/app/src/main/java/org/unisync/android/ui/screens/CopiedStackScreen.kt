@@ -2969,7 +2969,6 @@ private fun ClipPickerBottomSheet(
 
             UniSyncFilterChips(
                 options = ClipFilter.contentFilters,
-                overflow = true,
                 pinned = pinnedOnly,
                 onTogglePinned = onTogglePinned,
                 selected = filter,

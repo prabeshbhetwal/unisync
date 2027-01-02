@@ -328,12 +328,12 @@ test("Team Inbox hides private previews until reveal and dispatches copy, save a
   expect(list?.querySelectorAll('[role="listitem"]')).toHaveLength(1);
   expect(list?.parentElement?.textContent).toContain("Unread");
   expect(document.body.textContent).not.toContain("private text");
-  expect(button("Save all").disabled).toBe(true);
+  expect(button("Save all to Work").disabled).toBe(true);
   await click("Reveal item");
   expect(document.body.textContent).toContain("private text");
   await click("Copy");
   expect(calls).toContainEqual({ command: "copy_value", args: { value: "private text", promoteItemId: null } });
-  await click("Save to My Clips");
+  await click("Save to Work");
   expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "private-item", targetSpace: "work" } });
   let finish = () => {};
   const realTimeout = window.setTimeout;
@@ -391,17 +391,50 @@ test("Team Inbox says when text is cut short and copies all of it from the saved
   expect(document.body.textContent).not.toContain("only the beginning");
 });
 
+test("Team Inbox shows the chosen save destination and limits both save actions to Work in Work Safe", async () => {
+  const cut = { ...teamItem, preview_text: "a".repeat(160), total_size_bytes: 500 };
+  const notify = mock();
+  const inbox = (workSafe: boolean, item: object = cut) => <TeamInbox
+    bundles={[teamBundle(item)]} spacesEnabled defaultPromoteSpace="work" workSafe={workSafe}
+    onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={notify}
+  />;
+  await mount(inbox(false));
+  const destination = document.querySelector("select")!;
+  expect(destination.value).toBe("work");
+  expect(document.querySelector('[role="note"]')?.textContent).toContain("Save it to Work");
+  await change(destination, "personal");
+  expect(button("Save to Personal and copy all")).toBeDefined();
+  await click("Save to Personal");
+  expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "item", targetSpace: "personal" } });
+  expect(notify).toHaveBeenCalledWith("Saved to Personal");
+
+  await mount(inbox(true));
+  expect([...destination.options].map(option => option.value)).toEqual(["work"]);
+  expect(destination.disabled).toBe(true);
+  await click("Save to Work and copy all");
+  expect(calls.filter(c => ["promote_team_item", "paste_item"].includes(c.command)).slice(-2)).toEqual([
+    { command: "promote_team_item", args: { teamItemId: "item", targetSpace: "work" } },
+    { command: "paste_item", args: { itemId: "saved-clip", plainTextOnly: false, autoPaste: false, promote: true } },
+  ]);
+  expect(notify).toHaveBeenCalledWith("Saved to Work and copied", "From Alex");
+  await mount(inbox(false, { ...cut, promoted_paste_id: "saved-clip", promoted_space_id: "work" }));
+  expect(destination.value).toBe("personal");
+  expect(button("Saved to Work").disabled).toBe(true);
+  await click("Dismiss");
+  expect(notify).toHaveBeenCalledWith("Dismissed from Team Inbox", "Your saved copy stays in Work", expect.any(Object));
+});
+
 test("Team Inbox Save all promotes each item into Personal and preserves history on native failure", async () => {
   const item = { team_item_id: "first", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "one", total_size_bytes: 3, marked_sensitive: false, promoted_paste_id: null };
   const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [item, { ...item, team_item_id: "second", preview_text: "two" }] } as TeamInboxBundleDto;
   const refresh = mock(async () => {}), history = mock(), notify = mock();
   await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="personal" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={notify} />);
   rejected = "promote_team_item";
-  await click("Save all");
+  await click("Save all to Personal");
   expect(history).not.toHaveBeenCalled();
   expect(notify).toHaveBeenCalledWith("Couldn't save these items", expect.any(String));
   rejected = null;
-  await click("Save all");
+  await click("Save all to Personal");
   const promotions = calls.filter(c => c.command === "promote_team_item").slice(-2);
   expect(promotions).toEqual([
     { command: "promote_team_item", args: { teamItemId: "first", targetSpace: "personal" } },

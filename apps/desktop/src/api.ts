@@ -1628,6 +1628,7 @@ export const api = {
           for (const item of bundle.items) {
             if (item.team_item_id === teamItemId) {
               item.promoted_paste_id = promotedId;
+              item.promoted_space_id = targetSpace ?? null;
               bundle.unread = false;
             }
           }

@@ -68,6 +68,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +77,7 @@ import kotlinx.coroutines.withContext
 import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.OtpConfig
+import org.unisync.android.otp.OtpHealthChecker
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.ClipActionRow
@@ -146,6 +149,10 @@ fun ClipboardScreen(
     onUndoRemovals: () -> Unit,
     modifier: Modifier = Modifier,
     otpConfig: OtpConfig = OtpConfig(),
+    otpConfigReady: Boolean = true,
+    notificationCodeId: String? = null,
+    onConsumeNotificationCode: () -> Unit = {},
+    onSetUpCodes: () -> Unit = {},
     activeOtpCount: Int = 0,
     pinnedOnly: Boolean = false,
     onTogglePinned: () -> Unit = {},
@@ -178,6 +185,57 @@ fun ClipboardScreen(
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     val requestDelete by rememberUpdatedState(onRequestDelete)
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    var openedCodeId by rememberSaveable { mutableStateOf<String?>(null) }
+    var notifiedCode by remember { mutableStateOf<PasteItem?>(null) }
+    LaunchedEffect(notificationCodeId) {
+        if (notificationCodeId != null) {
+            notifiedCode = null
+            openedCodeId = notificationCodeId
+            detailImage = 0
+            detailId = notificationCodeId
+            onConsumeNotificationCode()
+        }
+    }
+    LaunchedEffect(openedCodeId, version, status?.deviceId, otpConfigReady) {
+        val id = openedCodeId ?: return@LaunchedEffect
+        if (status == null || !otpConfigReady) return@LaunchedEffect
+        val resolved = withContext(Dispatchers.IO) {
+            findNotifiedCode(UniSyncBridge.listActiveOtps(), id, System.currentTimeMillis())
+        }
+        if (openedCodeId != id || detailId != id) return@LaunchedEffect
+        val expiredWhileOpen = notifiedCode?.codeExpired(System.currentTimeMillis()) == true
+        notifiedCode = resolved
+        if (resolved == null) {
+            detailId = null
+            openedCodeId = null
+            if (!expiredWhileOpen) actions.message("This verification code has expired or is unavailable in this space.")
+        }
+    }
+    LaunchedEffect(notifiedCode, nowMs) {
+        val code = notifiedCode ?: return@LaunchedEffect
+        if (code.id == openedCodeId && code.id == detailId && code.codeExpired(nowMs)) {
+            detailId = null
+            openedCodeId = null
+            notifiedCode = null
+        }
+    }
+    LaunchedEffect(detailId) {
+        if (detailId != openedCodeId) {
+            openedCodeId = null
+            notifiedCode = null
+        }
+    }
+    var captureHealth by remember { mutableStateOf(OtpHealthChecker.inspect(context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { captureHealth = OtpHealthChecker.inspect(context) }
+    var emailConfigured by remember { mutableStateOf(false) }
+    LaunchedEffect(version, status?.deviceId) {
+        emailConfigured = withContext(Dispatchers.IO) { MailCodes.hasConfiguredAccount(context) }
+    }
+    val codeEmpty = codeEmptyState(
+        hasFilters = query.isNotBlank() || selectedPeerId != null || pinnedOnly,
+        captureEnabled = otpConfig.enabled,
+        captureSourceAvailable = captureHealth.notificationAccessGranted || captureHealth.smsFallbackActive || emailConfigured
+    )
     var policy by remember { mutableStateOf<ClipboardDownloadPolicy?>(null) }
     LaunchedEffect(version, status?.deviceId) {
         policy = withContext(Dispatchers.IO) {
@@ -288,6 +346,12 @@ fun ClipboardScreen(
                     }
                 }
             }
+            if (activeSpace != null) {
+                TextButton(
+                    onClick = { onWorkspace(WorkspacePage.SPACES, null) },
+                    modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp)
+                ) { Text("Space: $activeSpace") }
+            }
             UniSyncFilterChips(
                 options = ClipFilter.contentFilters,
                 selected = filter,
@@ -295,7 +359,6 @@ fun ClipboardScreen(
                     if (option == ClipFilter.CODES && activeOtpCount > 0) "Codes ($activeOtpCount)" else option.label
                 },
                 onSelect = onFilterChange,
-                overflow = true,
                 pinned = pinnedOnly,
                 onTogglePinned = onTogglePinned
             )
@@ -309,6 +372,13 @@ fun ClipboardScreen(
                 EmptyFeed(
                     searching = query.isNotBlank() || filter != ClipFilter.ALL || selectedPeerId != null || pinnedOnly,
                     filter = filter,
+                    codeEmpty = codeEmpty,
+                    onSetUpCodes = onSetUpCodes,
+                    onClearCodeFilters = {
+                        onQueryChange("")
+                        onPeerChange(null)
+                        if (pinnedOnly) onTogglePinned()
+                    },
                     onClearFilters = {
                         onQueryChange("")
                         onFilterChange(ClipFilter.ALL)
@@ -537,7 +607,10 @@ fun ClipboardScreen(
         )
     }
 
-    val detailItem = detailId?.let { id -> items.firstOrNull { it.id == id } }
+    val detailItem = detailId?.let { id ->
+        if (id == openedCodeId) notifiedCode?.takeIf { it.id == id && !it.codeExpired(nowMs) }
+        else items.firstOrNull { it.id == id }
+    }
     if (detailItem != null) {
         val detailReceiptState = computeDeliveryReceiptState(detailItem, peers, thisDeviceId)
         ClipDetailSheet(
@@ -772,10 +845,28 @@ private fun SelectionHeaderRow(
     }
 }
 
+internal enum class CodeEmptyState(val title: String, val detail: String) {
+    FILTERED("No codes match these filters", "Clear search and source filters to see all active codes in this space."),
+    SETUP("Verification code capture needs setup", "Check which sources UniSync can read on this phone."),
+    EMPTY("No active verification codes", "Codes appear here when captured or received and expire after a few minutes.")
+}
+
+internal fun codeEmptyState(hasFilters: Boolean, captureEnabled: Boolean, captureSourceAvailable: Boolean) = when {
+    hasFilters -> CodeEmptyState.FILTERED
+    !captureEnabled || !captureSourceAvailable -> CodeEmptyState.SETUP
+    else -> CodeEmptyState.EMPTY
+}
+
+internal fun findNotifiedCode(items: List<PasteItem>, id: String, nowMs: Long): PasteItem? =
+    items.firstOrNull { it.id == id && it.isOtp && !it.codeExpired(nowMs) }
+
 @Composable
 private fun EmptyFeed(
     searching: Boolean,
     filter: ClipFilter,
+    codeEmpty: CodeEmptyState,
+    onSetUpCodes: () -> Unit,
+    onClearCodeFilters: () -> Unit,
     onClearFilters: () -> Unit,
     onPairDevice: (() -> Unit)?,
     onSyncClipboard: () -> Unit,
@@ -800,8 +891,8 @@ private fun EmptyFeed(
         Spacer(Modifier.height(12.dp))
         Text(
             text = when {
-                searching && !isCodes -> "No matching clips"
-                isCodes -> "No active verification codes"
+                isCodes -> codeEmpty.title
+                searching -> "No matching clips"
                 else -> "Nothing here yet"
             },
             style = MaterialTheme.typography.titleSmall,
@@ -810,7 +901,7 @@ private fun EmptyFeed(
         Spacer(Modifier.height(4.dp))
         Text(
             text = when {
-                isCodes -> "Codes from SMS, email and notifications appear here and expire after a few minutes."
+                isCodes -> codeEmpty.detail
                 searching -> "Clear the filters to show all clips."
                 // Android 10 and later only let UniSync read a copy when the user asks for it.
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
@@ -821,7 +912,17 @@ private fun EmptyFeed(
             color = c.text.secondary,
             textAlign = TextAlign.Center
         )
-        if (searching) {
+        if (isCodes) {
+            when (codeEmpty) {
+                CodeEmptyState.FILTERED -> TextButton(onClick = onClearCodeFilters, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Clear filters")
+                }
+                CodeEmptyState.SETUP -> TextButton(onClick = onSetUpCodes, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Set up verification codes")
+                }
+                CodeEmptyState.EMPTY -> Unit
+            }
+        } else if (searching) {
             TextButton(onClick = onClearFilters, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text("Clear filters")
             }

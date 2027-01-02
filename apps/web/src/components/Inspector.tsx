@@ -44,6 +44,7 @@ interface Props {
   relayConnected?: boolean;
   change: (item: Clip) => Promise<boolean>;
   copy: (item: Clip, plain?: boolean) => Promise<boolean>;
+  copyAndBurnOtp?: (item: Clip) => void;
   promote?: (item: Clip) => void;
   remove: (item: Clip) => void;
   burnOtp?: (item: Clip) => void;
@@ -58,6 +59,7 @@ export function Inspector({
   relayConnected = false,
   change,
   copy,
+  copyAndBurnOtp,
   promote,
   remove,
   burnOtp,
@@ -269,11 +271,6 @@ export function Inspector({
               <ClipView
                 item={item}
                 detail
-                onCopyOtp={async (clipItem) => {
-                  if (await copy(clipItem)) flashCopied("main");
-                }}
-                onBurnOtp={burnOtp}
-                onDismissOtp={dismissOtp}
                 onCopyValue={(val, label) =>
                   copyRawValue(val, label, "ent-" + val)
                 }
@@ -336,39 +333,94 @@ export function Inspector({
                   {copiedKey === "clean-url" ? "Copied" : "Copy Clean URL"}
                 </button>
               )}
-              <button
-                type="button"
-                className={cleanUrlInfo?.cleaned ? "btn" : "btn pri"}
-                disabled={item.textIsPreview && !isOtp}
-                onClick={async () => {
-                  if (downloadFile) {
-                    download(item);
-                    return;
-                  }
-                  if (await copy(item)) flashCopied("main");
-                }}
-              >
-                <span
-                  aria-hidden="true"
-                  className={
-                    "icon-morph" +
-                    (copiedKey === "main" ? " is-copied" : "")
-                  }
-                >
-                  {downloadFile ? (
-                    <DownloadIcon size={13} />
-                  ) : copiedKey === "main" ? (
-                    <CheckIcon size={13} />
-                  ) : (
-                    <CopyIcon size={13} />
+              {isOtp ? (
+                <>
+                  {copyAndBurnOtp && (
+                    <button
+                      type="button"
+                      className="btn pri"
+                      onClick={() => copyAndBurnOtp(item)}
+                    >
+                      <ShieldWarningIcon size={13} />
+                      Copy and delete
+                    </button>
                   )}
-                </span>
-                {copiedKey === "main"
-                  ? "Copied"
-                  : isOtp
-                    ? "Copy code"
+                  <button
+                    type="button"
+                    className={copyAndBurnOtp ? "btn" : "btn pri"}
+                    onClick={async () => {
+                      if (await copy(item)) flashCopied("main");
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={
+                        "icon-morph" +
+                        (copiedKey === "main" ? " is-copied" : "")
+                      }
+                    >
+                      {copiedKey === "main" ? (
+                        <CheckIcon size={13} />
+                      ) : (
+                        <CopyIcon size={13} />
+                      )}
+                    </span>
+                    {copiedKey === "main" ? "Copied" : "Copy only"}
+                  </button>
+                  {!copyAndBurnOtp && burnOtp && (
+                    <button
+                      type="button"
+                      className="btn rose"
+                      onClick={() => burnOtp(item)}
+                    >
+                      <ShieldWarningIcon size={13} />
+                      Delete code
+                    </button>
+                  )}
+                  {dismissOtp && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => dismissOtp(item)}
+                    >
+                      <ForbiddenIcon size={13} />
+                      Not a code
+                    </button>
+                  )}
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className={cleanUrlInfo?.cleaned ? "btn" : "btn pri"}
+                  disabled={item.textIsPreview}
+                  onClick={async () => {
+                    if (downloadFile) {
+                      download(item);
+                      return;
+                    }
+                    if (await copy(item)) flashCopied("main");
+                  }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={
+                      "icon-morph" +
+                      (copiedKey === "main" ? " is-copied" : "")
+                    }
+                  >
+                    {downloadFile ? (
+                      <DownloadIcon size={13} />
+                    ) : copiedKey === "main" ? (
+                      <CheckIcon size={13} />
+                    ) : (
+                      <CopyIcon size={13} />
+                    )}
+                  </span>
+                  {copiedKey === "main"
+                    ? "Copied"
                     : attachment ? getPrimaryQuickAction(item).label : "Copy"}
-              </button>
+                </button>
+              )}
               {prettyJson && (
                 <button
                   type="button"
@@ -391,26 +443,6 @@ export function Inspector({
                   onClick={() => copy(item, true)}
                 >
                   {attachment ? "Copy name" : "Copy plain"}
-                </button>
-              )}
-              {isOtp && burnOtp && (
-                <button
-                  type="button"
-                  className="btn rose"
-                  onClick={() => burnOtp(item)}
-                >
-                  <ShieldWarningIcon size={13} />
-                  Delete code
-                </button>
-              )}
-              {isOtp && dismissOtp && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => dismissOtp(item)}
-                >
-                  <ForbiddenIcon size={13} />
-                  Not a code
                 </button>
               )}
               {!isOtp && !item.textIsPreview && ["html", "text", "code"].includes(item.kind) && (

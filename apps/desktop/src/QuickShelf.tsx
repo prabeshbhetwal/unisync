@@ -5,6 +5,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -53,8 +54,8 @@ import { detectOs, formatShortcut, isComposing, isFocusedControl, isHeldAction, 
 import { stripTrackingParams } from "./smart-actions";
 import { moveClips } from "./space-moves";
 import type { OverlayDeleteOptions } from "./QuickOverlayHost";
-import { teamTextIsCut } from "./team-inbox";
-import { resolveTeamCopyPayload } from "./TeamInbox";
+import { teamCopyLabel, teamSavedLabel, teamSpaceName, teamTextIsCut } from "./team-inbox";
+import { resolveTeamCopyPayload, TeamSaveSpaceSelect } from "./TeamInbox";
 import {
   ArrowUpRightIcon,
   CheckIcon,
@@ -374,6 +375,14 @@ function VisibleQuickShelf({
   }, [activeOtps.length, items]);
 
   const effectiveSpace: SpaceScope = workSafe ? "work" : spaceScope;
+  const [chosenTeamSaveSpace, setChosenTeamSaveSpace] = useState<SpaceId | null>(null);
+  useLayoutEffect(() => {
+    setChosenTeamSaveSpace(null);
+  }, [effectiveSpace, sessionNonce, workSafe]);
+  const teamSaveSpace = !spacesEnabled ? null : workSafe ? "work" :
+    (chosenTeamSaveSpace ?? (effectiveSpace === "work" ? "work" : "personal"));
+  const teamSaveDestination = teamSaveSpace ? teamSpaceName(teamSaveSpace) : undefined;
+  const teamSavedTo = `Saved to ${teamSaveDestination ?? "My Clips"}`;
 
   const showTeamTab =
     (tabState?.active_team_circles_count ?? 0) > 0 ||
@@ -866,7 +875,7 @@ function VisibleQuickShelf({
     if (!found) return null;
     const revealed = Boolean(revealedTeamIds[found.item.team_item_id]);
     const header = getSafeTeamContextMenuHeader(found.item, revealed);
-    const sections = buildTeamInboxContextMenuSections(found.item, { revealed });
+    const sections = buildTeamInboxContextMenuSections(found.item, { revealed, saveDestination: teamSaveDestination });
     return {
       item: found.item,
       revealed,
@@ -876,7 +885,7 @@ function VisibleQuickShelf({
       header,
       sections,
     };
-  }, [teamCtxMenu, privacyVeil, activeTab, visibleTeamItems, revealedTeamIds]);
+  }, [teamCtxMenu, privacyVeil, activeTab, visibleTeamItems, revealedTeamIds, teamSaveDestination]);
 
   // Immediately close menus, clear toasts, & reset revealed sensitive Team previews on Privacy Veil or new session
   useEffect(() => {
@@ -939,15 +948,15 @@ function VisibleQuickShelf({
         // The whole text exists only as a clip, so it has to be saved to be copied. Only the
         // action that says so may save it.
         if (!item.promoted_paste_id && !maySave) {
-          showToast("Only the start is shown here. To copy all of it, right-click it and choose Save and copy all.");
+          showToast(`Only the start is shown here. To copy all of it, right-click it and choose ${teamCopyLabel(item, teamSaveDestination)}.`);
           return;
         }
         teamCopyBusyRef.current = true;
         const saved = item.promoted_paste_id
           ? Promise.resolve(item.promoted_paste_id)
-          : api.promoteTeamItem(item.team_item_id, spacesEnabled ? (effectiveSpace === "work" ? "work" : "personal") : null);
+          : api.promoteTeamItem(item.team_item_id, teamSaveSpace);
         void saved.then(id => api.pasteItem(id, false, false)).then(
-          () => showToast(item.promoted_paste_id ? "Copied" : "Saved to your clips and copied"),
+          () => showToast(item.promoted_paste_id ? "Copied" : `${teamSavedTo} and copied`),
           failed("Couldn't copy team clip"),
         ).finally(() => {
           teamCopyBusyRef.current = false;
@@ -970,7 +979,7 @@ function VisibleQuickShelf({
         failed("Couldn't copy team clip"),
       ).finally(() => { teamCopyBusyRef.current = false; });
     },
-    [revealedTeamIds, showToast, failed, spacesEnabled, effectiveSpace, onRefresh],
+    [revealedTeamIds, showToast, failed, teamSaveSpace, teamSaveDestination, teamSavedTo, onRefresh],
   );
 
   const openClipContextMenuForPointer = useCallback(
@@ -1414,6 +1423,18 @@ function VisibleQuickShelf({
     ],
   );
 
+  const savingTeamIds = useRef(new Set<string>());
+  const saveTeamInboxItem = useCallback((item: TeamInboxItemDto) => {
+    if (item.promoted_paste_id || (item.marked_sensitive && !revealedTeamIds[item.team_item_id])) return;
+    if (savingTeamIds.current.has(item.team_item_id)) return;
+    savingTeamIds.current.add(item.team_item_id);
+    void api.promoteTeamItem(item.team_item_id, teamSaveSpace).then(() => {
+      showToast(teamSavedTo);
+      onRefresh?.();
+    }, failed(`Couldn't save to ${teamSaveDestination ?? "My Clips"}`))
+      .finally(() => savingTeamIds.current.delete(item.team_item_id));
+  }, [revealedTeamIds, teamSaveSpace, teamSaveDestination, teamSavedTo, showToast, onRefresh, failed]);
+
   const handleTeamContextAction = useCallback(
     (entry: ContextMenuEntry<TeamContextActionId>) => {
       if (!resolvedTeamMenu) return;
@@ -1423,20 +1444,7 @@ function VisibleQuickShelf({
           copyTeamInboxItem(item, { copyValue: entry.meta?.copyValue, maySave: true });
           break;
         case "team-save":
-          if (!item.promoted_paste_id && (!item.marked_sensitive || resolvedTeamMenu.revealed)) {
-            const targetSpace: SpaceId | null = spacesEnabled
-              ? effectiveSpace === "work"
-                ? "work"
-                : "personal"
-              : null;
-            void api.promoteTeamItem(item.team_item_id, targetSpace).then(
-              () => {
-                showToast("Saved to your clips");
-                onRefresh?.();
-              },
-              failed("Couldn't save team clip"),
-            );
-          }
+          saveTeamInboxItem(item);
           break;
         case "team-toggle-reveal":
           setRevealedTeamIds((prev) => ({
@@ -1459,7 +1467,7 @@ function VisibleQuickShelf({
         }
       }
     },
-    [resolvedTeamMenu, spacesEnabled, effectiveSpace, copyTeamInboxItem, showToast, onRefresh],
+    [resolvedTeamMenu, copyTeamInboxItem, saveTeamInboxItem, showToast, onRefresh, failed],
   );
 
   // Complete Quick Shelf Keyboard Contract (CD-01 – CD-07, CD-10, CD-18)
@@ -1787,6 +1795,9 @@ function VisibleQuickShelf({
         onDismiss();
         return;
       }
+
+      // A focused list answers its own arrows and letters.
+      if (e.target instanceof HTMLElement && e.target.closest("select")) return;
 
       // Arrow left/right navigation (Shift+Arrow extends multi-select on personal tabs)
       const step = arrowStep(e, inInput ? searchInputRef.current : null, focusedId !== null && focusedId !== firstId);
@@ -2827,18 +2838,11 @@ function VisibleQuickShelf({
                             return;
                           }
                           e.stopPropagation();
-                          const targetSpace: SpaceId | null = spacesEnabled
-                            ? effectiveSpace === "work"
-                              ? "work"
-                              : "personal"
-                            : null;
-                          void api.promoteTeamItem(item.team_item_id, targetSpace).then(() => {
-                            showToast("Saved to your clips");
-                            onRefresh?.();
-                          }, failed("Couldn't save the team clip"));
+                          saveTeamInboxItem(item);
                         }}
                       >
-                        {item.promoted_paste_id ? "Saved" : "Save"}
+                        {item.promoted_paste_id ? (spacesEnabled ? teamSavedLabel(item, true) : "Saved") :
+                          teamSaveDestination ? `Save to ${teamSaveDestination}` : "Save"}
                       </button>
                     </footer>
                   </article>
@@ -3158,9 +3162,18 @@ function VisibleQuickShelf({
 
             {needsPastePermission && <PastePermissionButton onProblem={failed("Couldn't open the permission")} />}
 
-            <div className="hide-md" style={{ color: "var(--ink-3)", fontSize: 12 }}>
-              {pasteFooterHint} · {formatShortcut("Shift+Enter", os)} plain text · {formatShortcut("Mod+1", os)}–9 paste by number
-            </div>
+            {activeTab === "team" && teamSaveSpace && visibleTeamItems.length > 0 ? (
+              <TeamSaveSpaceSelect
+                target={teamSaveSpace}
+                workSafe={workSafe}
+                onChange={setChosenTeamSaveSpace}
+                className="qs-tools"
+              />
+            ) : (
+              <div className="hide-md" style={{ color: "var(--ink-3)", fontSize: 12 }}>
+                {pasteFooterHint} · {formatShortcut("Shift+Enter", os)} plain text · {formatShortcut("Mod+1", os)}–9 paste by number
+              </div>
+            )}
 
             <button
               type="button"
