@@ -2110,7 +2110,8 @@ struct QuickShelfView: View {
     private func performCopy(_ clip: ShelfClip, mode: ShelfCopyMode, burnOtp: Bool = false) {
         let pasteItem = resolvedPasteItem(for: clip)
         let shouldBurn = clip.isOtp && (burnOtp || store.otpConfig.burnAfterPaste)
-        Task {
+        guard !controller.copying.contains(clip.id) else { return }
+        store.startCopy { store, _ in
             _ = await controller.copyToClipboard(clip, mode: mode, burnOtp: shouldBurn) { response in
                 var expiration = clip.expiresAt
                 do {
@@ -2124,15 +2125,13 @@ struct QuickShelfView: View {
                 }
                 #if canImport(UIKit)
                 guard !response.text.isEmpty else { return false }
-                let before = UIPasteboard.general.changeCount
-                store.writeLocalText(
+                guard store.writePreparedText(
                     response.text,
                     html: response.clipboardHTML(for: mode, isOtp: clip.isOtp),
                     expirationDate: expiration,
                     toastMessage: nil,
                     promoteItemID: nil
-                )
-                guard UIPasteboard.general.changeCount != before else { return false }
+                ) else { return false }
                 if !shouldBurn { store.showToast(mode.toastLabel, symbol: "doc.on.doc.fill", kind: .success) }
                 return true
                 #else

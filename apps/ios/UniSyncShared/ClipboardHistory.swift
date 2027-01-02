@@ -44,4 +44,20 @@ struct ClipboardHistoryPage: Decodable, Equatable, Sendable {
         var seen = Set(previous.map(\.id))
         return previous + items.filter { seen.insert($0.id).inserted }
     }
+
+    /// Follow the native cursor without changing the feed, its filter or the user's scroll position.
+    @MainActor
+    func arrival(
+        _ id: UUID, isCurrent: () -> Bool, nextPage: (String) async throws -> ClipboardHistoryPage
+    ) async throws -> PasteItem? {
+        var page = self
+        var seen = Set<String>()
+        while true {
+            try Task.checkCancellation()
+            guard isCurrent(), page.scope == scope, page.spaces == spaces, page.workSafe == workSafe else { return nil }
+            if let item = page.items.first(where: { $0.id == id }) { return item }
+            guard let cursor = page.cursor, seen.insert(cursor).inserted else { return nil }
+            page = try await nextPage(cursor)
+        }
+    }
 }
