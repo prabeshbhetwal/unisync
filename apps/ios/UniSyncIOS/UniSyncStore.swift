@@ -202,6 +202,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     )
 
     private var deletionWrites: [UUID: Task<Bool, Never>] = [:]
+    private var removalReceipts: [UUID: ClipRemoval] = [:]
+    private var undoInProgress = Set<UUID>()
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var arrivalDismissTask: Task<Void, Never>?
     private var statusToastDismissTask: Task<Void, Never>?
@@ -3318,7 +3320,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             message = "Sync isn’t running yet. Try again in a moment."
             return
         }
-        guard deleteTasks[item.id] == nil, deletionWrites[item.id] == nil else { return }
+        guard deleteTasks[item.id] == nil, deletionWrites[item.id] == nil, !undoInProgress.contains(item.id) else { return }
         // A detail opened from Quick Shelf can refer to a clip outside the loaded feed.
         let index = items.firstIndex(where: { $0.id == item.id }) ?? items.count
         guard index < items.count || nativeReady else { return }
@@ -3342,35 +3344,29 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         deleteTasks[item.id] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(60))
             guard !Task.isCancelled, let self else { return }
-            self.pendingDeletes.removeAll { $0.item.id == item.id }
-            if self.visibleDeleteToast?.id == item.id {
-                self.visibleDeleteToast = nil
-            }
-            self.deleteTasks[item.id] = nil
+            self.finishDeletion(toast)
         }
 
         if nativeMode {
             let itemID = item.id
             let localOnly = localOnlyDeletes
+            let scope = workspaceSummary?.scope ?? recentPage?.scope
             deletionWrites[itemID] = Task { [weak self] in
-                let response = await NativeCalls.run {
-                    UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: localOnly)
-                }
                 guard let self else { return false }
-                self.deletionWrites[itemID] = nil
+                defer { self.deletionWrites[itemID] = nil }
                 do {
-                    let result: NativeDeleteResult = try Self.decode(response)
-                    guard result.deleted else { throw NativeError(message: "The clip wasn’t deleted.") }
+                    guard let scope else { throw NativeError(message: "Wait for your Space to load and try again.") }
+                    let id = itemID.uuidString.lowercased()
+                    let result = try await ClipRemoval.delete(
+                        ids: [id], localOnly: localOnly, scope: scope, using: MobileWorkspace.request
+                    )
+                    guard let receipt = result.removals[id] else { throw NativeError(message: "The clip wasn’t deleted.") }
+                    if self.deleteTasks[itemID] != nil { self.removalReceipts[itemID] = receipt }
                     self.purgeMaterializedClips([itemID])
                     self.refresh()
                     return true
                 } catch {
-                    self.deleteTasks[itemID]?.cancel()
-                    self.deleteTasks[itemID] = nil
-                    self.pendingDeletes.removeAll { $0.item.id == itemID }
-                    if self.visibleDeleteToast?.id == toast.id {
-                        self.dismissDeleteToast()
-                    }
+                    self.finishDeletion(toast)
                     // Never reinsert a snapshot after a Space change.
                     self.refresh()
                     self.message = "Could not delete item: \(error.localizedDescription)"
@@ -3380,14 +3376,20 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    private func finishDeletion(_ deletion: PendingDeleteToast) {
+        let id = deletion.id
+        deleteTasks.removeValue(forKey: id)?.cancel()
+        removalReceipts[id] = nil
+        pendingDeletes.removeAll { $0.id == id }
+        if visibleDeleteToast?.id == id { dismissDeleteToast() }
+    }
+
     func undo(_ deletion: PendingDeleteToast) {
-        guard deletion.expiresAt > Date(), let index = pendingDeletes.firstIndex(where: { $0.item.id == deletion.item.id }) else { return }
-        deleteTasks[deletion.item.id]?.cancel(); deleteTasks[deletion.item.id] = nil
-        pendingDeletes.remove(at: index)
-        if visibleDeleteToast?.id == deletion.id {
-            dismissDeleteToast()
-        }
+        let itemID = deletion.id
+        guard deletion.expiresAt > Date(),
+              pendingDeletes.contains(where: { $0.id == itemID && $0.expiresAt == deletion.expiresAt }) else { return }
         guard nativeMode else {
+            finishDeletion(deletion)
             if !items.contains(where: { $0.id == deletion.item.id }) {
                 items = PasteItem.promoteInList(items, promoted: deletion.item)
             }
@@ -3395,17 +3397,21 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
             return
         }
-        let itemID = deletion.item.id
+        guard undoInProgress.insert(itemID).inserted else { return }
         let write = deletionWrites[itemID]
         Task { [weak self] in
-            if let write, await !write.value { return }
-            let response = await NativeCalls.run {
-                UniSyncIOSBridge.shared.restoreItem(itemID)
-            }
             guard let self else { return }
+            defer { self.undoInProgress.remove(itemID) }
+            if let write, await !write.value { return }
+            guard let receipt = self.removalReceipts[itemID] else { return }
             do {
-                let result: NativeRestoreResult = try Self.decode(response)
-                guard result.restored else { throw NativeError(message: "Clip was not restored.") }
+                let result = try await receipt.undo(using: MobileWorkspace.request)
+                self.finishDeletion(deletion)
+                guard result.affectedCount == 1 else {
+                    self.message = "Undo unavailable. This clip changed or expired."
+                    self.refresh()
+                    return
+                }
                 self.hapticSuccessCount += 1
                 self.showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
                 self.refresh()

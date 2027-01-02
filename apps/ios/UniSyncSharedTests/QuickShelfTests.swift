@@ -932,6 +932,52 @@ final class QuickShelfTests: XCTestCase {
     // MARK: - 6. Pins, Copy Modes, Clip Actions & Error Recovery
 
     @MainActor
+    func testUndoUsesOriginalDeletionAndCannotRestoreANewerRemoteDelete() async throws {
+        let id = Fixtures.clipWorkId
+        let revision: [String: Any] = [
+            "item_id": id, "space": "work", "change": ["Local": ["deleted_at_ms": 1_740_000_900_000]]
+        ]
+        let box = MockWorkspaceRecorder()
+        let controller = QuickShelfController(searchDebounceMilliseconds: 0) { op, args in
+            switch op {
+            case "shelf.state":
+                return Fixtures.stateDict(spacesEnabled: true, activeSpace: "work", workSafe: false)
+            case "shelf.query":
+                return Fixtures.queryDict(tab: "all", tabKind: "all", effectiveSpace: "work",
+                                          spacesEnabled: true, workSafe: false,
+                                          items: box.calls.isEmpty ? [Fixtures.workUrlClipDict()] : [])
+            case "shelf.clip.action":
+                box.calls.append((op, args))
+                let action = args["action"] as? String ?? ""
+                if box.calls.count == 1 {
+                    XCTAssertEqual(action, "delete_for_undo")
+                    XCTAssertEqual(args["expected_scope"] as? String, "work")
+                    XCTAssertEqual(args["local_only"] as? Bool, true)
+                    return ["action": action, "affected_count": 1, "item_ids": [id], "undo_revisions": [id: revision]]
+                }
+                XCTAssertEqual(action, "undo_delete")
+                XCTAssertEqual(args["item_id"] as? String, id)
+                XCTAssertEqual(args["undo_revision"] as? NSDictionary, revision as NSDictionary)
+                if box.calls.count == 2 { throw QuickShelfError.requestFailed("Temporarily offline") }
+                // A newer deletion from a peer has superseded this local removal.
+                return ["action": action, "affected_count": 0, "item_ids": [String]()]
+            default:
+                return [:]
+            }
+        }
+        await controller.loadInitialIfNeeded()
+        _ = await controller.performClipAction(.delete, itemIds: [id], localOnly: true)
+        XCTAssertEqual(controller.recentlyDeletedClip?.id, id)
+        _ = await controller.performClipAction(.restore, itemId: id)
+        XCTAssertEqual(controller.recentlyDeletedClip?.id, id)
+        _ = await controller.performClipAction(.restore, itemId: id)
+        XCTAssertNil(controller.recentlyDeletedClip)
+        XCTAssertNotEqual(controller.noticeMessage, "Clip restored")
+        _ = await controller.performClipAction(.restore, itemId: id)
+        XCTAssertEqual(box.calls.count, 3, "An expired revision must never fall back to an ID-only restore.")
+    }
+
+    @MainActor
     func testPinsCopyModesClipActionsAndErrorRecovery() async throws {
         let box = MockWorkspaceRecorder()
         box.failNext = true
@@ -996,6 +1042,10 @@ final class QuickShelfTests: XCTestCase {
                     "action": action,
                     "affected_count": max(1, ids.count),
                     "item_ids": ids,
+                    "undo_revisions": [Fixtures.clipWorkId: [
+                        "item_id": Fixtures.clipWorkId, "space": NSNull(),
+                        "change": ["Synced": ["revision": ["physical_ms": 1_740_000_900_000, "logical": 3]]]
+                    ] as [String: Any]],
                     "promoted_paste_id": NSNull(),
                     "expires_at_ms": action == "bridge_space" ? 1_740_000_900_000 : NSNull(),
                     "confirmed_count": action == "sync_to_peer" ? 1 : NSNull(),
@@ -1053,11 +1103,12 @@ final class QuickShelfTests: XCTestCase {
 
         // Delete, undo, retention, sync, and bridge.
         let deleteResp = await controller.performClipAction(.delete, itemId: Fixtures.clipWorkId)
-        XCTAssertEqual(deleteResp?.action, "delete")
+        XCTAssertEqual(deleteResp?.action, "delete_for_undo")
         XCTAssertEqual(controller.recentlyDeletedClip?.id, Fixtures.clipWorkId)
 
         let restoreResp = await controller.performClipAction(.restore, itemId: Fixtures.clipWorkId)
-        XCTAssertEqual(restoreResp?.action, "restore")
+        XCTAssertEqual(restoreResp?.action, "undo_delete")
+        XCTAssertEqual(controller.noticeMessage, "Clip restored")
         XCTAssertNil(controller.recentlyDeletedClip)
 
         let keepResp = await controller.performClipAction(.keepOffline, itemId: Fixtures.clipPersonalId)

@@ -202,8 +202,8 @@ public enum ShelfCopyMode: String, CaseIterable, Codable, Identifiable, Hashable
 }
 
 public enum ShelfClipActionKind: String, Codable, Hashable, Sendable {
-    case delete
-    case restore
+    case delete = "delete_for_undo"
+    case restore = "undo_delete"
     case keepOffline = "keep_offline"
     case syncToPeer = "sync_to_peer"
     case burnOtp = "burn_otp"
@@ -1530,6 +1530,43 @@ public struct ShelfClipActionResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// An Undo refers to one committed deletion, even when a newer change has the same clip ID.
+/// Keep the engine's revision opaque so both local and synced deletion formats round-trip.
+@MainActor
+final class ClipRemoval {
+    let id: String
+    private let revision: [String: Any]
+
+    private init(id: String, revision: [String: Any]) {
+        self.id = id
+        self.revision = revision
+    }
+
+    static func delete(
+        ids: [String], localOnly: Bool, scope: String, using request: QuickShelfController.WorkspaceRequester
+    ) async throws -> (response: ShelfClipActionResponse, removals: [String: ClipRemoval]) {
+        let raw = try await request("shelf.clip.action", [
+            "action": ShelfClipActionKind.delete.rawValue, "item_ids": ids,
+            "local_only": localOnly, "expected_scope": scope
+        ])
+        let response = try ShelfCodec.decode(ShelfClipActionResponse.self, from: raw)
+        let revisions = raw["undo_revisions"] as? [String: [String: Any]] ?? [:]
+        var removals: [String: ClipRemoval] = [:]
+        for id in response.itemIds where ids.contains(id) {
+            guard let revision = revisions[id], revision["item_id"] as? String == id else { continue }
+            removals[id] = ClipRemoval(id: id, revision: revision)
+        }
+        return (response, removals)
+    }
+
+    func undo(using request: QuickShelfController.WorkspaceRequester) async throws -> ShelfClipActionResponse {
+        let raw = try await request("shelf.clip.action", [
+            "action": ShelfClipActionKind.restore.rawValue, "item_id": id, "undo_revision": revision
+        ])
+        return try ShelfCodec.decode(ShelfClipActionResponse.self, from: raw)
+    }
+}
+
 // MARK: - Optional Field Patch Helper
 
 public enum ShelfFieldPatch<Value: Equatable & Sendable>: Equatable, Sendable {
@@ -1839,7 +1876,8 @@ public final class QuickShelfController: ObservableObject {
 
     @Published public var selectedClipIds: [String] = []
     @Published public var isSelectionMode = false
-    @Published public private(set) var recentlyDeletedClip: ShelfClip?
+    @Published private var recentRemoval: (clip: ShelfClip, receipt: ClipRemoval)?
+    public var recentlyDeletedClip: ShelfClip? { recentRemoval?.clip }
 
     private let requester: WorkspaceRequester
     private let searchDebounceNanoseconds: UInt64
@@ -2089,7 +2127,7 @@ public final class QuickShelfController: ObservableObject {
             }
             guard stateGeneration == generation else { return }
             if spaces != state.spaces {
-                recentlyDeletedClip = nil
+                recentRemoval = nil
                 clearResults()
             }
             applyState(state, teamsList: teamsResponse, applyDefaultTab: applyDefaultTab && !hasLoadedOnce && !startPinned)
@@ -2325,7 +2363,7 @@ public final class QuickShelfController: ObservableObject {
         changingSpace = true
         stateGeneration += 1
         clearResults()
-        recentlyDeletedClip = nil
+        recentRemoval = nil
         var failure: String?
         do {
             _ = try await requester("shelf.spaces.set", args)
@@ -2637,20 +2675,39 @@ public final class QuickShelfController: ObservableObject {
         if let html { args["html"] = html }
 
         do {
-            let raw = try await requester("shelf.clip.action", args)
-            let resp = try ShelfCodec.decode(ShelfClipActionResponse.self, from: raw)
-
+            let resp: ShelfClipActionResponse
             switch action {
             case .delete:
+                let ids = itemIds ?? itemId.map { [$0] } ?? []
+                let scope = effectiveSpace
+                let result = try await ClipRemoval.delete(
+                    ids: ids, localOnly: localOnly ?? false, scope: scope.rawValue, using: requester
+                )
+                resp = result.response
                 let deletedSet = Set(resp.itemIds)
-                guard !deletedSet.isEmpty else { return resp }
-                recentlyDeletedClip = items.first { deletedSet.count == 1 && deletedSet.contains($0.id) }
+                guard !deletedSet.isEmpty, !changingSpace, effectiveSpace == scope else { return resp }
+                recentRemoval = nil
+                if deletedSet.count == 1, let id = deletedSet.first,
+                   let receipt = result.removals[id], let clip = items.first(where: { $0.id == id }) {
+                    recentRemoval = (clip, receipt)
+                }
                 items.removeAll { deletedSet.contains($0.id) }
                 selectedClipIds.removeAll { deletedSet.contains($0) }
                 noticeMessage = deletedSet.count > 1 ? "Removed \(deletedSet.count) clips" : "Clip removed"
             case .restore:
-                recentlyDeletedClip = nil
-                noticeMessage = "Clip restored"
+                guard let receipt = recentRemoval?.receipt, receipt.id == itemId else { return nil }
+                resp = try await receipt.undo(using: requester)
+                guard recentRemoval?.receipt === receipt else { return resp }
+                recentRemoval = nil
+                noticeMessage = resp.affectedCount == 1 ? "Clip restored" : "Undo unavailable. This clip changed or expired."
+            default:
+                let raw = try await requester("shelf.clip.action", args)
+                resp = try ShelfCodec.decode(ShelfClipActionResponse.self, from: raw)
+            }
+
+            switch action {
+            case .delete, .restore:
+                break
             case .keepOffline:
                 if let itemId, let idx = items.firstIndex(where: { $0.id == itemId }) {
                     items[idx].keptOffline = true
@@ -2706,7 +2763,7 @@ public final class QuickShelfController: ObservableObject {
     }
 
     public func dismissUndoBanner() {
-        recentlyDeletedClip = nil
+        recentRemoval = nil
     }
 
     // MARK: - Internal Helpers
