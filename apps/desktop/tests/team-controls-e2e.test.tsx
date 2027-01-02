@@ -321,9 +321,12 @@ test("an incoming share names what is offered and stays accepted when the list c
 
 test("Team Inbox hides private previews until reveal and dispatches copy, save and dismiss", async () => {
   const inboxItem = { team_item_id: "private-item", dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", received_at_ms: Date.now(), primary_type: "Text", preview_text: "private text", total_size_bytes: 12, marked_sensitive: true, promoted_paste_id: null };
-  const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [inboxItem] } as TeamInboxBundleDto;
+  const bundle = { dispatch_id: "dispatch", team_circle_id: "circle", team_circle_name: "Design", sender_display_name: "Alex", sender_device_name: "Phone", items: [inboxItem], unread: true } as TeamInboxBundleDto;
   const refresh = mock(async () => {}), history = mock();
   await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="work" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={mock()} />);
+  const list = document.querySelector('[role="list"][aria-label="Clips from Alex"]');
+  expect(list?.querySelectorAll('[role="listitem"]')).toHaveLength(1);
+  expect(list?.parentElement?.textContent).toContain("Unread");
   expect(document.body.textContent).not.toContain("private text");
   expect(button("Save all").disabled).toBe(true);
   await click("Reveal item");

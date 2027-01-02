@@ -466,6 +466,7 @@ export function JoinReview({ details, address, joining, onBack, onJoin }: {
 }
 
 type JoinInput = { mode: "pin"; address: string; pin: string } | { mode: "qr"; uri: string };
+const pairingTabs = ["radar", "offer", "join"] as const;
 
 export function PairDeviceModal({
   open: isOpen,
@@ -487,6 +488,7 @@ export function PairDeviceModal({
   notify: Notify;
 }) {
   const [tab, setTab] = useState<"radar" | "offer" | "join">("radar");
+  const pairingId = useId();
   const [offerMode, setOfferMode] = useState<"QrSecret" | "Pin6">("Pin6");
   const [offer, setOffer] = useState<PairingOfferDto | null>(null);
   const [qrUrl, setQrUrl] = useState("");
@@ -642,27 +644,25 @@ export function PairDeviceModal({
           role="tablist"
           aria-label="Pairing method"
           onKeyDown={e => {
-            const order = ["radar", "offer", "join"] as const;
-            const idx = order.indexOf(tab);
+            if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            const idx = pairingTabs.indexOf(tab);
             let nextIdx = -1;
-            if (e.key === "ArrowRight") nextIdx = (idx + 1) % order.length;
-            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + order.length) % order.length;
+            if (e.key === "ArrowRight") nextIdx = (idx + 1) % pairingTabs.length;
+            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + pairingTabs.length) % pairingTabs.length;
             else if (e.key === "Home") nextIdx = 0;
-            else if (e.key === "End") nextIdx = order.length - 1;
+            else if (e.key === "End") nextIdx = pairingTabs.length - 1;
             if (nextIdx === -1) return;
             e.preventDefault();
-            const nextTab = order[nextIdx];
-            setTab(nextTab);
-            const nextBtn = e.currentTarget.querySelector<HTMLButtonElement>(`#pair-tab-${nextTab}`);
-            nextBtn?.focus();
+            setTab(pairingTabs[nextIdx]);
+            e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIdx]?.focus();
           }}
         >
           <button
             type="button"
-            id="pair-tab-radar"
+            id={`${pairingId}-tab-radar`}
             role="tab"
             aria-selected={tab === "radar"}
-            aria-controls="pair-panel-radar"
+            aria-controls={`${pairingId}-panel-radar`}
             tabIndex={tab === "radar" ? 0 : -1}
             className={tab === "radar" ? "on" : ""}
             onClick={() => setTab("radar")}
@@ -671,10 +671,10 @@ export function PairDeviceModal({
           </button>
           <button
             type="button"
-            id="pair-tab-offer"
+            id={`${pairingId}-tab-offer`}
             role="tab"
             aria-selected={tab === "offer"}
-            aria-controls="pair-panel-offer"
+            aria-controls={`${pairingId}-panel-offer`}
             tabIndex={tab === "offer" ? 0 : -1}
             className={tab === "offer" ? "on" : ""}
             onClick={() => setTab("offer")}
@@ -683,10 +683,10 @@ export function PairDeviceModal({
           </button>
           <button
             type="button"
-            id="pair-tab-join"
+            id={`${pairingId}-tab-join`}
             role="tab"
             aria-selected={tab === "join"}
-            aria-controls="pair-panel-join"
+            aria-controls={`${pairingId}-panel-join`}
             tabIndex={tab === "join" ? 0 : -1}
             className={tab === "join" ? "on" : ""}
             onClick={() => setTab("join")}
@@ -695,8 +695,11 @@ export function PairDeviceModal({
           </button>
         </div>
 
+        {pairingTabs.filter(id => id !== tab).map(id => (
+          <div key={id} role="tabpanel" id={`${pairingId}-panel-${id}`} aria-labelledby={`${pairingId}-tab-${id}`} hidden />
+        ))}
         {tab === "radar" && (
-          <div role="tabpanel" id="pair-panel-radar" aria-labelledby="pair-tab-radar" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div role="tabpanel" id={`${pairingId}-panel-radar`} aria-labelledby={`${pairingId}-tab-radar`} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span className="caps">Personal pairing shares clipboard history, including past items.</span>
               <button
@@ -755,6 +758,7 @@ export function PairDeviceModal({
                         setAddr(peer.addr);
                         setJoinMode("pin");
                         setTab("join");
+                        document.getElementById(`${pairingId}-tab-join`)?.focus();
                       }
                     }}
                   >
@@ -767,7 +771,7 @@ export function PairDeviceModal({
         )}
 
         {tab === "offer" && (
-          <div role="tabpanel" id="pair-panel-offer" aria-labelledby="pair-tab-offer" style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+          <div role="tabpanel" id={`${pairingId}-panel-offer`} aria-labelledby={`${pairingId}-tab-offer`} style={{ display: "flex", flexDirection: "column", gap: 9 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <div className="seg">
                 <button type="button" className={offerMode === "Pin6" ? "on" : ""} onClick={() => setOfferMode("Pin6")}>
@@ -850,7 +854,7 @@ export function PairDeviceModal({
         )}
 
         {tab === "join" && (
-          <div role="tabpanel" id="pair-panel-join" aria-labelledby="pair-tab-join">
+          <div role="tabpanel" id={`${pairingId}-panel-join`} aria-labelledby={`${pairingId}-tab-join`}>
           {review ? (
             <JoinReview details={review.details} address={review.input.mode === "pin" ? review.input.address : undefined} joining={joining}
               onBack={() => setReview(null)} onJoin={() => void handleJoinSubmit(review)} />

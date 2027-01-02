@@ -330,7 +330,12 @@ test("[PRO-239 #22] PairDeviceModal tabs support arrow/Home/End navigation and a
   expect(tabs[0].tabIndex).toBe(0);
   expect(tabs[1].tabIndex).toBe(-1);
 
-  const activePanel = () => document.querySelector<HTMLElement>('[role="tabpanel"]');
+  for (const button of tabs) {
+    const panel = document.getElementById(button.getAttribute("aria-controls")!);
+    expect(panel?.getAttribute("aria-labelledby")).toBe(button.id);
+    expect(panel?.hidden).toBe(button !== tabs[0]);
+  }
+  const activePanel = () => document.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden])');
   expect(activePanel()?.id).toBe(tabs[0].getAttribute("aria-controls"));
   expect(activePanel()?.getAttribute("aria-labelledby")).toBe(tabs[0].id);
 

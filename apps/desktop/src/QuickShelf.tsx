@@ -2959,7 +2959,7 @@ function VisibleQuickShelf({
                       </span>
                     </div>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 9, flexShrink: 0 }}>
                       <button
                         type="button"
                         className="btn xs icon-only qs-preview-btn"

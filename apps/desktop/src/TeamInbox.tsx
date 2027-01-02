@@ -421,9 +421,10 @@ export function TeamInbox({
                 </div>
                 <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
                   {bundle.team_circle_name} · {bundle.items.length} {bundle.items.length === 1 ? "item" : "items"}
+                  {bundle.unread && <> · <span className="dot cyan" aria-hidden="true" /> Unread</>}
                   {bundle.note && !concealed ? ` · "${bundle.note}"` : ""}
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 2 }}>
+                <div role="list" aria-label={`Clips from ${bundle.sender_display_name}`} style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 2 }}>
                   {bundle.items.map(it => {
                     const active = sel?.team_item_id === it.team_item_id;
                     const isCtxTarget = ctxMenu?.itemId === it.team_item_id;
@@ -432,6 +433,7 @@ export function TeamInbox({
                         key={it.team_item_id}
                         id={`team-clip-${it.team_item_id}`}
                         data-clip-id={it.team_item_id}
+                        role="listitem"
                         tabIndex={active ? 0 : -1}
                         className={[
                           "list-row",
@@ -475,7 +477,7 @@ export function TeamInbox({
                         {it.promoted_paste_id ? (
                           <CheckIcon size={12} color="var(--sig-em)" />
                         ) : (
-                          <span className="dot cyan" />
+                          <span className="dot cyan" aria-hidden="true" />
                         )}
                       </div>
                     );

@@ -3195,7 +3195,7 @@ kbd {
   position: absolute;
   inset: -5px;
 }
-.qs-team-save-btn {
+.btn.xs.qs-team-save-btn {
   position: relative;
   height: 18px;
   min-height: 18px;
@@ -3207,7 +3207,7 @@ kbd {
   position: absolute;
   inset: -4px -2px;
 }
-.qs-preview-btn {
+.btn.xs.icon-only.qs-preview-btn {
   position: relative;
   width: 18px;
   height: 18px;
@@ -3222,7 +3222,7 @@ kbd {
   position: absolute;
   inset: -3px;
 }
-.overlay-undo-dismiss {
+.btn.xs.icon-only.overlay-undo-dismiss {
   position: relative;
   width: 19px;
   height: 19px;
@@ -3245,6 +3245,7 @@ kbd {
 .qs-card.selected .qs-keycap,
 .qs-has-sel .qs-keycap { display: none; }
 .qs-card:hover .qs-chk-wrap,
+.qs-card:focus-within .qs-chk-wrap,
 .qs-card.selected .qs-chk-wrap,
 .qs-has-sel .qs-chk-wrap { display: inline-flex; }
 
