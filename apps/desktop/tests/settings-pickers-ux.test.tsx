@@ -120,6 +120,8 @@ beforeEach(async () => {
     Object.defineProperty(globalThis, name, { value, configurable: true });
   }
   calls = [];
+  let savedAlias = "Pixel 9";
+  let savedColorSlot = 2;
   mockWindows("main");
   mockIPC((command, args) => {
     calls.push({ command, args });
@@ -152,7 +154,32 @@ beforeEach(async () => {
     if (command === "get_remote_control_state") {
       return { enabled: false, paired_controllers: [], pending_requests: [], active_session: null };
     }
-    if (command === "set_device_tab_pref") return null;
+    if (command === "set_device_tab_pref") {
+      const update = (args as { update?: { local_alias?: string; color_slot?: number } })?.update;
+      if (update?.local_alias) savedAlias = update.local_alias;
+      if (typeof update?.color_slot === "number") savedColorSlot = update.color_slot;
+      return null;
+    }
+    if (command === "get_shelf_tab_state") {
+      return {
+        spaces_enabled: true,
+        devices: [
+          {
+            device_id: "peer-1",
+            display_name: savedAlias,
+            platform: "android",
+            is_self: false,
+            online: false,
+            is_pinned_tab: false,
+            color_slot: savedColorSlot,
+          },
+        ],
+        zero_clip_devices: [],
+        archived_devices: [],
+        active_team_circles_count: 0,
+        unread_team_inbox_count: 0,
+      };
+    }
     return null;
   }, { shouldMockEvents: true });
   const { createRoot } = await import("react-dom/client");
@@ -264,13 +291,23 @@ test("[PRO-239 #20] Settings Devices and transfers exposes device alias and colo
   });
 
   const tintChoice = DEVICE_TINTS[3];
-  const colorBtn = document.querySelector<HTMLButtonElement>(`button[aria-label="Use ${tintChoice.name} for Pixel 9"]`);
+  const colorBtn = document.querySelector<HTMLButtonElement>(`button[aria-label="Use ${tintChoice.name} for Work Phone"]`);
   expect(colorBtn).not.toBeNull();
   await act(async () => colorBtn!.click());
   expect(calls).toContainEqual({
     command: "set_device_tab_pref",
     args: { update: { device_id: "peer-1", color_slot: tintChoice.slot } },
   });
+
+  // Closing and reopening Customize preserves the saved alias instead of reverting to original device_name
+  const doneBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Customize Work Phone"]');
+  expect(doneBtn).not.toBeNull();
+  await act(async () => doneBtn!.click());
+  const reopenBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Customize Work Phone"]');
+  expect(reopenBtn).not.toBeNull();
+  await act(async () => reopenBtn!.click());
+  const reopenedInput = document.querySelector<HTMLInputElement>('input[aria-label="Alias for Work Phone"]');
+  expect(reopenedInput?.value).toBe("Work Phone");
 });
 
 test("[PRO-239 #22] PairDeviceModal tab buttons declare role=tab and aria-selected", async () => {

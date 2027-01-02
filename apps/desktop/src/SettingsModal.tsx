@@ -998,6 +998,30 @@ export function SettingsModal({
   const [capturingNow, setCapturingNow] = useState(false);
   const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
   const [deviceAliasDraft, setDeviceAliasDraft] = useState("");
+  const [devicePrefsById, setDevicePrefsById] = useState<Record<string, { display_name: string; color_slot: number }>>({});
+
+  const refreshDevicePrefs = useCallback(() => {
+    void api.getShelfTabState("both").then(
+      state => {
+        if (!state) return;
+        const map: Record<string, { display_name: string; color_slot: number }> = {};
+        for (const list of [state.devices, state.zero_clip_devices, state.archived_devices]) {
+          if (!Array.isArray(list)) continue;
+          for (const d of list) {
+            map[d.device_id] = { display_name: d.display_name, color_slot: d.color_slot };
+          }
+        }
+        setDevicePrefsById(map);
+      },
+      () => {},
+    );
+  }, []);
+
+  useEffect(() => {
+    if (isOpen && tab === "transfers") {
+      refreshDevicePrefs();
+    }
+  }, [isOpen, tab, refreshDevicePrefs]);
 
   // Hotkey Recorder & Save State
   const [recordingField, setRecordingField] = useState<ShortcutField | null>(null);
@@ -2290,7 +2314,9 @@ export function SettingsModal({
                   <div className="dev-list" style={{ maxHeight: 290 }}>
                     {sortCirclePeers(status.peers).map(peer => {
                       const summary = peerPresenceSummary(peer);
-                      const slot = getDeviceTintSlot(peer.device_id, undefined, peer.color_slot);
+                      const savedPref = devicePrefsById[peer.device_id];
+                      const displayedName = savedPref?.display_name || peer.device_name;
+                      const slot = getDeviceTintSlot(peer.device_id, undefined, savedPref?.color_slot ?? peer.color_slot);
                       const tint = resolveDeviceTintColor(slot);
                       const isEditing = editingDeviceId === peer.device_id;
                       return (
@@ -2300,7 +2326,7 @@ export function SettingsModal({
                               <PlatformIcon platform={peer.platform} size={15} color={tint} active={peer.connected || peer.is_self} />
                               <span className={`dot ${summary.online ? "" : "off"}`} aria-hidden="true" />
                               <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12, fontWeight: 600 }} className="trunc">{peer.device_name}</div>
+                                <div style={{ fontSize: 12, fontWeight: 600 }} className="trunc">{displayedName}</div>
                                 <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>{summary.detail}</div>
                               </div>
                             </div>
@@ -2310,13 +2336,13 @@ export function SettingsModal({
                                 type="button"
                                 className={`btn xs ${isEditing ? "accent" : ""}`}
                                 aria-expanded={isEditing}
-                                aria-label={`Customize ${peer.device_name}`}
+                                aria-label={`Customize ${displayedName}`}
                                 onClick={() => {
                                   if (isEditing) {
                                     setEditingDeviceId(null);
                                   } else {
                                     setEditingDeviceId(peer.device_id);
-                                    setDeviceAliasDraft(peer.device_name);
+                                    setDeviceAliasDraft(displayedName);
                                   }
                                 }}
                               >
@@ -2326,8 +2352,8 @@ export function SettingsModal({
                                 <button
                                   type="button"
                                   className="btn xs icon-only"
-                                  title={`Remove ${peer.device_name}`}
-                                  aria-label={`Remove ${peer.device_name}`}
+                                  title={`Remove ${displayedName}`}
+                                  aria-label={`Remove ${displayedName}`}
                                   onClick={() => setRevokePeer(peer)}
                                 >
                                   <TrashIcon size={11} />
@@ -2354,13 +2380,24 @@ export function SettingsModal({
                                   const nextName = deviceAliasDraft.trim();
                                   if (!nextName) return;
                                   void run(
-                                    () =>
-                                      peer.is_self
-                                        ? api.setDeviceName(nextName)
-                                        : api.setDeviceTabPref({
-                                            device_id: peer.device_id,
-                                            local_alias: nextName,
-                                          }),
+                                    async () => {
+                                      if (peer.is_self) {
+                                        await api.setDeviceName(nextName);
+                                      } else {
+                                        await api.setDeviceTabPref({
+                                          device_id: peer.device_id,
+                                          local_alias: nextName,
+                                        });
+                                      }
+                                      setDevicePrefsById(prev => ({
+                                        ...prev,
+                                        [peer.device_id]: {
+                                          display_name: nextName,
+                                          color_slot: prev[peer.device_id]?.color_slot ?? slot,
+                                        },
+                                      }));
+                                      refreshDevicePrefs();
+                                    },
                                     `Renamed to ${nextName}`,
                                   );
                                 }}
@@ -2371,7 +2408,7 @@ export function SettingsModal({
                                   maxLength={64}
                                   onChange={e => setDeviceAliasDraft(e.target.value)}
                                   placeholder={peer.is_self ? "Device name" : "Alias for this device"}
-                                  aria-label={peer.is_self ? "Device name" : `Alias for ${peer.device_name}`}
+                                  aria-label={peer.is_self ? "Device name" : `Alias for ${displayedName}`}
                                 />
                                 <button type="submit" className="btn xs pri" disabled={!deviceAliasDraft.trim()}>
                                   Save name
@@ -2379,24 +2416,33 @@ export function SettingsModal({
                               </form>
                               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                                 <span className="caps">Color</span>
-                                <div style={{ display: "flex", alignItems: "center", gap: 6 }} role="group" aria-label={`Color for ${peer.device_name}`}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }} role="group" aria-label={`Color for ${displayedName}`}>
                                   {DEVICE_TINTS.map(t => (
                                     <button
                                       key={t.slot}
                                       type="button"
                                       title={t.name}
-                                      aria-label={`Use ${t.name} for ${peer.device_name}`}
+                                      aria-label={`Use ${t.name} for ${displayedName}`}
                                       className={`tint-choice${slot === t.slot ? " on" : ""}`}
                                       aria-pressed={slot === t.slot}
                                       style={{ color: resolveDeviceTintColor(t.slot) }}
                                       onClick={() =>
                                         void run(
-                                          () =>
-                                            api.setDeviceTabPref({
+                                          async () => {
+                                            await api.setDeviceTabPref({
                                               device_id: peer.device_id,
                                               color_slot: t.slot,
-                                            }),
-                                          `Updated color for ${peer.device_name}`,
+                                            });
+                                            setDevicePrefsById(prev => ({
+                                              ...prev,
+                                              [peer.device_id]: {
+                                                display_name: prev[peer.device_id]?.display_name ?? displayedName,
+                                                color_slot: t.slot,
+                                              },
+                                            }));
+                                            refreshDevicePrefs();
+                                          },
+                                          `Updated color for ${displayedName}`,
                                         )
                                       }
                                     />
@@ -2467,7 +2513,7 @@ export function SettingsModal({
                           >
                             <span className={`dot ${peer.connected ? "" : "off"}`} aria-hidden="true" />
                             <span>{peer.device_name}</span>
-                            {!peer.connected && <span style={{ color: "var(--ink-3)" }}>(offline)</span>}
+                            {!peer.connected && <span style={{ color: "var(--ink-3)" }}> (offline)</span>}
                           </button>
                         );
                       })}
