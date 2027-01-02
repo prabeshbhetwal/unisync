@@ -47,7 +47,14 @@ function onKeyDown(event: KeyboardEvent) {
  *
  * Mark the element to focus first with `data-autofocus`; otherwise the dialog itself is focused.
  */
-export function useDialog(ref: RefObject<HTMLElement | null>, { open = true, onClose }: { open?: boolean; onClose: () => void }) {
+export function useDialog(
+  ref: RefObject<HTMLElement | null>,
+  {
+    open = true,
+    onClose,
+    returnFocusTo,
+  }: { open?: boolean; onClose: () => void; returnFocusTo?: RefObject<HTMLElement | null> },
+) {
   const close = useRef(onClose);
   close.current = onClose;
   useEffect(() => {
@@ -67,10 +74,12 @@ export function useDialog(ref: RefObject<HTMLElement | null>, { open = true, onC
       if (index >= 0) openDialogs.splice(index, 1);
       if (!openDialogs.length) window.removeEventListener("keydown", onKeyDown, true);
       const current = document.activeElement;
+      const fallback = returnFocusTo?.current?.isConnected ? returnFocusTo.current : null;
+      const target = before && before !== document.body && before.isConnected ? before : fallback;
       // Leave focus alone if something else has already claimed it.
-      if (before?.isConnected && (!current || current === document.body || root?.contains(current) || !current.isConnected)) {
-        before.focus({ preventScroll: true });
+      if (target && (!current || current === document.body || root?.contains(current) || !current.isConnected)) {
+        target.focus({ preventScroll: true });
       }
     };
-  }, [open, ref]);
+  }, [open, ref, returnFocusTo]);
 }

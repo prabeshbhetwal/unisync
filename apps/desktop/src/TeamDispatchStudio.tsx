@@ -502,7 +502,7 @@ function Sender({
   });
   const totalDevices = planRoutes?.length ?? 0;
   const activeMembers = new Set(planRoutes?.map(r => r.recipient_user_id)).size;
-  const canSend = !!activeCircle && !!totalDevices && screenReady && listening && !adding && !pending && !checkedIds.length;
+  const canSend = !!activeCircle && !!totalDevices && screenReady && listening && !adding && !pending;
 
   const handleSwitchCircle = (id: string) => {
     setCircleMenuOpen(false);
@@ -562,6 +562,7 @@ function Sender({
         }`,
       );
       setCheckedIds([]);
+      setLastCheckedAnchor(null);
     },
     [checkedIds, recipients, showToast, selectDefaults, analyzed.routable, routes],
   );
@@ -827,7 +828,10 @@ function Sender({
       setCircleMenuOpen(false);
       setOpenOverlapItemId(null);
     } else if (peekUserId) setPeekUserId(null);
-    else if (checkedIds.length) setCheckedIds([]);
+    else if (checkedIds.length) {
+      setCheckedIds([]);
+      setLastCheckedAnchor(null);
+    }
     else close();
   }
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -966,6 +970,7 @@ function Sender({
       }`,
     );
     setCheckedIds([]);
+    setLastCheckedAnchor(null);
     draggedIdsRef.current = [];
   };
 
@@ -1522,11 +1527,45 @@ function Sender({
                         const allChecked =
                           visIds.length > 0 && visIds.every((id) => checkedIds.includes(id));
                         setCheckedIds(allChecked ? [] : visIds);
+                        if (allChecked) setLastCheckedAnchor(null);
                       }}
                     >
                       Select all ({visiblePool.length})
                     </button>
                   </div>
+
+                  {visiblePool.length > 0 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        fontSize: 12,
+                        color: "var(--ink-3)",
+                      }}
+                    >
+                      <span>
+                        {checkedIds.length > 0
+                          ? `${checkedIds.length} ticked to assign — pick a teammate or press 1–9`
+                          : recipients.length > 0
+                            ? "Tick items to assign · 1–9 for ticked, Shift+1–9 for remaining"
+                            : "Tick items to assign to a teammate"}
+                      </span>
+                      {checkedIds.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn xs"
+                          onClick={() => {
+                            setCheckedIds([]);
+                            setLastCheckedAnchor(null);
+                          }}
+                        >
+                          Clear selection
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {/* Read-only Peek Banner (CD-11: checkboxes remain 100% unchanged!) */}
                   {peekMember && (
@@ -1582,6 +1621,9 @@ function Sender({
                       const isPeeked = Boolean(peekUserId && assignedUsers.includes(peekUserId));
                       const isDimmed = Boolean(peekUserId && !isPeeked);
                       const availability = analyzed.availabilityById[it.id];
+                      const rowLabel = isOverridden
+                        ? "Sensitive " + it.primary_type.toLowerCase()
+                        : itemTitle(it);
 
                       return (
                         <div
@@ -1596,9 +1638,19 @@ function Sender({
                           onDragEnd={() => { draggedIdsRef.current = []; setDragOverTarget(null); }}
                           onClick={(e) => handleRowClick(it.id, e.shiftKey)}
                         >
-                          <span className={`row-chk${isChecked ? " on" : ""}`}>
-                            {isChecked && <CheckIcon size={10} />}
-                          </span>
+                          <button
+                            type="button"
+                            className={`row-chk${isChecked ? " on" : ""}`}
+                            role="checkbox"
+                            aria-checked={isChecked}
+                            aria-label={isChecked ? `Untick ${rowLabel}` : `Tick ${rowLabel} to assign`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRowClick(it.id, e.shiftKey);
+                            }}
+                          >
+                            {isChecked && <CheckIcon size={10} aria-hidden="true" />}
+                          </button>
 
                           {isOverridden ? <ShieldWarningIcon size={13} /> : <KindBadge item={it} />}
 
@@ -1612,7 +1664,7 @@ function Sender({
                                 gap: 5,
                               }}
                             >
-                              <span className="trunc">{isOverridden ? "Sensitive " + it.primary_type.toLowerCase() : itemTitle(it)}</span>
+                              <span className="trunc">{rowLabel}</span>
                               {isOverridden && (
                                 <span
                                   className="btn xs amb"
@@ -1812,7 +1864,7 @@ function Sender({
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                   <strong style={{ fontSize: 13 }}>Who gets these?</strong>
                   <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                    {checkedIds.length ? "Only the checked items are sent" : "Check items on the left to send only some"}
+                    {checkedIds.length ? "Click a teammate to assign ticked items" : "Tick items on the left to assign only some"}
                   </span>
                 </div>
 
@@ -1830,7 +1882,7 @@ function Sender({
                     {activeCircle ? "Invite a teammate to share items." : "Choose or join a team to send items."}
                   </div>
                 ) : (
-                  recipients.map(member => {
+                  recipients.map((member, memberIdx) => {
                     const assigned = analyzed.routable.filter((it) =>
                       (routes[it.id] || []).includes(member.user_id),
                     );
@@ -1884,6 +1936,18 @@ function Sender({
                             <div style={{ minWidth: 0 }}>
                               <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}>
                                 <span className="trunc">{member.display_name}</span>
+                                {memberIdx < 9 && (
+                                  <span
+                                    className="kbd"
+                                    title={
+                                      checkedIds.length
+                                        ? `Press ${memberIdx + 1} to assign ticked items`
+                                        : `Press Shift+${memberIdx + 1} to assign remaining items`
+                                    }
+                                  >
+                                    {checkedIds.length ? String(memberIdx + 1) : `⇧${memberIdx + 1}`}
+                                  </span>
+                                )}
                                 <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                                   {member.role === "host" ? "Owner" : member.role === "co_host" ? "Co-owner" : ""}
                                 </span>
@@ -1999,11 +2063,16 @@ function Sender({
             <footer className="dispatch-foot">
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 12, color: "var(--ink-2)" }}>
-                  {checkedIds.length ? "Choose who gets the checked items." :
-                    !planRoutes ? "Choose a device for each recipient." : toastMsg ||
-                    (routedCount
-                      ? `${routedCount} of ${analyzed.routable.length} ${analyzed.routable.length === 1 ? "item" : "items"} to ${activeMembers} ${activeMembers === 1 ? "person" : "people"}`
-                      : "Choose who to send to.")}
+                  {checkedIds.length && totalDevices
+                    ? `${checkedIds.length} ticked to assign · ${routedCount} of ${analyzed.routable.length} ready to send`
+                    : checkedIds.length
+                      ? "Choose who gets the checked items."
+                      : !planRoutes
+                        ? "Choose a device for each recipient."
+                        : toastMsg ||
+                          (routedCount
+                            ? `${routedCount} of ${analyzed.routable.length} ${analyzed.routable.length === 1 ? "item" : "items"} to ${activeMembers} ${activeMembers === 1 ? "person" : "people"}`
+                            : "Choose who to send to.")}
                 </span>
 
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--ink-3)" }}>
@@ -2043,6 +2112,7 @@ function Sender({
                     setDeviceOnlyRoutes({});
                     setSelectedDevicesByUser({});
                     setCheckedIds([]);
+                    setLastCheckedAnchor(null);
                     setPeekUserId(null);
                   }}
                 >

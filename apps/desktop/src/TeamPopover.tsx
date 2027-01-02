@@ -191,8 +191,6 @@ export function TeamCircleModal({
   const canInvite = Boolean(
     activeCircle && (activeCircle.local_role === "host" || activeCircle.local_role === "co_host"),
   );
-  const canInviteRef = useRef(canInvite);
-  canInviteRef.current = canInvite;
 
   const refreshNearbyList = useCallback(async () => {
     setScanning(true);
@@ -203,13 +201,19 @@ export function TeamCircleModal({
     }
   }, [onRefreshNearby]);
 
-  useEffect(() => {
-    if (open) {
-      setTab(initialTab === "invite" && !canInviteRef.current ? "join" : initialTab);
-      setJoinCode("");
-      setError("");
-    }
-  }, [open, initialTab]);
+  const targetTab: "create" | "invite" | "join" =
+    initialTab === "invite" && !canInvite ? "join" : initialTab;
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+  if (open && (!prevOpen || initialTab !== prevInitialTab)) {
+    setPrevOpen(true);
+    setPrevInitialTab(initialTab);
+    if (tab !== targetTab) setTab(targetTab);
+    setJoinCode("");
+    setError("");
+  } else if (!open && prevOpen) {
+    setPrevOpen(false);
+  }
 
   useEffect(() => {
     if (open && tab === "invite" && !canInvite) {

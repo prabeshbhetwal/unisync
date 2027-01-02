@@ -116,7 +116,7 @@ export const ClipRow = memo(function ClipRow({
     >
       <button
         type="button"
-        tabIndex={-1}
+        tabIndex={active ? 0 : -1}
         className={`row-chk ${checked ? "on" : ""}`}
         aria-label={`Select ${title}`}
         aria-pressed={checked}
