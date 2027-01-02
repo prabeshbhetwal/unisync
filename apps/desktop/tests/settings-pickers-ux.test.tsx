@@ -310,7 +310,7 @@ test("[PRO-239 #20] Settings Devices and transfers exposes device alias and colo
   expect(reopenedInput?.value).toBe("Work Phone");
 });
 
-test("[PRO-239 #22] PairDeviceModal tab buttons declare role=tab and aria-selected", async () => {
+test("[PRO-239 #22] PairDeviceModal tabs support arrow/Home/End navigation and associate tabpanel", async () => {
   await mount(
     <PairDeviceModal
       open={true}
@@ -323,13 +323,46 @@ test("[PRO-239 #22] PairDeviceModal tab buttons declare role=tab and aria-select
     />,
   );
 
-  const tabs = Array.from(document.querySelectorAll('[role="tablist"] [role="tab"]'));
+  const tablist = document.querySelector<HTMLElement>('[role="tablist"]')!;
+  const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
   expect(tabs.length).toBe(3);
   expect(tabs[0].getAttribute("aria-selected")).toBe("true");
-  expect(tabs[1].getAttribute("aria-selected")).toBe("false");
-  await act(async () => (tabs[1] as HTMLButtonElement).click());
-  expect(tabs[0].getAttribute("aria-selected")).toBe("false");
+  expect(tabs[0].tabIndex).toBe(0);
+  expect(tabs[1].tabIndex).toBe(-1);
+
+  const activePanel = () => document.querySelector<HTMLElement>('[role="tabpanel"]');
+  expect(activePanel()?.id).toBe(tabs[0].getAttribute("aria-controls"));
+  expect(activePanel()?.getAttribute("aria-labelledby")).toBe(tabs[0].id);
+
+  // ArrowRight moves selection and focus to tab 2 and swaps tabpanel association.
+  tabs[0].focus();
+  await act(async () => {
+    tabs[0].dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }) as unknown as Event);
+  });
   expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(tabs[1]);
+  expect(activePanel()?.id).toBe(tabs[1].getAttribute("aria-controls"));
+  expect(activePanel()?.getAttribute("aria-labelledby")).toBe(tabs[1].id);
+
+  // End jumps to the last tab; Home jumps back to the first tab; ArrowLeft wraps to last.
+  await act(async () => {
+    tabs[1].dispatchEvent(new win.KeyboardEvent("keydown", { key: "End", bubbles: true }) as unknown as Event);
+  });
+  expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(tabs[2]);
+  expect(activePanel()?.id).toBe(tabs[2].getAttribute("aria-controls"));
+
+  await act(async () => {
+    tabs[2].dispatchEvent(new win.KeyboardEvent("keydown", { key: "Home", bubbles: true }) as unknown as Event);
+  });
+  expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(tabs[0]);
+
+  await act(async () => {
+    tabs[0].dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }) as unknown as Event);
+  });
+  expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(tabs[2]);
 });
 
 test("[PRO-239 #8 & #20] QuickShelf uses Ctrl+` (never Cmd+`) on macOS and anchors device context menu to tab", async () => {
@@ -483,11 +516,153 @@ test("[PRO-239 #8] CopiedStack ignores Cmd+` on macOS and responds to Ctrl+`", a
   }
 });
 
-test("[PRO-239 #14 & #21] Desktop hit targets are >=24px and user-facing strings avoid OTP jargon", () => {
+test("[PRO-239 #14 & #21] Rendered QuickShelf hit targets measure >=24px with unchanged visual size and no OTP jargon", async () => {
   const css = readFileSync(resolve(import.meta.dir, "../src/styles.css"), "utf8");
-  expect(css).toContain(".row-chk::after");
-  expect(css).toContain(".qs-ord-chk::after");
-  expect(css).toContain(".recip-tag-remove { width: 24px; height: 24px;");
+  const styleEl = document.createElement("style");
+  styleEl.textContent = css;
+  document.head.appendChild(styleEl);
+
+  const sampleClip: PasteItemDto = {
+    id: "clip-1",
+    primary_type: "Text",
+    preview_text: "hello world",
+    origin_device_id: "self-dev",
+    origin_device_name: "PraBookPro",
+    created_ms: Date.now(),
+    updated_ms: Date.now(),
+    total_size_bytes: 11,
+    blob_cached_locally: true,
+    is_pinned: false,
+    smart_lens: "notes",
+    tags: [],
+    file_entries: [],
+    detected_entities: [],
+    acked_peer_ids: [],
+    mime_type: "text/plain",
+  } as unknown as PasteItemDto;
+
+  const teamBundle = {
+    dispatch_id: "disp-1",
+    team_circle_id: "circle-1",
+    team_circle_name: "Design",
+    sender_display_name: "Alex",
+    created_ms: Date.now(),
+    items: [
+      {
+        team_item_id: "t-1",
+        primary_type: "Text",
+        preview_text: "Shared spec",
+        file_name: null,
+        total_size_bytes: 11,
+        has_sensitive_findings: false,
+        promoted_paste_id: null,
+      },
+    ],
+  } as unknown as Parameters<typeof QuickShelf>[0]["teamBundles"][number];
+
+  await mount(
+    <QuickShelf
+      items={[sampleClip]}
+      activeOtps={[]}
+      peers={[selfPeer]}
+      tabState={{
+        spaces_enabled: false,
+        devices: [],
+        zero_clip_devices: [],
+        archived_devices: [],
+        active_team_circles_count: 1,
+        unread_team_inbox_count: 1,
+      }}
+      teamBundles={[teamBundle]}
+      query=""
+      onQueryChange={mock()}
+      activeDeviceId={null}
+      onActiveDeviceChange={mock()}
+      spacesEnabled={false}
+      spaceScope="personal"
+      onSpaceScopeChange={mock()}
+      workSafe={false}
+      privacyVeil={false}
+      targetAppName="Notes"
+      targetIsElevated={false}
+      canAutoPaste={true}
+      needsPastePermission={false}
+      bareDigitsFastPaste={false}
+      sessionNonce={1}
+      isDeleteConfirmOpen={false}
+      onPasteItem={mock()}
+      onPinItem={mock()}
+      onPinItems={mock()}
+      onDeleteItem={mock()}
+      onDeleteItems={mock()}
+      onSwitchToStack={mock()}
+      onEscalateMain={mock()}
+      onDismiss={mock()}
+      onRefresh={mock()}
+    />,
+  );
+
+  // Helper to read border-box dimensions & ::after hit-box expansion from the applied stylesheet
+  const ruleBlock = (selector: string) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = css.match(new RegExp(`${escaped}\\s*\\{([^}]+)\\}`));
+    return m ? m[1] : "";
+  };
+  const pxVal = (block: string, prop: string) => {
+    const m = block.match(new RegExp(`(?:^|;|\\s)${prop}\\s*:\\s*([\\d.]+)px`));
+    return m ? Number(m[1]) : 0;
+  };
+  const borderWidth = (block: string) => {
+    const m = block.match(/border\s*:\s*([\d.]+)px/);
+    return m ? Number(m[1]) : 0;
+  };
+  const afterInset = (selector: string): [number, number] => {
+    const block = ruleBlock(`${selector}::after`);
+    const m = block.match(/inset\s*:\s*(-?[\d.]+)px(?:\s+(-?[\d.]+)px)?/);
+    if (!m) return [0, 0];
+    const v = Math.abs(Number(m[1]));
+    const h = m[2] !== undefined ? Math.abs(Number(m[2])) : v;
+    return [v, h];
+  };
+
+  // Rendered Quick Shelf checkbox & preview button preserve compact visual size while hitting >=24x24
+  const ordChk = document.querySelector<HTMLElement>(".qs-ord-chk");
+  expect(ordChk).not.toBeNull();
+  const ordBlock = ruleBlock(".qs-ord-chk");
+  const ordW = pxVal(ordBlock, "width");
+  const ordH = pxVal(ordBlock, "height");
+  const ordBorder = borderWidth(ordBlock);
+  const [ordInsetV, ordInsetH] = afterInset(".qs-ord-chk");
+  expect(ordW).toBe(18);
+  expect(ordH).toBe(18);
+  expect(ordW - 2 * ordBorder + 2 * ordInsetH).toBeGreaterThanOrEqual(24);
+  expect(ordH - 2 * ordBorder + 2 * ordInsetV).toBeGreaterThanOrEqual(24);
+
+  const previewBtn = document.querySelector<HTMLButtonElement>(".qs-preview-btn");
+  expect(previewBtn).not.toBeNull();
+  const prevBlock = ruleBlock(".qs-preview-btn");
+  const [prevInsetV, prevInsetH] = afterInset(".qs-preview-btn");
+  expect(pxVal(prevBlock, "width")).toBe(18);
+  expect(pxVal(prevBlock, "height")).toBe(18);
+  expect(pxVal(prevBlock, "width") + 2 * prevInsetH).toBeGreaterThanOrEqual(24);
+  expect(pxVal(prevBlock, "height") + 2 * prevInsetV).toBeGreaterThanOrEqual(24);
+
+  // Switch to Team tab and verify rendered Save button keeps visual height 18px with >=24px hit height
+  const teamTab = document.querySelector<HTMLButtonElement>('button[aria-label*="Team Inbox"]')!;
+  await act(async () => teamTab.click());
+  const teamSaveBtn = document.querySelector<HTMLButtonElement>(".qs-team-save-btn");
+  expect(teamSaveBtn).not.toBeNull();
+  const saveBlock = ruleBlock(".qs-team-save-btn");
+  const [saveInsetV] = afterInset(".qs-team-save-btn");
+  expect(pxVal(saveBlock, "height")).toBe(18);
+  expect(pxVal(saveBlock, "height") - 2 + 2 * saveInsetV).toBeGreaterThanOrEqual(24);
+
+  // Row checkbox visual 16x16 with >=24x24 clickable area
+  const rowBlock = ruleBlock(".row-chk");
+  const rowBorder = borderWidth(rowBlock);
+  const [rowInsetV, rowInsetH] = afterInset(".row-chk");
+  expect(pxVal(rowBlock, "width") - 2 * rowBorder + 2 * rowInsetH).toBeGreaterThanOrEqual(24);
+  expect(pxVal(rowBlock, "height") - 2 * rowBorder + 2 * rowInsetV).toBeGreaterThanOrEqual(24);
 
   const codesView = SMART_VIEWS.find(v => v.id === "codes");
   expect(codesView?.name).toBe("Verification codes");

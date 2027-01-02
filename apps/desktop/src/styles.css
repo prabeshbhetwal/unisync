@@ -1673,7 +1673,7 @@ kbd {
 .row-chk::after {
   content: "";
   position: absolute;
-  inset: -4px;
+  inset: -6px;
 }
 /* In the history list the checkbox sits on the corner of the type icon, so rows never move and the
    icon stays readable. */
@@ -3193,7 +3193,47 @@ kbd {
 .qs-ord-chk::after {
   content: "";
   position: absolute;
+  inset: -5px;
+}
+.qs-team-save-btn {
+  position: relative;
+  height: 18px;
+  min-height: 18px;
+  padding: 0 5px;
+  font-size: 12px;
+}
+.qs-team-save-btn::after {
+  content: "";
+  position: absolute;
+  inset: -4px -2px;
+}
+.qs-preview-btn {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0;
+  border: none;
+  color: var(--ink-3);
+}
+.qs-preview-btn::after {
+  content: "";
+  position: absolute;
   inset: -3px;
+}
+.overlay-undo-dismiss {
+  position: relative;
+  width: 19px;
+  height: 19px;
+  min-width: 19px;
+  min-height: 19px;
+  padding: 0;
+}
+.overlay-undo-dismiss::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
 }
 .qs-ord-chk.on {
   background: var(--us-accent-solid);

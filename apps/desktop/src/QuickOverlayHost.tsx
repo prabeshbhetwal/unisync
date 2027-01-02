@@ -769,8 +769,7 @@ export function QuickOverlayHost({ workOnly = false }: { workOnly?: boolean } = 
           </button>
           <button
             type="button"
-            className="btn xs icon-only"
-            style={{ width: 24, height: 24 }}
+            className="btn xs icon-only overlay-undo-dismiss"
             aria-label="Dismiss undo notice"
             onClick={dismissLatestUndo}
           >

@@ -636,20 +636,67 @@ export function PairDeviceModal({
           </button>
         </div>
 
-        <div className="seg" style={{ alignSelf: "flex-start" }} role="tablist">
-          <button type="button" role="tab" aria-selected={tab === "radar"} className={tab === "radar" ? "on" : ""} onClick={() => setTab("radar")}>
+        <div
+          className="seg"
+          style={{ alignSelf: "flex-start" }}
+          role="tablist"
+          aria-label="Pairing method"
+          onKeyDown={e => {
+            const order = ["radar", "offer", "join"] as const;
+            const idx = order.indexOf(tab);
+            let nextIdx = -1;
+            if (e.key === "ArrowRight") nextIdx = (idx + 1) % order.length;
+            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + order.length) % order.length;
+            else if (e.key === "Home") nextIdx = 0;
+            else if (e.key === "End") nextIdx = order.length - 1;
+            if (nextIdx === -1) return;
+            e.preventDefault();
+            const nextTab = order[nextIdx];
+            setTab(nextTab);
+            const nextBtn = e.currentTarget.querySelector<HTMLButtonElement>(`#pair-tab-${nextTab}`);
+            nextBtn?.focus();
+          }}
+        >
+          <button
+            type="button"
+            id="pair-tab-radar"
+            role="tab"
+            aria-selected={tab === "radar"}
+            aria-controls="pair-panel-radar"
+            tabIndex={tab === "radar" ? 0 : -1}
+            className={tab === "radar" ? "on" : ""}
+            onClick={() => setTab("radar")}
+          >
             Nearby ({unpairedNearby.length})
           </button>
-          <button type="button" role="tab" aria-selected={tab === "offer"} className={tab === "offer" ? "on" : ""} onClick={() => setTab("offer")}>
+          <button
+            type="button"
+            id="pair-tab-offer"
+            role="tab"
+            aria-selected={tab === "offer"}
+            aria-controls="pair-panel-offer"
+            tabIndex={tab === "offer" ? 0 : -1}
+            className={tab === "offer" ? "on" : ""}
+            onClick={() => setTab("offer")}
+          >
             Show PIN / QR
           </button>
-          <button type="button" role="tab" aria-selected={tab === "join"} className={tab === "join" ? "on" : ""} onClick={() => setTab("join")}>
+          <button
+            type="button"
+            id="pair-tab-join"
+            role="tab"
+            aria-selected={tab === "join"}
+            aria-controls="pair-panel-join"
+            tabIndex={tab === "join" ? 0 : -1}
+            className={tab === "join" ? "on" : ""}
+            onClick={() => setTab("join")}
+          >
             Enter PIN / Link
           </button>
         </div>
 
         {tab === "radar" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div role="tabpanel" id="pair-panel-radar" aria-labelledby="pair-tab-radar" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span className="caps">Personal pairing shares clipboard history, including past items.</span>
               <button
@@ -720,7 +767,7 @@ export function PairDeviceModal({
         )}
 
         {tab === "offer" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+          <div role="tabpanel" id="pair-panel-offer" aria-labelledby="pair-tab-offer" style={{ display: "flex", flexDirection: "column", gap: 9 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <div className="seg">
                 <button type="button" className={offerMode === "Pin6" ? "on" : ""} onClick={() => setOfferMode("Pin6")}>
@@ -802,12 +849,12 @@ export function PairDeviceModal({
           </div>
         )}
 
-        {tab === "join" && review && (
-          <JoinReview details={review.details} address={review.input.mode === "pin" ? review.input.address : undefined} joining={joining}
-            onBack={() => setReview(null)} onJoin={() => void handleJoinSubmit(review)} />
-        )}
-
-        {tab === "join" && !review && (
+        {tab === "join" && (
+          <div role="tabpanel" id="pair-panel-join" aria-labelledby="pair-tab-join">
+          {review ? (
+            <JoinReview details={review.details} address={review.input.mode === "pin" ? review.input.address : undefined} joining={joining}
+              onBack={() => setReview(null)} onJoin={() => void handleJoinSubmit(review)} />
+          ) : (
           <form
             style={{ display: "flex", flexDirection: "column", gap: 9 }}
             onSubmit={e => {
@@ -857,6 +904,8 @@ export function PairDeviceModal({
               Continue <ArrowRightIcon size={12} />
             </button>
           </form>
+          )}
+          </div>
         )}
 
         <div className="ws-settings-divider" />

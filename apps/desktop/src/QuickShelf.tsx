@@ -2819,8 +2819,7 @@ function VisibleQuickShelf({
                       <span className="trunc">{bundle.sender_display_name}</span>
                       <button
                         type="button"
-                        className="btn xs cyan"
-                        style={{ minHeight: 24, height: 24, fontSize: 12, padding: "0 7px" }}
+                        className="btn xs cyan qs-team-save-btn"
                         disabled={isShieldedPreview || Boolean(item.promoted_paste_id)}
                         onClick={(e) => {
                           if (isMacCtrlContextClick(e, isMac)) {
@@ -2963,8 +2962,7 @@ function VisibleQuickShelf({
                     <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                       <button
                         type="button"
-                        className="btn xs icon-only"
-                        style={{ width: 24, height: 24, border: "none", color: "var(--ink-3)" }}
+                        className="btn xs icon-only qs-preview-btn"
                         title="Quick Look (Space)"
                         aria-label="Preview"
                         onClick={(e) => {
