@@ -406,6 +406,27 @@ test("manifest.json declares alarms permission for MV3 service worker wake", () 
   assert.ok(manifest.permissions.includes("activeTab"));
 });
 
+test("desktop Spaces and Work Safe survive warm probes, popup reads and a worker restart", async () => {
+  const host = createBackgroundHarness({
+    nativeHandler: () => ({ ok: true, data: { desktop_active: true, status: { spaces_enabled: false, work_safe: false } } }),
+  });
+  const responses = [
+    await host.invoke({ type: "PROBE_DESKTOP", force: true }),
+    await host.invoke({ type: "GET_STATE" }),
+    await host.invoke({ type: "PROBE_DESKTOP" }),
+  ];
+  const restarted = createBackgroundHarness({
+    initialSession: host.sessionStore,
+    nativeHandler: () => null,
+  });
+  responses.push(await restarted.invoke({ type: "PROBE_DESKTOP" }));
+  for (const response of responses) {
+    assert.equal(response.desktopActive, true);
+    assert.equal(response.desktopSpacesEnabled, false);
+    assert.equal(response.desktopWorkSafe, false);
+  }
+});
+
 test("the worker reaches the desktop on demand and wakes only when something expires", async () => {
   let alive = true;
   const harness = createBackgroundHarness({

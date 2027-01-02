@@ -25,6 +25,8 @@ const DEFAULT_SPACE_SETTINGS = Object.freeze({
 });
 
 let activeHost;
+let desktopSpacesEnabled = null;
+let desktopWorkSafe = null;
 let lastProbeAt = 0;
 let queue = Promise.resolve();
 let vaultKeyPromise;
@@ -729,7 +731,7 @@ function native(host, message, timeoutMs = 900) {
 
 async function readCachedProbe() {
   if (Date.now() - lastProbeAt < PROBE_TTL_MS && lastProbeAt > 0) {
-    return { activeHost, fresh: true };
+    return { activeHost, desktopSpacesEnabled, desktopWorkSafe, fresh: true };
   }
   try {
     if (extension.storage?.session) {
@@ -737,32 +739,47 @@ async function readCachedProbe() {
         await extension.storage.session.get("unisync_desktop_probe");
       if (cached && Date.now() - cached.checkedAt < PROBE_TTL_MS) {
         activeHost = cached.activeHost || undefined;
+        desktopSpacesEnabled =
+          typeof cached.desktopSpacesEnabled === "boolean"
+            ? cached.desktopSpacesEnabled
+            : null;
+        desktopWorkSafe = typeof cached.desktopWorkSafe === "boolean" ? cached.desktopWorkSafe : null;
         lastProbeAt = cached.checkedAt;
-        return { activeHost, fresh: true };
+        return { activeHost, desktopSpacesEnabled, desktopWorkSafe, fresh: true };
       }
     }
   } catch {
     /* session storage optional */
   }
-  return { activeHost: undefined, fresh: false };
+  return { activeHost: undefined, desktopSpacesEnabled: null, desktopWorkSafe: null, fresh: false };
 }
 
-async function saveCachedProbe(host) {
+async function saveCachedProbe(host, status) {
   activeHost = host || undefined;
+  desktopSpacesEnabled = typeof status?.spaces_enabled === "boolean" ? status.spaces_enabled : null;
+  desktopWorkSafe = typeof status?.work_safe === "boolean" ? status.work_safe : null;
   lastProbeAt = Date.now();
+  const spaces = { desktopSpacesEnabled, desktopWorkSafe };
   try {
     if (extension.storage?.session) {
       await extension.storage.session.set({
-        unisync_desktop_probe: { activeHost: activeHost || null, checkedAt: lastProbeAt },
+        unisync_desktop_probe: {
+          activeHost: activeHost || null,
+          ...spaces,
+          checkedAt: lastProbeAt,
+        },
       });
     }
   } catch {
     /* session storage optional */
   }
+  return spaces;
 }
 
 async function clearCachedProbe() {
   activeHost = undefined;
+  desktopSpacesEnabled = null;
+  desktopWorkSafe = null;
   lastProbeAt = 0;
   try {
     if (extension.storage?.session) {
@@ -778,14 +795,25 @@ async function probe(force = false) {
     const cached = await readCachedProbe();
     // After a worker restart the reason for a missing host is unknown: ask again.
     if (cached.fresh && (cached.activeHost || hostProblem !== null)) {
-      return { ok: true, desktopActive: Boolean(cached.activeHost), hostProblem: hostProblem || "" };
+      return {
+        ok: true,
+        desktopActive: Boolean(cached.activeHost),
+        desktopSpacesEnabled: cached.desktopSpacesEnabled,
+        desktopWorkSafe: cached.desktopWorkSafe,
+        hostProblem: hostProblem || "",
+      };
     }
   }
   const reply = await native(NATIVE_HOST, { op: "ping", type: "ping" });
   // The host answers even when UniSync is closed; only desktop_active says it is running.
   const running = reply?.ok === true && reply.data?.desktop_active === true;
-  await saveCachedProbe(running ? NATIVE_HOST : undefined);
-  return { ok: true, desktopActive: running, hostProblem: hostProblem || "" };
+  const spaces = await saveCachedProbe(running ? NATIVE_HOST : undefined, running ? reply.data.status : undefined);
+  return {
+    ok: true,
+    desktopActive: running,
+    ...spaces,
+    hostProblem: hostProblem || "",
+  };
 }
 
 function isNativeReplyFailure(reply, message) {
@@ -1144,11 +1172,14 @@ async function getActiveOtps(hostname = "", force = false) {
     if (cached && genBeforeSession === otpCacheGeneration) {
       const rankNow = Date.now();
       const ranked = rankOtpItems(otpCache.items, hostname, rankNow);
+      const cachedProbe = await readCachedProbe();
       return {
         ok: true,
         items: ranked,
         settings,
         desktopActive: otpCache.desktopActive,
+        desktopSpacesEnabled: otpCache.desktopActive ? cachedProbe.desktopSpacesEnabled : null,
+        desktopWorkSafe: otpCache.desktopActive ? cachedProbe.desktopWorkSafe : null,
         cached: true,
       };
     }
@@ -1203,29 +1234,38 @@ async function getActiveOtps(hostname = "", force = false) {
     await saveSessionOtpCache(merged, desktopActive, fetchNow, genAtStart, fetchSeq);
     // A mutation or newer fetch may have completed while session.set was pending.
     if (genAtStart !== otpCacheGeneration) continue;
+    const cachedProbe = await readCachedProbe();
     return {
       ok: true,
       items: rankOtpItems(otpCache.items, hostname, Date.now()),
       settings,
       desktopActive: otpCache.desktopActive,
+      desktopSpacesEnabled: otpCache.desktopActive ? cachedProbe.desktopSpacesEnabled : null,
+      desktopWorkSafe: otpCache.desktopActive ? cachedProbe.desktopWorkSafe : null,
       cached: false,
     };
   }
 
+  const cachedProbe = await readCachedProbe();
   if (otpCache.items !== null && otpCache.generation === otpCacheGeneration) {
     return {
       ok: true,
       items: rankOtpItems(otpCache.items, hostname, Date.now()),
       settings,
       desktopActive: otpCache.desktopActive,
+      desktopSpacesEnabled: otpCache.desktopActive ? cachedProbe.desktopSpacesEnabled : null,
+      desktopWorkSafe: otpCache.desktopActive ? cachedProbe.desktopWorkSafe : null,
       cached: true,
     };
   }
+  const active = Boolean(activeHost);
   return {
     ok: true,
     items: [],
     settings,
-    desktopActive: Boolean(activeHost),
+    desktopActive: active,
+    desktopSpacesEnabled: active ? cachedProbe.desktopSpacesEnabled : null,
+    desktopWorkSafe: active ? cachedProbe.desktopWorkSafe : null,
     cached: false,
   };
 }
@@ -1359,6 +1399,8 @@ async function dispatchVault(msg) {
     createdId,
     handledLocal,
     desktopActive: Boolean(cachedProbe.activeHost),
+    desktopSpacesEnabled: cachedProbe.desktopSpacesEnabled,
+    desktopWorkSafe: cachedProbe.desktopWorkSafe,
     version: extension.runtime.getManifest().version,
     lastUpdateCheck: extra.unisync_last_update_check || null,
   };
@@ -1757,7 +1799,7 @@ async function dispatchContentScript(msg, sender) {
     host ? (await getActiveOtps(host)).items.filter((item) => item.site_match) : [];
   switch (msg?.type) {
     case "get_active_otps": {
-      const reply = await getActiveOtps(host);
+      const { desktopSpacesEnabled: _s, desktopWorkSafe: _w, ...reply } = await getActiveOtps(host);
       return { ...reply, items: host ? reply.items.filter((item) => item.site_match) : [] };
     }
     case "consume_otp":
