@@ -39,6 +39,7 @@ export interface TeamInboxProps {
   bundles: TeamInboxBundleDto[];
   spacesEnabled: boolean;
   defaultPromoteSpace: SpaceId;
+  workSafe?: boolean;
   privacyVeil?: boolean;
   onRefreshInbox: () => Promise<void>;
   onRefreshHistory: () => void;
@@ -82,6 +83,7 @@ export function TeamInbox({
   bundles,
   spacesEnabled,
   defaultPromoteSpace,
+  workSafe = false,
   privacyVeil = false,
   onRefreshInbox,
   onRefreshHistory,
@@ -130,19 +132,23 @@ export function TeamInbox({
     [ctxTargetItem, revealedIds],
   );
 
+  const [chosenPromoteSpace, setChosenPromoteSpace] = useState<SpaceId | null>(null);
+  const promoteSpace = !spacesEnabled ? null : workSafe ? "work" : (chosenPromoteSpace ?? defaultPromoteSpace);
+  const saveDestination = promoteSpace === "work" ? "Work" : promoteSpace === "personal" ? "Personal" : undefined;
   const ctxSections = useMemo(
     () =>
       ctxTargetItem
         ? buildTeamInboxContextMenuSections(ctxTargetItem, {
             revealed: Boolean(revealedIds[ctxTargetItem.team_item_id]),
+            saveDestination,
           })
         : [],
-    [ctxTargetItem, revealedIds],
+    [ctxTargetItem, revealedIds, saveDestination],
   );
 
   const saveToClips = useCallback((item: TeamInboxItemDto) =>
-    api.promoteTeamItem(item.team_item_id, spacesEnabled ? defaultPromoteSpace : null),
-  [defaultPromoteSpace, spacesEnabled]);
+    api.promoteTeamItem(item.team_item_id, promoteSpace),
+  [promoteSpace]);
 
   const handleCopyItem = useCallback(async (item: TeamInboxItemDto, explicitCopyValue?: string) => {
     if (busyId || (item.marked_sensitive && !revealedIds[item.team_item_id])) return;
@@ -195,7 +201,7 @@ export function TeamInbox({
       await saveToClips(item);
       notify(
         "Saved to My Clips",
-        spacesEnabled ? `Added to ${defaultPromoteSpace === "work" ? "Work" : "Personal"} Space` : undefined,
+        saveDestination ? `Added to ${saveDestination} Space` : undefined,
       );
       await onRefreshInbox();
       onRefreshHistory();
@@ -204,7 +210,7 @@ export function TeamInbox({
     } finally {
       setBusyId(null);
     }
-  }, [busyId, defaultPromoteSpace, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveToClips, spacesEnabled]);
+  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveDestination, saveToClips]);
 
   const handleSaveBundleAll = useCallback(async (bundle: TeamInboxBundleDto) => {
     if (busyId || bundle.items.some(i => i.marked_sensitive && !revealedIds[i.team_item_id])) return;
@@ -397,6 +403,20 @@ export function TeamInbox({
           }
         }}
       >
+        {spacesEnabled && (
+          <label className="list-notice">
+            <span>Save to space</span>
+            <select
+              className="btn xs"
+              value={promoteSpace ?? ""}
+              disabled={workSafe || Boolean(busyId)}
+              onChange={e => setChosenPromoteSpace(e.target.value === "work" ? "work" : "personal")}
+            >
+              {!workSafe && <option value="personal">Personal</option>}
+              <option value="work">Work</option>
+            </select>
+          </label>
+        )}
         <div className="master-scroll">
           {visibleBundles.map(bundle => {
             const allSaved = bundle.items.every(i => Boolean(i.promoted_paste_id));
@@ -416,7 +436,7 @@ export function TeamInbox({
                     disabled={concealed || allSaved || busyId === bundle.dispatch_id}
                     onClick={() => void handleSaveBundleAll(bundle)}
                   >
-                    {allSaved ? "All saved" : "Save all"}
+                    {allSaved ? "All saved" : saveDestination ? `Save all to ${saveDestination}` : "Save all"}
                   </button>
                 </div>
                 <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
@@ -629,7 +649,7 @@ export function TeamInbox({
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               {!isBlurred && (cutItem || resolveTeamCopyPayload(sel)) && (
                 <button type="button" className="btn pri" disabled={busyId === sel.team_item_id} onClick={() => void handleCopyItem(sel)}>
-                  <CopyIcon size={13} /> {teamCopyLabel(sel)}
+                  <CopyIcon size={13} /> {teamCopyLabel(sel, saveDestination)}
                 </button>
               )}
               <button
@@ -644,7 +664,7 @@ export function TeamInbox({
                   </>
                 ) : (
                   <>
-                    <PlusIcon size={13} /> Save to My Clips
+                    <PlusIcon size={13} /> {saveDestination ? `Save to ${saveDestination}` : "Save to My Clips"}
                   </>
                 )}
               </button>

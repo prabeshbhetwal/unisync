@@ -485,6 +485,8 @@ export default function App() {
   const [splitScope, setSplitScope] = useState<"clips" | "team-inbox">("clips");
   const [contentFilter, setContentFilter] = useState<ContentFilterId>("all");
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
+  const moreFiltersTrigger = useRef<HTMLButtonElement>(null);
+  const moreFiltersMenu = useRef<HTMLDivElement>(null);
   const [deviceFilterId, setDeviceFilterId] = useState<string | null>(null);
 
   // Popovers & Modals
@@ -522,7 +524,7 @@ export default function App() {
   const [teamInbox, setTeamInbox] = useState<TeamInboxBundleDto[]>([]);
   const [dispatchStudioOpen, setDispatchStudioOpen] = useState(false);
   const [dispatchStagedIds, setDispatchStagedIds] = useState<string[]>([]);
-  const [dispatchRecipientId, setDispatchRecipientId] = useState<string | null>(null);
+  const [dispatchRecipient, setDispatchRecipient] = useState<{ teamId: string; userId: string } | null>(null);
   const [minimizedBeam, setMinimizedBeam] = useState<string | null>(null);
   const [veiledTeamOffers, setVeiledTeamOffers] = useState<TeamArrivalOfferDto[]>([]);
 
@@ -1556,7 +1558,7 @@ export default function App() {
 
   // Open the team sender with these clips
   const openDispatchWithIds = useCallback(
-    (ids: string[], recipientId: string | null = null) => {
+    (ids: string[], recipient: typeof dispatchRecipient = null) => {
       if (privacyVeilRef.current) return;
       if (circles.length === 0) {
         pendingTeamSelection.current = ids.length ? [...ids] : selectedItem ? [selectedItem.id] : [];
@@ -1565,7 +1567,7 @@ export default function App() {
         return;
       }
       setDispatchStagedIds(ids.length > 0 ? ids : selectedItem ? [selectedItem.id] : []);
-      setDispatchRecipientId(recipientId);
+      setDispatchRecipient(recipient);
       setDispatchStudioOpen(true);
     },
     [circles.length, notify, selectedItem],
@@ -1577,7 +1579,7 @@ export default function App() {
     if (!selection) return;
     pendingTeamSelection.current = null;
     setDispatchStagedIds(selection);
-    setDispatchRecipientId(null);
+    setDispatchRecipient(null);
     setDispatchStudioOpen(true);
   }, [teamCircleModal.open, circles, privacyVeil, status?.setup_completed]);
 
@@ -1925,7 +1927,34 @@ export default function App() {
     return { primaryChips: chips.slice(0, chipRoom), overflowChips: chips.slice(chipRoom) };
   }, [chipRoom, activeOtpCount, contentFilter]);
 
+  const moreFiltersVisible = moreFiltersOpen && splitScope === "clips" && overflowChips.length > 0;
+  useLayoutEffect(() => {
+    if (!moreFiltersVisible) {
+      if (moreFiltersOpen) setMoreFiltersOpen(false);
+      return;
+    }
+    const menu = moreFiltersMenu.current;
+    const trigger = moreFiltersTrigger.current;
+    (menu?.querySelector<HTMLButtonElement>('[aria-checked="true"]') ??
+      menu?.querySelector<HTMLButtonElement>("button"))?.focus();
+    return () => {
+      const focused = document.activeElement;
+      if (trigger?.isConnected && (focused === document.body || menu?.contains(focused))) {
+        trigger.focus();
+      }
+    };
+  }, [moreFiltersVisible, moreFiltersOpen]);
+
   const selectedIdSet = useMemo(() => new Set(history.multi), [history.multi]);
+  const bulkMoveOptions = useMemo(() => {
+    if (!spacesState.enabled || !selectedIdSet.size) return [];
+    const selected = history.items.filter(item => selectedIdSet.has(item.id));
+    const destinations: SpaceId[] = spacesState.work_safe ? ["work"] : ["work", "personal"];
+    return destinations.map(target => ({
+      target,
+      clips: selected.filter(item => resolveClipSpace(item) !== target),
+    })).filter(option => option.clips.length > 0);
+  }, [history.items, selectedIdSet, spacesState.enabled, spacesState.work_safe]);
 
   const historyFooterView = useMemo(
     () =>
@@ -2853,7 +2882,8 @@ export default function App() {
             key={activeCircleId}
             bundles={teamInbox.filter(bundle => bundle.team_circle_id === activeCircleId)}
             spacesEnabled={spacesState.enabled}
-            defaultPromoteSpace={effectiveSpaceScope === "work" ? "work" : "personal"}
+            defaultPromoteSpace={activeSpace === "work" ? "work" : "personal"}
+            workSafe={spacesState.work_safe}
             privacyVeil={privacyVeil}
             onRefreshInbox={refreshTeams}
             onRefreshHistory={refresh}
@@ -2926,7 +2956,8 @@ export default function App() {
                   <button
                     type="button"
                     className={`fchip ${overflowFilterActive || moreFiltersOpen ? "on" : ""}`}
-                    aria-expanded={moreFiltersOpen}
+                    ref={moreFiltersTrigger}
+                    aria-expanded={moreFiltersVisible}
                     aria-haspopup="menu"
                     onClick={() => setMoreFiltersOpen(v => !v)}
                   >
@@ -2934,13 +2965,42 @@ export default function App() {
                     <ChevronDownIcon size={11} />
                   </button>
                 )}
-                {moreFiltersOpen && (
-                  <div className="dropdown-menu" role="menu">
+                {moreFiltersVisible && (
+                  <div
+                    ref={moreFiltersMenu}
+                    className="dropdown-menu"
+                    role="menu"
+                    aria-label="More content filters"
+                    onBlur={e => {
+                      if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) &&
+                        e.relatedTarget !== moreFiltersTrigger.current) {
+                        setMoreFiltersOpen(false);
+                      }
+                    }}
+                    onKeyDown={e => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setMoreFiltersOpen(false);
+                        return;
+                      }
+                      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const items = Array.from(e.currentTarget.querySelectorAll("button"));
+                      const index = items.findIndex(item => item === document.activeElement);
+                      const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 :
+                        (index + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+                      items[next]?.focus();
+                    }}
+                  >
                     {overflowChips.map(chip => (
                       <button
                         key={chip.id}
                         type="button"
-                        role="menuitem"
+                        role="menuitemradio"
+                        aria-checked={contentFilter === chip.id}
+                        tabIndex={-1}
                         className={`dropdown-item ${contentFilter === chip.id ? "on" : ""}`}
                         onClick={() => applyContentFilter(chip.id)}
                       >
@@ -3606,7 +3666,7 @@ export default function App() {
                             type="button"
                             className="qb-pill team-qb"
                             title={`Send to ${m.display_name}`}
-                            onClick={() => openDispatchWithIds([selectedItem.id], m.user_id)}
+                            onClick={() => openDispatchWithIds([selectedItem.id], { teamId: activeCircle.team_circle_id, userId: m.user_id })}
                           >
                             <TeamDiamondMark size={8} />
                             <span>{m.display_name.split(" ")[0]}</span>
@@ -3749,19 +3809,16 @@ export default function App() {
                     <LayersIcon size={12} /> Add to paste queue <span className="mono hide-md">{LOAD_STACK_KBD}</span>
                   </button>
                 )}
-                {spacesState.enabled && (
+                {bulkMoveOptions.map(({ target, clips }) => (
                   <button
+                    key={target}
                     type="button"
                     className="btn sm"
-                    onClick={() => {
-                      const target: SpaceId = effectiveSpaceScope === "work" ? "personal" : "work";
-                      const chosen = history.items.filter(i => history.multi.includes(i.id) && resolveClipSpace(i) !== target);
-                      void moveClipsToSpace(chosen, target).then(done => { if (done) history.clearSelection(); });
-                    }}
+                    onClick={() => void moveClipsToSpace(clips, target).then(done => { if (done) history.clearSelection(); })}
                   >
-                    <SwapIcon size={12} /> Move to {effectiveSpaceScope === "work" ? "Personal" : "Work"}
+                    <SwapIcon size={12} /> Move to {target === "work" ? "Work" : "Personal"}
                   </button>
-                )}
+                ))}
                 <button
                   type="button"
                   className="btn sm"
@@ -4060,7 +4117,7 @@ export default function App() {
           open={dispatchStudioOpen}
           onClose={() => setDispatchStudioOpen(false)}
           stagedItemIds={dispatchStagedIds}
-          initialRecipientId={dispatchRecipientId}
+          initialRecipient={dispatchRecipient}
           items={history.allItems}
           circles={circles}
           activeCircleId={activeCircleId}

@@ -1498,7 +1498,7 @@ export function buildClipContextMenuSections({
  */
 export function buildTeamInboxContextMenuSections(
   item: TeamInboxItemDto,
-  options: { revealed: boolean },
+  options: { revealed: boolean; saveDestination?: string },
 ): ContextMenuSection<TeamContextActionId>[] {
   const primaryEntries: ContextMenuEntry<TeamContextActionId>[] = [];
   const concealed = item.marked_sensitive && !options.revealed;
@@ -1517,7 +1517,7 @@ export function buildTeamInboxContextMenuSections(
     if (item.preview_text.trim().length > 0) {
       primaryEntries.push({
         id: "team-copy",
-        label: teamCopyLabel(item),
+        label: teamCopyLabel(item, options.saveDestination),
         icon: "copy",
         meta: teamTextIsCut(item) ? undefined : { copyValue: item.preview_text },
       });
@@ -1526,7 +1526,8 @@ export function buildTeamInboxContextMenuSections(
 
   primaryEntries.push({
     id: "team-save",
-    label: item.promoted_paste_id ? "Saved to My Clips" : "Save to My Clips",
+    label: item.promoted_paste_id ? "Saved to My Clips" :
+      options.saveDestination ? `Save to ${options.saveDestination}` : "Save to My Clips",
     icon: item.promoted_paste_id ? "check" : "inbox",
     disabled: concealed || Boolean(item.promoted_paste_id),
   });

@@ -15,9 +15,11 @@ export function teamTextIsCut(item: TeamInboxItemDto): boolean {
 }
 
 /** What the copy action does for this item, in the words shown on its button. */
-export function teamCopyLabel(item: TeamInboxItemDto): string {
+export function teamCopyLabel(item: TeamInboxItemDto, saveDestination?: string): string {
   if (item.primary_type === "File") return "Copy file name";
-  if (teamTextIsCut(item) && !item.promoted_paste_id) return "Save and copy all";
+  if (teamTextIsCut(item) && !item.promoted_paste_id) {
+    return saveDestination ? `Save to ${saveDestination} and copy all` : "Save and copy all";
+  }
   return item.primary_type === "Url" ? "Copy link" : "Copy";
 }
 

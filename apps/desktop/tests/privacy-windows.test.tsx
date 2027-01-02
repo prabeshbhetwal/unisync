@@ -284,6 +284,73 @@ test("main history search and content tabs send their active filters and clear c
   expect((searches.at(-1)!.args as { kind: string | null }).kind).toBeNull();
 });
 
+test("More filter keys move menu focus without changing the selected clip", async () => {
+  win.happyDOM.setViewport({ width: 800 });
+  const previous = replies.search_items_page;
+  replies.search_items_page = {
+    items: [clip, { ...clip, id: "another" }],
+    next_cursor: null, has_more: false, total_count: 2,
+  };
+  try {
+    await mount(<App />);
+    const selectedClip = () => document.querySelector('.master-scroll [aria-selected="true"]')?.id;
+    const selected = selectedClip();
+    expect(selected).toBeDefined();
+    const trigger = document.querySelector<HTMLButtonElement>('.filter-strip [aria-haspopup="menu"]')!;
+    await clickButton("More");
+    const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    expect(items.length).toBeGreaterThan(1);
+    expect(document.activeElement).toBe(items[0]);
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(items[1]);
+    await press("ArrowUp");
+    expect(document.activeElement).toBe(items[0]);
+    expect(selectedClip()).toBe(selected);
+    await press("Escape");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+    await clickButton("More");
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="menuitemradio"]')!.click());
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+  } finally {
+    replies.search_items_page = previous;
+  }
+});
+
+test("bulk move offers only destinations that change the selected clips", async () => {
+  const previous = { history: replies.search_items_page, spaces: replies.get_spaces_state };
+  replies.get_spaces_state = { enabled: true, active_scope: "personal", work_safe: false, device_roles: {}, routing_rules: [] };
+  const items = [
+    { ...clip, id: "work-one", space_id: "work" },
+    { ...clip, id: "work-two", space_id: "work" },
+    { ...clip, id: "personal-one", space_id: "personal" },
+  ];
+  replies.search_items_page = { items, next_cursor: null, has_more: false, total_count: items.length };
+  const bulkMoves = () => [...document.querySelectorAll<HTMLButtonElement>("button")]
+    .filter(button => button.classList.contains("sm") && button.textContent?.trim().startsWith("Move to "));
+  const select = async (id: string) => {
+    await act(async () => document.querySelector<HTMLButtonElement>(`#clip-${id} .row-chk`)!.click());
+  };
+  try {
+    await mount(<App />);
+    await clickButton("Both");
+    await act(async () => { await Bun.sleep(20); });
+    await select("work-one");
+    await select("work-two");
+    expect(bulkMoves().map(button => button.textContent?.trim())).toEqual(["Move to Personal"]);
+    await select("personal-one");
+    expect(bulkMoves().map(button => button.textContent?.trim())).toEqual(["Move to Work", "Move to Personal"]);
+    await act(async () => bulkMoves()[0]!.click());
+    expect(callsWithArgs.filter(call => call.command === "set_clip_space")).toEqual([
+      { command: "set_clip_space", args: { itemId: "personal-one", spaceId: "work" } },
+    ]);
+  } finally {
+    replies.search_items_page = previous.history;
+    replies.get_spaces_state = previous.spaces;
+  }
+});
+
 test("main inspector copy, pin and undo use separate native actions", async () => {
   replies.paste_item = null;
   replies.set_pinned = true;
