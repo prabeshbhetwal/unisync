@@ -190,6 +190,9 @@ enum TeamJoinForm {
 
     /// What the code field keeps from typed or pasted text: a whole invite link, or up to six digits.
     static func credential(from raw: String) -> String {
-        TeamInviteLink.credential(from: raw) ?? String(raw.filter { $0.isASCII && $0.isNumber }.prefix(6))
+        if let invite = TeamInviteLink.credential(from: raw) { return invite }
+        // The digits inside a damaged link are not a code.
+        if raw.contains("://") { return "" }
+        return String(raw.filter { $0.isASCII && $0.isNumber }.prefix(6))
     }
 }

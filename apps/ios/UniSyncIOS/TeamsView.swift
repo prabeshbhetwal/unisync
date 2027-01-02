@@ -406,6 +406,9 @@ struct TeamsView: View {
                             return
                         }
                         credential = TeamJoinForm.credential(from: raw)
+                        if credential.isEmpty && raw.contains("://") {
+                            store.showToast("This link can’t be read. Ask for a new invite link or QR code.", kind: .warning)
+                        }
                     }
                 ))
                 .font(.system(.title3, design: .monospaced))

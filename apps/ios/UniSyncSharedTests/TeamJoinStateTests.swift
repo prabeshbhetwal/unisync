@@ -142,5 +142,7 @@ final class TeamJoinStateTests: XCTestCase {
         XCTAssertEqual(TeamJoinForm.credential(from: "12 34-567"), "123456")
         XCTAssertEqual(TeamJoinForm.credential(from: "abc"), "")
         XCTAssertEqual(TeamJoinForm.credential(from: "unisync://team/v1/Ab1"), "unisync://team/v1/Ab1")
+        // The digits inside a damaged link are not a code.
+        XCTAssertEqual(TeamJoinForm.credential(from: "unisync://team/v1/Ab123456?from=mail"), "")
     }
 }
