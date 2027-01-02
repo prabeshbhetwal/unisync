@@ -6,6 +6,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -128,6 +129,48 @@ class BackgroundBridgeResilienceTest {
             "burst-item-${burstSize - UniSyncBridge.REMOTE_PASTE_BUFFER_CAPACITY + 1}",
             received[1]
         )
+    }
+
+    @Test
+    fun restartEvictsTheOldestAnnouncementEvenIfItsNotificationIsStillPosted() {
+        val now = System.currentTimeMillis()
+        val ids = (1..512).map { "item-$it" }
+        val prefs = UniSyncPrefs.prefs(context)
+        prefs.edit().putString("announcedOtpItemIds", JSONArray(ids).toString()).commit()
+        val oldest = otpPaste(id = ids.first(), code = "123456", now = now)
+        OtpNotificationManager.postIncomingOtp(context, oldest, now)
+        OtpNotificationManager.resetAnnouncedForTesting()
+        val fresh = otpPaste(id = "fresh", code = "987654", now = now)
+        val posted = OtpNotificationManager.reconcileAndSyncIncoming(
+            context, { listOf(oldest, fresh) }, "self-android", { true }, now
+        )
+        assertEquals(listOf(fresh.id), posted.map { it.id })
+        assertEquals(JSONArray(ids.drop(1) + fresh.id).toString(), prefs.getString("announcedOtpItemIds", null))
+    }
+
+    @Test
+    fun badAnnouncementPreferencesDoNotBlockIncomingCodes() {
+        val prefs = UniSyncPrefs.prefs(context)
+        prefs.edit().putInt("announcedOtpItemIds", 42).commit()
+        val now = System.currentTimeMillis()
+        val fresh = otpPaste(id = "fresh", code = "987654", now = now)
+        val posted = OtpNotificationManager.reconcileAndSyncIncoming(
+            context, { listOf(fresh) }, "self-android", { true }, now
+        )
+        assertEquals(listOf(fresh.id), posted.map { it.id })
+        assertEquals("""["fresh"]""", prefs.getString("announcedOtpItemIds", null))
+    }
+
+    @Test
+    fun legacyAnnouncementSetStillPreventsReplay() {
+        val prefs = UniSyncPrefs.prefs(context)
+        prefs.edit().putStringSet("announcedOtpItemIds", setOf("seen")).commit()
+        val now = System.currentTimeMillis()
+        val seen = otpPaste(id = "seen", code = "123456", now = now)
+        val posted = OtpNotificationManager.reconcileAndSyncIncoming(
+            context, { listOf(seen) }, "self-android", { true }, now
+        )
+        assertTrue(posted.isEmpty())
     }
 
     @Test

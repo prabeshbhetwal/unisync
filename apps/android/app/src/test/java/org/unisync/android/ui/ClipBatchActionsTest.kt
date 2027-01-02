@@ -101,7 +101,7 @@ class ClipBatchActionsTest {
     }
 
     @Test
-    fun slowFullTextCopyCannotOverwriteANewerCopy() = afterSlowCopy("Newer") {
+    fun slowFullTextCopyCannotOverwriteANewerCopy() = afterSlowCopy("Newer", notice = "Copied") {
         it.copy(testClip("Newer", id = "fast"))
     }
 
@@ -121,12 +121,12 @@ class ClipBatchActionsTest {
     }
 
     @Test
-    fun slowCopyPreservesANewerBatch() = afterSlowCopy("One\nTwo") {
+    fun slowCopyPreservesANewerBatch() = afterSlowCopy("One\nTwo", notice = "Copied 2 clips") {
         it.copyTogether(listOf(testClip("One", id = "1"), testClip("Two", id = "2")))
     }
 
     @Test
-    fun slowBatchPreservesANewerSingleCopy() = afterSlowCopy("Single", batch = true) {
+    fun slowBatchPreservesANewerSingleCopy() = afterSlowCopy("Single", batch = true, notice = "Copied") {
         it.copy(testClip("Single", id = "fast"))
     }
 

@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
+import org.json.JSONException
 import org.unisync.android.R
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -114,8 +116,21 @@ object OtpNotificationManager {
         val prefs = UniSyncPrefs.prefs(appContext)
         synchronized(announcedGuard) {
             if (announcedOtpIds.isEmpty()) {
-                announcedOtpIds.addAll(prefs.getStringSet(ANNOUNCED_IDS, null).orEmpty())
+                val saved = try {
+                    val ids = JSONArray(prefs.getString(ANNOUNCED_IDS, null) ?: "[]")
+                    List(ids.length()) { ids.getString(it) }
+                } catch (_: java.lang.ClassCastException) {
+                    // Older builds used an unordered StringSet. Preserve its IDs until the next write.
+                    val legacy = prefs.all[ANNOUNCED_IDS] as? Set<*>
+                    if (legacy == null) prefs.edit().remove(ANNOUNCED_IDS).apply()
+                    legacy.orEmpty().filterIsInstance<String>()
+                } catch (_: JSONException) {
+                    prefs.edit().remove(ANNOUNCED_IDS).apply()
+                    emptyList()
+                }
+                saved.takeLast(MAX_ANNOUNCED_IDS).forEach(::recordAnnounced)
                 posted.mapNotNull { it.notification.extras.getString(OtpNotificationActionReceiver.EXTRA_ITEM_ID) }
+                    .filterNot { it in announcedOtpIds }
                     .forEach(::recordAnnounced)
             }
         }
@@ -131,8 +146,8 @@ object OtpNotificationManager {
         }
         if (newlyPosted.isNotEmpty()) {
             // Reconciliation runs on the service IO dispatcher. Commit before allowing auto-copy.
-            val ids = synchronized(announcedGuard) { announcedOtpIds.toSet() }
-            if (!prefs.edit().putStringSet(ANNOUNCED_IDS, ids).commit()) return emptyList()
+            val ids = synchronized(announcedGuard) { JSONArray(announcedOtpIds).toString() }
+            if (!prefs.edit().putString(ANNOUNCED_IDS, ids).commit()) return emptyList()
         }
         return newlyPosted
     }

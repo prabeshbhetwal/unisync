@@ -26,7 +26,7 @@ internal fun ClipActions.copyTogether(items: List<PasteItem>) {
     }
     scope.launch {
         val parts = items.map { hydrateText(it)?.first ?: return@launch }
-        val copied = tryCopy("Couldn't copy these clips") {
+        val copied = tryCopy(request, "Couldn't copy these clips") {
             context.writeTextClip("UniSync", parts.joinToString("\n"), sensitive = items.any { it.isOtp }, request = request)
         }
         if (copied) message("Copied ${parts.size} clips")
