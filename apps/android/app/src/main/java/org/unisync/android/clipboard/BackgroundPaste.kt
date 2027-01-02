@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.Context
 import android.os.PersistableBundle
+import android.os.SystemClock
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.ui.theme.UniSyncPrefs
 
@@ -46,9 +47,6 @@ internal object LastLocalCopy {
     }
 }
 
-internal val PendingRemotePaste.isJustCopied: Boolean
-    get() = arrivedMs - revision <= BACKGROUND_PASTE_MAX_AGE_MS
-
 /** Returns false when a newer copy that UniSync saw being made on this phone was kept instead. */
 internal fun Context.pasteIncomingWithoutReading(item: PasteItem, revision: Long): Boolean {
     if (!item.canPasteAsText || item.isOtp || revision <= LastLocalCopy.atMs(this)) return false
@@ -86,7 +84,7 @@ internal fun Context.settleIncomingInBackground(
         if (!appInFocus) IncomingClipNotification.post(this, item)
         return true
     }
-    if (isPhoneLocked(this) || !entry.isJustCopied) return false
+    if (isPhoneLocked(this) || SystemClock.elapsedRealtime() > entry.backgroundPasteDeadlineElapsedMs) return false
     val written = runCatching { pasteIncomingWithoutReading(item, entry.revision) }
     if (written.isFailure && !appInFocus) IncomingClipNotification.post(this, item)
     if (written.getOrDefault(false)) IncomingClipNotification.cancel(this)

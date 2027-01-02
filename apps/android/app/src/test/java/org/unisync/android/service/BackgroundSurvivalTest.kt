@@ -6,6 +6,7 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -44,8 +45,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import org.unisync.android.clipboard.FixtureProvider
 import org.unisync.android.clipboard.ScreenshotStatus
+import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.registerProvider
+import org.unisync.android.nativebridge.OtpInfo
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.testClip
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.util.concurrent.atomic.AtomicInteger
@@ -82,6 +86,36 @@ class BackgroundSurvivalTest {
             "mutableEngineState"
         )
         flow.value = state
+    }
+
+    @Test
+    fun recoveryCopiesNewestEligibleCodeWithLogicalAndIdTieBreaks() = runBlocking {
+        val service = Robolectric.buildService(UniSyncForegroundService::class.java).get()
+        setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setIsDeviceLocked(false)
+        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val now = System.currentTimeMillis()
+        fun code(id: String, value: String, ms: Long, logical: Long) = testClip(value, ms, id).copy(
+            otpInfo = OtpInfo(value, value), expiresAtMs = now + 60_000, copiedLogical = logical
+        )
+        val newest = code("b", "111222", now - 1_000, 2)
+        val older = code("z", "333444", now - 2_000, 9).copy(updatedMs = now)
+        service.reconcileOtpAlerts(syncIncoming = true, localDeviceId = "phone") {
+            listOf(newest, older)
+        }
+        val clipboard = clipboardManager(context)
+        assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)
+        assertTrue(clipboard.primaryClipDescription?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true)
+
+        service.reconcileOtpAlerts(syncIncoming = true, localDeviceId = "phone") {
+            listOf(
+                code("local", "111111", now, 0).copy(originDeviceId = "phone"),
+                code("a", "222222", now - 500, 2),
+                code("c", "444444", now - 500, 2),
+                code("y", "555555", now - 500, 1)
+            )
+        }
+        assertEquals("444444", clipboard.primaryClip?.getItemAt(0)?.text)
     }
 
     private fun sampleOfferJson(

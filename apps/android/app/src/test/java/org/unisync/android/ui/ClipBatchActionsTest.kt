@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
@@ -25,6 +26,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.nativebridge.ItemText
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.OtpInfo
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -40,6 +42,8 @@ import org.unisync.android.ui.state.showClipResult
 import org.unisync.android.ui.state.spokenSummary
 import org.unisync.android.ui.state.withSenderMuted
 import org.unisync.android.ui.theme.UniSyncPrefsState
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -92,6 +96,42 @@ class ClipBatchActionsTest {
             PendingDeletes.undo(item.id)
             PendingDeletes.engineRestore = restore
         }
+    }
+
+    @Test
+    fun slowFullTextCopyCannotOverwriteANewerCopy() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val actions = ClipActions(
+            context, scope, SnackbarHostState(), UniSyncPrefsState(context), { true },
+            loadText = {
+                started.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                ItemText("First full text", null, null)
+            }
+        ) { _, _ -> }
+        val clipboard = clipboardManager(context)
+        fun await(condition: () -> Boolean) {
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (!condition() && System.nanoTime() < deadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(5)
+            }
+            assertTrue(condition())
+        }
+
+        actions.copy(testClip("First", id = "slow").copy(textSpilled = true))
+        val slow = scope.coroutineContext.job.children.single()
+        try {
+            await { started.count == 0L }
+            actions.copy(testClip("Newer", id = "fast"))
+            await { clipboard.primaryClip?.getItemAt(0)?.text == "Newer" }
+        } finally {
+            release.countDown()
+        }
+        await { slow.isCompleted }
+        assertEquals("Newer", clipboard.primaryClip?.getItemAt(0)?.text)
     }
 
     @Test

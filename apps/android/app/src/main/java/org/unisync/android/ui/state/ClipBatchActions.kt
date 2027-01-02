@@ -15,12 +15,16 @@ import org.unisync.android.ui.WorkspaceSummary
 internal fun ClipActions.copyTogether(items: List<PasteItem>) {
     val single = items.singleOrNull()
     if (single != null) return copy(single)
+    val isCurrent = beginCopy()
     if (items.any { it.isAttachment }) {
-        if (items.all { it.isAttachment }) withAttachments(items) { performFileAction(it, FileAction.COPY) }
+        if (items.all { it.isAttachment }) withAttachments(items) {
+            if (isCurrent()) performFileAction(it, FileAction.COPY)
+        }
         return
     }
     scope.launch {
         val parts = items.map { hydrateText(it)?.first ?: return@launch }
+        if (!isCurrent()) return@launch
         val ok = parts.isNotEmpty() && runCatching {
             context.writeTextClip("UniSync", parts.joinToString("\n"), sensitive = items.any { it.isOtp })
         }.isSuccess

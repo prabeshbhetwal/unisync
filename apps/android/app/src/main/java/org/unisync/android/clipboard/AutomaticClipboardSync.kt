@@ -3,6 +3,7 @@ package org.unisync.android.clipboard
 import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,7 +28,7 @@ internal data class PendingRemotePaste(
     val item: PasteItem,
     val revision: Long,
     val accessAtArrival: Long?,
-    val arrivedMs: Long = revision
+    val backgroundPasteDeadlineElapsedMs: Long
 )
 
 /**
@@ -63,7 +64,9 @@ internal class IncomingPasteQueue {
                 ) return null
             }
         }
-        val entry = PendingRemotePaste(item, revision, accessVersion, arrivedMs = nowMs)
+        // Count time already spent in transit, then age through deep sleep without wall-clock adjustments.
+        val remainingMs = BACKGROUND_PASTE_MAX_AGE_MS - (nowMs - revision)
+        val entry = PendingRemotePaste(item, revision, accessVersion, SystemClock.elapsedRealtime() + remainingMs)
         newestRemote = entry
         mutablePending.value = entry
         return entry

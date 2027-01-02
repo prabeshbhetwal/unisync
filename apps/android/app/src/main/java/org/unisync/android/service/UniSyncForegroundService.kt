@@ -70,6 +70,7 @@ import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.clipboard.settleIncomingInBackground
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.EngineStatus
+import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.otp.OtpNotificationManager
@@ -216,15 +217,23 @@ class UniSyncForegroundService : Service() {
         }
     }
 
-    private suspend fun reconcileOtpAlerts(syncIncoming: Boolean, localDeviceId: String? = null) {
+    internal suspend fun reconcileOtpAlerts(
+        syncIncoming: Boolean,
+        localDeviceId: String? = null,
+        activeOtps: () -> List<PasteItem> = UniSyncBridge::listActiveOtps
+    ) {
         val autoCopyCode = otpAlerts.withLock {
             if (!syncIncoming || engineState.value != EngineState.READY) {
-                OtpNotificationManager.reconcile(this)
+                OtpNotificationManager.reconcile(this, activeOtps)
                 null
             } else {
-                val posted = OtpNotificationManager.reconcileAndSyncIncoming(this, localDeviceId = localDeviceId)
+                val posted = OtpNotificationManager.reconcileAndSyncIncoming(this, activeOtps, localDeviceId)
                 if (posted.isNotEmpty()) powerLocks?.pulseSyncBurst(scope)
-                posted.lastOrNull()?.otpInfo?.normalizedCode
+                // Match list_active_otps even if the bridge returns a different order.
+                posted.asSequence()
+                    .filter { !it.codeExpired() && !it.otpInfo?.normalizedCode.isNullOrBlank() }
+                    .maxWithOrNull(compareBy(PasteItem::copiedMs, PasteItem::copiedLogical, PasteItem::id))
+                    ?.otpInfo?.normalizedCode
             }
         }
         // Android lets a background app write the clipboard; only reading needs focus.

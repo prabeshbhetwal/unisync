@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unisync.android.clipboard.CaptureResult
@@ -24,6 +25,7 @@ import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.ClipboardDownloadMode
 import org.unisync.android.nativebridge.ClipboardDownloadPolicy
 import org.unisync.android.nativebridge.DetectedEntity
+import org.unisync.android.nativebridge.ItemText
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.codeUseMessage
@@ -56,10 +58,18 @@ class ClipActions internal constructor(
     private val hapticConfirm: () -> Unit = {},
     private val hapticReject: () -> Unit = {},
     private val onItemPromoted: (PasteItem) -> Unit = {},
+    private val loadText: (String) -> ItemText? = UniSyncBridge::itemText,
     private val chooseFile: (List<LocalAttachment>, FileAction) -> Unit
 ) {
     private val attachmentRequests = mutableStateMapOf<String, AttachmentRequest>()
+    private var copySequence = 0L
     internal val localOnlyDeletes get() = prefs.localOnlyDeletes
+
+    // Only the latest tap may write. Let downloads and post-copy code handling finish.
+    internal fun beginCopy(): () -> Boolean {
+        val request = ++copySequence
+        return { request == copySequence }
+    }
 
     fun confirmFeedback() = hapticConfirm()
 
@@ -75,7 +85,7 @@ class ClipActions internal constructor(
             return item.previewText to item.clipboardHtml
         }
         val hydrated = withContext(Dispatchers.IO) {
-            runCatching { UniSyncBridge.itemText(item.id) }.getOrNull()
+            runCatching { loadText(item.id) }.getOrNull()
         }
         if (!isVisible(item)) return null
         if (hydrated?.text == null) {
@@ -97,37 +107,35 @@ class ClipActions internal constructor(
     }
 
     fun copy(item: PasteItem) {
-        if (item.otpInfo != null) {
-            copyOtp(item)
-        } else if (item.isAttachment) {
-            withAttachments(item) { performFileAction(it, FileAction.COPY, sourceItem = item) }
-        } else {
-            scope.launch {
-                val (fullText, fullHtml) = hydrateText(item) ?: return@launch
-                val ok = runCatching { context.writeItemClip(item, fullText, fullHtml) }.isSuccess
-                if (ok) {
-                    hapticConfirm()
-                    promoteInBackground(item)
-                } else {
-                    hapticReject()
-                }
-                message(if (ok) "Copied" else "Couldn't copy this clip")
+        if (item.otpInfo != null) return copyOtp(item)
+        if (item.isAttachment) {
+            val isCurrent = beginCopy()
+            withAttachments(item) {
+                if (isCurrent()) performFileAction(it, FileAction.COPY, sourceItem = item)
             }
+        } else {
+            copyText(item, plain = false)
         }
     }
 
     fun copyAsPlainText(item: PasteItem) {
         if (item.otpInfo != null) return copyOtp(item)
+        copyText(item, plain = true)
+    }
+
+    private fun copyText(item: PasteItem, plain: Boolean) {
+        val isCurrent = beginCopy()
         scope.launch {
-            val (fullText, _) = hydrateText(item) ?: return@launch
-            val ok = runCatching { context.writeItemClip(item, fullText) }.isSuccess
+            val (fullText, fullHtml) = hydrateText(item) ?: return@launch
+            if (!isCurrent()) return@launch
+            val ok = runCatching { context.writeItemClip(item, fullText, if (plain) null else fullHtml) }.isSuccess
             if (ok) {
                 hapticConfirm()
                 promoteInBackground(item)
             } else {
                 hapticReject()
             }
-            message(if (ok) "Copied as plain text" else "Couldn't copy this clip")
+            message(if (!ok) "Couldn't copy this clip" else if (plain) "Copied as plain text" else "Copied")
         }
     }
 
@@ -147,7 +155,14 @@ class ClipActions internal constructor(
         value: String,
         sourceItem: PasteItem,
         promote: Boolean = sourceItem.kind() == ClipKind.COLOR
-    ) = whenVisible(sourceItem) {
+    ) {
+        val isCurrent = beginCopy()
+        whenVisible(sourceItem) {
+            if (isCurrent()) writeValue(value, sourceItem, promote)
+        }
+    }
+
+    private fun writeValue(value: String, sourceItem: PasteItem, promote: Boolean) {
         val ok = runCatching { context.writeItemClip(sourceItem, value) }.isSuccess
         if (ok) {
             hapticConfirm()
@@ -166,23 +181,28 @@ class ClipActions internal constructor(
     }
 
     fun copyFencedCode(item: PasteItem) {
+        val isCurrent = beginCopy()
         scope.launch {
             val text = hydrateText(item)?.first ?: return@launch
-            copyValue("```${item.codeLanguage.orEmpty()}\n$text\n```", sourceItem = item)
+            if (isCurrent()) writeValue("```${item.codeLanguage.orEmpty()}\n$text\n```", item, promote = false)
         }
     }
 
-    fun copyCleanUrl(item: PasteItem) = scope.launch {
-        val raw = hydrateText(item)?.first?.trim() ?: return@launch
-        val cleaned = cleanTrackingUrl(raw)
-        val ok = runCatching { context.writeItemClip(item, cleaned) }.isSuccess
-        if (ok) {
-            hapticConfirm()
-            promoteInBackground(item)
-            message(if (cleaned != raw) "Clean URL copied" else "URL copied")
-        } else {
-            hapticReject()
-            message("Couldn't copy this URL")
+    fun copyCleanUrl(item: PasteItem): Job {
+        val isCurrent = beginCopy()
+        return scope.launch {
+            val raw = hydrateText(item)?.first?.trim() ?: return@launch
+            if (!isCurrent()) return@launch
+            val cleaned = cleanTrackingUrl(raw)
+            val ok = runCatching { context.writeItemClip(item, cleaned) }.isSuccess
+            if (ok) {
+                hapticConfirm()
+                promoteInBackground(item)
+                message(if (cleaned != raw) "Clean URL copied" else "URL copied")
+            } else {
+                hapticReject()
+                message("Couldn't copy this URL")
+            }
         }
     }
 
@@ -214,8 +234,9 @@ class ClipActions internal constructor(
 
     fun copyOtp(item: PasteItem, burnAfterPaste: Boolean = false) {
         val otp = item.otpInfo ?: return copy(item)
+        val isCurrent = beginCopy()
         scope.launch {
-            if (!isVisible(item)) return@launch
+            if (!isVisible(item) || !isCurrent()) return@launch
             val ok = runCatching {
                 context.writeTextClip("UniSync Code", otp.normalizedCode, sensitive = true)
             }.isSuccess
@@ -270,11 +291,15 @@ class ClipActions internal constructor(
         }
     }
 
-    fun activateEntity(entity: DetectedEntity, sourceItem: PasteItem) = whenVisible(sourceItem) {
-        if (!entity.actionUrl.isNullOrBlank() && openEntityAction(context, entity)) {
-            hapticConfirm()
-        } else {
-            copyValue(entity.value, sourceItem = sourceItem, promote = true)
+    fun activateEntity(entity: DetectedEntity, sourceItem: PasteItem) {
+        if (entity.actionUrl.isNullOrBlank()) return copyValue(entity.value, sourceItem, promote = true)
+        val priorCopy = copySequence
+        whenVisible(sourceItem) {
+            if (openEntityAction(context, entity)) {
+                hapticConfirm()
+            } else if (priorCopy == copySequence) {
+                copyValue(entity.value, sourceItem, promote = true)
+            }
         }
     }
 
@@ -388,10 +413,12 @@ class ClipActions internal constructor(
     }
 
     internal fun transferFile(transferId: String, path: String, action: FileAction) {
+        val isCurrent = if (action == FileAction.COPY) beginCopy() else null
         scope.launch {
             val file = withContext(Dispatchers.IO) {
                 runCatching { receivedAttachment(context, ReceivedFiles.locate(context, transferId, path)) }.getOrNull()
             }
+            if (isCurrent?.invoke() == false) return@launch
             if (file == null) {
                 hapticReject()
                 message("This file is unavailable")
