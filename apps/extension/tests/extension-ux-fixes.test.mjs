@@ -99,7 +99,7 @@ function bootBackground(nativeHandler) {
   const listeners = [];
   const runtime = {
     id: "test-extension",
-    getManifest: () => ({ version: "0.15.3" }),
+    getManifest: () => ({ version: "0.15.4" }),
     getURL: (p = "") => `chrome-extension://test-extension/${p}`,
     onMessage: { addListener: (fn) => listeners.push(fn) },
     onInstalled: { addListener() {} },
