@@ -77,6 +77,9 @@ enum IOSSetting: CaseIterable {
         #endif
     }
 
+    /// Typed into the Settings search so only the verification codes section shows.
+    static let codesSearch = "Verification codes"
+
     private var keywords: String {
         switch self {
         case .appearance: "Appearance theme system dark light paper graphite accent colour color edge timeline left right " + UniSyncTokens.accentLabels.values.joined(separator: " ")

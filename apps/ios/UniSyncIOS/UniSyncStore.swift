@@ -69,6 +69,27 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
     var teamPromptDeadline: ContinuousClock.Instant?
+
+    /// Settles the pending join against a fresh `teams.state` reply. Team and Send to team both read it, and
+    /// whichever sees the end first clears the request and has to say so.
+    func settleTeamJoin(requests: inout [TeamJoinState.Request], completion: TeamJoinState.Completion?,
+                        activeTeams: [String], now: Date = Date()) -> TeamJoinState.Outcome? {
+        let outcome = teamJoin.reconcile(requests: &requests, completion: completion, activeTeams: activeTeams, now: now)
+        teamPromptDeadline = requests.isEmpty ? nil : ContinuousClock.now.advanced(by: .seconds(15))
+        return outcome
+    }
+
+    func announceTeamJoin(_ outcome: TeamJoinState.Outcome?, cancelWasLate: Bool) {
+        switch outcome {
+        case .joined(let id):
+            selectedTeamID = id
+            showToast(cancelWasLate ? "You joined the team before cancellation." : "Joined team", kind: .success)
+        case .unconfirmed:
+            showToast("Couldn’t confirm the join. Check with the host before trying again.", kind: .warning)
+        case nil: break
+        }
+    }
+
     private var hasLiveTeamWork: Bool {
         teamActionInProgress || (teamPromptDeadline.map { $0 > ContinuousClock.now } ?? false)
     }
@@ -119,6 +140,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published var statusToast: StatusToast?
     @Published var message: String?
     @Published var requestedTab: DockTab?
+    /// A search for Settings to open with, so a button elsewhere can land on one section.
+    @Published var requestedSettingsSearch: String?
     @Published var showCircle = false
     @Published private(set) var hapticSuccessCount = 0
     @Published private(set) var hapticSelectionCount = 0

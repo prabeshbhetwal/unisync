@@ -639,6 +639,8 @@ final class MobileOverhaulTests: XCTestCase {
 
     func testIOSSearchIsLimitedToImplementedSettings() {
         func find(_ query: String) -> [IOSSetting] { IOSSetting.allCases.filter { $0.matches(query) } }
+        // “Set up codes” relies on this search showing the codes section and nothing else.
+        XCTAssertEqual(find(IOSSetting.codesSearch), [.codes])
         XCTAssertEqual(find("   "), IOSSetting.allCases)
         XCTAssertEqual(find("AUTOMATION"), [.shortcuts])
         XCTAssertEqual(find("IMAP"), [.codes])

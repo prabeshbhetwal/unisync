@@ -1140,8 +1140,12 @@ final class TeamDispatchViewModel: ObservableObject {
     private let transport: WorkspaceTransport
     private var initialIDs: [String]
     private var hasLoadedOnce = false
+    /// Team was opened before the first load ended, so the team found then may be new. The person chooses it.
+    private var leftBeforeLoading = false
+    private var onScreen = true
     private var preselectOnRefresh = false
     private var refreshPending = false
+    private var draftStart = TeamDraftStart.switched
     private var reviewedVersions: [String: String] = [:]
     private var approvedVerdicts: [String: TeamDispatchShieldVerdict] = [:]
     /// Which Spaces the app may show now (set by the view), and which ones `clips` was read under.
@@ -1410,7 +1414,7 @@ final class TeamDispatchViewModel: ObservableObject {
         }
         let lookup = clipByID
         if sendSelectedClipIDs.contains(where: { lookup[$0]?.readyForDispatch != true }) {
-            return "Download unavailable clips in Clipboard or remove them from the selection."
+            return "Some clips aren’t on this device. Download them in Clips or remove them from the selection."
         }
         if sendSelectedClipIDs.contains(where: { reviewedVersions[$0] == nil }) {
             return "Refresh to check the selected clips before sending."
@@ -1520,7 +1524,7 @@ final class TeamDispatchViewModel: ObservableObject {
         let members = recipients
         for (id, users) in splitRoutes where !users.isEmpty {
             guard staged.contains(id), lookup[id]?.readyForDispatch == true else {
-                return "A routed clip is unavailable. Download it in Clipboard or clear the route."
+                return "An assigned clip isn’t on this device. Download it in Clips or clear its route."
             }
             guard screenedItemIDs.contains(id), let verdict = verdictsByItemID[id] else {
                 return "Wait for the clip check to finish, or refresh."
@@ -1619,6 +1623,46 @@ final class TeamDispatchViewModel: ObservableObject {
         )
     }
 
+    func appeared() {
+        onScreen = true
+    }
+
+    /// Ends every reload, whichever task runs it. Coming back always reloads.
+    func left() {
+        if !hasLoadedOnce { leftBeforeLoading = true }
+        onScreen = false
+        workspaceRevision += 1
+        loadingWorkspace = false
+    }
+
+    private struct JoinSnapshot: Decodable {
+        struct Team: Decodable { let id: String }
+        let teams: [Team]
+        var requests: [TeamJoinState.Request]
+        let lastJoinedRequest: TeamJoinState.Completion?
+    }
+
+    /// Checks once on a request to join that was sent from Team, and clears it when it has ended. Reloads only when
+    /// a team was added or removed, so that an open draft is not checked again for nothing.
+    func checkPendingJoin(_ store: UniSyncStore, now: Date = Date(), reviewing: @escaping @MainActor () -> Bool) async {
+        guard let pending = store.teamJoin.requestID, !store.teamActionInProgress,
+              let payload = try? await transport("teams.state", [:]),
+              !Task.isCancelled, !store.teamActionInProgress, store.teamJoin.requestID == pending,
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              var state = try? JSONDecoder().decode(JoinSnapshot.self, from: data) else { return }
+        let active = state.teams.map(\.id)
+        let cancelWasLate = store.teamJoin.cancelling
+        let outcome = store.settleTeamJoin(requests: &state.requests, completion: state.lastJoinedRequest,
+                                           activeTeams: active, now: now)
+        store.announceTeamJoin(outcome, cancelWasLate: cancelWasLate)
+        guard Set(active) != Set(teams.map(\.id)) else { return }
+        // Settling the request ends the task that called this, so the reload needs a task of its own.
+        await Task {
+            // A review or send can have started while the engine was answering. It keeps the draft it was shown.
+            if reviewing() || sending || !retryingDispatchIDs.isEmpty { deferPoolRefresh() } else { await refreshAll() }
+        }.value
+    }
+
     func deferPoolRefresh() {
         refreshPending = true
     }
@@ -1637,7 +1681,7 @@ final class TeamDispatchViewModel: ObservableObject {
         // Previews from another Space must not stay on screen while the reload runs.
         if clipAccess != loadedAccess { hideClips() }
         // The request in flight already owns its arguments, so reload only after it returns.
-        guard !sending, retryingDispatchIDs.isEmpty else {
+        guard onScreen, !sending, retryingDispatchIDs.isEmpty else {
             refreshPending = true
             return
         }
@@ -1655,8 +1699,10 @@ final class TeamDispatchViewModel: ObservableObject {
         }
         do {
             let teamsPayload = try await transport("teams.list", [:])
+            guard revision == workspaceRevision else { return }
             let parsedTeams = try TeamDispatchWireCodec.decodeTeamsList(teamsPayload)
             let poolPayload = try await transport("dispatch.clips", TeamDispatchWireCodec.clipsArgs(limit: 100))
+            guard revision == workspaceRevision else { return }
             let pool = try TeamDispatchWireCodec.decodeClipsResponse(poolPayload)
             guard pool.localUserID != nil, pool.localDeviceID != nil else {
                 throw TeamDispatchWireError.invalidResponse("Missing local workspace identity")
@@ -1688,17 +1734,19 @@ final class TeamDispatchViewModel: ObservableObject {
             overriddenSecretIDs = overriddenSecretIDs.filter { reviewedVersions[$0] == versions[$0] }
             reviewedVersions = versions
             if firstLoad {
-                selectedTeamID = teams.first?.id
+                selectedTeamID = leftBeforeLoading ? nil : teams.first?.id
                 hasLoadedOnce = true
             } else {
-                let change = TeamDraftChange.between(oldBasis, draftBasis, draft: draftIDs, available: available)
+                let change = TeamDraftChange.between(draftStart.reviewed(oldBasis, now: draftBasis), draftBasis,
+                                                     draft: draftIDs, available: available)
                 if change == .teamGone { selectedTeamID = nil }
                 if change != .none {
                     resetDraft(clearingResults: change.clearsResults)
                     circleSwitchNotice = change.notice
                 }
             }
-            if (firstLoad || preselectOnRefresh) && activeTeam != nil {
+            // Also without a team, so a draft opened from a clip is still here once one is joined.
+            if firstLoad || preselectOnRefresh {
                 let valid = initialIDs.filter { available.contains($0) }
                 sendSelectedClipIDs = valid
                 splitStagedClipIDs = valid
@@ -1718,7 +1766,13 @@ final class TeamDispatchViewModel: ObservableObject {
         } catch {
             guard revision == workspaceRevision else { return }
             // Keep the draft and the last receipts. `workspaceVerified` stays false, so nothing can be sent.
-            guard !(error is CancellationError), !Task.isCancelled else { return }
+            refreshPending = true
+            if Task.isCancelled {
+                // The caller ended, not the need to reload. A newer reload clears the flag first, and `left()` ends this.
+                Task { await refreshAfterReview() }
+                return
+            }
+            guard !(error is CancellationError) else { return }
             errorMessage = "Couldn’t check your team and clips. Refresh to try again."
         }
     }
@@ -1779,11 +1833,22 @@ final class TeamDispatchViewModel: ObservableObject {
     func selectTeam(_ nextTeamID: String) {
         guard !loadingWorkspace, !sending, retryingDispatchIDs.isEmpty, cancellingDispatchIDs.isEmpty,
               nextTeamID != activeTeam?.id, teams.contains(where: { $0.id == nextTeamID }) else { return }
-        resetDraft()
+        draftStart = .choosing(after: activeTeam?.id)
+        if draftStart.keepsClipsAndNote {
+            // Approvals to send a sensitive clip were given before there was a team, so ask again.
+            invalidateClipReview()
+            invalidateResults()
+            sendRoutingScope = .individual
+            sendSelectedDevicesByUser = [:]
+            splitSelectedDevicesByUser = [:]
+        } else {
+            resetDraft()
+        }
         selectedTeamID = nextTeamID
         initializeDefaultDeviceSelections()
         hapticSelectionTrigger += 1
-        circleSwitchNotice = "Team changed. Previous selections, notes and overrides were cleared."
+        circleSwitchNotice = draftStart.notice(hasClips: !activeCandidateIDs.isEmpty)
+        if draftStart.keepsClipsAndNote { scheduleShieldScreen() }
         Task {
             await refreshReceipts(silent: true)
             await refreshHistory(silent: true)
@@ -1799,17 +1864,10 @@ final class TeamDispatchViewModel: ObservableObject {
             let fallbackFirst = Set(member.devices.prefix(1).map(\.id))
             let defaults = defaultOnline.isEmpty ? fallbackFirst : defaultOnline
 
-            if let existingSplit = splitSelectedDevicesByUser[member.id] {
-                nextSplit[member.id] = existingSplit.intersection(validIDs)
-            } else {
-                nextSplit[member.id] = defaults
-            }
-
-            if let existingSend = sendSelectedDevicesByUser[member.id] {
-                nextSend[member.id] = existingSend.intersection(validIDs)
-            } else {
-                nextSend[member.id] = defaults
-            }
+            nextSplit[member.id] = draftStart.devices(
+                chosen: splitSelectedDevicesByUser[member.id], valid: validIDs, suggested: defaults)
+            nextSend[member.id] = draftStart.devices(
+                chosen: sendSelectedDevicesByUser[member.id], valid: validIDs, suggested: defaults)
         }
         splitSelectedDevicesByUser = nextSplit
         sendSelectedDevicesByUser = nextSend
@@ -2627,8 +2685,14 @@ struct TeamDispatchView: View {
         )
     }
 
-    init(initialIDs: [String] = []) {
+    @State private var showingTeam = false
+
+    /// Opens Team in the stack that holds this view. Nil where that stack has no path of its own.
+    private let openTeam: (() -> Void)?
+
+    init(initialIDs: [String] = [], openTeam: (() -> Void)? = nil) {
         self.initialIDs = initialIDs
+        self.openTeam = openTeam
         _viewModel = StateObject(wrappedValue: TeamDispatchViewModel(initialIDs: initialIDs))
     }
 
@@ -2753,6 +2817,14 @@ struct TeamDispatchView: View {
         .refreshable {
             if pendingSend == nil { await viewModel.refreshAll() }
         }
+        .navigationDestination(isPresented: $showingTeam) { TeamsView().navigationTitle("Team") }
+        .task(id: store.teamJoin.requestID) {
+            // Someone nearby can answer a request after the person has come back here from Team.
+            while store.teamJoin.requestID != nil {
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                if store.nativeReady { await viewModel.checkPendingJoin(store) { pendingSend != nil } }
+            }
+        }
         .sheet(isPresented: $sharingWithSeveralTeams) {
             NavigationStack {
                 ShareSheetView(ids: viewModel.activeCandidateIDs.compactMap(UUID.init(uuidString:)), destination: .teams,
@@ -2761,7 +2833,9 @@ struct TeamDispatchView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        // Runs again on return from Team, which also picks up a team created or joined there.
         .task(id: poolRevision) {
+            viewModel.appeared()
             viewModel.clipAccess = store.nativeReady ? store.workspaceSummary?.access : nil
             // Keep the reviewed draft in place. Native dispatch checks current
             // versions, safety findings and the roster when the timer ends.
@@ -2824,6 +2898,7 @@ struct TeamDispatchView: View {
             }
         }
         .onDisappear {
+            viewModel.left()
             cancelForLeaving()
             viewModel.cancelPendingConfirmations()
         }
@@ -2961,6 +3036,13 @@ struct TeamDispatchView: View {
                     Text("Create or join a team to send clips.")
                         .font(.caption)
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                    // Pushed on this stack, so Back returns to the clips already chosen.
+                    Button("Create or join a team") {
+                        if let openTeam { openTeam() } else { showingTeam = true }
+                    }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("dispatch.createOrJoinTeam")
                 }
             }
         }
@@ -4028,8 +4110,8 @@ struct TeamDispatchView: View {
                             .tint(UniSyncTokens.color("signal.team", effectiveScheme))
 
                         HStack {
-                            Text("Batch \(String(batch.batchID.prefix(12))) · \(batch.activeDevices) active / \(batch.totalDevices) total")
-                                .font(.system(.caption, design: .monospaced))
+                            Text("\(batch.activeDevices) of \(batch.totalDevices) \(batch.totalDevices == 1 ? "device" : "devices") active")
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                             Spacer()
                             Text(TeamDispatchWireCodec.formatTimestampMs(batch.createdAtMs))
@@ -4454,7 +4536,7 @@ struct TeamDispatchView: View {
                                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                     .lineLimit(2)
                                 if !clip.readyForDispatch {
-                                    Text("Download in Clipboard first").font(.caption)
+                                    Text("Download it in Clips first").font(.caption)
                                 }
                                 Text("\(clip.originDeviceName) · \(clip.totalSizeBytes > 0 ? TeamDispatchWireCodec.formatBytes(clip.totalSizeBytes) : clip.primaryType)")
                                     .font(.caption)

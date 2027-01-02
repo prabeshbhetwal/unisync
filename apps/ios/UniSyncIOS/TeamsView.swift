@@ -747,10 +747,9 @@ struct TeamsView: View {
             guard !Task.isCancelled, current == revision, sequence == refreshSequence, ready, !busy else { return }
             var next = try JSONDecoder().decode(TeamsSnapshot.self, from: JSONSerialization.data(withJSONObject: reply))
             let cancelWasLate = store.teamJoin.cancelling
-            let outcome = store.teamJoin.reconcile(
+            let outcome = store.settleTeamJoin(
                 requests: &next.requests, completion: next.lastJoinedRequest, activeTeams: next.teams.map(\.id)
             )
-            store.teamPromptDeadline = next.requests.isEmpty ? nil : ContinuousClock.now.advanced(by: .seconds(15))
             if let id = confirmation?.requestID, !next.requests.contains(where: { $0.id == id }) {
                 confirmation = nil
             }
@@ -775,15 +774,8 @@ struct TeamsView: View {
                     store.showToast(notice.text, kind: notice.success ? .success : .warning)
                 }
             }
-            switch outcome {
-            case .joined(let id):
-                closeForm()
-                store.selectedTeamID = id
-                store.showToast(cancelWasLate ? "You joined the team before cancellation." : "Joined team", kind: .success)
-            case .unconfirmed:
-                store.showToast("Couldn’t confirm the join. Check with the host before trying again.", kind: .warning)
-            case nil: break
-            }
+            if case .joined = outcome { closeForm() }
+            store.announceTeamJoin(outcome, cancelWasLate: cancelWasLate)
             if !next.teams.contains(where: { $0.id == store.selectedTeamID }) {
                 store.selectedTeamID = next.teams.first?.id ?? ""
             }
