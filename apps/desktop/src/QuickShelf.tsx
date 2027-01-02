@@ -1419,12 +1419,16 @@ function VisibleQuickShelf({
     ],
   );
 
+  const savingTeamIds = useRef(new Set<string>());
   const saveTeamInboxItem = useCallback((item: TeamInboxItemDto) => {
     if (item.promoted_paste_id || (item.marked_sensitive && !revealedTeamIds[item.team_item_id])) return;
+    if (savingTeamIds.current.has(item.team_item_id)) return;
+    savingTeamIds.current.add(item.team_item_id);
     void api.promoteTeamItem(item.team_item_id, teamSaveSpace).then(() => {
       showToast(teamSavedTo);
       onRefresh?.();
-    }, failed(`Couldn't save to ${teamSaveDestination ?? "My Clips"}`));
+    }, failed(`Couldn't save to ${teamSaveDestination ?? "My Clips"}`))
+      .finally(() => savingTeamIds.current.delete(item.team_item_id));
   }, [revealedTeamIds, teamSaveSpace, teamSaveDestination, teamSavedTo, showToast, onRefresh, failed]);
 
   const handleTeamContextAction = useCallback(

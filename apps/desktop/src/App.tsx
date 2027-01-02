@@ -1322,6 +1322,7 @@ export default function App() {
       api.onTeamDispatchOpen(({ itemIds }) => {
         if (privacyVeilRef.current) return;
         setDispatchStagedIds(itemIds);
+        setDispatchRecipient(null);
         setDispatchStudioOpen(true);
       }),
       api.onFocusMainItem(({ itemId }) => {

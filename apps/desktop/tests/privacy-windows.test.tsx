@@ -1096,6 +1096,48 @@ test("Quick Shelf shows the chosen team save space and keeps saved labels tied t
   }
 });
 
+test("sending from the overlay does not reuse an earlier teammate shortcut", async () => {
+  const other = { ...clip, id: "other", preview_text: "another clip" };
+  const previous = replies.search_items_page;
+  replies.search_items_page = { items: [clip, other], next_cursor: null, has_more: false, total_count: 2 };
+  replies.list_team_circles = [{
+    ...teamA, status: "active", expires_at_ms: null,
+    members: teamA.members.map(member => ({ ...member, is_self: false, color_slot: 1 })),
+  }];
+  const chosen = () => [...document.querySelectorAll("button")].some(b => b.textContent?.trim() === "Send to 1 device");
+  try {
+    await mount(<App />);
+    await act(async () => document.querySelector<HTMLButtonElement>('[title="Send to Ana"]')!.click());
+    expect(chosen()).toBe(true);
+    await act(() => emit("unisync://open-team-dispatch", { itemIds: [other.id] }));
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(chosen()).toBe(false);
+  } finally {
+    replies.search_items_page = previous;
+    delete replies.list_team_circles;
+  }
+});
+
+test("Quick Shelf saves a team item once when Save is pressed again before it finishes", async () => {
+  replies.list_team_inbox = [{
+    team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha", dispatch_id: "received", sender_display_name: "Ana",
+    items: ["one", "two"].map(id => ({ team_item_id: id, primary_type: "Text", preview_text: "Relayed text", received_at_ms: Date.now(), total_size_bytes: 12 })),
+  }];
+  replies.promote_team_item = "saved";
+  const save = (id: string) => document.querySelector<HTMLButtonElement>(`[data-clip-id="${id}"] footer button`)!.click();
+  const saved = () => callsWithArgs.filter(call => call.command === "promote_team_item")
+    .map(call => (call.args as { teamItemId: string }).teamItemId);
+  try {
+    await openOverlay("shelf");
+    await act(async () => document.querySelector<HTMLButtonElement>(".team-tab")!.click());
+    await act(async () => { save("one"); save("one"); save("two"); });
+    expect(saved()).toEqual(["one", "two"]);
+  } finally {
+    delete replies.list_team_inbox;
+    delete replies.promote_team_item;
+  }
+});
+
 test("Quick Shelf leaves arrows and letters to the focused save space list", async () => {
   const previous = replies.get_spaces_state;
   replies.get_spaces_state = { enabled: true, active_scope: "personal", work_safe: false, device_roles: {}, routing_rules: [] };
