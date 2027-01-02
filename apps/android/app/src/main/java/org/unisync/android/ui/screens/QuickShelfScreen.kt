@@ -219,10 +219,10 @@ internal enum class ShelfSpaceId(val wireValue: String, val label: String) {
     }
 }
 
-internal enum class ShelfSpaceScope(val wireValue: String, val label: String) {
-    PERSONAL("personal", "Personal"),
-    WORK("work", "Work"),
-    BOTH("both", "Both");
+internal enum class ShelfSpaceScope(val wireValue: String) {
+    PERSONAL("personal"),
+    WORK("work"),
+    BOTH("both");
 
     companion object {
         fun fromWire(raw: String?): ShelfSpaceScope = when (raw?.trim()?.lowercase(Locale.ROOT)) {
@@ -234,10 +234,10 @@ internal enum class ShelfSpaceScope(val wireValue: String, val label: String) {
     }
 }
 
-internal enum class ShelfDeviceSpaceRole(val wireValue: String, val label: String) {
-    PERSONAL("personal", "Personal"),
-    WORK("work", "Work"),
-    DUAL("dual", "Both");
+internal enum class ShelfDeviceSpaceRole(val wireValue: String) {
+    PERSONAL("personal"),
+    WORK("work"),
+    DUAL("dual");
 
     companion object {
         fun fromWire(raw: String?): ShelfDeviceSpaceRole = when (raw?.trim()?.lowercase(Locale.ROOT)) {
@@ -3390,6 +3390,7 @@ internal fun QuickShelfContent(
         }
         SpacesConfigSheet(
             spaces = ui.spaces,
+            thisDeviceId = thisDeviceId,
             personalDevices = ui.resolvedTabs.allConfigurableTabs.filter { it.tabKind == ShelfTabKind.PERSONAL },
             onDismiss = { showSpacesSheet = false },
             onSetSpaces = { enabled, workSafe, activeScope, autoDetect, devId, devRole ->
@@ -3631,7 +3632,7 @@ private fun SpacesScopeBanner(
                         .clip(CircleShape)
                         .background(if (selected) c.accent.subtle else c.surface.overlay)
                         .border(1.dp, if (selected) c.accent.border else c.border.subtle, CircleShape)
-                        .selectable(selected = selected, role = Role.RadioButton) { onSelectScope(scopeOption) }
+                        .selectable(selected = selected, enabled = !locked, role = Role.RadioButton) { onSelectScope(scopeOption) }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
@@ -3648,14 +3649,15 @@ private fun SpacesScopeBanner(
                     )
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        text = scopeOption.label,
+                        text = spaceViewLabel(scopeOption.wireValue),
                         style = MaterialTheme.typography.labelMedium,
                         color = when {
                             selected -> c.accent.fg
                             locked -> c.text.disabled
                             else -> c.text.secondary
                         },
-                        maxLines = 1,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -4781,13 +4783,10 @@ private fun TabPreferencesSheet(
                                     )
 
                                     if (ui.spaces.enabled && dev.tabKind == ShelfTabKind.PERSONAL) {
-                                        Text("Space role", style = UniSyncCaption, color = c.text.secondary)
-                                        SegmentedControl(
-                                            options = ShelfDeviceSpaceRole.entries.toList(),
-                                            selected = dev.spaceRole,
-                                            label = { it.label },
-                                            onSelect = { role -> onSetDeviceSpaceRole(dev.deviceId, role) }
-                                        )
+                                        Text("Device space role", style = UniSyncCaption, color = c.text.secondary)
+                                        ShelfDeviceRolePicker(ui.spaces.deviceRoles[dev.deviceId] ?: dev.spaceRole) { role ->
+                                            onSetDeviceSpaceRole(dev.deviceId, role)
+                                        }
                                     }
 
                                     TextButton(
@@ -5154,8 +5153,9 @@ private fun DeviceOverflowPickerRow(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SpacesConfigSheet(
+internal fun SpacesConfigSheet(
     spaces: ShelfSpacesInfo,
+    thisDeviceId: String?,
     personalDevices: List<ShelfDeviceTab>,
     onDismiss: () -> Unit,
     onSetSpaces: (
@@ -5225,19 +5225,9 @@ private fun SpacesConfigSheet(
             }
 
             if (spaces.enabled) {
-                SectionLabel(SPACE_VIEW_LABEL)
-                Text(captureDestinationLabel(
-                    personalDevices.firstOrNull { it.isSelf }?.let { (spaces.deviceRoles[it.deviceId] ?: it.spaceRole).wireValue },
-                    spaces.effectiveScope.wireValue, spaces.workSafe
-                ), style = MaterialTheme.typography.bodySmall)
-                SegmentedControl(
-                    options = listOf(ShelfSpaceScope.WORK, ShelfSpaceScope.PERSONAL, ShelfSpaceScope.BOTH),
-                    selected = spaces.effectiveScope,
-                    label = { spaceViewLabel(it.wireValue) },
-                    onSelect = { if (!spaces.workSafe) onSetSpaces(null, null, it, null, null, null) }
-                )
+                ShelfSpacesHistoryControls(spaces, thisDeviceId) { onSetSpaces(null, null, it, null, null, null) }
 
-                if (personalDevices.isNotEmpty()) {
+                if (!spaces.workSafe && personalDevices.isNotEmpty()) {
                     SectionLabel(DEVICE_ROLES_LABEL)
                     UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                         personalDevices.forEachIndexed { idx, dev ->
@@ -5251,12 +5241,9 @@ private fun SpacesConfigSheet(
                                     style = MaterialTheme.typography.labelLarge,
                                     color = c.text.primary
                                 )
-                                SegmentedControl(
-                                    options = ShelfDeviceSpaceRole.entries.toList(),
-                                    selected = spaces.deviceRoles[dev.deviceId] ?: dev.spaceRole,
-                                    label = { deviceRoleLabel(it.wireValue) },
-                                    onSelect = { role -> onSetSpaces(null, null, null, null, dev.deviceId, role) }
-                                )
+                                ShelfDeviceRolePicker(spaces.deviceRoles[dev.deviceId] ?: dev.spaceRole) { role ->
+                                    onSetSpaces(null, null, null, null, dev.deviceId, role)
+                                }
                             }
                         }
                     }
@@ -5266,6 +5253,42 @@ private fun SpacesConfigSheet(
             Spacer(Modifier.height(12.dp))
         }
     }
+}
+
+@Composable
+private fun ShelfSpacesHistoryControls(
+    spaces: ShelfSpacesInfo,
+    thisDeviceId: String?,
+    onSelectScope: (ShelfSpaceScope) -> Unit
+) {
+    val role = thisDeviceId?.let { spaces.deviceRoles[it] }
+    val captureDestination = captureDestinationLabel(role?.wireValue, spaces.effectiveScope.wireValue, spaces.workSafe)
+    if (spaces.workSafe) {
+        UniSyncCard(Modifier.fillMaxWidth()) {
+            SettingRow("History view: Work", subtitle = captureDestination) {
+                UniSyncPill("Locked", style = PillStyle.INFO, icon = UniSyncIcons.LocalOnly)
+            }
+        }
+    } else {
+        SectionLabel(SPACE_VIEW_LABEL)
+        Text(captureDestination, style = MaterialTheme.typography.bodySmall, color = UniSyncTheme.colors.text.secondary)
+        SegmentedControl(
+            options = listOf(ShelfSpaceScope.WORK, ShelfSpaceScope.PERSONAL, ShelfSpaceScope.BOTH),
+            selected = spaces.effectiveScope,
+            label = { spaceViewLabel(it.wireValue) },
+            onSelect = onSelectScope
+        )
+    }
+}
+
+@Composable
+internal fun ShelfDeviceRolePicker(selected: ShelfDeviceSpaceRole, onSelect: (ShelfDeviceSpaceRole) -> Unit) {
+    SegmentedControl(
+        options = ShelfDeviceSpaceRole.entries,
+        selected = selected,
+        label = { deviceRoleLabel(it.wireValue) },
+        onSelect = onSelect
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -5556,12 +5579,7 @@ private fun DeviceTabQuickMenuSheet(
 
             if (spacesEnabled && device.tabKind == ShelfTabKind.PERSONAL) {
                 SectionLabel("Device space role")
-                SegmentedControl(
-                    options = ShelfDeviceSpaceRole.entries.toList(),
-                    selected = device.spaceRole,
-                    label = { it.label },
-                    onSelect = onSetSpaceRole
-                )
+                ShelfDeviceRolePicker(device.spaceRole, onSetSpaceRole)
             }
 
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {

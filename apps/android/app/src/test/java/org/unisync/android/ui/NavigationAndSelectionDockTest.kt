@@ -101,6 +101,47 @@ class NavigationAndSelectionDockTest {
         scope.cancel()
     }
 
+    @Test
+    fun clipsShowsActiveSpaceAndOpensSpacesWhenTapped() {
+        var activeSpace by mutableStateOf<String?>(null)
+        var destination: WorkspacePage? = null
+        compose.setContent {
+            UniSyncTheme(themeMode = ThemeMode.LIGHT, accent = AccentName.INDIGO) {
+                ClipboardScreen(
+                    items = emptyList(),
+                    status = null,
+                    query = "",
+                    onQueryChange = {},
+                    filter = ClipFilter.ALL,
+                    onFilterChange = {},
+                    selectedPeerId = null,
+                    onPeerChange = {},
+                    loading = false,
+                    loadFailed = false,
+                    hasMore = false,
+                    onLoadMore = {},
+                    pendingRemovalCount = 0,
+                    pendingSecondsLeft = 0,
+                    nowMs = 0,
+                    actions = remember { syntheticActions() },
+                    onUndoRemovals = {},
+                    activeSpace = activeSpace,
+                    onWorkspace = { page, _ -> destination = page },
+                    onRequestDelete = {}
+                )
+            }
+        }
+
+        compose.onAllNodesWithText("Space: ", substring = true).assertCountEquals(0)
+        compose.runOnIdle { activeSpace = "Work" }
+        compose.onNodeWithText("Space: Work").assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(WorkspacePage.SPACES, destination)
+            activeSpace = null
+        }
+        compose.onNodeWithText("Space: Work").assertDoesNotExist()
+    }
+
     private fun syntheticActions(): ClipActions {
         val context = RuntimeEnvironment.getApplication()
         return ClipActions(
