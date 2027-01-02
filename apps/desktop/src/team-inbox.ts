@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
-import type { TeamInboxBundleDto, TeamInboxItemDto } from "./types";
+import type { SpaceId, TeamInboxBundleDto, TeamInboxItemDto } from "./types";
 
 /** Longest text the team summary carries. Anything longer arrives cut short. */
 const TEAM_PREVIEW_LIMIT = 160;
@@ -14,10 +14,21 @@ export function teamTextIsCut(item: TeamInboxItemDto): boolean {
   return item.total_size_bytes !== new TextEncoder().encode(item.preview_text).length;
 }
 
+export function teamSpaceName(space: SpaceId) {
+  return space === "work" ? "Work" : "Personal";
+}
+
+export function teamSavedLabel(item: TeamInboxItemDto, spacesEnabled: boolean) {
+  if (!spacesEnabled) return "Saved to My Clips";
+  return item.promoted_space_id ? `Saved to ${teamSpaceName(item.promoted_space_id)}` : "Saved";
+}
+
 /** What the copy action does for this item, in the words shown on its button. */
-export function teamCopyLabel(item: TeamInboxItemDto): string {
+export function teamCopyLabel(item: TeamInboxItemDto, saveDestination?: string): string {
   if (item.primary_type === "File") return "Copy file name";
-  if (teamTextIsCut(item) && !item.promoted_paste_id) return "Save and copy all";
+  if (teamTextIsCut(item) && !item.promoted_paste_id) {
+    return saveDestination ? `Save to ${saveDestination} and copy all` : "Save and copy all";
+  }
   return item.primary_type === "Url" ? "Copy link" : "Copy";
 }
 
