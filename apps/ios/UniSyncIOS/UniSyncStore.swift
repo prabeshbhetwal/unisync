@@ -62,6 +62,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     var teamNotice: (text: String, success: Bool, teamID: String?)?
     /// A team invite opened from outside the app. Team puts it in the Join form and clears it.
     @Published var pendingTeamInvite: String?
+    /// The device whose pairing request was answered with “Send to them in a team instead”.
+    @Published var pendingNearbyJoin: TeamNearbyHandoff?
     private static let teamRequestKey = "teams.pendingRequestID"
     var teamJoin = TeamJoinState(requestID: UserDefaults.standard.string(forKey: UniSyncStore.teamRequestKey)) {
         didSet {

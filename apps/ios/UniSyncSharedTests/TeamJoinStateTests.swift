@@ -104,4 +104,43 @@ final class TeamJoinStateTests: XCTestCase {
             XCTAssertEqual(try route(link), .unreadable, link)
         }
     }
+
+    func testRoleWordsComeFromTheReportedRoleNotTheOtherWayRound() {
+        XCTAssertEqual(TeamRole(rawValue: "Host"), .owner)
+        XCTAssertEqual(TeamRole.title(for: "Host"), "Owner")
+        XCTAssertEqual(TeamRole.title(for: "Co-host"), "Co-owner")
+        XCTAssertEqual(TeamRole.title(for: "Member"), "Member")
+        XCTAssertNil(TeamRole(rawValue: "Owner"))
+        XCTAssertEqual(TeamRole.title(for: "Auditor"), "Auditor")
+    }
+
+    func testPairingHandoffFindsTheSameNearbyDevice() {
+        typealias Device = (name: String, platform: String)
+        let handoff = TeamNearbyHandoff(name: "Maya’s Mac", platform: "macOS")
+        func pick(_ devices: [Device]) -> Device? { handoff.pick(from: devices, name: { $0.name }, platform: { $0.platform }) }
+        XCTAssertEqual(pick([("Pixel", "Android"), (" maya’s mac ", "macOS")])?.name, " maya’s mac ")
+        XCTAssertNil(pick([("Pixel", "Android")]))
+        // Two devices with one name: only the platform can tell them apart.
+        XCTAssertEqual(pick([("Maya’s Mac", "Windows"), ("Maya’s Mac", "macOS")])?.platform, "macOS")
+        XCTAssertNil(pick([("Maya’s Mac", "macOS"), ("Maya’s Mac", "macOS")]))
+    }
+
+    func testJoinAlwaysHasAReasonWhenItCannotBeTapped() {
+        func blocker(_ input: String, link: Bool = false, found: Int = 1, chosen: Bool = true, waiting: Bool = false) -> String? {
+            TeamJoinForm.blocker(input: input, isLink: link, teamsFound: found, teamChosen: chosen, waiting: waiting)
+        }
+        XCTAssertNil(blocker("123456"))
+        XCTAssertNil(blocker("unisync://team/v1/x", link: true, found: 0, chosen: false))
+        XCTAssertEqual(blocker(""), "Enter all 6 digits of the code.")
+        XCTAssertEqual(blocker("12345"), "Enter all 6 digits of the code.")
+        XCTAssertNotNil(blocker("123456", found: 0, chosen: false))
+        XCTAssertEqual(blocker("123456", found: 2, chosen: false), "Choose the team this code is for.")
+        XCTAssertNotNil(blocker("unisync://team/v1/x", link: true, waiting: true))
+    }
+
+    func testCodeFieldKeepsSixDigitsOrAWholeInviteLink() {
+        XCTAssertEqual(TeamJoinForm.credential(from: "12 34-567"), "123456")
+        XCTAssertEqual(TeamJoinForm.credential(from: "abc"), "")
+        XCTAssertEqual(TeamJoinForm.credential(from: "unisync://team/v1/Ab1"), "unisync://team/v1/Ab1")
+    }
 }

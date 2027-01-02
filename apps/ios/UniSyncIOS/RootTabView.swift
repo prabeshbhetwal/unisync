@@ -197,10 +197,10 @@ struct RootTabView: View {
             incomingPairing = nil
             store.respondToNearbyPairing(prompt, approve: choice == .approve)
             if choice == .teams {
+                // The pairing is declined above. Team opens on that device and still asks before sending.
+                store.pendingNearbyJoin = TeamNearbyHandoff(name: prompt.device_name, platform: prompt.platform)
                 navigation.open(.shelf)
                 workspacePath = [.members]
-                store.showToast("Tap Join team, then choose a nearby device.",
-                                symbol: "person.3", kind: .info, duration: .seconds(7))
             }
         }
     }
