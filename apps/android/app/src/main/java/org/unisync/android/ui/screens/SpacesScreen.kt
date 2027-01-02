@@ -82,12 +82,12 @@ internal const val WORK_SAFE_LABEL = "Work Safe"
 internal const val SPACE_VIEW_LABEL = "History view and new captures"
 internal const val DEVICE_ROLES_LABEL = "Device roles"
 
-internal fun spaceViewLabel(scope: String) = if (scope == "both") "Both spaces" else scope.spaceLabel()
+internal fun spaceViewLabel(scope: String) = scope.spaceLabel()
 
 internal fun captureDestinationLabel(role: String?, scope: String, workSafe: Boolean): String = when {
-    workSafe -> "New clips are captured in Work while Work Safe is on."
-    role == "work" || role == "personal" -> "New clips are captured in ${role.spaceLabel()} because of this device’s role."
-    else -> "New clips without a matching rule are captured in ${if (scope == "work") "Work" else "Personal"}."
+    workSafe -> "New clipboard clips are captured in Work while Work Safe is on."
+    role == "work" || role == "personal" -> "New clipboard clips are captured in ${role.spaceLabel()} because of this device’s role."
+    else -> "New clipboard clips that match no rule or automatic suggestion are captured in ${if (scope == "work") "Work" else "Personal"}."
 }
 
 internal fun deviceRoleLabel(role: String): String = when (role) {
@@ -129,7 +129,7 @@ private data class SpaceDevice(
         val receives = when (allowed and mask) {
             1 -> "Personal only"
             2 -> "Work only"
-            3 -> "Both spaces"
+            3 -> "Personal and Work"
             else -> "No matching space"
         }
         return "$platform · $receives"

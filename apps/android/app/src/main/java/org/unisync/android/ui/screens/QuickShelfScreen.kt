@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -92,6 +93,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -3413,7 +3415,7 @@ internal fun QuickShelfContent(
         DeviceTabQuickMenuSheet(
             device = target,
             isDefaultTab = ui.prefs.defaultTab == target.deviceId,
-            spacesEnabled = ui.spaces.enabled,
+            spaces = ui.spaces,
             onDismiss = { quickDeviceMenuTarget = null },
             onSaveAlias = { newAlias ->
                 quickDeviceMenuTarget = null
@@ -3567,7 +3569,7 @@ internal fun QuickShelfContent(
 // =============================================================================
 
 @Composable
-private fun SpacesScopeBanner(
+internal fun SpacesScopeBanner(
     spaces: ShelfSpacesInfo,
     onSelectScope: (ShelfSpaceScope) -> Unit,
     onToggleWorkSafe: (Boolean) -> Unit,
@@ -3612,70 +3614,75 @@ private fun SpacesScopeBanner(
                 }
             }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(ShelfSpaceScope.WORK, ShelfSpaceScope.PERSONAL, ShelfSpaceScope.BOTH).forEach { scopeOption ->
-                val selected = spaces.effectiveScope == scopeOption
-                val locked = spaces.workSafe && scopeOption != ShelfSpaceScope.WORK
-                val icon = when (scopeOption) {
-                    ShelfSpaceScope.WORK -> Icons.Rounded.Work
-                    ShelfSpaceScope.PERSONAL -> Icons.Rounded.Person
-                    ShelfSpaceScope.BOTH -> UniSyncIcons.Circle
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val showIcons = maxWidth >= 360.dp && LocalDensity.current.fontScale <= 1.3f
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(ShelfSpaceScope.WORK, ShelfSpaceScope.PERSONAL, ShelfSpaceScope.BOTH).forEach { scopeOption ->
+                    val selected = spaces.effectiveScope == scopeOption
+                    val locked = spaces.workSafe && scopeOption != ShelfSpaceScope.WORK
+                    val icon = when (scopeOption) {
+                        ShelfSpaceScope.WORK -> Icons.Rounded.Work
+                        ShelfSpaceScope.PERSONAL -> Icons.Rounded.Person
+                        ShelfSpaceScope.BOTH -> UniSyncIcons.Circle
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) c.accent.subtle else c.surface.overlay)
+                            .border(1.dp, if (selected) c.accent.border else c.border.subtle, CircleShape)
+                            .selectable(selected = selected, enabled = !locked, role = Role.RadioButton) { onSelectScope(scopeOption) }
+                            .padding(horizontal = if (showIcons) 10.dp else 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        if (showIcons) {
+                            Icon(
+                                imageVector = if (locked) UniSyncIcons.LocalOnly else icon,
+                                contentDescription = null,
+                                tint = when {
+                                    selected -> c.accent.fg
+                                    locked -> c.text.disabled
+                                    else -> c.text.secondary
+                                },
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                        }
+                        Text(
+                            text = spaceViewLabel(scopeOption.wireValue),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = when {
+                                selected -> c.accent.fg
+                                locked -> c.text.disabled
+                                else -> c.text.secondary
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .clip(CircleShape)
-                        .background(if (selected) c.accent.subtle else c.surface.overlay)
-                        .border(1.dp, if (selected) c.accent.border else c.border.subtle, CircleShape)
-                        .selectable(selected = selected, enabled = !locked, role = Role.RadioButton) { onSelectScope(scopeOption) }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = if (locked) UniSyncIcons.LocalOnly else icon,
-                        contentDescription = null,
-                        tint = when {
-                            selected -> c.accent.fg
-                            locked -> c.text.disabled
-                            else -> c.text.secondary
-                        },
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = spaceViewLabel(scopeOption.wireValue),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = when {
-                            selected -> c.accent.fg
-                            locked -> c.text.disabled
-                            else -> c.text.secondary
-                        },
-                        maxLines = 2,
-                        textAlign = TextAlign.Center,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                UniSyncIconButton(
+                    icon = if (spaces.workSafe) UniSyncIcons.LocalOnly else Icons.Rounded.LockOpen,
+                    contentDescription = if (spaces.workSafe) "Disable Work Safe" else "Enable Work Safe",
+                    onClick = { onToggleWorkSafe(!spaces.workSafe) },
+                    tint = if (spaces.workSafe) c.e2ee.attention.fg else c.text.secondary,
+                    iconSize = 18.dp
+                )
+                UniSyncIconButton(
+                    icon = UniSyncIcons.Settings,
+                    contentDescription = "Spaces settings",
+                    onClick = onOpenSpacesConfig,
+                    tint = c.text.secondary,
+                    iconSize = 18.dp
+                )
             }
-            UniSyncIconButton(
-                icon = if (spaces.workSafe) UniSyncIcons.LocalOnly else Icons.Rounded.LockOpen,
-                contentDescription = if (spaces.workSafe) "Disable Work Safe" else "Enable Work Safe",
-                onClick = { onToggleWorkSafe(!spaces.workSafe) },
-                tint = if (spaces.workSafe) c.e2ee.attention.fg else c.text.secondary,
-                iconSize = 18.dp
-            )
-            UniSyncIconButton(
-                icon = UniSyncIcons.Settings,
-                contentDescription = "Spaces settings",
-                onClick = onOpenSpacesConfig,
-                tint = c.text.secondary,
-                iconSize = 18.dp
-            )
         }
     }
 }
@@ -4486,7 +4493,7 @@ private fun EmptyShelfCard(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun TabPreferencesSheet(
+internal fun TabPreferencesSheet(
     ui: QuickShelfUiState,
     onDismiss: () -> Unit,
     onSetDefaultTab: (String) -> Unit,
@@ -4784,7 +4791,7 @@ private fun TabPreferencesSheet(
 
                                     if (ui.spaces.enabled && dev.tabKind == ShelfTabKind.PERSONAL) {
                                         Text("Device space role", style = UniSyncCaption, color = c.text.secondary)
-                                        ShelfDeviceRolePicker(ui.spaces.deviceRoles[dev.deviceId] ?: dev.spaceRole) { role ->
+                                        ShelfDeviceRolePicker(dev, ui.spaces) { role ->
                                             onSetDeviceSpaceRole(dev.deviceId, role)
                                         }
                                     }
@@ -5241,7 +5248,7 @@ internal fun SpacesConfigSheet(
                                     style = MaterialTheme.typography.labelLarge,
                                     color = c.text.primary
                                 )
-                                ShelfDeviceRolePicker(spaces.deviceRoles[dev.deviceId] ?: dev.spaceRole) { role ->
+                                ShelfDeviceRolePicker(dev, spaces) { role ->
                                     onSetSpaces(null, null, null, null, dev.deviceId, role)
                                 }
                             }
@@ -5282,13 +5289,25 @@ private fun ShelfSpacesHistoryControls(
 }
 
 @Composable
-internal fun ShelfDeviceRolePicker(selected: ShelfDeviceSpaceRole, onSelect: (ShelfDeviceSpaceRole) -> Unit) {
-    SegmentedControl(
-        options = ShelfDeviceSpaceRole.entries,
-        selected = selected,
-        label = { deviceRoleLabel(it.wireValue) },
-        onSelect = onSelect
-    )
+private fun ShelfDeviceRolePicker(
+    device: ShelfDeviceTab,
+    spaces: ShelfSpacesInfo,
+    onSelect: (ShelfDeviceSpaceRole) -> Unit
+) {
+    if (spaces.workSafe) {
+        Text(
+            "Turn off Work Safe before changing Space settings.",
+            style = MaterialTheme.typography.bodySmall,
+            color = UniSyncTheme.colors.text.secondary
+        )
+    } else {
+        SegmentedControl(
+            options = ShelfDeviceSpaceRole.entries,
+            selected = spaces.deviceRoles[device.deviceId] ?: device.spaceRole,
+            label = { deviceRoleLabel(it.wireValue) },
+            onSelect = onSelect
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -5517,10 +5536,10 @@ private fun ClipQuickActionsSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DeviceTabQuickMenuSheet(
+internal fun DeviceTabQuickMenuSheet(
     device: ShelfDeviceTab,
     isDefaultTab: Boolean,
-    spacesEnabled: Boolean,
+    spaces: ShelfSpacesInfo,
     onDismiss: () -> Unit,
     onSaveAlias: (String) -> Unit,
     onSetColorSlot: (Int) -> Unit,
@@ -5577,9 +5596,9 @@ private fun DeviceTabQuickMenuSheet(
                 onSelectSlot = onSetColorSlot
             )
 
-            if (spacesEnabled && device.tabKind == ShelfTabKind.PERSONAL) {
+            if (spaces.enabled && device.tabKind == ShelfTabKind.PERSONAL) {
                 SectionLabel("Device space role")
-                ShelfDeviceRolePicker(device.spaceRole, onSetSpaceRole)
+                ShelfDeviceRolePicker(device, spaces, onSetSpaceRole)
             }
 
             UniSyncCard(modifier = Modifier.fillMaxWidth()) {

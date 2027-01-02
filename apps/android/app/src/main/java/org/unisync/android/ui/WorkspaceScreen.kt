@@ -88,7 +88,7 @@ internal data class WorkspaceSummary(
                 data.optBoolean("work_safe") -> WORK_SAFE_LABEL
                 data.optString("scope") == "work" -> "Work"
                 data.optString("scope") == "personal" -> "Personal"
-                else -> "Both spaces"
+                else -> "Both"
             }
         )
     }
