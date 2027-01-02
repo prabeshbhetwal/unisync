@@ -90,5 +90,18 @@ final class TeamJoinStateTests: XCTestCase {
         XCTAssertNil(TeamInviteLink.credential(from: "unisync://team/v1/"))
         XCTAssertNil(TeamInviteLink.credential(from: "123456"))
         XCTAssertNil(TeamInviteLink.credential(from: "unisync://team/v1/" + String(repeating: "a", count: TeamInviteLink.maxBytes)))
+        for altered in ["?from=mail", "#top", "/more", "%20", "é"] {
+            XCTAssertNil(TeamInviteLink.credential(from: "unisync://team/v1/\(token)\(altered)"), altered)
+        }
+    }
+
+    func testUnreadableLinksNeverOpenAScreen() throws {
+        func route(_ link: String) throws -> IncomingLink { IncomingLink(try XCTUnwrap(URL(string: link))) }
+        XCTAssertEqual(try route("unisync://team/v1/AbC"), .team("unisync://team/v1/AbC"))
+        XCTAssertEqual(try route("UNISYNC://PAIR/v1/AbC"), .pairing)
+        for link in ["unisync://team/v1/", "unisync://team/v1/AbC?from=mail", "unisync://team/v2/AbC",
+                     "unisync://elsewhere/v1/AbC", "unisync://teams/v1/AbC", "unisync:team/v1/AbC"] {
+            XCTAssertEqual(try route(link), .unreadable, link)
+        }
     }
 }

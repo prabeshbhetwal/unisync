@@ -718,17 +718,17 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "unisync" else { return }
-        // A team invite must never land on Devices, where pairing shares clipboard history.
-        if let invite = TeamInviteLink.credential(from: url.absoluteString) {
+        switch IncomingLink(url) {
+        case .pairing:
+            requestPairing(link: url.absoluteString)
+        case .team(let invite):
+            // The newest link wins. An older pairing question must not stay in front of the invite.
+            dismissPairingRequest()
             pendingTeamInvite = invite
             WorkspaceShortcuts.shared.request = .members
-            return
+        case .unreadable:
+            message = "This link can’t be read. Ask for a new invite link or QR code."
         }
-        guard url.host?.lowercased() == "pair" else {
-            showCircle = true
-            return
-        }
-        requestPairing(link: url.absoluteString)
     }
 
     private func updateCircleSyncingFlag() {

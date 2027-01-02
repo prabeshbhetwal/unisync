@@ -345,7 +345,7 @@ struct TeamsView: View {
     @ViewBuilder
     private func joinForm(_ data: TeamsSnapshot) -> some View {
         let input = credential.trimmingCharacters(in: .whitespacesAndNewlines)
-        let link = input.hasPrefix(TeamInviteLink.prefix)
+        let link = TeamInviteLink.credential(from: input) != nil
         let selectedRoom = roomID.isEmpty
             ? (data.rooms.count == 1 ? data.rooms.first : nil)
             : data.rooms.first { $0.id == roomID }
