@@ -11,6 +11,26 @@ public struct SharedBridgeError: LocalizedError, Sendable {
     public init(message: String) { self.message = message }
 }
 
+enum ShareOutcomeKind: Equatable, Sendable {
+    case delivered(title: String, detail: String)
+    case queued(title: String, detail: String)
+    case teamResult(String)
+}
+
+protocol ClipboardCaptureBridge {
+    func status() -> String
+    func refreshConnectivity() -> String
+    func clipboardDeliveryStatus(_ id: UUID) -> String
+    func capture(_ text: NativeTextInput) -> String
+    func capture(image: Data, metadata: NativeImageInput) -> String
+    func capture(files: NativeFilesInput) -> String
+    func cleanupClipboardImports()
+    func workspace(_ operation: String, _ arguments: String) -> String
+    func setTags(_ id: UUID, tags: [String]) -> String
+}
+
+extension UniSyncIOSBridge: ClipboardCaptureBridge {}
+
 /// Shared native capture & delivery helper used by BOTH the main app (`UniSyncStore`)
 /// and the Share Extension (`ShareViewController`) under the exclusive `DataDirOwnerLock`.
 enum SharedNativeCapture {
@@ -34,15 +54,17 @@ enum SharedNativeCapture {
         private(set) var tickets: [UUID: UUID] = [:]
         var hasBinaryAttachments = false
         private var skipped = false
+        var metadataIncomplete = false
         var allCaptured: Bool { !skipped && !capturedItemIDs.isEmpty }
 
-        mutating func record(_ captured: NativeCapture?) {
+        @discardableResult mutating func record(_ captured: NativeCapture?) -> UUID? {
             guard let captured, let id = captured.id, captured.suppressed != true else {
                 skipped = true
-                return
+                return nil
             }
             capturedItemIDs.append(id)
             tickets[id] = captured.capture_ticket
+            return id
         }
 
         var skippedNotice: String? {
@@ -50,43 +72,40 @@ enum SharedNativeCapture {
             return allCaptured ? nil : "Only some items were added to history."
         }
 
-        func confirmedDevices(
-            among remotePeerIDs: Set<String>, acknowledgements: (UUID) -> [String]?
-        ) -> Set<String>? {
-            guard allCaptured else { return [] }
-            var acknowledged = remotePeerIDs
-            for itemID in capturedItemIDs {
-                guard let ids = acknowledgements(itemID) else { return nil }
-                acknowledged.formIntersection(ids)
-                if acknowledged.isEmpty { break }
-            }
-            return acknowledged
-        }
-
-        @MainActor func finishImport(description: String?) async -> (title: String, detail: String)? {
-            if !capturedItemIDs.isEmpty, let description,
-               !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let draft = MultiTeamShareState(clipboardDescription: description)
-                do {
-                    for id in capturedItemIDs {
-                        guard let ticket = tickets[id] else { throw SharedBridgeError(message: "Capture ticket unavailable.") }
-                        try await draft.saveDescription(id: id, ticket: ticket)
-                    }
-                } catch {
-                    return (skippedNotice ?? "Saved to history.", "Couldn’t save the description. " + error.localizedDescription)
-                }
+        var notice: (title: String, detail: String)? {
+            if metadataIncomplete {
+                return (skippedNotice ?? "Saved to history.", "Some tags or descriptions couldn’t be saved.")
             }
             guard let skippedNotice else { return nil }
             return (skippedNotice, "UniSync can skip protected, duplicate or empty items.")
         }
 
-        func deliveryStatus(_ id: UUID, bridge: UniSyncIOSBridge) -> String {
-            guard let ticket = tickets[id] else { return bridge.clipboardDeliveryStatus(id) }
-            return request("share.delivery", id: id, ticket: ticket, bridge: bridge)
+        func confirmDelivery(
+            among peers: Set<String>, until deadline: ContinuousClock.Instant,
+            refresh: () -> Void, acknowledgements: (UUID) -> [String]?
+        ) async -> Set<String> {
+            guard !capturedItemIDs.isEmpty, !peers.isEmpty, !Task.isCancelled, ContinuousClock.now < deadline else { return [] }
+            refresh()
+            while ContinuousClock.now < deadline && !Task.isCancelled {
+                var confirmed = peers
+                for id in capturedItemIDs {
+                    guard !Task.isCancelled, ContinuousClock.now < deadline, let ids = acknowledgements(id) else { return [] }
+                    confirmed.formIntersection(ids)
+                    if confirmed.isEmpty { break }
+                }
+                // Give saved items the same delivery window without confirming a partial share.
+                if !confirmed.isEmpty { return notice == nil ? confirmed : [] }
+                try? await Task.sleep(until: min(deadline, ContinuousClock.now + .milliseconds(300)), clock: .continuous)
+            }
+            return []
         }
 
-        func request(_ operation: String, id: UUID, ticket: UUID, tags: [String] = [], bridge: UniSyncIOSBridge) -> String {
-            let args: [String: Any] = ["item_id": id.uuidString, "ticket": ticket.uuidString, "tags": tags]
+        func deliveryStatus(_ id: UUID, bridge: any ClipboardCaptureBridge) -> String {
+            guard let ticket = tickets[id] else { return bridge.clipboardDeliveryStatus(id) }
+            return request("share.delivery", ["item_id": id.uuidString, "ticket": ticket.uuidString], bridge: bridge)
+        }
+
+        func request(_ operation: String, _ args: [String: Any], bridge: any ClipboardCaptureBridge) -> String {
             guard let data = try? JSONSerialization.data(withJSONObject: args) else { return "{}" }
             return bridge.workspace(operation, String(decoding: data, as: UTF8.self))
         }
@@ -97,7 +116,7 @@ enum SharedNativeCapture {
     static func captureClipboardEntry(
         _ entry: SharedQueueEntry,
         profileDirectory: URL,
-        bridge: UniSyncIOSBridge = .shared,
+        bridge: any ClipboardCaptureBridge = UniSyncIOSBridge.shared,
         overrideRoot: URL? = nil
     ) throws -> CaptureBatchResult {
         let importsRoot = profileDirectory.appending(path: "clipboard-imports", directoryHint: .isDirectory)
@@ -106,9 +125,27 @@ enum SharedNativeCapture {
         var stagedFiles: [URL] = []
         var fileFormats: [String] = []
         var batch = CaptureBatchResult()
+        let tags = entry.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let draft = MultiTeamShareState(clipboardDescription: entry.clipboardDescription ?? "")
 
         func remember(_ captured: NativeCapture?, item: SharedAttachmentItem? = nil) throws {
-            batch.record(captured)
+            // A capture ticket belongs to this engine. Finish its metadata before retiring the item.
+            if let id = batch.record(captured) {
+                let ticket = batch.tickets[id]
+                if !tags.isEmpty {
+                    let reply = ticket.map {
+                        batch.request("share.tag", ["item_id": id.uuidString, "ticket": $0.uuidString, "tags": tags], bridge: bridge)
+                    } ?? bridge.setTags(id, tags: tags)
+                    let result: NativeUpdatedResult? = try? decode(reply)
+                    if result?.updated != true { batch.metadataIncomplete = true }
+                }
+                if !draft.trimmedDescription.isEmpty {
+                    let result: NativeUpdatedResult? = ticket.flatMap {
+                        try? decode(batch.request("share.setMetadata", draft.metadataArguments(id: id, ticket: $0), bridge: bridge))
+                    }
+                    if result?.updated != true { batch.metadataIncomplete = true }
+                }
+            }
             if entry.status == .importing {
                 try SharedImportQueue.finishClipboardItem(item, claim: entry, overrideRoot: overrideRoot)
             }
@@ -204,20 +241,83 @@ enum SharedNativeCapture {
             SharedImportQueue.markCompleted(id: entry.id, overrideRoot: overrideRoot)
         }
 
-        let cleanTags = entry.tags
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if !cleanTags.isEmpty {
-            for itemID in batch.capturedItemIDs {
-                if let ticket = batch.tickets[itemID] {
-                    _ = batch.request("share.tag", id: itemID, ticket: ticket, tags: cleanTags, bridge: bridge)
-                } else {
-                    _ = bridge.setTags(itemID, tags: cleanTags)
-                }
+        return batch
+    }
+
+    /// The extension already holds the initialized profile lock and has started the engine.
+    static func deliverClipboardEntry(
+        id: UUID, profileDirectory: URL, bridge: any ClipboardCaptureBridge,
+        deadline: ContinuousClock.Instant, overrideRoot: URL? = nil
+    ) async -> ShareOutcomeKind {
+        guard !Task.isCancelled, ContinuousClock.now < deadline,
+              let claimed = SharedImportQueue.claimEntry(id: id, overrideRoot: overrideRoot) else {
+            return .queued(
+                title: "Queued for UniSync",
+                detail: "Open UniSync to see which items were added to history."
+            )
+        }
+
+        let captureResult: CaptureBatchResult
+        do {
+            try Task.checkCancellation()
+            captureResult = try captureClipboardEntry(
+                claimed, profileDirectory: profileDirectory, bridge: bridge, overrideRoot: overrideRoot
+            )
+        } catch {
+            SharedImportQueue.requeueInterrupted(id: claimed.id, overrideRoot: overrideRoot)
+            return .queued(
+                title: "Import interrupted",
+                detail: "Open UniSync to check history and retry any remaining items."
+            )
+        }
+
+        let unconfirmed = captureResult.notice.map { ShareOutcomeKind.queued(title: $0.title, detail: $0.detail) } ?? .queued(
+            title: "Saved to history",
+            detail: "Delivery could not be confirmed. Open UniSync to check sync status."
+        )
+        guard !captureResult.capturedItemIDs.isEmpty, !Task.isCancelled, ContinuousClock.now < deadline,
+              let initialStatus = decodeStatus(bridge.status()) else { return unconfirmed }
+        let remotePeers = initialStatus.peers.filter { !$0.is_self }
+        if remotePeers.isEmpty {
+            if captureResult.notice != nil { return unconfirmed }
+            return .queued(
+                title: "Saved to history · Waiting for a device",
+                detail: "Saved to UniSync on this device. Pair a device in UniSync to sync it."
+            )
+        }
+
+        let acknowledgedDeviceIDs = await captureResult.confirmDelivery(
+            among: Set(remotePeers.map(\.device_id)), until: deadline,
+            refresh: { _ = bridge.refreshConnectivity() }
+        ) { itemID in
+            let status: NativeClipboardDeliveryStatus? = try? decode(
+                captureResult.deliveryStatus(itemID, bridge: bridge)
+            )
+            return status?.acknowledged_device_ids
+        }
+        guard !acknowledgedDeviceIDs.isEmpty else { return unconfirmed }
+        var peerNamesByID: [String: String] = Dictionary(
+            remotePeers.map { ($0.device_id, $0.device_name) }, uniquingKeysWith: { _, latest in latest })
+        if let refreshed = decodeStatus(bridge.status()) {
+            for peer in refreshed.peers where !peer.is_self {
+                peerNamesByID[peer.device_id] = peer.device_name
             }
         }
 
-        return batch
+        let names = acknowledgedDeviceIDs
+            .map { peerNamesByID[$0] ?? String($0.prefix(8)) }
+            .sorted()
+            .joined(separator: ", ")
+        if captureResult.hasBinaryAttachments {
+            return .delivered(
+                title: "Shared to \(names)",
+                detail: "Large attachments download on demand while UniSync is open."
+            )
+        }
+        return .delivered(
+            title: "Shared to \(names)",
+            detail: "Delivery confirmed for every item."
+        )
     }
 
     /// Resolves all staged attachment file URLs for a `.directTransfer` queue entry.

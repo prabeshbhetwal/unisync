@@ -354,6 +354,32 @@ public struct SharedRuntimeSnapshot: Codable, Equatable, Sendable {
 /// touches the profile. The extension opens the shared profile separately, only while it holds
 /// `DataDirOwnerLock` and only after the main app has created it.
 public enum SharedImportQueue {
+    /// The host holds the active profile lock for this drain, including the OTP handoff.
+    static func beginDrain(
+        into profile: ProfileResolution,
+        sharedProfile: URL? = UniSyncSharedContainer.sharedProfileDirectoryURL(),
+        overrideRoot: URL? = nil
+    ) -> [SharedQueueEntry]? {
+        guard canDrain(into: profile, sharedProfile: sharedProfile) else { return nil }
+        recoverInterruptedImports(overrideRoot: overrideRoot)
+        return listEntries(overrideRoot: overrideRoot)
+    }
+
+    private static func canDrain(into profile: ProfileResolution, sharedProfile: URL?) -> Bool {
+        guard let sharedProfile else { return false }
+        if profile.isSharedAppGroup { return true }
+        // The legacy owner lock excludes migration. Extensions only open an initialized group profile.
+        let files = FileManager.default
+        do {
+            let type = try files.attributesOfItem(atPath: sharedProfile.path)[.type] as? FileAttributeType
+            guard type == .typeDirectory else { return type == .typeRegular }
+            return files.isReadableFile(atPath: sharedProfile.path) && files.isExecutableFile(atPath: sharedProfile.path)
+                && !UniSyncSharedContainer.hasProfileData(in: sharedProfile)
+        } catch let error as CocoaError {
+            return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
+        } catch { return false }
+    }
+
     static let manifestFileName = "manifest.json"
     static let filesDirectoryName = "files"
     private static let maxAutomaticAttempts = 3
@@ -491,7 +517,7 @@ public enum SharedImportQueue {
         }) ?? []
     }
 
-    /// Only the serial host drain holding the shared profile lock may recover claims.
+    /// Only the serial host drain holding the active profile lock may recover claims.
     /// The previous owner can no longer be importing, even if the claim is milliseconds old.
     public static func recoverInterruptedImports(staleAfter seconds: TimeInterval = 0, overrideRoot: URL? = nil) {
         guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
@@ -910,11 +936,11 @@ public enum SharedOtpQueue {
     private static let maxLifetimeSeconds: TimeInterval = 300
 
     static func isExpired(_ request: SharedOtpCaptureRequest, at now: Date = Date()) -> Bool {
-        guard now.timeIntervalSince(request.createdAt) < maxLifetimeSeconds else { return true }
+        guard request.createdAt <= now, now.timeIntervalSince(request.createdAt) < maxLifetimeSeconds else { return true }
         let receivedAt = request.input.receivedAtMs == 0
             ? request.createdAt : Date(timeIntervalSince1970: Double(request.input.receivedAtMs) / 1000)
         let lifetime = OtpCapturePipeline.expiryHintSeconds(in: request.input.rawText).map(Double.init) ?? maxLifetimeSeconds
-        return now >= receivedAt.addingTimeInterval(min(maxLifetimeSeconds, lifetime))
+        return now < receivedAt || now >= receivedAt.addingTimeInterval(min(maxLifetimeSeconds, lifetime))
     }
 
     private static var encoder: JSONEncoder {

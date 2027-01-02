@@ -1724,7 +1724,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func drainSharedQueue() {
         guard UniSyncSharedContainer.isAvailable else { return }
-        guard nativeReady, profileResolution.isSharedAppGroup, ownerLock != nil else {
+        guard nativeReady, ownerLock != nil else {
             refreshSharedQueueSnapshot()
             return
         }
@@ -1732,7 +1732,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             queueDrainRequested = true
             return
         }
-        let profileDir = profileDirectory
+        let profile = profileResolution
 
         queueDrainTask = Task { [weak self] in
             guard let self else { return }
@@ -1745,9 +1745,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             }
 
             let initialEntries = await Task.detached(priority: .utility) {
-                SharedImportQueue.recoverInterruptedImports()
-                return SharedImportQueue.listEntries()
+                SharedImportQueue.beginDrain(into: profile)
             }.value
+            guard let initialEntries else {
+                self.refreshSharedQueueSnapshot()
+                return
+            }
             self.sharedQueueEntries = initialEntries
 
             if self.canDrainSharedQueue && self.nativeReady {
@@ -1783,10 +1786,10 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 case .clipboard:
                     do {
                         let batch = try await Task.detached(priority: .userInitiated) {
-                            try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profileDir)
+                            try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profile.directory)
                         }.value
                         self.rememberTickets(batch.tickets)
-                        if let notice = await batch.finishImport(description: entry.clipboardDescription) {
+                        if let notice = batch.notice {
                             self.message = notice.title + " " + notice.detail
                         }
                         self.refresh()
