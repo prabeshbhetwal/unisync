@@ -12,6 +12,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -82,31 +85,34 @@ class ClipControlsTest {
     )
 
     @Test
-    fun filterPillsFitThePhoneAndKeepThePinnedToggleIndependent() {
+    fun filterPillsScrollAndKeepThePinnedToggleIndependent() {
         var selected by mutableStateOf(ClipFilter.ALL)
         var pinned by mutableStateOf(false)
         compose.setContent {
             UniSyncTheme(themeMode = ThemeMode.DARK, accent = AccentName.INDIGO) {
                 UniSyncFilterChips(
                     ClipFilter.contentFilters, selected, { it.label }, { selected = it },
-                    Modifier.width(411.dp), overflow = true, pinned = pinned, onTogglePinned = { pinned = !pinned }
+                    Modifier.width(411.dp).testTag("filters"), pinned = pinned, onTogglePinned = { pinned = !pinned }
                 )
             }
         }
-        for (name in listOf("All", "Codes", "Text", "More", "Pinned")) {
+        for (name in listOf("All", "Codes", "Text")) {
             val chip = compose.onNodeWithText(name).assertIsDisplayed().assertHasClickAction()
             assertTrue("$name should fit on screen", chip.getUnclippedBoundsInRoot().right <= 411.dp)
         }
+        compose.onNodeWithText("More").assertDoesNotExist()
+
+        val filters = compose.onNodeWithTag("filters")
+        filters.performScrollToIndex(ClipFilter.contentFilters.size)
         compose.onNodeWithText("Pinned").performClick()
-        compose.onNodeWithText("More")
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed"))
-            .performClick()
+        filters.performScrollToIndex(ClipFilter.contentFilters.indexOf(ClipFilter.IMAGES))
         compose.onNodeWithText("Images").performClick()
         compose.runOnIdle {
             assertEquals(ClipFilter.IMAGES, selected)
             assertTrue(pinned)
         }
+
+        filters.performScrollToIndex(0)
         compose.onNodeWithText("All").performClick()
         compose.runOnIdle {
             assertEquals(ClipFilter.ALL, selected)

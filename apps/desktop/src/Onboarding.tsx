@@ -1,4 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { Brand } from "./brand";
 import { platformName } from "./clips";
@@ -7,6 +8,7 @@ import { ArrowRightIcon, LockIcon, RadarIcon, RefreshIcon, TeamDiamondMark } fro
 import { VerificationMotif } from "./motif";
 import { PastePermissionRow } from "./PastePermission";
 import { JoinReview, sortNearbyPeers } from "./SettingsModal";
+import { TEAM_JOINED_EVENT } from "./TeamPopover";
 import type { DiscoveredPeerDto, PairingJoinDetails, StatusDto } from "./types";
 
 /** First run: find the person's other devices, then confirm how this one behaves. */
@@ -43,6 +45,68 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   // What was typed is kept with the answer about it, so only what was reviewed can be joined.
   const [review, setReview] = useState<{ details: PairingJoinDetails; address: string; pin: string } | null>(null);
   const reviewRequest = useRef(0);
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  const knownCircleIdsRef = useRef<Set<string> | null>(null);
+  const prevTeamReady = useRef(teamReady);
+
+  const advanceFromTeamJoin = useCallback(() => {
+    if (stepRef.current === "welcome" || stepRef.current === "pair") {
+      setCameFromPairing(stepRef.current === "pair");
+      setStep("device");
+    }
+  }, []);
+
+  useEffect(() => {
+    const justJoinedTeam = !prevTeamReady.current && teamReady;
+    prevTeamReady.current = teamReady;
+    if (justJoinedTeam) advanceFromTeamJoin();
+  }, [teamReady, advanceFromTeamJoin]);
+
+  useEffect(() => {
+    let active = true;
+    const syncCircles = async (advanceOnNew: boolean) => {
+      try {
+        const list = await api.listTeamCircles();
+        if (!active || !Array.isArray(list)) return;
+        const known = knownCircleIdsRef.current;
+        if (!known) {
+          knownCircleIdsRef.current = new Set(list.map(c => c.team_circle_id));
+          return;
+        }
+        let added = false;
+        for (const circle of list) {
+          if (!known.has(circle.team_circle_id)) {
+            known.add(circle.team_circle_id);
+            added = true;
+          }
+        }
+        if (advanceOnNew && added) advanceFromTeamJoin();
+      } catch {
+        /* non-Tauri / offline fallback handled by event + teamReady */
+      }
+    };
+    void syncCircles(false);
+
+    const onJoined = (event: Event) => {
+      const circleId = (event as CustomEvent<{ circleId?: string }>).detail?.circleId;
+      if (circleId) {
+        if (!knownCircleIdsRef.current) knownCircleIdsRef.current = new Set();
+        knownCircleIdsRef.current.add(circleId);
+      }
+      advanceFromTeamJoin();
+    };
+    window.addEventListener(TEAM_JOINED_EVENT, onJoined);
+
+    const unlisten = listen("unisync://teams-changed", () => {
+      void syncCircles(true);
+    });
+    return () => {
+      active = false;
+      window.removeEventListener(TEAM_JOINED_EVENT, onJoined);
+      void unlisten.then(stop => stop(), () => {});
+    };
+  }, [advanceFromTeamJoin]);
   useLayoutEffect(() => {
     reviewRequest.current += 1;
     setReview(null);
@@ -189,7 +253,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
               )}
               {showAddress && !review && (
                 <form className="setup-pin" onSubmit={event => { event.preventDefault(); void reviewJoin(); }}>
-                  <p>On the other device, open Settings, choose Devices, then show a PIN. Enter both values here.</p>
+                  <p>On the other device, click Devices → Pair a device → Show PIN / QR, then enter the address and 6-digit PIN here.</p>
                   <label>
                     <span>Address</span>
                     <input className="focusable-input" value={address} autoComplete="off" spellCheck={false}
