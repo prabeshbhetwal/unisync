@@ -203,6 +203,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     private var deletionWrites: [UUID: Task<Bool, Never>] = [:]
     private var removalReceipts: [UUID: ClipRemoval] = [:]
+    private var pendingDeleteAccess: WorkspaceSummary.Access?
     private var undoInProgress = Set<UUID>()
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var arrivalDismissTask: Task<Void, Never>?
@@ -1316,6 +1317,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     if self.appActive, self.workspaceSummary?.mailPaused == true && !summary.mailPaused {
                         Task { await MailCodes.resume() }
                     }
+                    self.reconcileDeleteAccess(summary.access)
                     self.workspaceSummary = summary
                 }
 
@@ -3433,7 +3435,13 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    func delete(_ item: PasteItem) {
+    private func reconcileDeleteAccess(_ access: WorkspaceSummary.Access?) {
+        guard pendingDeleteAccess != access else { return }
+        for deletion in pendingDeletes { finishDeletion(deletion) }
+        pendingDeleteAccess = access
+    }
+
+    func delete(_ item: PasteItem, shelfSpaces: ShelfSpacesInfo? = nil) {
         guard !nativeMode || nativeReady else {
             message = "Sync isn’t running yet. Try again in a moment."
             return
@@ -3442,6 +3450,14 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         // A detail opened from Quick Shelf can refer to a clip outside the loaded feed.
         let index = items.firstIndex(where: { $0.id == item.id }) ?? items.count
         guard index < items.count || nativeReady else { return }
+        // Quick Shelf can finish a Space change before the feed's next summary arrives.
+        let access = shelfSpaces.map {
+            WorkspaceSummary.Access(
+                scope: $0.effectiveScope.rawValue, spaces: $0.enabled,
+                workSafe: $0.workSafe, workOnly: workspaceSummary?.work_only ?? false
+            )
+        } ?? workspaceSummary?.access
+        reconcileDeleteAccess(access)
         if index < items.count { items.remove(at: index) }
         selected.removeAll { $0 == item.id }
         let toast = PendingDeleteToast(item: item, index: index, expiresAt: Date().addingTimeInterval(60))
@@ -3468,7 +3484,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         if nativeMode {
             let itemID = item.id
             let localOnly = localOnlyDeletes
-            let scope = workspaceSummary?.scope ?? recentPage?.scope
+            let scope = access?.scope ?? recentPage?.scope
             deletionWrites[itemID] = Task { [weak self] in
                 guard let self else { return false }
                 defer { self.deletionWrites[itemID] = nil }
@@ -3524,6 +3540,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             guard let receipt = self.removalReceipts[itemID] else { return }
             do {
                 let result = try await receipt.undo(using: MobileWorkspace.request)
+                guard self.removalReceipts[itemID] === receipt else { self.refresh(); return }
                 self.finishDeletion(deletion)
                 guard result.affectedCount == 1 else {
                     self.message = "Undo unavailable. This clip changed or expired."
@@ -3534,6 +3551,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 self.showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
                 self.refresh()
             } catch {
+                guard self.removalReceipts[itemID] === receipt else { self.refresh(); return }
                 self.message = "Could not restore item: \(error.localizedDescription)"
                 self.refresh()
             }

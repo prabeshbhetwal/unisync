@@ -1841,6 +1841,7 @@ public final class QuickShelfController: ObservableObject {
     @Published public private(set) var isSavingPrefs = false
     @Published public var errorMessage: String?
     @Published public var noticeMessage: String?
+    @Published public var undoWarning: String?
 
     @Published public private(set) var localDeviceId: String = ""
     @Published public private(set) var personalDevices: [ShelfDeviceTab] = []
@@ -2704,9 +2705,16 @@ public final class QuickShelfController: ObservableObject {
             case .restore:
                 guard let receipt = recentRemoval?.receipt, receipt.id == itemId else { return nil }
                 resp = try await receipt.undo(using: requester)
-                guard recentRemoval?.receipt === receipt else { return resp }
-                recentRemoval = nil
-                noticeMessage = resp.affectedCount == 1 ? "Clip restored" : "Undo unavailable. This clip changed or expired."
+                // Even a superseded Undo may have restored a row. Refresh without
+                // replacing the banner or feedback for a more recent deletion.
+                if recentRemoval?.receipt === receipt {
+                    recentRemoval = nil
+                    if resp.affectedCount == 1 {
+                        noticeMessage = "Clip restored"
+                    } else {
+                        undoWarning = "Undo unavailable. This clip changed or expired."
+                    }
+                }
             default:
                 let raw = try await requester("shelf.clip.action", args)
                 resp = try ShelfCodec.decode(ShelfClipActionResponse.self, from: raw)

@@ -136,6 +136,11 @@ struct QuickShelfView: View {
             store.showToast(newNotice, symbol: "checkmark.circle.fill", kind: .info)
             controller.noticeMessage = nil
         }
+        .onChange(of: controller.undoWarning) { _, warning in
+            guard let warning else { return }
+            store.showToast(warning, symbol: "exclamationmark.triangle.fill", kind: .warning)
+            controller.undoWarning = nil
+        }
         .sheet(isPresented: $showingPreferences) {
             QuickShelfPreferencesSheet(
                 controller: controller,
@@ -152,7 +157,7 @@ struct QuickShelfView: View {
             .presentationDragIndicator(.visible)
         }
         .sheet(item: $detailItem) { item in
-            PasteDetailSheet(item: item)
+            PasteDetailSheet(item: item, shelfSpaces: controller.spaces)
                 .presentationDetents(item.type == .file || item.type == .image ? [.large] : [.medium, .large])
                 .presentationDragIndicator(.visible)
         }

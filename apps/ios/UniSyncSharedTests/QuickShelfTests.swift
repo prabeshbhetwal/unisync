@@ -394,6 +394,7 @@ final class QuickShelfTests: XCTestCase {
         var workSafe = false
         var failNext = false
         var beforeQueryReturns: (@MainActor () -> Void)?
+        var duringUndo: (@MainActor () async -> Void)?
     }
 
     // MARK: - 1. Wire JSON Decoding, Encoding & PasteItem Bridging
@@ -973,8 +974,50 @@ final class QuickShelfTests: XCTestCase {
         _ = await controller.performClipAction(.restore, itemId: id)
         XCTAssertNil(controller.recentlyDeletedClip)
         XCTAssertNotEqual(controller.noticeMessage, "Clip restored")
+        XCTAssertEqual(controller.undoWarning, "Undo unavailable. This clip changed or expired.")
         _ = await controller.performClipAction(.restore, itemId: id)
         XCTAssertEqual(box.calls.count, 3, "An expired revision must never fall back to an ID-only restore.")
+    }
+
+    @MainActor
+    func testUndoFinishingAfterAnotherDeleteRefreshesRowsAndKeepsNewBanner() async throws {
+        let first = Fixtures.clipWorkId
+        let second = Fixtures.clipPersonalId
+        let box = MockWorkspaceRecorder()
+        var visible = Set([first, second])
+        let controller = QuickShelfController(searchDebounceMilliseconds: 0) { op, args in
+            switch op {
+            case "shelf.state":
+                return Fixtures.stateDict(spacesEnabled: true, activeSpace: "both", workSafe: false)
+            case "shelf.query":
+                let rows = [Fixtures.workUrlClipDict(), Fixtures.personalColorClipDict()]
+                return Fixtures.queryDict(tab: "all", tabKind: "all", spacesEnabled: true,
+                                          items: rows.filter { visible.contains($0["id"] as? String ?? "") })
+            case "shelf.clip.action":
+                let action = try XCTUnwrap(args["action"] as? String)
+                if action == "delete_for_undo" {
+                    let id = try XCTUnwrap((args["item_ids"] as? [String])?.first)
+                    visible.remove(id)
+                    return ["action": action, "affected_count": 1, "item_ids": [id],
+                            "undo_revisions": [id: ["item_id": id]]]
+                }
+                XCTAssertEqual(action, "undo_delete")
+                await box.duringUndo?()
+                visible.insert(first)
+                return ["action": action, "affected_count": 1, "item_ids": [first]]
+            default:
+                return [:]
+            }
+        }
+        box.duringUndo = { [weak controller] in
+            _ = await controller?.performClipAction(.delete, itemId: second)
+        }
+        await controller.loadInitialIfNeeded()
+        _ = await controller.performClipAction(.delete, itemId: first)
+        _ = await controller.performClipAction(.restore, itemId: first)
+        XCTAssertEqual(controller.items.map(\.id), [first])
+        XCTAssertEqual(controller.recentlyDeletedClip?.id, second)
+        XCTAssertEqual(controller.noticeMessage, "Clip removed")
     }
 
     @MainActor
