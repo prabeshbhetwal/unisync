@@ -80,4 +80,15 @@ final class TeamJoinStateTests: XCTestCase {
         XCTAssertEqual(state.reconcile(requests: &requests,
             completion: .init(requestId: request, teamId: circle), activeTeams: [circle]), .joined(circle))
     }
+
+    func testOnlyTeamInviteLinksReachTheJoinForm() {
+        let token = "AbC-123_x"
+        XCTAssertEqual(TeamInviteLink.credential(from: " unisync://team/v1/\(token)\n"), "unisync://team/v1/\(token)")
+        // iOS may hand back the scheme and host in another case. The token keeps its case.
+        XCTAssertEqual(TeamInviteLink.credential(from: "UniSync://Team/v1/\(token)"), "unisync://team/v1/\(token)")
+        XCTAssertNil(TeamInviteLink.credential(from: "unisync://pair/v1/\(token)"))
+        XCTAssertNil(TeamInviteLink.credential(from: "unisync://team/v1/"))
+        XCTAssertNil(TeamInviteLink.credential(from: "123456"))
+        XCTAssertNil(TeamInviteLink.credential(from: "unisync://team/v1/" + String(repeating: "a", count: TeamInviteLink.maxBytes)))
+    }
 }

@@ -101,3 +101,18 @@ struct TeamJoinState {
         return .unconfirmed
     }
 }
+
+/// A team invite as a link: what the invite QR holds and what Share sends.
+enum TeamInviteLink {
+    static let prefix = "unisync://team/v1/"
+    static let maxBytes = 8192
+
+    /// The invite to put in the Join form, or nil when the text is not a team invite.
+    /// The system may change the case of the scheme and host, so those are matched loosely.
+    static func credential(from text: String) -> String? {
+        let link = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard link.lowercased().hasPrefix(prefix), link.utf8.count <= maxBytes else { return nil }
+        let token = link.dropFirst(prefix.count)
+        return token.isEmpty ? nil : prefix + token
+    }
+}

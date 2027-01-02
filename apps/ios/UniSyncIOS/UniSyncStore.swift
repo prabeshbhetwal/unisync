@@ -60,6 +60,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published var selectedTeamID = ""
     @Published var teamActionInProgress = false
     var teamNotice: (text: String, success: Bool, teamID: String?)?
+    /// A team invite opened from outside the app. Team puts it in the Join form and clears it.
+    @Published var pendingTeamInvite: String?
     private static let teamRequestKey = "teams.pendingRequestID"
     var teamJoin = TeamJoinState(requestID: UserDefaults.standard.string(forKey: UniSyncStore.teamRequestKey)) {
         didSet {
@@ -716,6 +718,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "unisync" else { return }
+        // A team invite must never land on Devices, where pairing shares clipboard history.
+        if let invite = TeamInviteLink.credential(from: url.absoluteString) {
+            pendingTeamInvite = invite
+            WorkspaceShortcuts.shared.request = .members
+            return
+        }
         guard url.host?.lowercased() == "pair" else {
             showCircle = true
             return
