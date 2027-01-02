@@ -717,6 +717,7 @@ fun ClipDetailSheet(
                         ClipTool("Edit", UniSyncIcons.Edit, enabled = fullTextReady) { edit.start(item.id, fullText) }
                     }
                 }
+                org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
                 if (kind == ClipKind.IMAGE) ImageTextSection(item, onCopyValue)
                 ClipActionGroup {
                     workspaceActions()
@@ -725,7 +726,6 @@ fun ClipDetailSheet(
                 if (item.isAttachment) {
                     AttachmentControls(item, attachmentRequest, onRequestAttachment, onRaiseDownloadLimit)
                 }
-                org.unisync.android.ui.screens.ClipSpaceControls(item.id, onDismiss)
                 if (item.isOtp) {
                     if (onDismissOtp != null) {
                         OutlinedButton(
