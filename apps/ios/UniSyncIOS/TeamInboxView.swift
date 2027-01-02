@@ -480,16 +480,28 @@ struct TeamInboxView: View {
         loading = false
     }
 
-    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+    static func startAction(
+        in store: UniSyncStore, copying: Bool, finish: @escaping @MainActor () -> Void = {},
+        _ work: @escaping @MainActor () async -> Void
+    ) -> Task<Void, Never> {
+        if copying {
+            return store.startCopy(onFinish: finish) { _, _ in await work() }
+        }
+        return Task {
+            defer { finish() }
+            await work()
+        }
+    }
+
+    private func perform(copying: Bool = false, _ work: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         busy = true
         actionError = nil
-        action = Task { @MainActor in
-            defer {
-                busy = false
-                revision += 1
-                if phase == .active { store.refresh() }
-            }
+        action = Self.startAction(in: store, copying: copying, finish: {
+            busy = false
+            revision += 1
+            if phase == .active { store.refresh() }
+        }) {
             do { try await work() }
             catch is CancellationError { return }
             catch {
@@ -576,7 +588,7 @@ struct TeamInboxView: View {
     }
 
     private func copy(_ shown: InboxDetail) {
-        perform {
+        perform(copying: true) {
             var args = shown.delivery.arguments(for: shown.entry)
             args["consent"] = true
             args["reveal"] = shown.entry.sensitive
