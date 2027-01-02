@@ -364,6 +364,21 @@ test("[5] TeamDispatchStudio sends captured plan with ticked rows, uses real foc
   expect(checkboxes.map((c) => c.getAttribute("aria-checked"))).toEqual(["false", "false", "true"]);
   await clickButton("Clear selection");
 
+  // Escape clears ticks AND resets the Shift-click anchor (tick row 0, press Escape, Shift-click row 2 -> only row 2 ticked).
+  await act(async () => {
+    checkboxes[0].click();
+  });
+  expect(checkboxes[0].getAttribute("aria-checked")).toBe("true");
+  await act(async () => {
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  expect(checkboxes.map((c) => c.getAttribute("aria-checked"))).toEqual(["false", "false", "false"]);
+  await act(async () => {
+    rows[2].dispatchEvent(new win.MouseEvent("click", { bubbles: true, shiftKey: true }));
+  });
+  expect(checkboxes.map((c) => c.getAttribute("aria-checked"))).toEqual(["false", "false", "true"]);
+  await clickButton("Clear selection");
+
   // Assign items to Alex, then tick row 1 without unassigning: Send stays enabled and dispatches the routed plan.
   await clickButton("Select Alex");
   await act(async () => {
@@ -506,9 +521,26 @@ test("[13] PairDeviceModal Escape returns to Devices and transfers with focus on
   expect(returnedPairBtn).toBeTruthy();
   expect(document.activeElement).toBe(returnedPairBtn);
 
-  // Path 2: From Settings -> Pair a device -> "Join or create a team" opens ONLY the Team dialog (Settings must NOT reopen).
+  // Closing Settings after returning from pairing must restore focus to the Settings trigger, not document.body.
   await act(async () => {
-    returnedPairBtn!.click();
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  await act(async () => {
+    await Bun.sleep(20);
+  });
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(0);
+  const settingsTrigger = findButton("Settings");
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("Settings");
+  expect(document.activeElement === settingsTrigger).toBe(true);
+
+  // Reopen Settings -> Devices and transfers -> Pair a device for Path 2.
+  await clickButton("Settings");
+  await clickButton("Devices and transfers");
+  const pairBtnForTeam = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"][aria-label="UniSync Settings"] button')].find(
+    (b) => b.textContent?.trim() === "Pair a device",
+  )!;
+  await act(async () => {
+    pairBtnForTeam.click();
   });
   await act(async () => {
     await Bun.sleep(10);
@@ -519,6 +551,11 @@ test("[13] PairDeviceModal Escape returns to Devices and transfers with focus on
   expect(openDialogsAfterTeam).toHaveLength(1);
   expect(document.querySelector('[role="dialog"][aria-label="UniSync Settings"]')).toBeNull();
   expect(document.querySelector('[role="dialog"][aria-label="Sync my own devices"]')).toBeNull();
+  // Focus must move inside the Join Team dialog (onto the invite code input), never fall to document.body.
+  const teamDialog = openDialogsAfterTeam[0];
+  expect(document.activeElement?.tagName).toBe("INPUT");
+  expect(teamDialog.contains(document.activeElement)).toBe(true);
+  expect(document.activeElement === teamDialog.querySelector('input[aria-label="Team invite code or link"]')).toBe(true);
   // Close Team dialog cleanly.
   await act(async () => {
     win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));

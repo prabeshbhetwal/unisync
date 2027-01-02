@@ -509,6 +509,7 @@ export default function App() {
   const previousWait = useRef<{ id: string; peer: string; target: string; circles: Set<string> } | null>(null);
   const [teamCircleModal, setTeamCircleModal] = useState<{ open: boolean; tab: "create" | "invite" | "join" }>({ open: false, tab: "create" });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [settingsFocusPair, setSettingsFocusPair] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
@@ -2909,6 +2910,7 @@ export default function App() {
             </button>
 
             <button
+              ref={settingsButtonRef}
               type="button"
               className="btn pill icon-only"
               aria-label="Settings"
@@ -4256,6 +4258,7 @@ export default function App() {
           initialTab={settingsTab}
           focusPairButton={settingsFocusPair}
           onPairButtonFocused={() => setSettingsFocusPair(false)}
+          returnFocusTo={settingsButtonRef}
           onClose={() => {
             setSettingsFocusPair(false);
             setSettingsOpen(false);

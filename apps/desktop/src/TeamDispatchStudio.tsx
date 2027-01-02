@@ -828,7 +828,10 @@ function Sender({
       setCircleMenuOpen(false);
       setOpenOverlapItemId(null);
     } else if (peekUserId) setPeekUserId(null);
-    else if (checkedIds.length) setCheckedIds([]);
+    else if (checkedIds.length) {
+      setCheckedIds([]);
+      setLastCheckedAnchor(null);
+    }
     else close();
   }
   const dialogRef = useRef<HTMLDivElement>(null);

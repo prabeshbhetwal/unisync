@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
 import { api, DEVICE_TINTS, getDeviceTintSlot } from "./api";
@@ -939,6 +939,7 @@ export interface SettingsModalProps {
   initialTab?: SettingsTabId;
   focusPairButton?: boolean;
   onPairButtonFocused?: () => void;
+  returnFocusTo?: RefObject<HTMLElement | null>;
   onClose: () => void;
   status: StatusDto;
   appearance: Appearance;
@@ -1011,6 +1012,7 @@ export function SettingsModal({
   initialTab = "general",
   focusPairButton = false,
   onPairButtonFocused,
+  returnFocusTo,
   onClose,
   status,
   appearance,
@@ -1038,6 +1040,15 @@ export function SettingsModal({
   removeUnpinned,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
+  const [prevOpen, setPrevOpen] = useState(isOpen);
+  const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
+  if (isOpen && (!prevOpen || initialTab !== prevInitialTab)) {
+    setPrevOpen(true);
+    setPrevInitialTab(initialTab);
+    if (tab !== initialTab) setTab(initialTab);
+  } else if (!isOpen && prevOpen) {
+    setPrevOpen(false);
+  }
   const [navSearch, setNavSearch] = useState("");
   const [deletedRules, setDeletedRules] = useState<SpaceRoutingRuleDto[]>([]);
   const [deletingRules, setDeletingRules] = useState<string[]>([]);
@@ -1256,17 +1267,6 @@ export function SettingsModal({
 
   const pairDeviceBtnRef = useRef<HTMLButtonElement>(null);
 
-  useLayoutEffect(() => {
-    if (isOpen) setTab(initialTab);
-  }, [isOpen, initialTab]);
-
-  useEffect(() => {
-    if (isOpen && focusPairButton && tab === "transfers" && pairDeviceBtnRef.current) {
-      pairDeviceBtnRef.current.focus({ preventScroll: true });
-      onPairButtonFocused?.();
-    }
-  }, [isOpen, focusPairButton, tab, onPairButtonFocused]);
-
   useEffect(() => {
     if (isOpen && tab === "transfers") void onRefreshTransfers?.();
   }, [isOpen, tab, onRefreshTransfers]);
@@ -1303,7 +1303,17 @@ export function SettingsModal({
       if (recordingField) setRecordingField(null);
       else onClose();
     },
+    returnFocusTo,
   });
+
+  useEffect(() => {
+    if (isOpen && focusPairButton && tab === "transfers" && pairDeviceBtnRef.current) {
+      if (document.activeElement !== pairDeviceBtnRef.current) {
+        pairDeviceBtnRef.current.focus({ preventScroll: true });
+      }
+      onPairButtonFocused?.();
+    }
+  }, [isOpen, focusPairButton, tab, onPairButtonFocused]);
 
   const bindShortcut = useCallback((field: ShortcutField, binding: string) => {
     setRecordingField(null);
