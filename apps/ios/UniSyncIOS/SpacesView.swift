@@ -22,6 +22,13 @@ private enum RoutingMatch: String, CaseIterable, Decodable {
         self = Self(rawValue: key) ?? .unknown
     }
 
+    /// iOS captures carry no browser profile, Wi-Fi name or Focus mode, so a new rule cannot use them.
+    /// A rule of that kind made on another device stays visible and keeps its kind.
+    static func offered(keeping current: RoutingMatch) -> [RoutingMatch] {
+        let matchable: [RoutingMatch] = [.app, .domain, .schedule]
+        return matchable.contains(current) || current == .unknown ? matchable : matchable + [current]
+    }
+
     var title: String {
         switch self {
         case .app: "App or capture source"
@@ -277,7 +284,7 @@ struct SpacesView: View {
                     )) {
                         Text("Personal").tag("personal")
                         Text("Work").tag("work")
-                        Text("Dual").tag("dual")
+                        Text("Both").tag("dual")
                     }
                     .pickerStyle(.segmented)
                 }
@@ -347,6 +354,7 @@ private struct MobileRuleEditor: View {
     @State private var priority: String
     @State private var confirmingDelete = false
 
+    private let initialKind: RoutingMatch
     let busy: Bool
     let problem: String?
     let submit: @MainActor (String, [String: Any]) -> Void
@@ -359,6 +367,7 @@ private struct MobileRuleEditor: View {
     ) {
         _rule = State(initialValue: initial)
         _priority = State(initialValue: String(initial.priority))
+        initialKind = initial.matchKind
         self.busy = busy
         self.problem = problem
         self.submit = submit
@@ -372,7 +381,7 @@ private struct MobileRuleEditor: View {
             Form {
                 Section {
                     Picker("Match", selection: $rule.matchKind) {
-                        ForEach(RoutingMatch.allCases.filter { $0 != .unknown }, id: \.self) { kind in
+                        ForEach(RoutingMatch.offered(keeping: initialKind), id: \.self) { kind in
                             Text(kind.title).tag(kind)
                         }
                     }

@@ -184,7 +184,7 @@ struct SettingsView: View {
 
             case .privacy:
                 TitledSection("Spaces & privacy") {
-                    NavigationLink("Visible spaces & Work Safe") { SpacesView().navigationTitle("Spaces") }
+                    NavigationLink("Spaces") { SpacesView().navigationTitle("Spaces") }
                     Toggle(isOn: $store.localOnlyDeletes) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Local-only deletes")

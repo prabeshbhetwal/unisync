@@ -86,7 +86,7 @@ public enum ShelfDeviceSpaceRole: String, CaseIterable, Codable, Identifiable, H
         switch self {
         case .personal: "Personal"
         case .work: "Work"
-        case .dual: "Dual"
+        case .dual: "Both"
         }
     }
 

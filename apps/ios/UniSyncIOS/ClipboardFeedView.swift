@@ -273,6 +273,9 @@ struct ClipboardFeedView: View {
                 expandedItemID = nil
             }
             .toolbar {
+                if let summary = store.workspaceSummary, summary.canSwitchSpace {
+                    ToolbarItem(placement: .principal) { SpaceSwitcher(summary: summary) }
+                }
                 // “Both spaces” does not fit beside the words at the largest sizes. Holding the icon still shows them.
                 e2eeToolbarItem(placement: .topBarLeading, status: store.circle,
                                 iconOnly: dynamicTypeSize.isAccessibilitySize && store.workspaceSummary?.spaceTitle != nil)
