@@ -18,18 +18,17 @@ import org.json.JSONObject
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.notEnoughSpace
 import org.unisync.android.clipboard.offerToRecipients
-import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.service.UniSyncForegroundService
-import org.unisync.android.ui.theme.UniSyncPrefsState
+import org.unisync.android.ui.theme.UniSyncPrefs
 
 internal data class SendFeedback(val started: Boolean, val message: String, val retryIds: List<String>?)
+internal data class AutoAcceptResult(val error: String?)
 
 /** Keep one in-flight picker result across tab changes and activity recreation. */
 internal class SendFilesModel(
-    private val prefs: UniSyncPrefsState,
     private val configureTransfers: (Boolean, String) -> JSONObject = UniSyncBridge::configureTransfers,
-    val refreshTransfers: (Context) -> List<FileTransfer>? = SendStageManager::refreshTransfers
+    private val saveAutoAccept: (Context, Boolean) -> Boolean = UniSyncPrefs::setAutoAcceptTransfers
 ) : ViewModel() {
     var sending by mutableStateOf(false)
         private set
@@ -38,33 +37,48 @@ internal class SendFilesModel(
 
     fun acknowledge() { feedback = null }
 
-    val autoAcceptTransfers get() = prefs.autoAcceptTransfers
     var configuringTransfers by mutableStateOf(false)
         private set
+    var autoAcceptResult by mutableStateOf<AutoAcceptResult?>(null)
+        private set
 
-    fun setAutoAccept(enabled: Boolean, downloadDir: String, onFailure: (String) -> Unit) {
-        if (configuringTransfers || enabled == autoAcceptTransfers) return
+    fun acknowledgeAutoAcceptResult() { autoAcceptResult = null }
+
+    fun setAutoAccept(context: Context, enabled: Boolean, downloadDir: String) {
+        if (configuringTransfers || autoAcceptResult != null) return
+        val app = context.applicationContext
         configuringTransfers = true
         viewModelScope.launch {
             try {
                 // Keep the native change and its saved value ordered with service startup.
                 val error = withContext(UniSyncForegroundService.nativeLifecycleDispatcher) {
-                    val response = runCatching { configureTransfers(enabled, downloadDir) }.getOrNull()
-                    if (response?.optBoolean("ok") == true &&
-                        response.optJSONObject("data")?.optBoolean("updated") == true
-                    ) {
-                        prefs.updateAutoAcceptTransfers(enabled)
-                        null
+                    val previous = UniSyncPrefs.autoAcceptTransfers(app)
+                    if (previous == enabled) return@withContext null
+                    configure(enabled, downloadDir)?.let { return@withContext it }
+                    if (runCatching { saveAutoAccept(app, enabled) }.getOrDefault(false)) return@withContext null
+
+                    // A failed commit may already have changed the in-memory SharedPreferences value.
+                    val restored = runCatching { saveAutoAccept(app, previous) }.getOrDefault(false)
+                    if (configure(previous, downloadDir) == null && restored) {
+                        "Couldn't save auto-accept. The previous setting was restored."
                     } else {
-                        (response?.opt("error") as? String)?.takeIf { it.isNotBlank() }
-                            ?: "Couldn't change auto-accept. Check that sync is running and try again."
+                        "Couldn't restore auto-accept. Restart sync and check the setting."
                     }
                 }
-                if (error != null) onFailure(error)
+                autoAcceptResult = AutoAcceptResult(error)
             } finally {
                 configuringTransfers = false
             }
         }
+    }
+
+    private fun configure(enabled: Boolean, downloadDir: String): String? {
+        val response = runCatching { configureTransfers(enabled, downloadDir) }.getOrNull()
+        if (response?.optBoolean("ok") == true && response.optJSONObject("data")?.optBoolean("updated") == true) {
+            return null
+        }
+        return (response?.opt("error") as? String)?.takeIf { it.isNotBlank() }
+            ?: "Couldn't change auto-accept. Check that sync is running and try again."
     }
 
     fun send(context: Context, uris: List<Uri>, targets: List<String>, note: String) {
@@ -100,7 +114,7 @@ internal class SendFilesModel(
             return SendFeedback(false, "Couldn't check paired devices. Try again when sync is running.", null)
         }
         val result = stage.offerToRecipients(targets, paired, note)
-        refreshTransfers(context)
+        SendStageManager.refreshTransfers(context)
         val names = paired.filterNot { it.isSelf }.associate { it.deviceId to it.deviceName }
         val message = buildList {
             if (result.started > 0) {

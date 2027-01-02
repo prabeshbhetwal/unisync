@@ -37,13 +37,22 @@ struct SendFilesView: View {
     private var canQueueOffline: Bool {
         !store.nativeReady && UniSyncSharedContainer.isAvailable
     }
+    private var transfers: [NativeFileTransfer] {
+        #if DEBUG && targetEnvironment(simulator)
+        if let json = ProcessInfo.processInfo.environment["UNISYNC_UI_TEST_TRANSFERS"],
+           let fixture = try? JSONDecoder().decode([NativeFileTransfer].self, from: Data(json.utf8)) {
+            return fixture
+        }
+        #endif
+        return store.transfers
+    }
     private var standaloneTransfers: [NativeFileTransfer] {
         let tracked = store.trackedBatchTransferIDs
-        return store.transfers.filter {
+        return transfers.filter {
             !($0.direction == "outgoing" && tracked.contains($0.id)) && !$0.awaitsAnswer
         }
     }
-    private var requests: [NativeFileTransfer] { store.transfers.filter(\.awaitsAnswer) }
+    private var requests: [NativeFileTransfer] { transfers.filter(\.awaitsAnswer) }
 
     var body: some View {
         NavigationStack {
@@ -1256,11 +1265,18 @@ private struct TransferRow: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondaryText)
 
-            if let note = transfer.incomingNote {
-                Text(verbatim: note)
+            ForEach(Array(transfer.incomingNoteParts.enumerated()), id: \.offset) { _, part in
+                let text = Text(verbatim: part)
                     .font(.subheadline)
                     .foregroundStyle(.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(Text(verbatim: "Note: \(part)"))
+                ViewThatFits(in: .vertical) {
+                    text
+                    ScrollView { text.frame(maxWidth: .infinity, alignment: .leading) }
+                        .frame(height: 96)
+                }
+                .frame(maxHeight: 96)
             }
 
             if let currentFile = transfer.current_file, !currentFile.isEmpty, transfer.status == "transferring" {

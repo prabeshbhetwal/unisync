@@ -24,8 +24,10 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -49,6 +51,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -61,6 +66,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.EngineStatus
@@ -106,14 +112,13 @@ internal fun parseTransferActionOutcome(
 /** Direct, unlimited-size E2EE file transfer screen (LocalSend / SendAnywhere style). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun SendFilesScreen(
+fun SendFilesScreen(
     prefs: UniSyncPrefsState,
     status: EngineStatus?,
     actions: ClipActions,
     modifier: Modifier = Modifier,
     onPairDevice: () -> Unit = {},
-    listState: LazyListState = rememberLazyListState(),
-    model: SendFilesModel = viewModel { SendFilesModel(prefs) }
+    listState: LazyListState = rememberLazyListState()
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -131,6 +136,7 @@ internal fun SendFilesScreen(
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
     var pendingTransferIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var note by rememberSaveable { mutableStateOf("") }
+    val model = viewModel<SendFilesModel>()
     val busy = model.sending || pickerIds.isNotEmpty() || model.feedback != null
     val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
 
@@ -148,7 +154,7 @@ internal fun SendFilesScreen(
             try {
                 val response = withContext(Dispatchers.IO) { runCatching(call).getOrNull() }
                 val (ok, message) = parseTransferActionOutcome(response, successMessage, failureFallback)
-                withContext(Dispatchers.IO) { model.refreshTransfers(context) }?.let { transfers = it }
+                withContext(Dispatchers.IO) { SendStageManager.refreshTransfers(context) }?.let { transfers = it }
                 if (ok) actions.confirmFeedback() else actions.rejectFeedback()
                 actions.message(message)
             } finally {
@@ -182,7 +188,7 @@ internal fun SendFilesScreen(
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             do {
                 withContext(Dispatchers.IO) {
-                    model.refreshTransfers(context)
+                    SendStageManager.refreshTransfers(context)
                 }?.let { transfers = it }
                 delay(400L)
             } while (transfers.any { it.status == "transferring" })
@@ -196,6 +202,16 @@ internal fun SendFilesScreen(
         val targets = pickerIds
         pickerIds = emptyList()
         model.send(context, uris, targets, note)
+    }
+
+    LaunchedEffect(model.autoAcceptResult, prefs) {
+        val result = model.autoAcceptResult ?: return@LaunchedEffect
+        prefs.refreshAutoAcceptTransfers()
+        result.error?.let {
+            actions.rejectFeedback()
+            actions.message(it)
+        }
+        model.acknowledgeAutoAcceptResult()
     }
 
     LaunchedEffect(model.feedback) {
@@ -247,12 +263,15 @@ internal fun SendFilesScreen(
                     color = c.text.secondary,
                     modifier = Modifier.padding(top = 4.dp)
                 )
-                if (t.direction == "incoming" && !t.note.isNullOrBlank()) {
+                for (part in remember(t.direction, t.note) { t.incomingNoteParts() }) {
                     Text(
-                        text = t.note,
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = part,
+                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
                         color = c.text.secondary,
-                        modifier = Modifier.padding(top = 6.dp)
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                            .heightIn(max = 96.dp)
+                            .verticalScroll(rememberScrollState())
+                            .semantics { contentDescription = "Note: $part" }
                     )
                 }
                 if (t.status == "completed" && t.direction == "incoming") {
@@ -519,14 +538,9 @@ internal fun SendFilesScreen(
                     } else {
                         "Receives files into UniSync. Use Save as to choose where to keep a copy."
                     },
-                    checked = model.autoAcceptTransfers,
-                    enabled = !model.configuringTransfers,
-                    onCheckedChange = { enabled ->
-                        model.setAutoAccept(enabled, downloadDir) { message ->
-                            actions.rejectFeedback()
-                            actions.message(message)
-                        }
-                    }
+                    checked = prefs.autoAcceptTransfers,
+                    enabled = !model.configuringTransfers && model.autoAcceptResult == null,
+                    onCheckedChange = { enabled -> model.setAutoAccept(context, enabled, downloadDir) }
                 )
             }
         }
@@ -547,4 +561,23 @@ internal fun FileTransfer.statusLabel(): String = when (status) {
     "cancelled" -> "Cancelled"
     "failed" -> "Failed"
     else -> "Status unavailable"
+}
+
+private val noteControls = Regex("""[\p{Cc}\p{Cf}&&[^\n\u200C\u200D]]""")
+private val visibleNoteText = Regex("""[^\p{Z}\p{Cc}\p{Cf}\p{Mn}\p{Me}]""")
+
+internal fun FileTransfer.incomingNoteParts(): List<String> {
+    if (direction != "incoming" || note == null) return emptyList()
+    var body = note.replace("\r\n", "\n").replace('\r', '\n').replace('\t', ' ').replace(noteControls, "")
+    val parts = mutableListOf<String>()
+    // Give each trailing engine notice its own bounded area, even after a very long sender note.
+    for (prefix in listOf("Created separate folders: ", "Renamed paths include: ")) {
+        val last = body.substringAfterLast('\n')
+        if (last.startsWith(prefix)) {
+            parts.add(0, last)
+            body = body.substringBeforeLast('\n', "")
+        }
+    }
+    if (visibleNoteText.containsMatchIn(body)) parts.add(0, body)
+    return parts
 }

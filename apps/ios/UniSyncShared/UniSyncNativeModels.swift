@@ -328,10 +328,39 @@ public struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
     public var retainsStagedSources: Bool { direction == "outgoing" && (!isTerminal || needsSources) }
     public var resolvedSavedPaths: [String] { saved_paths ?? [] }
     public var incomingNote: String? {
-        guard direction == "incoming", let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard direction == "incoming", let note else { return nil }
+        let normalized = note.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\t", with: " ")
+        let text = normalized.unicodeScalars.filter { scalar in
+            switch scalar.properties.generalCategory {
+            case .control: return scalar == "\n"
+            case .format: return scalar == "\u{200C}" || scalar == "\u{200D}"
+            default: return true
+            }
+        }
+        guard text.contains(where: { !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint }) else {
             return nil
         }
-        return note
+        return String(text)
+    }
+
+    var incomingNoteParts: [String] {
+        guard var body = incomingNote else { return [] }
+        var parts: [String] = []
+        // The engine appends these lines in order. Keep each visible independently of the sender's text.
+        for prefix in ["Created separate folders: ", "Renamed paths include: "] {
+            let newline = body.lastIndex(of: "\n")
+            let last = body[(newline.map { body.index(after: $0) } ?? body.startIndex)...]
+            if last.hasPrefix(prefix) {
+                parts.insert(String(last), at: 0)
+                body.removeSubrange((newline ?? body.startIndex)...)
+            }
+        }
+        if !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            parts.insert(body, at: 0)
+        }
+        return parts
     }
     public var updatedAt: Date? { updated_at_ms.map { Date(timeIntervalSince1970: Double($0) / 1_000) } }
 

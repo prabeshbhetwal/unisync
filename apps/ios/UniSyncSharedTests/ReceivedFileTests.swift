@@ -35,6 +35,8 @@ final class ReceivedFileTests: XCTestCase {
             XCTAssertEqual(cardNote(status, multiline), multiline)
             XCTAssertNil(cardNote(status, nil))
             XCTAssertNil(cardNote(status, " \n "))
+            XCTAssertNil(cardNote(status, "\u{0}\u{1B}\u{200B}\u{202E}"))
+            XCTAssertEqual(cardNote(status, "A\u{0}\u{1B}\u{200B}\u{202E}B\r\n👩‍💻"), "AB\n👩‍💻")
             XCTAssertNil(cardNote(status, "Outgoing", direction: "outgoing"))
         }
     }
