@@ -1142,6 +1142,7 @@ final class TeamDispatchViewModel: ObservableObject {
     private var hasLoadedOnce = false
     /// Team was opened before the first load ended, so the team found then may be new. The person chooses it.
     private var leftBeforeLoading = false
+    private var onScreen = true
     private var preselectOnRefresh = false
     private var refreshPending = false
     private var draftStart = TeamDraftStart.switched
@@ -1622,8 +1623,16 @@ final class TeamDispatchViewModel: ObservableObject {
         )
     }
 
+    func appeared() {
+        onScreen = true
+    }
+
+    /// Ends every reload, whichever task runs it. Coming back always reloads.
     func left() {
         if !hasLoadedOnce { leftBeforeLoading = true }
+        onScreen = false
+        workspaceRevision += 1
+        loadingWorkspace = false
     }
 
     private struct JoinSnapshot: Decodable {
@@ -1672,7 +1681,7 @@ final class TeamDispatchViewModel: ObservableObject {
         // Previews from another Space must not stay on screen while the reload runs.
         if clipAccess != loadedAccess { hideClips() }
         // The request in flight already owns its arguments, so reload only after it returns.
-        guard !sending, retryingDispatchIDs.isEmpty else {
+        guard onScreen, !sending, retryingDispatchIDs.isEmpty else {
             refreshPending = true
             return
         }
@@ -1690,8 +1699,10 @@ final class TeamDispatchViewModel: ObservableObject {
         }
         do {
             let teamsPayload = try await transport("teams.list", [:])
+            guard revision == workspaceRevision else { return }
             let parsedTeams = try TeamDispatchWireCodec.decodeTeamsList(teamsPayload)
             let poolPayload = try await transport("dispatch.clips", TeamDispatchWireCodec.clipsArgs(limit: 100))
+            guard revision == workspaceRevision else { return }
             let pool = try TeamDispatchWireCodec.decodeClipsResponse(poolPayload)
             guard pool.localUserID != nil, pool.localDeviceID != nil else {
                 throw TeamDispatchWireError.invalidResponse("Missing local workspace identity")
@@ -1757,7 +1768,7 @@ final class TeamDispatchViewModel: ObservableObject {
             // Keep the draft and the last receipts. `workspaceVerified` stays false, so nothing can be sent.
             refreshPending = true
             if Task.isCancelled {
-                // The caller ended, not the need to reload. A newer reload clears the flag first.
+                // The caller ended, not the need to reload. A newer reload clears the flag first, and `left()` ends this.
                 Task { await refreshAfterReview() }
                 return
             }
@@ -2824,6 +2835,7 @@ struct TeamDispatchView: View {
         }
         // Runs again on return from Team, which also picks up a team created or joined there.
         .task(id: poolRevision) {
+            viewModel.appeared()
             viewModel.clipAccess = store.nativeReady ? store.workspaceSummary?.access : nil
             // Keep the reviewed draft in place. Native dispatch checks current
             // versions, safety findings and the roster when the timer ends.

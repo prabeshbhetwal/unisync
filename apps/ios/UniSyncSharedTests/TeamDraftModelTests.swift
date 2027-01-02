@@ -91,6 +91,7 @@ final class TeamDraftModelTests: XCTestCase {
 
         engine.offline = false
         engine.teams = [Engine.joined("T1")]
+        model.appeared()
         await model.refreshAll()
         XCTAssertNil(model.activeTeam, "The person has to choose the new team")
         model.selectTeam("T1")
@@ -205,6 +206,42 @@ final class TeamDraftModelTests: XCTestCase {
         XCTAssertTrue(model.workspaceVerified)
         XCTAssertEqual(model.teams.map(\.id), ["T1"])
         XCTAssertNil(model.errorMessage)
+    }
+
+    func testLeavingEndsAReloadAndItsRetryUntilThePersonIsBack() async throws {
+        for cancelled in [false, true] {
+            let engine = Engine()
+            let store = waitingStore()
+            let model = draft(engine, initialIDs: [Self.clip])
+            await model.refreshAll()
+            let reads = engine.clipReads
+            engine.teams = [Engine.joined("T1")]
+            engine.completion = ["requestId": request, "teamId": "T1"]
+            engine.slowList = true
+
+            // Once in the reload that the approval started, and once in the retry of a cancelled reload.
+            let work = Task {
+                if cancelled { await model.refreshAll() } else { await model.checkPendingJoin(store) { false } }
+            }
+            while !engine.listing { await Task.yield() }
+            if cancelled {
+                engine.listing = false
+                work.cancel()
+                while !engine.listing { await Task.yield() }
+            }
+            model.left()
+            await work.value
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(engine.clipReads, reads, "Nothing may be read after leaving")
+            XCTAssertFalse(model.loadingWorkspace)
+            XCTAssertFalse(model.workspaceVerified)
+
+            model.appeared()
+            await model.refreshAll()
+            XCTAssertEqual(model.teams.map(\.id), ["T1"])
+            XCTAssertTrue(model.workspaceVerified)
+            XCTAssertEqual(model.sendSelectedClipIDs, [Self.clip])
+        }
     }
 
     func testAToolOpenedFromOutsideGoesOnTopOfADraft() {
