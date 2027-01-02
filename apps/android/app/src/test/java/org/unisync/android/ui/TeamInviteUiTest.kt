@@ -1,7 +1,10 @@
 package org.unisync.android.ui
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.view.Window
+import androidx.activity.compose.LocalActivity
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -31,6 +34,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.rules.ExternalResource
@@ -107,7 +111,9 @@ class TeamInviteUiTest {
         val valid = Intent(Intent.ACTION_VIEW, Uri.parse(inviteLink))
         model.receiveInviteIntent(valid, ignoreHistory = false)
         assertNull(valid.data)
-        assertEquals(inviteLink, model.pendingInvite?.credential)
+        val queued = requireNotNull(model.pendingInvite)
+        assertEquals(inviteLink, queued.credential)
+        val otherInvite = "unisync://team/v1/ZGlmZmVyZW50"
 
         listOf(
             "$inviteLink?query=1",
@@ -116,14 +122,14 @@ class TeamInviteUiTest {
             "$inviteLink=",
             "$inviteLink%00",
             "$inviteLink\u0000",
-            "$inviteLink\t",
-            " $inviteLink",
+            "$otherInvite\t",
+            " $otherInvite",
             "unisync://team/v1/AB"
         ).forEach { badLink ->
             val invalid = Intent(Intent.ACTION_VIEW, Uri.parse(badLink))
             model.receiveInviteIntent(invalid, ignoreHistory = false)
             assertNull(invalid.data)
-            assertEquals(inviteLink, model.pendingInvite?.credential)
+            assertSame(queued, model.pendingInvite)
         }
         assertNull(model.joinEntry)
     }
@@ -216,6 +222,26 @@ class TeamInviteUiTest {
     }
 
     @Test
+    fun openingMigrationFromOnboardingDiscardsTheHeldInvite() {
+        val prefs = UniSyncPrefsState(RuntimeEnvironment.getApplication())
+        prefs.updateOnboardingDone(false)
+        lateinit var model: TeamsScreenModel
+        var opened = false
+        compose.setContent {
+            model = viewModel()
+            UniSyncApp(prefs, profileReady = false, onOpenMigration = { opened = true })
+        }
+
+        compose.runOnIdle {
+            queueInvite(model)
+            assertNotNull(model.pendingInvite)
+        }
+        clickText("Restore from a backup?")
+        compose.runOnIdle { assertTrue(opened) }
+        assertNoQueuedJoin(model)
+    }
+
+    @Test
     fun codeNotificationDiscardsAnInviteHeldBehindThePrivacyCover() {
         val prefs = onboardedPrefs()
         var requestedTab by mutableStateOf<String?>(null)
@@ -294,6 +320,68 @@ class TeamInviteUiTest {
         compose.runOnIdle { lifecycle.registry.currentState = Lifecycle.State.RESUMED }
         clickText("Show content")
         compose.onNodeWithText("Team QR link ready").assertDoesNotExist()
+    }
+
+    @Test
+    fun configurationStopKeepsTheInviteAndPairingSuppressionUntilARealStop() {
+        val prefs = onboardedPrefs()
+        val lifecycle = TestLifecycle(Lifecycle.State.RESUMED)
+        var changingConfiguration = false
+        val restoration = StateRestorationTester(compose)
+        lateinit var model: TeamsScreenModel
+        restoration.setContent {
+            model = viewModel()
+            val hostWindow = checkNotNull(LocalActivity.current).window
+            val activity = remember(hostWindow) {
+                object : Activity() {
+                    override fun isChangingConfigurations(): Boolean = changingConfiguration
+                    override fun getWindow(): Window = hostWindow
+                }
+            }
+            CompositionLocalProvider(
+                LocalLifecycleOwner provides lifecycle,
+                LocalActivity provides activity
+            ) { UniSyncApp(prefs) }
+        }
+
+        compose.runOnIdle { queueInvite(model) }
+        compose.onNodeWithText("Team QR link ready").assertIsDisplayed()
+        compose.runOnIdle {
+            lifecycle.registry.currentState = Lifecycle.State.STARTED
+            queueInvite(model)
+            model.openJoin(TeamJoinEntry.Choose)
+        }
+        val held = compose.runOnIdle {
+            val held = requireNotNull(model.pendingInvite)
+            changingConfiguration = true
+            lifecycle.registry.currentState = Lifecycle.State.CREATED
+            held
+        }
+        restoration.emulateSavedInstanceStateRestore()
+        compose.runOnIdle {
+            assertSame(held, model.pendingInvite)
+            assertSame(TeamJoinEntry.Choose, model.joinEntry)
+            // Preserve the restored route as the sole reason to suppress the late pairing prompt.
+            model.clearJoin()
+            changingConfiguration = false
+            lifecycle.registry.currentState = Lifecycle.State.RESUMED
+            publishPairingPrompt("status after configuration change")
+        }
+        compose.onNodeWithText("Use an invite").assertIsDisplayed()
+        compose.onNodeWithText("Pair with Test phone?").assertDoesNotExist()
+
+        compose.runOnIdle {
+            lifecycle.registry.currentState = Lifecycle.State.STARTED
+            queueInvite(model)
+            model.openJoin(TeamJoinEntry.Choose)
+            lifecycle.registry.currentState = Lifecycle.State.CREATED
+        }
+        assertNoQueuedJoin(model)
+        compose.runOnIdle {
+            lifecycle.registry.currentState = Lifecycle.State.RESUMED
+            publishPairingPrompt("status after real stop")
+        }
+        compose.onNodeWithText("Pair with Test phone?").assertIsDisplayed()
     }
 
     @Test

@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -261,6 +262,7 @@ fun UniSyncApp(
         val pendingInvite = teams.pendingInvite
         var teamJoinRouteActive by rememberSaveable { mutableStateOf(false) }
         val requestedRoute = resolveRequestedTab(requestedTab)
+        val activity = LocalActivity.current
         val activityLifecycle = LocalLifecycleOwner.current.lifecycle
         val lifecycleState by activityLifecycle.currentStateAsState()
 
@@ -272,7 +274,9 @@ fun UniSyncApp(
             teamJoinRouteActive = false
         }
 
-        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { clearTeamJoin() }
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+            if (activity?.isChangingConfigurations != true) clearTeamJoin()
+        }
 
         fun openTeamJoin(entry: TeamJoinEntry) {
             teams.openJoin(entry)
@@ -326,7 +330,12 @@ fun UniSyncApp(
                     tabOrdinal = AppTab.CIRCLE.ordinal
                     prefs.updateOnboardingDone(true)
                 },
-                onOpenMigration = onOpenMigration
+                onOpenMigration = onOpenMigration?.let { openMigration ->
+                    {
+                        clearTeamJoin()
+                        openMigration()
+                    }
+                }
             )
         } else {
             if (contentHidden) {

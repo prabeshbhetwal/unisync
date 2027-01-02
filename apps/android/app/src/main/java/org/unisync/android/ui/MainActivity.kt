@@ -83,6 +83,7 @@ class MainActivity : ComponentActivity() {
                     AndroidMigrationScreen(
                         model = migration,
                         onReady = {
+                            teams.clearJoin()
                             showMigration = false
                             prefs.updateOnboardingDone(true)
                             startProfile(justSetUp = true)
