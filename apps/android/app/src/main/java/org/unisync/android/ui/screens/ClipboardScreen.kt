@@ -202,11 +202,21 @@ fun ClipboardScreen(
         val resolved = withContext(Dispatchers.IO) {
             findNotifiedCode(UniSyncBridge.listActiveOtps(), id, System.currentTimeMillis())
         }
+        if (openedCodeId != id || detailId != id) return@LaunchedEffect
+        val expiredWhileOpen = notifiedCode?.codeExpired(System.currentTimeMillis()) == true
         notifiedCode = resolved
-        if (resolved == null && detailId == id) {
+        if (resolved == null) {
             detailId = null
             openedCodeId = null
-            actions.message("This verification code has expired or is unavailable in this space.")
+            if (!expiredWhileOpen) actions.message("This verification code has expired or is unavailable in this space.")
+        }
+    }
+    LaunchedEffect(notifiedCode, nowMs) {
+        val code = notifiedCode ?: return@LaunchedEffect
+        if (code.id == openedCodeId && code.id == detailId && code.codeExpired(nowMs)) {
+            detailId = null
+            openedCodeId = null
+            notifiedCode = null
         }
     }
     LaunchedEffect(detailId) {
