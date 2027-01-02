@@ -64,7 +64,8 @@ struct RootTabView: View {
         }
         #endif
         .sensoryFeedback(.selection, trigger: navigation.tab)
-        .sheet(item: $navigation.panel, onDismiss: { workspacePath = [] }) { panel in
+        // One panel can replace another. The path then belongs to the new panel.
+        .sheet(item: $navigation.panel, onDismiss: { if navigation.panel == nil { workspacePath = [] } }) { panel in
             Group {
                 switch panel {
                 case .circle:
@@ -165,8 +166,9 @@ struct RootTabView: View {
         .onChange(of: store.message, initial: true) { _, message in
             alertMessage = message
         }
+        // The cover disables everything here, including OK, so a message waits until content is shown again.
         .alert("UniSync", isPresented: Binding(
-            get: { navigation.panel == nil && alertMessage != nil && upgradeGuide == nil && incomingPairing == nil },
+            get: { navigation.panel == nil && alertMessage != nil && upgradeGuide == nil && incomingPairing == nil && !contentHidden },
             set: { presented in
                 if !presented, navigation.panel == nil {
                     alertMessage = nil

@@ -165,6 +165,16 @@ struct TeamsView: View {
         .onChange(of: captured) { _, captured in
             if captured { clearPrivateContent() }
         }
+        .onChange(of: store.pendingTeamInvite, initial: true) { _, link in
+            guard let link else { return }
+            store.pendingTeamInvite = nil
+            cancelCamera()
+            form = .join
+            roomID = ""
+            credential = link
+            store.showToast("Invite ready. Check it’s from someone you trust, then tap Join team.",
+                            symbol: "person.3", kind: .info, duration: .seconds(6))
+        }
         .onChange(of: phase) { _, phase in
             if phase == .background { cancelCamera() }
         }
@@ -183,8 +193,7 @@ struct TeamsView: View {
             QRScannerSheetView { value in
                 guard scanning, ready, form == .join else { return }
                 scanning = false
-                let link = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard link.hasPrefix("unisync://team/v1/"), link.utf8.count <= 8192 else {
+                guard let link = TeamInviteLink.credential(from: value) else {
                     store.showToast("Scan a UniSync team invite.", kind: .warning)
                     return
                 }
@@ -336,7 +345,7 @@ struct TeamsView: View {
     @ViewBuilder
     private func joinForm(_ data: TeamsSnapshot) -> some View {
         let input = credential.trimmingCharacters(in: .whitespacesAndNewlines)
-        let link = input.hasPrefix("unisync://team/v1/")
+        let link = TeamInviteLink.credential(from: input) != nil
         let selectedRoom = roomID.isEmpty
             ? (data.rooms.count == 1 ? data.rooms.first : nil)
             : data.rooms.first { $0.id == roomID }
@@ -871,10 +880,24 @@ private struct TeamInviteSheet: View {
                             Text("Use the six-digit code if the QR is unavailable.").font(.footnote)
                         }
                         Text(teamExpiry(invite.expiresAt)).font(.subheadline)
-                        Text("Only show this to people you trust. Either invite lets someone join without approval.")
+                        ShareLink(item: invite.qr) {
+                            Label("Share invite link", systemImage: "square.and.arrow.up")
+                        }
+                        .accessibilityIdentifier("teams.invite.share")
+                        Button {
+                            store.writeLocalText(
+                                invite.qr,
+                                expirationDate: Date(timeIntervalSince1970: Double(invite.expiresAt) / 1_000),
+                                toastMessage: "Invite link copied")
+                        } label: {
+                            Label("Copy invite link", systemImage: "doc.on.doc")
+                        }
+                        .accessibilityIdentifier("teams.invite.copy")
+                        Text("Only share this with people you trust. The code, QR and link each let someone join without approval.")
                             .font(.footnote).foregroundStyle(.secondaryText)
                     }
                     .multilineTextAlignment(.center)
+                    .buttonStyle(UniSyncSecondaryButtonStyle(fullWidth: true))
                     .padding(24)
                     .privacySensitive()
                 }

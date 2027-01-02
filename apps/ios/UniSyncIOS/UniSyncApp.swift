@@ -61,7 +61,9 @@ private struct UniSyncScene: View {
         .environmentObject(store)
         .preferredColorScheme(appearance.colorScheme)
         .onOpenURL { url in
-            guard store.nativeMode, url.scheme?.lowercased() == "unisync", url.host?.lowercased() == "pair" else {
+            guard store.nativeMode, url.scheme?.lowercased() == "unisync", IncomingLink(url) == .pairing else {
+                // A pairing link still waiting for the engine is older than this team invite.
+                if case .team = IncomingLink(url) { pendingIncomingURL = nil }
                 store.handleIncomingURL(url)
                 return
             }
