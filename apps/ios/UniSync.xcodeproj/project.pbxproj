@@ -252,6 +252,7 @@
 			fileSystemSynchronizedGroups = (
 				1A2B3C4D5E6F708192A3B4C5 /* UniSyncShared */,
 				3C4D5E6F708192A3B4C5D6E7 /* UniSyncSharedTests */,
+				BB74284F2F6641D9E4B77E6C /* UniSyncIOS */,
 			);
 			name = UniSyncSharedTests;
 			packageProductDependencies = (
@@ -455,6 +456,8 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
+				EXCLUDED_SOURCE_FILE_NAMES = "UniSyncApp.swift Assets.xcassets";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) UNISYNC_STORE_TESTS";
 				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios.SharedTests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -471,6 +474,8 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
+				EXCLUDED_SOURCE_FILE_NAMES = "UniSyncApp.swift Assets.xcassets";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) UNISYNC_STORE_TESTS";
 				PRODUCT_BUNDLE_IDENTIFIER = org.unisync.ios.SharedTests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";

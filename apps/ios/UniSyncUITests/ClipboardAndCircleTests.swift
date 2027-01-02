@@ -98,8 +98,10 @@ final class ClipboardAndCircleTests: XCTestCase {
         waitForExpectations(timeout: 10)
     }
 
+    @MainActor
     private func inboxRefreshState(_ control: XCUIElement) throws -> (engine: Int, loads: Int) {
-        let value = try XCTUnwrap(control.value as? String)
+        let current = control.value as? String
+        let value = try XCTUnwrap(current)
         let parts = value.split(separator: ":").compactMap { Int($0) }
         XCTAssertEqual(parts.count, 2)
         return (try XCTUnwrap(parts.first), try XCTUnwrap(parts.last))
@@ -469,8 +471,18 @@ final class ClipboardAndCircleTests: XCTestCase {
             focus(fallbackField)
             fallbackField.typeText(address)
         }
+        // The keyboard toolbar can cover part of Join even when XCTest reports it as hittable.
+        // A simulator with a hardware keyboard may have no software keyboard to dismiss.
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists {
+            let keyboardDone = app.buttons["circle.keyboardDone"].firstMatch
+            XCTAssertTrue(keyboardDone.waitForExistence(timeout: 5))
+            keyboardDone.tap()
+            XCTAssertTrue(keyboard.waitForNonExistence(timeout: 10))
+        }
         let submit = app.buttons["Join with PIN"].firstMatch
         for _ in 0..<2 where !submit.isHittable { app.swipeUp() }
+        XCTAssertTrue(submit.isHittable)
         XCTAssertTrue(submit.isEnabled)
         submit.tap()
         // Joining starts only after the confirmation names the device and the change.

@@ -167,7 +167,8 @@ type PendingSend = {
 export function TeamDispatchStudio(props: TeamDispatchStudioProps) {
   // Keep a minimized delivery alive. A normal close discards all private draft
   // state. Polling may produce fresh arrays with exactly the same selection.
-  const key = JSON.stringify([props.activeCircleId, [...new Set(props.stagedItemIds)].sort(), props.initialRecipientId ?? null]);
+  const draftKey = JSON.stringify([[...new Set(props.stagedItemIds)].sort(), props.initialRecipient ?? null]);
+  const key = JSON.stringify([props.activeCircleId, draftKey]);
   const [minimizedKey, setMinimizedKey] = useState<string | null>(null);
   const clearBar = useEffectEvent(() => props.onMinimizeToBar?.(null));
   useLayoutEffect(() => {
@@ -178,7 +179,7 @@ export function TeamDispatchStudio(props: TeamDispatchStudioProps) {
   }, [props.open, key]);
   if (!props.open && minimizedKey !== key) return null;
   return (
-    <CircleSession key={key} {...props} onMinimizeToBar={props.onMinimizeToBar && (summary => {
+    <CircleSession key={draftKey} {...props} onMinimizeToBar={props.onMinimizeToBar && (summary => {
       setMinimizedKey(summary ? key : null);
       props.onMinimizeToBar?.(summary);
     })} />
@@ -187,13 +188,32 @@ export function TeamDispatchStudio(props: TeamDispatchStudioProps) {
 
 function CircleSession(props: TeamDispatchStudioProps) {
   const circles = props.circles.filter(activeTeam);
-  const [chosen, setChosen] = useState<string | null>(props.activeCircleId ?? circles[0]?.team_circle_id ?? null);
-  const selected = chosen ?? circles[0]?.team_circle_id;
+  const [session, setSession] = useState(() => ({
+    sourceTeamId: props.activeCircleId,
+    chosen: props.activeCircleId ?? circles[0]?.team_circle_id ?? null,
+    shortcut: props.initialRecipient ?? null,
+  }));
+  const selected = session.chosen ?? circles[0]?.team_circle_id ?? null;
+  if (session.sourceTeamId !== props.activeCircleId) {
+    setSession({
+      sourceTeamId: props.activeCircleId,
+      chosen: props.activeCircleId ?? circles[0]?.team_circle_id ?? null,
+      shortcut: null,
+    });
+  } else if (session.chosen === null && selected !== null) {
+    setSession({ ...session, chosen: selected });
+  }
   const activeCircle = circles.find(c => c.team_circle_id === selected) ?? null;
-  useEffect(() => {
-    if (!chosen && selected) setChosen(selected);
-  }, [chosen, selected]);
-  return <Sender key={selected} {...props} circles={circles} activeCircle={activeCircle} switchCircle={setChosen} />;
+  return (
+    <Sender
+      key={JSON.stringify([session.sourceTeamId, selected])}
+      {...props}
+      circles={circles}
+      activeCircle={activeCircle}
+      initialRecipientId={session.shortcut?.teamId === selected ? session.shortcut?.userId : undefined}
+      switchCircle={id => setSession({ ...session, chosen: id, shortcut: null })}
+    />
+  );
 }
 
 function Sender({
@@ -208,7 +228,11 @@ function Sender({
   workSafe,
   onMinimizeToBar,
   onBatchCreated,
-}: TeamDispatchStudioProps & { activeCircle: TeamCircleDto | null; switchCircle: (id: string) => void }) {
+}: TeamDispatchStudioProps & {
+  activeCircle: TeamCircleDto | null;
+  initialRecipientId?: string;
+  switchCircle: (id: string) => void;
+}) {
   const [circleMenuOpen, setCircleMenuOpen] = useState(false);
   const membership = membershipKey(activeCircle);
   const recipients = useMemo(() => activeCircle ? teammates(activeCircle) : [], [activeCircle]);

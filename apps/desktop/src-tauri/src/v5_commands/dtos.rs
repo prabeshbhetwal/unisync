@@ -656,6 +656,7 @@ pub struct TeamInboxItemDto {
     pub marked_sensitive: bool,
     pub blake3_receipt: Option<String>,
     pub promoted_paste_id: Option<String>,
+    pub promoted_space_id: Option<SpaceIdDto>,
     pub saved_file_dir: Option<String>,
     pub is_dismissed: bool,
     pub note: Option<String>,

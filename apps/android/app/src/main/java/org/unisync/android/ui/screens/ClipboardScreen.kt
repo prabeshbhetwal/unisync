@@ -288,6 +288,12 @@ fun ClipboardScreen(
                     }
                 }
             }
+            if (activeSpace != null) {
+                TextButton(
+                    onClick = { onWorkspace(WorkspacePage.SPACES, null) },
+                    modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp)
+                ) { Text("Space: $activeSpace") }
+            }
             UniSyncFilterChips(
                 options = ClipFilter.contentFilters,
                 selected = filter,

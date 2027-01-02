@@ -1257,13 +1257,18 @@ public final class CopiedStackController: ObservableObject {
     /// Returns what went wrong after the copy, if anything. The stack has moved on by then, so this must
     /// not fail: the person would copy again and get the next clip.
     private func acknowledge(_ ticket: String) async throws -> String? {
-        let raw = try await request(.ack, args: ["ticket": ticket])
-        if raw["committed"] as? Bool == true, raw["state"] == nil {
-            if let current: CopiedStackStateResponse = try? await invoke(.state, args: [:]) { apply(current.state) }
-        } else {
-            apply(try CopiedStackCodec.decode(CopiedStackStateResponse.self, from: raw).state)
-        }
-        return raw["warning"] as? String
+        // A newer copy must not cancel the acknowledgement of an already written ticket.
+        let current = generation
+        return try await Task {
+            let raw = try await self.request(.ack, args: ["ticket": ticket])
+            guard current == self.generation else { throw CancellationError() }
+            if raw["committed"] as? Bool == true, raw["state"] == nil {
+                if let fresh: CopiedStackStateResponse = try? await self.invoke(.state, args: [:]) { self.apply(fresh.state) }
+            } else {
+                self.apply(try CopiedStackCodec.decode(CopiedStackStateResponse.self, from: raw).state)
+            }
+            return raw["warning"] as? String
+        }.value
     }
 
     @discardableResult
@@ -1399,6 +1404,8 @@ public final class CopiedStackController: ObservableObject {
             hasLoadedOnce = true
             lastError = nil
             return value
+        } catch is CancellationError where Task.isCancelled {
+            return nil
         } catch {
             guard current == generation else { return nil }
             if !CopiedStackError.from(error).isLocked,
