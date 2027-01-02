@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.15.4] - 2027-01-02
+
+Finding clips, sharing with your team and using verification codes is easier across UniSync.
+
+### Changed
+- Desktop guides you through joining a team and shows where Team Inbox clips will be saved. Device settings now include browser connections, device names and colors. Pickers and menus are easier to use with a keyboard, several buttons have larger click areas, and Quick Shelf and Copied Stack use the same Space shortcut on Mac.
+- Web Companion makes Relay setup links easier to see and copy, shows the capture Space beside **Capture**, and offers the same verification-code actions in the preview and clip details. It’s easier to return to Clips and tap delivery indicators. Bulk deletion removes only the clips included in the confirmation.
+- The browser extension follows your desktop Spaces settings, shows the capture destination when Spaces are on, and explains how to connect to the desktop app.
+- Android and iOS show incoming file notes in Transfers. Android also shows the active Space and capture destination more clearly and puts Space actions higher in clip details.
+- Android keeps your draft while you set up a team. You can copy or share an invite link that fills in the join form and waits for you to submit it. The pairing prompt shows the device name and platform before you confirm.
+- Quick Shelf opens a filtered Team Inbox on Android, Settings links to transfer history, and verification-code notifications open the matching code.
+
+### Fixed
+- Desktop clears old recipient and device choices when you switch teams, and bulk move shows destinations that would move at least one selected clip.
+- Android confirms changes to auto-accept and checks that saved transfer settings are applied before sync shows as ready. Older queued clips, recovered codes and slow copies are less likely to replace newer clipboard content.
+- iOS respects your delete-after-copy setting when copying a selection with verification codes and can find new arrivals below pinned clips. Interrupted shares can resume. A device is shown as confirmed once it acknowledges every item, and queued Shortcuts shares skip expired codes.
+- On iOS, Undo stays available if you return to the original Space in time and preserves later deletions made on another device.
+
 ## [0.15.3] - 2027-01-01
 
 Android adds finished screenshots to Clips faster and recovers new screenshots saved as you unlock.
