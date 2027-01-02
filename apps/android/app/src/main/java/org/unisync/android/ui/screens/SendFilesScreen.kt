@@ -570,8 +570,8 @@ private val noteControls = Regex("""[\p{Cc}\p{Cf}&&[^\n\u06DD\u200C\u200D\x{E002
 
 private fun isVisibleNoteCodePoint(point: Int): Boolean =
     !UCharacter.isUWhiteSpace(point) && !UCharacter.hasBinaryProperty(point, UProperty.DEFAULT_IGNORABLE_CODE_POINT) &&
-        Character.getType(point) != Character.NON_SPACING_MARK.toInt() &&
-        Character.getType(point) != Character.ENCLOSING_MARK.toInt()
+        java.lang.Character.getType(point) != java.lang.Character.NON_SPACING_MARK.toInt() &&
+        java.lang.Character.getType(point) != java.lang.Character.ENCLOSING_MARK.toInt()
 
 internal fun FileTransfer.incomingNoteParts(): List<String> {
     if (direction != "incoming" || note == null) return emptyList()
