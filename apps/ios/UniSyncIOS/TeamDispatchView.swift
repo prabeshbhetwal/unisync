@@ -1142,6 +1142,7 @@ final class TeamDispatchViewModel: ObservableObject {
     private var hasLoadedOnce = false
     private var preselectOnRefresh = false
     private var refreshPending = false
+    private var draftStart = TeamDraftStart.switched
     private var reviewedVersions: [String: String] = [:]
     private var approvedVerdicts: [String: TeamDispatchShieldVerdict] = [:]
     /// Which Spaces the app may show now (set by the view), and which ones `clips` was read under.
@@ -1691,14 +1692,16 @@ final class TeamDispatchViewModel: ObservableObject {
                 selectedTeamID = teams.first?.id
                 hasLoadedOnce = true
             } else {
-                let change = TeamDraftChange.between(oldBasis, draftBasis, draft: draftIDs, available: available)
+                let change = TeamDraftChange.between(draftStart.reviewed(oldBasis, now: draftBasis), draftBasis,
+                                                     draft: draftIDs, available: available)
                 if change == .teamGone { selectedTeamID = nil }
                 if change != .none {
                     resetDraft(clearingResults: change.clearsResults)
                     circleSwitchNotice = change.notice
                 }
             }
-            if (firstLoad || preselectOnRefresh) && activeTeam != nil {
+            // Also without a team, so a draft opened from a clip is still here once one is joined.
+            if firstLoad || preselectOnRefresh {
                 let valid = initialIDs.filter { available.contains($0) }
                 sendSelectedClipIDs = valid
                 splitStagedClipIDs = valid
@@ -1779,11 +1782,22 @@ final class TeamDispatchViewModel: ObservableObject {
     func selectTeam(_ nextTeamID: String) {
         guard !loadingWorkspace, !sending, retryingDispatchIDs.isEmpty, cancellingDispatchIDs.isEmpty,
               nextTeamID != activeTeam?.id, teams.contains(where: { $0.id == nextTeamID }) else { return }
-        resetDraft()
+        draftStart = .choosing(after: activeTeam?.id)
+        if draftStart.keepsClipsAndNote {
+            // Approvals to send a sensitive clip were given before there was a team, so ask again.
+            invalidateClipReview()
+            invalidateResults()
+            sendRoutingScope = .individual
+            sendSelectedDevicesByUser = [:]
+            splitSelectedDevicesByUser = [:]
+        } else {
+            resetDraft()
+        }
         selectedTeamID = nextTeamID
         initializeDefaultDeviceSelections()
         hapticSelectionTrigger += 1
-        circleSwitchNotice = "Team changed. Previous selections, notes and overrides were cleared."
+        circleSwitchNotice = draftStart.notice(hasClips: !activeCandidateIDs.isEmpty)
+        if draftStart.keepsClipsAndNote { scheduleShieldScreen() }
         Task {
             await refreshReceipts(silent: true)
             await refreshHistory(silent: true)
@@ -1799,17 +1813,11 @@ final class TeamDispatchViewModel: ObservableObject {
             let fallbackFirst = Set(member.devices.prefix(1).map(\.id))
             let defaults = defaultOnline.isEmpty ? fallbackFirst : defaultOnline
 
-            if let existingSplit = splitSelectedDevicesByUser[member.id] {
-                nextSplit[member.id] = existingSplit.intersection(validIDs)
-            } else {
-                nextSplit[member.id] = defaults
-            }
-
-            if let existingSend = sendSelectedDevicesByUser[member.id] {
-                nextSend[member.id] = existingSend.intersection(validIDs)
-            } else {
-                nextSend[member.id] = defaults
-            }
+            // Nobody gets anything here until a clip is assigned to them, so their usual devices stay ticked.
+            nextSplit[member.id] = TeamDraftStart.switched.devices(
+                chosen: splitSelectedDevicesByUser[member.id], valid: validIDs, suggested: defaults)
+            nextSend[member.id] = draftStart.devices(
+                chosen: sendSelectedDevicesByUser[member.id], valid: validIDs, suggested: defaults)
         }
         splitSelectedDevicesByUser = nextSplit
         sendSelectedDevicesByUser = nextSend

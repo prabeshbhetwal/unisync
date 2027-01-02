@@ -40,6 +40,41 @@ enum TeamDraftChange: Equatable {
     var clearsResults: Bool { self == .teamGone || self == .identityChanged }
 }
 
+/// What a draft keeps, and who it starts with, when a team is chosen for it.
+enum TeamDraftStart {
+    /// The draft was written while there was no team. Its clips and note stay, and nobody is picked yet.
+    case firstTeam
+    /// Nothing written for one team may reach another.
+    case switched
+
+    static func choosing(after previousTeamID: String?) -> Self { previousTeamID == nil ? .firstTeam : .switched }
+
+    var keepsClipsAndNote: Bool { self == .firstTeam }
+
+    /// The devices of one person that are ticked. A choice already made wins, minus devices that left.
+    func devices(chosen: Set<String>?, valid: Set<String>, suggested: Set<String>) -> Set<String> {
+        if let chosen { return chosen.intersection(valid) }
+        return self == .firstTeam ? [] : suggested
+    }
+
+    /// What the person had reviewed before a refresh. A team they just created has nobody else in it, so the
+    /// first teammates to join change no recipient they picked. They arrive unticked and the draft stays.
+    func reviewed(_ old: TeamDraftBasis, now: TeamDraftBasis) -> TeamDraftBasis {
+        guard self == .firstTeam, old.teamID == now.teamID, let roster = old.roster,
+              roster.keys.allSatisfy({ $0 == old.userID }) else { return old }
+        return TeamDraftBasis(teamID: old.teamID, roster: now.roster, userID: old.userID,
+                              deviceID: old.deviceID, versions: old.versions)
+    }
+
+    func notice(hasClips: Bool) -> String {
+        switch self {
+        case .firstTeam where hasClips: "Your clips are still here. Choose who gets them."
+        case .firstTeam: "Choose clips and who gets them."
+        case .switched: "Team changed. Previous selections, notes and overrides were cleared."
+        }
+    }
+}
+
 enum TeamDraftApproval {
     /// "Send anyway" covers only the findings the person saw. A clip that was not
     /// checked this time keeps its approval, because it can't be sent unchecked.
