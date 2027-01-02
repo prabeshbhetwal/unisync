@@ -61,7 +61,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.clipboard.toggleRecipient
 import org.unisync.android.nativebridge.EngineStatus
@@ -70,13 +69,12 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PeerAvatarCircle
-import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.TransportBadge
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
-import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
@@ -108,13 +106,14 @@ internal fun parseTransferActionOutcome(
 /** Direct, unlimited-size E2EE file transfer screen (LocalSend / SendAnywhere style). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SendFilesScreen(
+internal fun SendFilesScreen(
     prefs: UniSyncPrefsState,
     status: EngineStatus?,
     actions: ClipActions,
     modifier: Modifier = Modifier,
     onPairDevice: () -> Unit = {},
-    listState: LazyListState = rememberLazyListState()
+    listState: LazyListState = rememberLazyListState(),
+    model: SendFilesModel = viewModel { SendFilesModel(prefs) }
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -132,7 +131,6 @@ fun SendFilesScreen(
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
     var pendingTransferIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var note by rememberSaveable { mutableStateOf("") }
-    val model = viewModel<SendFilesModel>()
     val busy = model.sending || pickerIds.isNotEmpty() || model.feedback != null
     val stateVersion by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
 
@@ -150,7 +148,7 @@ fun SendFilesScreen(
             try {
                 val response = withContext(Dispatchers.IO) { runCatching(call).getOrNull() }
                 val (ok, message) = parseTransferActionOutcome(response, successMessage, failureFallback)
-                withContext(Dispatchers.IO) { SendStageManager.refreshTransfers(context) }?.let { transfers = it }
+                withContext(Dispatchers.IO) { model.refreshTransfers(context) }?.let { transfers = it }
                 if (ok) actions.confirmFeedback() else actions.rejectFeedback()
                 actions.message(message)
             } finally {
@@ -184,7 +182,7 @@ fun SendFilesScreen(
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             do {
                 withContext(Dispatchers.IO) {
-                    SendStageManager.refreshTransfers(context)
+                    model.refreshTransfers(context)
                 }?.let { transfers = it }
                 delay(400L)
             } while (transfers.any { it.status == "transferring" })
@@ -249,6 +247,14 @@ fun SendFilesScreen(
                     color = c.text.secondary,
                     modifier = Modifier.padding(top = 4.dp)
                 )
+                if (t.direction == "incoming" && !t.note.isNullOrBlank()) {
+                    Text(
+                        text = t.note,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.text.secondary,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
                 if (t.status == "completed" && t.direction == "incoming") {
                     t.savedPaths.forEach { path ->
                         Text(
@@ -506,28 +512,20 @@ fun SendFilesScreen(
 
         item {
             SettingsGroup("Receiving", UniSyncIcons.TypeFolder) {
-                SettingRow(
+                SwitchRow(
                     title = "Automatically accept files from my devices",
                     subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         "Received files go to Downloads/UniSync."
                     } else {
                         "Receives files into UniSync. Use Save as to choose where to keep a copy."
                     },
-                    modifier = Modifier.toggleable(
-                        value = prefs.autoAcceptTransfers,
-                        role = Role.Switch,
-                        onValueChange = { enabled ->
-                            prefs.updateAutoAcceptTransfers(enabled)
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.configureTransfers(enabled, downloadDir) }
-                            }
+                    checked = model.autoAcceptTransfers,
+                    enabled = !model.configuringTransfers,
+                    onCheckedChange = { enabled ->
+                        model.setAutoAccept(enabled, downloadDir) { message ->
+                            actions.rejectFeedback()
+                            actions.message(message)
                         }
-                    ),
-                    trailing = {
-                        UniSyncSwitch(
-                            checked = prefs.autoAcceptTransfers,
-                            onCheckedChange = null
-                        )
                     }
                 )
             }

@@ -1029,7 +1029,7 @@ class UniSyncForegroundService : Service() {
         internal fun isActiveDirectTransferStatus(status: String): Boolean =
             status.trim().lowercase() in ACTIVE_DIRECT_TRANSFER_STATUSES
 
-        private val nativeLifecycleDispatcher = Dispatchers.IO.limitedParallelism(1)
+        internal val nativeLifecycleDispatcher = Dispatchers.IO.limitedParallelism(1)
         private val nativeCleanupScope = CoroutineScope(SupervisorJob() + nativeLifecycleDispatcher)
         private val mutableEngineState = MutableStateFlow(EngineState.STOPPED)
         internal val engineState = mutableEngineState.asStateFlow()

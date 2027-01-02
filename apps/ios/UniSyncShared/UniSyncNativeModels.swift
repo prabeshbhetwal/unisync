@@ -327,6 +327,12 @@ public struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
     public var isActive: Bool { status == "offered" || status == "transferring" }
     public var retainsStagedSources: Bool { direction == "outgoing" && (!isTerminal || needsSources) }
     public var resolvedSavedPaths: [String] { saved_paths ?? [] }
+    public var incomingNote: String? {
+        guard direction == "incoming", let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return note
+    }
     public var updatedAt: Date? { updated_at_ms.map { Date(timeIntervalSince1970: Double($0) / 1_000) } }
 
     public var progressFraction: Double {

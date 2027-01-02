@@ -14,21 +14,58 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import org.unisync.android.clipboard.SendStageManager
 import org.unisync.android.clipboard.notEnoughSpace
 import org.unisync.android.clipboard.offerToRecipients
+import org.unisync.android.nativebridge.FileTransfer
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.theme.UniSyncPrefsState
 
 internal data class SendFeedback(val started: Boolean, val message: String, val retryIds: List<String>?)
 
 /** Keep one in-flight picker result across tab changes and activity recreation. */
-internal class SendFilesModel : ViewModel() {
+internal class SendFilesModel(
+    private val prefs: UniSyncPrefsState,
+    private val configureTransfers: (Boolean, String) -> JSONObject = UniSyncBridge::configureTransfers,
+    val refreshTransfers: (Context) -> List<FileTransfer>? = SendStageManager::refreshTransfers
+) : ViewModel() {
     var sending by mutableStateOf(false)
         private set
     var feedback by mutableStateOf<SendFeedback?>(null)
         private set
 
     fun acknowledge() { feedback = null }
+
+    val autoAcceptTransfers get() = prefs.autoAcceptTransfers
+    var configuringTransfers by mutableStateOf(false)
+        private set
+
+    fun setAutoAccept(enabled: Boolean, downloadDir: String, onFailure: (String) -> Unit) {
+        if (configuringTransfers || enabled == autoAcceptTransfers) return
+        configuringTransfers = true
+        viewModelScope.launch {
+            try {
+                // Keep the native change and its saved value ordered with service startup.
+                val error = withContext(UniSyncForegroundService.nativeLifecycleDispatcher) {
+                    val response = runCatching { configureTransfers(enabled, downloadDir) }.getOrNull()
+                    if (response?.optBoolean("ok") == true &&
+                        response.optJSONObject("data")?.optBoolean("updated") == true
+                    ) {
+                        prefs.updateAutoAcceptTransfers(enabled)
+                        null
+                    } else {
+                        (response?.opt("error") as? String)?.takeIf { it.isNotBlank() }
+                            ?: "Couldn't change auto-accept. Check that sync is running and try again."
+                    }
+                }
+                if (error != null) onFailure(error)
+            } finally {
+                configuringTransfers = false
+            }
+        }
+    }
 
     fun send(context: Context, uris: List<Uri>, targets: List<String>, note: String) {
         if (sending || feedback != null || uris.isEmpty() || targets.isEmpty()) return
@@ -63,7 +100,7 @@ internal class SendFilesModel : ViewModel() {
             return SendFeedback(false, "Couldn't check paired devices. Try again when sync is running.", null)
         }
         val result = stage.offerToRecipients(targets, paired, note)
-        SendStageManager.refreshTransfers(context)
+        refreshTransfers(context)
         val names = paired.filterNot { it.isSelf }.associate { it.deviceId to it.deviceName }
         val message = buildList {
             if (result.started > 0) {

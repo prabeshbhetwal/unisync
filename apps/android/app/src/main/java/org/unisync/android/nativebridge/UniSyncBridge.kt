@@ -720,7 +720,7 @@ object UniSyncBridge {
                 bytesPerSec = o.optLong("bytes_per_sec"),
                 status = o.optString("status"),
                 currentFile = o.optString("current_file").takeIf { it.isNotEmpty() && it != "null" },
-                note = o.optString("note").takeIf { it.isNotEmpty() && it != "null" },
+                note = o.opt("note") as? String,
                 error = o.optString("error").takeIf { it.isNotEmpty() && it != "null" },
                 savedPaths = (0 until paths.length()).map { paths.getString(it) },
                 needsSources = o.optBoolean("needs_sources", false)

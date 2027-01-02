@@ -1256,6 +1256,13 @@ private struct TransferRow: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondaryText)
 
+            if let note = transfer.incomingNote {
+                Text(verbatim: note)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if let currentFile = transfer.current_file, !currentFile.isEmpty, transfer.status == "transferring" {
                 Label(currentFile, systemImage: "doc")
                     .font(.caption)

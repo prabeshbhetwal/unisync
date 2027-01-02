@@ -20,6 +20,25 @@ final class ReceivedFileTests: XCTestCase {
         return profile
     }
 
+    func testIncomingCardsKeepSenderTextAndNativeNoticesVerbatim() {
+        func cardNote(_ status: String, _ note: String?, direction: String = "incoming") -> String? {
+            NativeFileTransfer(
+                transfer_id: "t", direction: direction, peer_device_id: "mac", peer_device_name: "Mac",
+                total_files: 1, completed_files: 0, total_bytes: 1, transferred_bytes: 0,
+                bytes_per_sec: 0, status: status, note: note
+            ).incomingNote
+        }
+
+        let multiline = "  First line\nSecond line\nRenamed paths include: draft.txt\nCreated separate folders: Docs  "
+        for status in ["offered", "completed"] {
+            XCTAssertEqual(cardNote(status, "For review"), "For review")
+            XCTAssertEqual(cardNote(status, multiline), multiline)
+            XCTAssertNil(cardNote(status, nil))
+            XCTAssertNil(cardNote(status, " \n "))
+            XCTAssertNil(cardNote(status, "Outgoing", direction: "outgoing"))
+        }
+    }
+
     func testOnlyRegularFilesInsideTheReceivedFolderOpen() throws {
         let profile = try makeProfile("profile")
         let root = profile.appending(path: "received-files")
