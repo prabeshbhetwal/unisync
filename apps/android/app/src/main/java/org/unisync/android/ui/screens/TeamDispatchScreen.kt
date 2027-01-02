@@ -50,6 +50,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -1675,6 +1676,9 @@ internal data class TeamDispatchUiState(
     )
 }
 
+internal fun initialDispatchTeamId(teamIds: List<String>, preferredId: String?): String? =
+    preferredId?.takeIf { it in teamIds } ?: teamIds.singleOrNull()
+
 internal class TeamDispatchController(
     private val repository: TeamDispatchRepository = TeamDispatchRepository()
 ) {
@@ -1712,7 +1716,7 @@ internal class TeamDispatchController(
     private fun mutationInFlight() = state.dispatching ||
         state.retryingDispatchIds.isNotEmpty() || state.cancellingDispatchIds.isNotEmpty()
 
-    suspend fun loadInitial(initialIds: List<String>) {
+    suspend fun loadInitial(initialIds: List<String>, preferredTeamId: String? = null) {
         initialClipIds = initialIds.toList()
         val revision = ++loadRevision
         invalidateRequests()
@@ -1749,7 +1753,7 @@ internal class TeamDispatchController(
             val merged = TeamDispatchLogic.mergePoolAndInitialClips(pool, initialFetch, cleanInitial)
             val isFirstLoad = !hasLoaded
             hasLoaded = true
-            val selectedTeam = if (isFirstLoad) teams.firstOrNull()?.id else
+            val selectedTeam = if (isFirstLoad) initialDispatchTeamId(teams.map { it.id }, preferredTeamId) else
                 state.selectedTeamId?.takeIf { id -> teams.any { it.id == id } }
             val activeTeam = teams.firstOrNull { it.id == selectedTeam }
             val recipients = TeamDispatchLogic.nonSelfMembers(activeTeam, pool.localUserId)
@@ -1872,6 +1876,7 @@ internal class TeamDispatchController(
         if (teamId == state.activeTeam?.id || state.loading || mutationInFlight()) return
         val nextTeam = state.teams.firstOrNull { it.id == teamId } ?: return
         val nextRecipients = TeamDispatchLogic.nonSelfMembers(nextTeam, state.localUserId)
+        val choosingFirstTeam = state.selectedTeamId == null
         ++receiptsRevision
         ++historyRevision
         state = TeamDispatchUiState(
@@ -1890,7 +1895,9 @@ internal class TeamDispatchController(
             shieldPolicy = state.shieldPolicy,
             targetSpace = state.targetSpace,
             ttlSecs = state.ttlSecs,
-            circleSwitchNotice = "Team changed. Previous selections, notes and overrides were cleared.",
+            selectedSendClipIds = if (choosingFirstTeam) state.selectedSendClipIds else emptySet(),
+            splitCheckedClipIds = if (choosingFirstTeam) state.splitCheckedClipIds else emptySet(),
+            circleSwitchNotice = if (choosingFirstTeam) null else "Team changed. Previous selections, notes and overrides were cleared.",
             selectedDevicesByMember = TeamDispatchLogic.defaultDevicesByMember(nextRecipients)
         )
     }
@@ -2382,6 +2389,8 @@ fun TeamDispatchScreen(
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val owner = LocalLifecycleOwner.current
     val context = LocalContext.current
+    var showTeamSetup by rememberSaveable { mutableStateOf(false) }
+    if (showTeamSetup) TeamSetupDialog { showTeamSetup = false }
     val preferences = remember(context) { context.getSharedPreferences("team_sharing", android.content.Context.MODE_PRIVATE) }
     val choices = listOf(5, 10, 15)
     var undoSeconds by remember { mutableStateOf(preferences.getInt("undo_seconds", 10).takeIf { it in choices } ?: 10) }
@@ -2474,7 +2483,7 @@ fun TeamDispatchScreen(
     LaunchedEffect(controller, lifecycle, stateVersion) {
         if (lifecycle != Lifecycle.State.RESUMED) return@LaunchedEffect
         snapshotFlow { pending == null && !holder.sending }.first { it }
-        controller.loadInitial(initialIds)
+        controller.loadInitial(initialIds, currentTeamId(context))
     }
 
     // Poll receipts while the screen is visible and a dispatch in the active team is not finished.
@@ -2611,8 +2620,9 @@ fun TeamDispatchScreen(
                     controller.updateState { it.copy(circleSwitchNotice = null) }
                 },
                 onRefresh = {
-                    scope.launch { controller.loadInitial(initialIds) }
-                }
+                    scope.launch { controller.loadInitial(initialIds, currentTeamId(context)) }
+                },
+                onSetUpTeam = { showTeamSetup = true }
             )
         }
 
@@ -3202,7 +3212,8 @@ private fun TeamCircleSelectorCard(
     circleSwitchNotice: String?,
     onSelectTeam: (String) -> Unit,
     onDismissSwitchNotice: () -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onSetUpTeam: () -> Unit
 ) {
     val c = UniSyncTheme.colors
     var menuOpen by remember { mutableStateOf(false) }
@@ -3241,7 +3252,7 @@ private fun TeamCircleSelectorCard(
                     text = if (activeTeam != null) {
                         "$recipientsCount teammate(s) · $onlineDeviceCount online device(s)"
                     } else {
-                        "Create or join a team to share clips"
+                        if (teams.isEmpty()) "Create or join a team to share clips" else "Choose a team to send these clips"
                     },
                     style = UniSyncCaption,
                     color = c.text.secondary
@@ -3301,6 +3312,10 @@ private fun TeamCircleSelectorCard(
                 onClick = onRefresh,
                 tint = if (loading) c.accent.fg else c.text.secondary
             )
+        }
+
+        if (!loading && loadError == null && teams.isEmpty()) {
+            TextButton(onClick = onSetUpTeam) { Text("Create or join a team") }
         }
 
         if (!loadError.isNullOrBlank()) {

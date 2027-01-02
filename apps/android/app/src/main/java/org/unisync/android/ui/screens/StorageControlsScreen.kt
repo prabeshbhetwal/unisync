@@ -151,7 +151,11 @@ internal enum class StorageAction(val operation: String, val title: String, val 
 }
 
 @Composable
-fun StorageControlsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
+fun StorageControlsScreen(
+    actions: ClipActions,
+    modifier: Modifier = Modifier,
+    onOpenTransfers: () -> Unit = {}
+) {
     val colors = UniSyncTheme.colors
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -333,7 +337,11 @@ fun StorageControlsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             }
         }
         SettingsGroup("Transfer history", UniSyncIcons.Transfers) {
-            SettingRow("${state.finished} finished", subtitle = "${state.active} active · ${state.failed} failed")
+            SettingRow(
+                "${state.finished} finished",
+                subtitle = "${state.active} active · ${state.failed} failed",
+                onClick = onOpenTransfers
+            )
             MaintenanceButton(StorageAction.CLEAR, !busy && state.finished > 0) { pending = it }
         }
         SettingsGroup("Pairing security", UniSyncIcons.LocalOnly) {

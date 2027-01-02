@@ -367,7 +367,7 @@ class TeamDispatchLogicTest {
         }
 
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
-        controller.loadInitial(listOf(clipPersonalId, clipCleanId, clipMissingId))
+        controller.loadInitial(listOf(clipPersonalId, clipCleanId, clipMissingId), preferredTeamId = teamAId)
 
         val st = controller.state
         assertFalse(st.loading)
@@ -413,7 +413,7 @@ class TeamDispatchLogicTest {
         }
 
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
-        controller.loadInitial(listOf(clipCleanId, clipSecretId))
+        controller.loadInitial(listOf(clipCleanId, clipSecretId), preferredTeamId = teamAId)
         controller.switchMode(DispatchMode.TEAM_SEND)
         controller.updateState { it.copy(ttlSecs = DispatchTtlPreset.PERSISTENT.secs) }
 
@@ -480,7 +480,7 @@ class TeamDispatchLogicTest {
         }
 
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
-        controller.loadInitial(listOf(clipCleanId))
+        controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId)
         controller.switchMode(DispatchMode.TEAM_SEND)
         controller.updateState {
             it.copy(
@@ -586,7 +586,7 @@ class TeamDispatchLogicTest {
                 submitted = true
                 syntheticBatchReceiptJson()
             }
-            controller.loadInitial(listOf(clipCleanId))
+            controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId)
             val preview = controller.state.clips.single()
             assertEquals("Synthetic release note", preview.previewText)
             assertNull(preview.reviewVersion)
@@ -612,7 +612,7 @@ class TeamDispatchLogicTest {
                 edited = true
                 error("Clip changed")
             }
-            controller.loadInitial(listOf(clipSecretId))
+            controller.loadInitial(listOf(clipSecretId), preferredTeamId = teamAId)
             val original = mapOf(clipSecretId to requireNotNull(controller.state.clips.single().reviewVersion))
             assertFalse(controller.tapShieldOverride(clipSecretId))
             assertTrue(controller.tapShieldOverride(clipSecretId))
@@ -661,7 +661,7 @@ class TeamDispatchLogicTest {
                 syntheticBatchReceiptJson()
             }
             val ids = listOf(clipSecretId)
-            controller.loadInitial(ids)
+            controller.loadInitial(ids, preferredTeamId = teamAId)
             assertFalse(controller.tapShieldOverride(clipSecretId))
             if (operation == "dispatch.send") assertTrue(controller.tapShieldOverride(clipSecretId))
             val action = async {
@@ -670,7 +670,7 @@ class TeamDispatchLogicTest {
             }
             try {
                 withTimeout(5_000) { started.await() }
-                repeat(2) { controller.loadInitial(ids) }
+                repeat(2) { controller.loadInitial(ids, preferredTeamId = teamAId) }
                 assertEquals(1, reads)
                 assertTrue(controller.state.loading)
                 assertTrue(controller.state.clips.isEmpty())
@@ -710,7 +710,7 @@ class TeamDispatchLogicTest {
             }
             val controller = TeamDispatchController(TeamDispatchRepository(transport))
             val ids = listOf(clipCleanId)
-            val failure = runCatching { controller.loadInitial(ids) }.exceptionOrNull()
+            val failure = runCatching { controller.loadInitial(ids, preferredTeamId = teamAId) }.exceptionOrNull()
             assertTrue(interrupted, failure is CancellationException)
             with(controller.state) {
                 assertNull(loadError)
@@ -720,10 +720,34 @@ class TeamDispatchLogicTest {
                 assertFalse(loading || screening || receiptsLoading || historyLoading)
             }
             interrupt = false
-            controller.loadInitial(ids)
+            controller.loadInitial(ids, preferredTeamId = teamAId)
             assertEquals(ids.toSet(), controller.state.selectedSendClipIds)
             assertNotNull(controller.state.screenResult)
         }
+    }
+
+    @Test
+    fun choosingTheFirstTeamKeepsPreselectedClips() = runBlocking {
+        val controller = TeamDispatchController(TeamDispatchRepository(WorkspaceTransport { op, _ ->
+            when (op) {
+                "teams.list" -> syntheticTeamsJson()
+                "dispatch.clips" -> JSONObject()
+                    .put("local_user_id", selfUserId)
+                    .put("local_device_id", selfDeviceId)
+                    .put("clips", JSONArray().put(clipJson(clipCleanId)))
+                "dispatch.screen" -> syntheticScreenJson(includeSecret = false)
+                "dispatch.receipts" -> JSONObject().put("batches", JSONArray())
+                "dispatch.history" -> JSONObject().put("dispatches", JSONArray())
+                else -> error("Unexpected op $op")
+            }
+        }))
+        controller.loadInitial(listOf(clipCleanId))
+        assertNull(controller.state.activeTeam)
+        assertEquals(setOf(clipCleanId), controller.state.selectedSendClipIds)
+
+        controller.switchTeam(teamBId)
+        assertEquals(teamBId, controller.state.activeTeam?.id)
+        assertEquals(setOf(clipCleanId), controller.state.selectedSendClipIds)
     }
 
     @Test
@@ -743,7 +767,7 @@ class TeamDispatchLogicTest {
             }
         }
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
-        controller.loadInitial(listOf(clipCleanId))
+        controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId)
         controller.updateState { it.copy(
             sendNote = "Team A only",
             splitNotesByMember = mapOf(mayaUserId to "Synthetic note"),
@@ -752,7 +776,7 @@ class TeamDispatchLogicTest {
             overriddenClipIds = setOf(clipCleanId)
         ) }
         removed = true
-        repeat(2) { controller.loadInitial(listOf(clipCleanId)) }
+        repeat(2) { controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId) }
         val state = controller.state
         assertNull(state.activeTeam)
         assertNull(state.selectedTeamId)
@@ -788,7 +812,7 @@ class TeamDispatchLogicTest {
             }
         }
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
-        controller.loadInitial(listOf(clipCleanId, clipPersonalId))
+        controller.loadInitial(listOf(clipCleanId, clipPersonalId), preferredTeamId = teamAId)
         val routes = mapOf(clipCleanId to setOf(mayaUserId), clipPersonalId to setOf(mayaUserId))
         controller.updateState { it.copy(
             splitRoutesByClip = routes,
@@ -909,7 +933,7 @@ class TeamDispatchLogicTest {
         }
 
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
-        controller.loadInitial(emptyList())
+        controller.loadInitial(emptyList(), preferredTeamId = teamAId)
         assertEquals(1, controller.state.batches.size)
         assertEquals(1, controller.state.history.size)
         assertEquals(1, controller.state.history.first().items.size)
@@ -971,7 +995,7 @@ class TeamDispatchLogicTest {
                     else -> JSONObject().put("dispatches", JSONArray())
                 }
             }))
-            controller.loadInitial(listOf(clipCleanId))
+            controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId)
             val first = controller.submitTeamSend()
             assertTrue(first.isFailure)
             if (!receiptsFail) assertEquals(SEND_POSSIBLY_FOUND, controller.state.dispatchError)
@@ -1007,7 +1031,7 @@ class TeamDispatchLogicTest {
         }
 
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
-        controller.loadInitial(listOf(clipCleanId))
+        controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId)
         val res = controller.submitTeamSend()
 
         assertTrue(res.isFailure)

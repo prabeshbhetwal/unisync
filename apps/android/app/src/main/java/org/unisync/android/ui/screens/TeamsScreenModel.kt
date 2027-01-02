@@ -16,6 +16,9 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.theme.UniSyncPrefs
 
 private const val SELECTED_TEAM = "teams.selected"
+
+internal fun currentTeamId(context: android.content.Context): String? =
+    UniSyncPrefs.prefs(context).getString(SELECTED_TEAM, null)?.takeIf { it.isNotBlank() }
 private const val NEARBY_REQUEST = "teams.nearbyRequest"
 private const val NEARBY_WAITING = "teams.nearbyWaiting"
 
@@ -109,7 +112,7 @@ internal data class TeamFeedback(val success: Boolean, val text: String)
 /** Keeps native commands and their results across tab changes and activity recreation. */
 internal class TeamsScreenModel(application: Application) : AndroidViewModel(application) {
     private val prefs = UniSyncPrefs.prefs(application)
-    var selected by mutableStateOf(prefs.getString(SELECTED_TEAM, null).orEmpty())
+    var selected by mutableStateOf(currentTeamId(application).orEmpty())
         private set
     var busy by mutableStateOf(false)
         private set

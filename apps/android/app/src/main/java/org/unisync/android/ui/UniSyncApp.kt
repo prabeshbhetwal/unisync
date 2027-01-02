@@ -487,6 +487,7 @@ private fun MainScaffold(
     var pinnedOnly by rememberSaveable { mutableStateOf(false) }
     var selectedPeerId by rememberSaveable { mutableStateOf<String?>(null) }
     val peerId = selectedPeerId?.takeIf { id -> status?.peers?.any { it.deviceId == id } == true }
+    var transferHistoryRequested by rememberSaveable { mutableStateOf(false) }
     var pairingReturn by rememberSaveable { mutableStateOf<AppTab?>(null) }
     var filterOrdinal by rememberSaveable { mutableIntStateOf(ClipFilter.ALL.ordinal) }
     val filter = ClipFilter.entries[filterOrdinal.coerceIn(0, ClipFilter.entries.size - 1)]
@@ -991,7 +992,15 @@ private fun MainScaffold(
                         val workspace = page
                         if (workspace != null) {
                             // Several selected clips arrive as one comma-separated value.
-                            WorkspaceDetail(workspace, sourceId?.split(',').orEmpty(), actions, hideContent, { openDevices(tab) }) {
+                            WorkspaceDetail(
+                                workspace, sourceId?.split(',').orEmpty(), actions, hideContent, { openDevices(tab) },
+                                onOpenTransfers = {
+                                    transferHistoryRequested = true
+                                    page = null
+                                    sourceId = null
+                                    onTabChange(AppTab.SEND)
+                                }
+                            ) {
                                 page = null
                                 sourceId = null
                             }
@@ -1044,7 +1053,9 @@ private fun MainScaffold(
                                         status = status,
                                         actions = actions,
                                         onPairDevice = { openDevices(AppTab.SEND) },
-                                        listState = sendListState
+                                        listState = sendListState,
+                                        openHistory = transferHistoryRequested,
+                                        onHistoryOpened = { transferHistoryRequested = false }
                                     )
                                     AppTab.CIRCLE -> CircleScreen(
                                         status = status,
