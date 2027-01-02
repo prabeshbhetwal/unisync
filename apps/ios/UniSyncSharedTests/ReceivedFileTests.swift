@@ -20,6 +20,48 @@ final class ReceivedFileTests: XCTestCase {
         return profile
     }
 
+    func testIncomingCardsKeepSenderTextAndNativeNoticesVerbatim() {
+        func cardNote(_ status: String, _ note: String?, direction: String = "incoming") -> String? {
+            NativeFileTransfer(
+                transfer_id: "t", direction: direction, peer_device_id: "mac", peer_device_name: "Mac",
+                total_files: 1, completed_files: 0, total_bytes: 1, transferred_bytes: 0,
+                bytes_per_sec: 0, status: status, note: note
+            ).incomingNote
+        }
+
+        let multiline = "  First line\nSecond line\nRenamed paths include: draft.txt\nCreated separate folders: Docs  "
+        for status in ["offered", "completed"] {
+            XCTAssertEqual(cardNote(status, "For review"), "For review")
+            XCTAssertEqual(cardNote(status, multiline), multiline)
+            XCTAssertNil(cardNote(status, nil))
+            XCTAssertNil(cardNote(status, " \n "))
+            XCTAssertNil(cardNote(status, "\u{0}\u{1B}\u{200B}\u{202E}"))
+            XCTAssertEqual(cardNote(status, "A\u{0}\u{1B}\u{200B}\u{202E}B\r\n👩‍💻"), "AB\n👩‍💻")
+            XCTAssertNil(cardNote(status, "Outgoing", direction: "outgoing"))
+        }
+    }
+
+    func testNoteKeepsFlagTagsAndArabicMarksButSkipsInvisibleSenderBeforeNotice() {
+        func parts(_ note: String) -> [String] {
+            NativeFileTransfer(
+                transfer_id: "t", direction: "incoming", peer_device_id: "mac", peer_device_name: "Mac",
+                total_files: 1, completed_files: 0, total_bytes: 1, transferred_bytes: 0,
+                bytes_per_sec: 0, status: "offered", note: note
+            ).incomingNoteParts
+        }
+        for code in ["gbeng", "gbsct", "gbwls"] {
+            let tags = code.unicodeScalars.map { String(Unicode.Scalar(0xE0000 + $0.value)!) }.joined()
+            let flag = "\u{1F3F4}" + tags + "\u{E007F}"
+            XCTAssertEqual(parts(flag), [flag])
+        }
+        XCTAssertEqual(parts("\u{06DD}١\u{202E}"), ["\u{06DD}١"])
+        let notice = "Renamed paths include: draft.txt"
+        for invisible in ["\u{200D}", "\u{3164}"] {
+            XCTAssertEqual(parts(invisible), [])
+            XCTAssertEqual(parts(invisible + "\n" + notice), [notice])
+        }
+    }
+
     func testOnlyRegularFilesInsideTheReceivedFolderOpen() throws {
         let profile = try makeProfile("profile")
         let root = profile.appending(path: "received-files")

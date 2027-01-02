@@ -1,6 +1,8 @@
 package org.unisync.android.ui.screens
 
 import android.content.ActivityNotFoundException
+import android.icu.lang.UCharacter
+import android.icu.lang.UProperty
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,8 +26,10 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -49,6 +53,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -70,13 +77,12 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.components.LocalDockInset
 import org.unisync.android.ui.components.ConfirmDialog
 import org.unisync.android.ui.components.PeerAvatarCircle
-import org.unisync.android.ui.components.SettingRow
 import org.unisync.android.ui.components.SettingsGroup
+import org.unisync.android.ui.components.SwitchRow
 import org.unisync.android.ui.components.TransportBadge
 import org.unisync.android.ui.components.UniSyncCard
 import org.unisync.android.ui.components.UniSyncIcons
 import org.unisync.android.ui.components.UniSyncPill
-import org.unisync.android.ui.components.UniSyncSwitch
 import org.unisync.android.ui.components.announced
 import org.unisync.android.ui.components.peerPlatformIcon
 import org.unisync.android.ui.components.uniSyncFieldColors
@@ -206,6 +212,16 @@ fun SendFilesScreen(
         model.send(context, uris, targets, note)
     }
 
+    LaunchedEffect(model.autoAcceptResult, prefs) {
+        val result = model.autoAcceptResult ?: return@LaunchedEffect
+        prefs.refreshAutoAcceptTransfers()
+        result.error?.let {
+            actions.rejectFeedback()
+            actions.message(it)
+        }
+        model.acknowledgeAutoAcceptResult()
+    }
+
     LaunchedEffect(model.feedback) {
         val feedback = model.feedback ?: return@LaunchedEffect
         feedback.retryIds?.let { ids ->
@@ -255,6 +271,17 @@ fun SendFilesScreen(
                     color = c.text.secondary,
                     modifier = Modifier.padding(top = 4.dp)
                 )
+                for (part in remember(t.direction, t.note) { t.incomingNoteParts() }) {
+                    Text(
+                        text = part,
+                        style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                        color = c.text.secondary,
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                            .heightIn(max = 96.dp)
+                            .verticalScroll(rememberScrollState())
+                            .semantics { contentDescription = "Note: $part" }
+                    )
+                }
                 if (t.status == "completed" && t.direction == "incoming") {
                     t.savedPaths.forEach { path ->
                         Text(
@@ -518,29 +545,16 @@ fun SendFilesScreen(
 
         item {
             SettingsGroup("Receiving", UniSyncIcons.TypeFolder) {
-                SettingRow(
+                SwitchRow(
                     title = "Automatically accept files from my devices",
                     subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         "Received files go to Downloads/UniSync."
                     } else {
                         "Receives files into UniSync. Use Save as to choose where to keep a copy."
                     },
-                    modifier = Modifier.toggleable(
-                        value = prefs.autoAcceptTransfers,
-                        role = Role.Switch,
-                        onValueChange = { enabled ->
-                            prefs.updateAutoAcceptTransfers(enabled)
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { UniSyncBridge.configureTransfers(enabled, downloadDir) }
-                            }
-                        }
-                    ),
-                    trailing = {
-                        UniSyncSwitch(
-                            checked = prefs.autoAcceptTransfers,
-                            onCheckedChange = null
-                        )
-                    }
+                    checked = prefs.autoAcceptTransfers,
+                    enabled = !model.configuringTransfers && model.autoAcceptResult == null,
+                    onCheckedChange = { enabled -> model.setAutoAccept(context, enabled, downloadDir) }
                 )
             }
         }
@@ -574,4 +588,28 @@ internal fun FileTransfer.statusLabel(): String = when (status) {
     "cancelled" -> "Cancelled"
     "failed" -> "Failed"
     else -> "Status unavailable"
+}
+
+// Keep line breaks, the Arabic end-of-ayah mark, joiners and emoji tag sequences.
+private val noteControls = Regex("""[\p{Cc}\p{Cf}&&[^\n\u06DD\u200C\u200D\x{E0020}-\x{E007F}]]""")
+
+private fun isVisibleNoteCodePoint(point: Int): Boolean =
+    !UCharacter.isUWhiteSpace(point) && !UCharacter.hasBinaryProperty(point, UProperty.DEFAULT_IGNORABLE_CODE_POINT) &&
+        java.lang.Character.getType(point) != java.lang.Character.NON_SPACING_MARK.toInt() &&
+        java.lang.Character.getType(point) != java.lang.Character.ENCLOSING_MARK.toInt()
+
+internal fun FileTransfer.incomingNoteParts(): List<String> {
+    if (direction != "incoming" || note == null) return emptyList()
+    var body = note.replace("\r\n", "\n").replace('\r', '\n').replace('\t', ' ').replace(noteControls, "")
+    val parts = mutableListOf<String>()
+    // Give each trailing engine notice its own bounded area, even after a very long sender note.
+    for (prefix in listOf("Created separate folders: ", "Renamed paths include: ")) {
+        val last = body.substringAfterLast('\n')
+        if (last.startsWith(prefix)) {
+            parts.add(0, last)
+            body = body.substringBeforeLast('\n', "")
+        }
+    }
+    if (body.codePoints().anyMatch(::isVisibleNoteCodePoint)) parts.add(0, body)
+    return parts
 }

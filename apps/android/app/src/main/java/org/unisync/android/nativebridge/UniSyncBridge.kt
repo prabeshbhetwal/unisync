@@ -219,6 +219,9 @@ object UniSyncBridge {
     @Volatile
     internal var workspaceInvokerForTesting: ((String, String) -> String)? = null
 
+    @Volatile
+    internal var transferListForTesting: String? = null
+
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val statusRefreshLock = Any()
     private var pendingStatusRefresh: Job? = null
@@ -241,6 +244,7 @@ object UniSyncBridge {
 
     internal fun resetTestingHooks() {
         workspaceInvokerForTesting = null
+        transferListForTesting = null
     }
 
     internal fun dispatchRemotePasteJson(itemJson: String): Boolean = runCatching {
@@ -700,9 +704,11 @@ object UniSyncBridge {
     }
 
     fun listTransfers(): List<FileTransfer> {
-        // Cleanup must distinguish an unavailable engine from a successful empty snapshot.
-        check(libraryLoaded) { "Transfer engine unavailable" }
-        val resp = JSONObject(nativeListTransfers())
+        val resp = JSONObject(transferListForTesting ?: run {
+            // Cleanup must distinguish an unavailable engine from a successful empty snapshot.
+            check(libraryLoaded) { "Transfer engine unavailable" }
+            nativeListTransfers()
+        })
         check(resp.optBoolean("ok")) { "Transfer list unavailable" }
         val arr = resp.getJSONArray("data")
         return (0 until arr.length()).map { i ->
@@ -720,7 +726,7 @@ object UniSyncBridge {
                 bytesPerSec = o.optLong("bytes_per_sec"),
                 status = o.optString("status"),
                 currentFile = o.optString("current_file").takeIf { it.isNotEmpty() && it != "null" },
-                note = o.optString("note").takeIf { it.isNotEmpty() && it != "null" },
+                note = o.opt("note") as? String,
                 error = o.optString("error").takeIf { it.isNotEmpty() && it != "null" },
                 savedPaths = (0 until paths.length()).map { paths.getString(it) },
                 needsSources = o.optBoolean("needs_sources", false)
