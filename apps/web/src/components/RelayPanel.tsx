@@ -106,7 +106,15 @@ export function RelayPanel({
       localStorage.setItem("unisync.relay.url", s.base);
       localStorage.setItem("unisync.relay.tag", s.tag);
       localStorage.setItem("unisync.relay.epoch", String(s.epoch));
-      setShareLink(makeRelayLink({ ...setup, base: s.base }));
+      setShareLink(
+        makeRelayLink({
+          ...setup,
+          base: s.base,
+          tag: s.tag,
+          secret: setup.secret.trim(),
+          epoch: String(s.epoch),
+        }),
+      );
       onConnect(s);
       auth("");
       key("");

@@ -1297,7 +1297,7 @@ export default function App() {
 
   eventHandlersRef.current = {
     paste(e: ClipboardEvent) {
-      if (editable(e.target) || welcome || confirmRemove || drawerOpen || !e.clipboardData)
+      if (editable(e.target) || welcome || confirmRemove || confirmClearAll || drawerOpen || !e.clipboardData)
         return;
       const clips = transferred(e.clipboardData, captureSpace);
       if (clips.length) {
@@ -1307,7 +1307,7 @@ export default function App() {
     },
     key(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
-      if (welcome || confirmRemove || drawerOpen || e.defaultPrevented) return;
+      if (welcome || confirmRemove || confirmClearAll || drawerOpen || e.defaultPrevented) return;
       if (
         (mod && e.key.toLowerCase() === "k") ||
         (e.key === "/" && !editable(e.target))

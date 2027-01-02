@@ -46,7 +46,8 @@ describe("PRO-239 Web UX regressions", () => {
     const app = read("App.tsx");
     expect(relayPanel).toContain('showJoinLink ? "text" : "password"');
     expect(relayPanel).toContain('showJoinLink ? "Hide setup link" : "Show setup link"');
-    expect(relayPanel).toContain("setShareLink(makeRelayLink({ ...setup, base: s.base }));");
+    expect(relayPanel).toContain("secret: setup.secret.trim()");
+    expect(relayPanel).toContain("tag: s.tag");
     expect(relayPanel).toContain("Browser-only sync");
     expect(app).toContain("desktop\n          and phone apps don&apos;t sync with this web page yet");
   });
@@ -65,6 +66,7 @@ describe("PRO-239 Web UX regressions", () => {
     expect(app).toContain("Back to Clips");
     expect(app).toContain("Delete saved clips");
     expect(app).toContain("Delete all clips saved in this browser?");
+    expect(app).toContain("welcome || confirmRemove || confirmClearAll || drawerOpen");
   });
 
   test("[PRO-234] Capture button displays the target Space beside Capture", () => {
