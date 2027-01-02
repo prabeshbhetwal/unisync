@@ -9,6 +9,7 @@ import App from "../src/App";
 import { ClipRow } from "../src/ClipRow";
 import { DEFAULT_OTP_CONFIG } from "../src/smart";
 import { TeamDispatchStudio } from "../src/TeamDispatchStudio";
+import { TeamCircleModal } from "../src/TeamPopover";
 import type {
   PasteItemDto,
   PeerDto,
@@ -678,4 +679,38 @@ test("[22 + Send to] Detail pane keeps Send to heading above Your devices and Te
 
   const teammatePills = [...teammatesGroup!.querySelectorAll("button.qb-pill")].map((b) => b.textContent?.trim());
   expect(teammatePills).toEqual(["Alex", "Bo", "Send to team…"]);
+});
+
+test("[TeamCircleModal] changing initialTab while open clears join draft and error", async () => {
+  replies.join_team_circle_code = () => {
+    throw new Error("Couldn't join.");
+  };
+  const modalProps = {
+    open: true,
+    nearby: [],
+    onRefreshNearby: async () => {},
+    circles: [],
+    activeCircleId: null,
+    onClose: mock(() => {}),
+    onCircleCreatedOrJoined: mock(() => {}),
+    notify: mock(() => {}),
+  };
+
+  await mount(<TeamCircleModal {...modalProps} initialTab="join" />);
+  const codeInput = document.querySelector<HTMLInputElement>('input[aria-label="Team invite code or link"]')!;
+  expect(codeInput).not.toBeNull();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(codeInput, "BAD999");
+    codeInput.dispatchEvent(new win.Event("input", { bubbles: true }));
+  });
+  await clickButton("Join");
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t join.");
+
+  // Switch initialTab while the dialog stays open (e.g. "Invite to Teams instead" from incoming pairing prompt).
+  await mount(<TeamCircleModal {...modalProps} initialTab="create" />);
+  expect(document.querySelector('[role="alert"]')?.textContent ?? null).toBeNull();
+
+  await clickButton("Join a team");
+  const clearedInput = document.querySelector<HTMLInputElement>('input[aria-label="Team invite code or link"]')!;
+  expect(clearedInput.value).toBe("");
 });

@@ -209,10 +209,8 @@ export function TeamCircleModal({
     setPrevOpen(true);
     setPrevInitialTab(initialTab);
     if (tab !== targetTab) setTab(targetTab);
-    if (!prevOpen) {
-      setJoinCode("");
-      setError("");
-    }
+    setJoinCode("");
+    setError("");
   } else if (!open && prevOpen) {
     setPrevOpen(false);
   }
