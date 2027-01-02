@@ -26,6 +26,7 @@ import org.unisync.android.clipboard.canAutoCaptureOnFocus
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.otp.OtpNotificationManager
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.screens.TeamsScreenModel
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncTheme
 import org.unisync.android.ui.theme.rememberUniSyncPrefsState
@@ -36,6 +37,7 @@ import org.unisync.android.ui.theme.resolveDarkTheme
  * `ui/components` and `ui/state` packages; the theme in `ui/theme` (Encrypted Precision, DESIGN.md §10).
  */
 class MainActivity : ComponentActivity() {
+    private val teams by viewModels<TeamsScreenModel>()
     private var profileReady by mutableStateOf(false)
     private var requestedTab by mutableStateOf<String?>(null)
     private var requestedCodeId by mutableStateOf<String?>(null)
@@ -48,6 +50,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val systemDark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
             Configuration.UI_MODE_NIGHT_YES
+        if (savedInstanceState == null) teams.receiveInviteIntent(intent, ignoreHistory = true)
         val initialCanvas = UniSyncPrefs.resolveColors(this, systemDark).surface.canvas
         window.setBackgroundDrawable(ColorDrawable(initialCanvas.toArgb()))
         requestedTab = if (savedInstanceState == null) {
@@ -80,6 +83,7 @@ class MainActivity : ComponentActivity() {
                     AndroidMigrationScreen(
                         model = migration,
                         onReady = {
+                            teams.clearJoin()
                             showMigration = false
                             prefs.updateOnboardingDone(true)
                             startProfile(justSetUp = true)
@@ -121,6 +125,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        teams.receiveInviteIntent(intent, ignoreHistory = false)
         extractOpenTab(intent, ignoreLaunchedFromHistory = false)?.let { tab ->
             requestedCodeId = extractOpenCodeId(intent, tab)
             requestedTab = tab

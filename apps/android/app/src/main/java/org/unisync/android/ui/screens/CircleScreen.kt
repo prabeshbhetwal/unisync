@@ -85,6 +85,7 @@ fun CircleScreen(
     listState: LazyListState = rememberLazyListState(),
     openScanner: Boolean = false,
     onScannerOpened: () -> Unit = {},
+    onJoinTeam: () -> Unit = {},
     onBack: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
@@ -193,6 +194,10 @@ fun CircleScreen(
             TextButton(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) { Text("Back") }
         }
         item(key = "nearby-heading") {
+            Text("Only pair devices you own")
+            TextButton(onClick = onJoinTeam, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Join a team")
+            }
             Text("Nearby on this network", Modifier.asHeading(), style = MaterialTheme.typography.titleMedium)
         }
         if (nearby.isEmpty()) {
