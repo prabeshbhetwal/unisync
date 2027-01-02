@@ -2,14 +2,17 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { captureDisplaySpace, inferBrowserSpace } from "../clipboard.js";
 
-const extRoot = join(new URL("../", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+const extRoot = fileURLToPath(new URL("../", import.meta.url));
 const read = (rel) => readFileSync(join(extRoot, rel), "utf8");
 
 describe("PRO-239 Browser Extension UX regressions", () => {
-  test("[#7] Extension desktop setup guide names Settings -> Devices and transfers -> Browser extension -> Connect browsers", () => {
+  test("the setup guide gives the connection path on current and older desktop builds", () => {
     const optionsHtml = read("options.html");
     assert.match(optionsHtml, /Settings → Devices and transfers/);
+    assert.match(optionsHtml, /Settings → Verification codes → Browser extension/);
     assert.match(optionsHtml, /Browser extension/);
     assert.match(optionsHtml, /Connect browsers/);
     assert.doesNotMatch(optionsHtml, /Place it beside the desktop app or on your PATH/);
@@ -26,9 +29,9 @@ describe("PRO-239 Browser Extension UX regressions", () => {
     const popupJs = read("popup.js");
     const ipcRs = readFileSync(join(extRoot, "../../crates/unisync-cli/src/ipc.rs"), "utf8");
 
-    assert.match(ipcRs, /"spaces_enabled": engine\.spaces_enabled\(\)/);
+    assert.match(ipcRs, /"spaces_enabled": spaces\.enabled/);
     assert.match(bgJs, /desktopSpacesEnabled/);
-    assert.match(bgJs, /reply\.data\?\.status\?\.spaces_enabled/);
+    assert.match(bgJs, /status\?\.spaces_enabled/);
     assert.match(popupJs, /function spacesVisible\(\)/);
     assert.match(popupJs, /bar\.hidden = !showSpaces/);
     assert.match(popupJs, /Manage pin, Space, and delete in UniSync Desktop/);
@@ -46,11 +49,13 @@ describe("PRO-239 Browser Extension UX regressions", () => {
     assert.match(optionsJs, /Could not load verification code settings/);
   });
 
-  test("[PRO-234] Capture button displays target Space badge beside Capture", () => {
-    const popupHtml = read("popup.html");
-    const popupJs = read("popup.js");
-    assert.match(popupHtml, /id="capture-space-badge"/);
-    assert.match(popupJs, /Capture clipboard to \$\{targetSpaceLabel\}/);
-    assert.match(popupJs, /captureBadge\.textContent = targetSpaceLabel/);
+  test("capture previews use Work Safe and leave desktop automatic routing to Desktop", () => {
+    const explicit = { explicitSpace: "personal", inferredSpace: "personal" };
+    assert.equal(captureDisplaySpace({ ...explicit, linked: true, desktopWorkSafe: true }), "work");
+    assert.equal(captureDisplaySpace({ ...explicit, linked: true, desktopWorkSafe: false }), "personal");
+    assert.equal(captureDisplaySpace({ ...explicit, linked: true, desktopWorkSafe: null }), "auto");
+    const inferredSpace = inferBrowserSpace({ browserProfileHint: "Work Profile" });
+    assert.equal(captureDisplaySpace({ linked: true, desktopWorkSafe: false, inferredSpace }), "auto");
+    assert.equal(captureDisplaySpace({ linked: false, inferredSpace }), "work");
   });
 });

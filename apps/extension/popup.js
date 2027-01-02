@@ -1,6 +1,7 @@
 const extension = globalThis.browser ?? globalThis.chrome;
 import {
   bytes,
+  captureDisplaySpace,
   classify,
   classifySmartLens,
   clipHeadline,
@@ -84,6 +85,7 @@ let filter = "all",
   receiptOpenId = "",
   linked = false,
   desktopSpacesEnabled = null,
+  desktopWorkSafe = null,
   hadActiveUndo = false,
   otpSettings = {
     enabled: true,
@@ -254,19 +256,20 @@ function renderSpaceBar() {
     );
   }
   const ctx = resolveCaptureContext();
-  const targetSpaceLabel = ctx.inferredSpace === "work" ? "Work" : "Personal";
+  const targetSpace = captureDisplaySpace({ ...ctx, linked, desktopWorkSafe });
+  const targetSpaceLabel = { personal: "Personal", work: "Work", auto: "Auto" }[targetSpace];
   const captureBtn = $("capture");
   const captureBadge = $("capture-space-badge");
   if (captureBadge) {
     captureBadge.hidden = !showSpaces;
     captureBadge.textContent = targetSpaceLabel;
-    captureBadge.classList.toggle("is-work", ctx.inferredSpace === "work");
-    captureBadge.classList.toggle("is-personal", ctx.inferredSpace !== "work");
+    captureBadge.classList.toggle("is-work", targetSpace === "work");
+    captureBadge.classList.toggle("is-personal", targetSpace === "personal");
   }
   if (captureBtn) {
-    const captureLabel = showSpaces
-      ? `Capture clipboard to ${targetSpaceLabel}`
-      : "Capture clipboard";
+    const captureLabel = !showSpaces ? "Capture clipboard" : targetSpace === "auto"
+      ? "Capture clipboard using desktop routing"
+      : `Capture clipboard to ${targetSpaceLabel}`;
     captureBtn.title = captureLabel;
     captureBtn.setAttribute("aria-label", captureLabel);
   }
@@ -415,8 +418,7 @@ async function refreshDesktopOtps(force = false) {
     if (request !== desktopOtpRequest) return;
     if (res?.settings) otpSettings = { ...otpSettings, ...res.settings };
     if (typeof res?.desktopActive === "boolean" && res.desktopActive !== linked) {
-      linked = res.desktopActive;
-      status();
+      updateDesktopConnection(res);
     }
     desktopOtps = Array.isArray(res?.items) ? res.items.filter((i) => i.fromDesktop) : [];
     reconcileDesktopOtps();
@@ -518,6 +520,13 @@ function status() {
   $("status").textContent = linked ? "Desktop connected" : navigator.onLine ? "This browser" : "Offline";
   $("status").classList.toggle("linked", linked);
   $("host-notice").hidden = linked;
+}
+function updateDesktopConnection(probe) {
+  linked = Boolean(probe?.desktopActive);
+  desktopSpacesEnabled = linked ? probe.desktopSpacesEnabled ?? null : null;
+  desktopWorkSafe = linked ? probe.desktopWorkSafe ?? null : null;
+  status();
+  renderSpaceBar();
 }
 window.addEventListener("offline", status);
 window.addEventListener("online", status);
@@ -1449,12 +1458,10 @@ $("capture").onclick = guard(async () => {
   const detectedDomain = await detectActiveTabDomain();
   if (detectedDomain) {
     activeTabDomain = detectedDomain;
-    renderSpaceBar();
   }
+  const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP", force: linked });
+  updateDesktopConnection(probeRes);
   const ctx = resolveCaptureContext();
-  const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
-  linked = Boolean(probeRes?.desktopActive);
-  status();
   if (linked) {
     let clipboardText = "";
     try {
@@ -1474,7 +1481,10 @@ $("capture").onclick = guard(async () => {
       });
       if (copyRes?.handled) {
         await Promise.all([refreshDesktopOtps(true), refreshDesktopClips(false)]);
-        toast("Captured to UniSync Desktop");
+        const savedSpace = normalizeSpace(copyRes.data?.space, "");
+        toast(savedSpace && spacesVisible()
+          ? `Captured in ${savedSpace === "work" ? "Work" : "Personal"} Space on Desktop`
+          : "Captured to UniSync Desktop");
         return;
       }
     }
@@ -1732,27 +1742,9 @@ void guard(async () => {
     spaceFilter = normalizeSpaceFilter(spaceSettings.spaceFilter);
   }
   activeTabDomain = directDomain || spaceRes?.tab_domain || "";
-  renderSpaceBar();
-
   const state = await message("GET_STATE");
-
-  linked = Boolean(state?.desktopActive);
-  if (typeof state?.desktopSpacesEnabled === "boolean") {
-    desktopSpacesEnabled = state.desktopSpacesEnabled;
-  } else if (!linked) {
-    desktopSpacesEnabled = null;
-  }
-  status();
-  renderSpaceBar();
-  const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
-  linked = Boolean(probeRes?.desktopActive);
-  if (typeof probeRes?.desktopSpacesEnabled === "boolean") {
-    desktopSpacesEnabled = probeRes.desktopSpacesEnabled;
-  } else if (!linked) {
-    desktopSpacesEnabled = null;
-  }
-  status();
-  renderSpaceBar();
+  const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP", force: state.desktopActive });
+  updateDesktopConnection(probeRes);
   render();
   await Promise.all([refreshDesktopOtps(linked), refreshDesktopClips(false)]);
 })();

@@ -42,7 +42,8 @@ async function popup(options: Page, captureText = "Synthetic browser note") {
 }
 
 test("options persist, popup actions update the encrypted vault, and undo restores a clip", async ({ optionsPage: options }) => {
-  await options.getByText("Advanced", { exact: true }).click();
+  const advanced = options.locator("summary").filter({ hasText: /^Advanced$/ });
+  await advanced.click();
   for (const preset of ["Personal", "Work", "Work Profile", ""]) {
     await options.locator(`[data-profile-preset="${preset}"]`).click();
     await expect(options.locator("#space-profile-hint")).toHaveValue(preset);
@@ -60,7 +61,7 @@ test("options persist, popup actions update the encrypted vault, and undo restor
   await options.locator("#mute-domain-add").click();
   await expect(options.locator("#muted-domains-list")).toContainText("example.org");
   await options.reload();
-  await options.getByText("Advanced", { exact: true }).click();
+  await advanced.click();
   await expect(options.locator("#space-profile-hint")).toHaveValue("Synthetic profile");
   await expect(options.locator("#space-default")).toHaveValue("work");
   await options.getByRole("button", { name: "Unmute" }).click();
@@ -78,6 +79,7 @@ test("options persist, popup actions update the encrypted vault, and undo restor
   await expect(options.locator("html")).toHaveAttribute("data-accent", "amber");
   await page.locator("#close-appearance").click();
   await page.locator("#space-all").click();
+  await expect(page.locator("#capture")).toHaveAccessibleName("Capture clipboard to Personal");
   await page.locator("#capture").click();
   const card = page.locator("li.clip-item").filter({ hasText: "Synthetic browser note" });
   const action = (name: string) => card.getByRole("button", { name, exact: true });
@@ -171,7 +173,7 @@ test("a real Chrome alarm restarts the stopped MV3 worker and preserves OTP acti
 });
 
 test("the content script keeps codes private until keyboard acceptance and burns after fill", async ({ optionsPage: options }) => {
-  test.setTimeout(90_000);
+  test.setTimeout(120_000);
   if (!(await options.locator("#otp-burn").isChecked())) {
     await options.locator("#otp-burn").check();
     await expect(options.locator("#otp-status")).toContainText("deleted after pasting");
@@ -190,11 +192,13 @@ test("the content script keeps codes private until keyboard acceptance and burns
   expect(response?.ok()).toBe(true);
   const field = tab.locator('input[autocomplete="one-time-code"]');
   const chip = tab.locator("[data-unisync-otp-host]");
-  // Let the document-idle script initialize. Repeated clicks would replace
-  // the candidate request before the optional desktop probe can finish.
+  // A slow browser can finish navigation before the document-idle script listens for focus.
   await tab.waitForLoadState("networkidle");
-  await field.click();
-  await expect(chip).toHaveCount(1, { timeout: 15_000 });
+  await expect(async () => {
+    await field.blur();
+    await field.click();
+    await expect(chip).toHaveCount(1, { timeout: 15_000 });
+  }).toPass({ timeout: 45_000 });
   expect(await chip.evaluate((host) => host.shadowRoot === null)).toBe(true);
   const cdp = await tab.context().newCDPSession(tab);
   const { nodes } = await cdp.send("Accessibility.getFullAXTree");

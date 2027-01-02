@@ -26,6 +26,7 @@ const DEFAULT_SPACE_SETTINGS = Object.freeze({
 
 let activeHost;
 let desktopSpacesEnabled = null;
+let desktopWorkSafe = null;
 let lastProbeAt = 0;
 let queue = Promise.resolve();
 let vaultKeyPromise;
@@ -730,7 +731,7 @@ function native(host, message, timeoutMs = 900) {
 
 async function readCachedProbe() {
   if (Date.now() - lastProbeAt < PROBE_TTL_MS && lastProbeAt > 0) {
-    return { activeHost, fresh: true };
+    return { activeHost, desktopSpacesEnabled, desktopWorkSafe, fresh: true };
   }
   try {
     if (extension.storage?.session) {
@@ -742,26 +743,29 @@ async function readCachedProbe() {
           typeof cached.desktopSpacesEnabled === "boolean"
             ? cached.desktopSpacesEnabled
             : null;
+        desktopWorkSafe = typeof cached.desktopWorkSafe === "boolean" ? cached.desktopWorkSafe : null;
         lastProbeAt = cached.checkedAt;
-        return { activeHost, desktopSpacesEnabled, fresh: true };
+        return { activeHost, desktopSpacesEnabled, desktopWorkSafe, fresh: true };
       }
     }
   } catch {
     /* session storage optional */
   }
-  return { activeHost: undefined, desktopSpacesEnabled: null, fresh: false };
+  return { activeHost: undefined, desktopSpacesEnabled: null, desktopWorkSafe: null, fresh: false };
 }
 
-async function saveCachedProbe(host, spacesEnabled = null) {
+async function saveCachedProbe(host, status) {
   activeHost = host || undefined;
-  desktopSpacesEnabled = typeof spacesEnabled === "boolean" ? spacesEnabled : null;
+  desktopSpacesEnabled = typeof status?.spaces_enabled === "boolean" ? status.spaces_enabled : null;
+  desktopWorkSafe = typeof status?.work_safe === "boolean" ? status.work_safe : null;
   lastProbeAt = Date.now();
+  const spaces = { desktopSpacesEnabled, desktopWorkSafe };
   try {
     if (extension.storage?.session) {
       await extension.storage.session.set({
         unisync_desktop_probe: {
           activeHost: activeHost || null,
-          desktopSpacesEnabled,
+          ...spaces,
           checkedAt: lastProbeAt,
         },
       });
@@ -769,11 +773,13 @@ async function saveCachedProbe(host, spacesEnabled = null) {
   } catch {
     /* session storage optional */
   }
+  return spaces;
 }
 
 async function clearCachedProbe() {
   activeHost = undefined;
   desktopSpacesEnabled = null;
+  desktopWorkSafe = null;
   lastProbeAt = 0;
   try {
     if (extension.storage?.session) {
@@ -793,6 +799,7 @@ async function probe(force = false) {
         ok: true,
         desktopActive: Boolean(cached.activeHost),
         desktopSpacesEnabled: cached.desktopSpacesEnabled,
+        desktopWorkSafe: cached.desktopWorkSafe,
         hostProblem: hostProblem || "",
       };
     }
@@ -800,15 +807,11 @@ async function probe(force = false) {
   const reply = await native(NATIVE_HOST, { op: "ping", type: "ping" });
   // The host answers even when UniSync is closed; only desktop_active says it is running.
   const running = reply?.ok === true && reply.data?.desktop_active === true;
-  const spacesFlag =
-    running && typeof reply.data?.status?.spaces_enabled === "boolean"
-      ? reply.data.status.spaces_enabled
-      : null;
-  await saveCachedProbe(running ? NATIVE_HOST : undefined, spacesFlag);
+  const spaces = await saveCachedProbe(running ? NATIVE_HOST : undefined, running ? reply.data.status : undefined);
   return {
     ok: true,
     desktopActive: running,
-    desktopSpacesEnabled: spacesFlag,
+    ...spaces,
     hostProblem: hostProblem || "",
   };
 }
@@ -1385,6 +1388,7 @@ async function dispatchVault(msg) {
     handledLocal,
     desktopActive: Boolean(cachedProbe.activeHost),
     desktopSpacesEnabled: cachedProbe.desktopSpacesEnabled,
+    desktopWorkSafe: cachedProbe.desktopWorkSafe,
     version: extension.runtime.getManifest().version,
     lastUpdateCheck: extra.unisync_last_update_check || null,
   };

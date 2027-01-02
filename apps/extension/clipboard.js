@@ -148,6 +148,14 @@ export function inferBrowserSpace({ explicitSpace, defaultSpace, browserProfileH
     }
     return "personal";
 }
+export function captureDisplaySpace({ linked, desktopWorkSafe, explicitSpace, inferredSpace }) {
+    if (!linked)
+        return inferredSpace;
+    if (desktopWorkSafe === true)
+        return "work";
+    // Desktop rules can resolve an automatic capture after seeing the clip.
+    return desktopWorkSafe === false && explicitSpace ? explicitSpace : "auto";
+}
 export function buildNativeCopyMessage({ text, browserProfileHint, browser_profile_hint, tabDomain, tab_domain, space } = {}) {
     const payload = {
         op: "copy",
