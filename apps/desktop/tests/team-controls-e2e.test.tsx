@@ -326,7 +326,11 @@ test("Team Inbox hides private previews until reveal and dispatches copy, save a
   await mount(<TeamInbox bundles={[bundle]} spacesEnabled defaultPromoteSpace="work" onRefreshInbox={refresh} onRefreshHistory={history} onBackToMyClips={mock()} notify={mock()} />);
   const list = document.querySelector('[role="list"][aria-label="Clips from Alex"]');
   expect(list?.querySelectorAll('[role="listitem"]')).toHaveLength(1);
-  expect(list?.parentElement?.textContent).toContain("Unread");
+  const unsavedBadge = list?.parentElement?.querySelector<HTMLElement>(".inbox-unsaved-badge");
+  expect(unsavedBadge?.textContent).toBe("Not saved");
+  expect(unsavedBadge?.closest(".trunc")).toBeNull();
+  expect(unsavedBadge?.style.flexShrink).toBe("0");
+  expect(list?.parentElement?.textContent).not.toContain("Unread");
   expect(document.body.textContent).not.toContain("private text");
   expect(button("Save all to Work").disabled).toBe(true);
   await click("Reveal item");

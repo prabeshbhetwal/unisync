@@ -521,7 +521,7 @@ test("[PRO-239 #8] CopiedStack ignores Cmd+` on macOS and responds to Ctrl+`", a
   }
 });
 
-test("[PRO-239 #14 & #21] Rendered QuickShelf hit targets measure >=24px with unchanged visual size and no OTP jargon", async () => {
+test("[PRO-239 #14 & #21] QuickShelf renders compact hit-target controls backed by >=24px CSS rules and removes OTP jargon", async () => {
   const css = readFileSync(resolve(import.meta.dir, "../src/styles.css"), "utf8");
   const styleEl = document.createElement("style");
   styleEl.textContent = css;
@@ -630,13 +630,13 @@ test("[PRO-239 #14 & #21] Rendered QuickShelf hit targets measure >=24px with un
     return [v, h];
   };
 
-  // Rendered Quick Shelf checkbox & preview button preserve compact visual size while hitting >=24x24
+  // Rendered Quick Shelf checkbox & preview button keep compact computed visual size while ::after hit-box expands to >=24x24
   const ordChk = document.querySelector<HTMLElement>(".qs-ord-chk");
   expect(ordChk).not.toBeNull();
-  const ordBlock = ruleBlock(".qs-ord-chk");
-  const ordW = pxVal(ordBlock, "width");
-  const ordH = pxVal(ordBlock, "height");
-  const ordBorder = borderWidth(ordBlock);
+  const ordStyle = win.getComputedStyle(ordChk!);
+  const ordW = parseFloat(ordStyle.width) || pxVal(ruleBlock(".qs-ord-chk"), "width");
+  const ordH = parseFloat(ordStyle.height) || pxVal(ruleBlock(".qs-ord-chk"), "height");
+  const ordBorder = parseFloat(ordStyle.borderTopWidth) || borderWidth(ruleBlock(".qs-ord-chk"));
   const [ordInsetV, ordInsetH] = afterInset(".qs-ord-chk");
   expect(ordW).toBe(18);
   expect(ordH).toBe(18);
@@ -645,22 +645,25 @@ test("[PRO-239 #14 & #21] Rendered QuickShelf hit targets measure >=24px with un
 
   const previewBtn = document.querySelector<HTMLButtonElement>(".qs-preview-btn");
   expect(previewBtn).not.toBeNull();
-  const prevBlock = ruleBlock(".qs-preview-btn");
+  const prevStyle = win.getComputedStyle(previewBtn!);
+  const prevW = parseFloat(prevStyle.width) || pxVal(ruleBlock(".qs-preview-btn"), "width");
+  const prevH = parseFloat(prevStyle.height) || pxVal(ruleBlock(".qs-preview-btn"), "height");
   const [prevInsetV, prevInsetH] = afterInset(".qs-preview-btn");
-  expect(pxVal(prevBlock, "width")).toBe(18);
-  expect(pxVal(prevBlock, "height")).toBe(18);
-  expect(pxVal(prevBlock, "width") + 2 * prevInsetH).toBeGreaterThanOrEqual(24);
-  expect(pxVal(prevBlock, "height") + 2 * prevInsetV).toBeGreaterThanOrEqual(24);
+  expect(prevW).toBe(18);
+  expect(prevH).toBe(18);
+  expect(prevW + 2 * prevInsetH).toBeGreaterThanOrEqual(24);
+  expect(prevH + 2 * prevInsetV).toBeGreaterThanOrEqual(24);
 
   // Switch to Team tab and verify rendered Save button keeps visual height 18px with >=24px hit height
   const teamTab = document.querySelector<HTMLButtonElement>('button[aria-label*="Team Inbox"]')!;
   await act(async () => teamTab.click());
   const teamSaveBtn = document.querySelector<HTMLButtonElement>(".qs-team-save-btn");
   expect(teamSaveBtn).not.toBeNull();
-  const saveBlock = ruleBlock(".qs-team-save-btn");
+  const saveStyle = win.getComputedStyle(teamSaveBtn!);
+  const saveH = parseFloat(saveStyle.height) || pxVal(ruleBlock(".qs-team-save-btn"), "height");
   const [saveInsetV] = afterInset(".qs-team-save-btn");
-  expect(pxVal(saveBlock, "height")).toBe(18);
-  expect(pxVal(saveBlock, "height") - 2 + 2 * saveInsetV).toBeGreaterThanOrEqual(24);
+  expect(saveH).toBe(18);
+  expect(saveH - 2 + 2 * saveInsetV).toBeGreaterThanOrEqual(24);
 
   // Row checkbox visual 16x16 with >=24x24 clickable area
   const rowBlock = ruleBlock(".row-chk");

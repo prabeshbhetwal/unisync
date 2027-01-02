@@ -461,10 +461,35 @@ export function TeamInbox({
                     {allSaved ? "All saved" : saveDestination ? `Save all to ${saveDestination}` : "Save all"}
                   </button>
                 </div>
-                <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                  {bundle.team_circle_name} · {bundle.items.length} {bundle.items.length === 1 ? "item" : "items"}
-                  {bundle.unread && <> · <span className="dot cyan" aria-hidden="true" /> Unread</>}
-                  {bundle.note && !concealed ? ` · "${bundle.note}"` : ""}
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    fontSize: 12,
+                    color: "var(--ink-3)",
+                  }}
+                >
+                  <span className="trunc" style={{ minWidth: 0 }}>
+                    {bundle.team_circle_name} · {bundle.items.length} {bundle.items.length === 1 ? "item" : "items"}
+                    {bundle.note && !concealed ? ` · "${bundle.note}"` : ""}
+                  </span>
+                  {!allSaved && (
+                    <span
+                      className="inbox-unsaved-badge"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        flexShrink: 0,
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <span className="dot cyan" aria-hidden="true" />
+                      <span>Not saved</span>
+                    </span>
+                  )}
                 </div>
                 <div role="list" aria-label={`Clips from ${bundle.sender_display_name}`} style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 2 }}>
                   {bundle.items.map(it => {
