@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
 import { act, type ReactNode } from "react";
@@ -41,6 +43,12 @@ const secondWorkClip: PasteItemDto = {
   ...workClip,
   id: "00000000-0000-4000-8000-000000000011",
   preview_text: "Design handoff checklist",
+};
+
+const thirdWorkClip: PasteItemDto = {
+  ...workClip,
+  id: "00000000-0000-4000-8000-000000000012",
+  preview_text: "Release notes draft",
 };
 
 const onlinePeer: PeerDto = {
@@ -99,6 +107,7 @@ let win: Window;
 let root: Root;
 let calls: Array<{ cmd: string; args: unknown }>;
 let replies: Record<string, (args?: Record<string, unknown>) => unknown>;
+let timers: Map<number, { delay: number; fire: () => void }>;
 const originals = new Map<string, PropertyDescriptor | undefined>();
 
 function baseStatus(overrides: Record<string, unknown> = {}) {
@@ -143,6 +152,7 @@ beforeEach(async () => {
     document: win.document,
     localStorage: win.localStorage,
     HTMLElement: win.HTMLElement,
+    HTMLButtonElement: win.HTMLButtonElement,
     HTMLInputElement: win.HTMLInputElement,
     HTMLTextAreaElement: win.HTMLTextAreaElement,
     CustomEvent: win.CustomEvent,
@@ -153,6 +163,18 @@ beforeEach(async () => {
     originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
     Object.defineProperty(globalThis, name, { value, configurable: true });
   }
+  timers = new Map();
+  const realSetTimeout = win.setTimeout.bind(win);
+  const realClearTimeout = win.clearTimeout.bind(win);
+  let nextTimer = -1;
+  win.setTimeout = ((fn: () => void, delay: number) => {
+    if (delay < 5000 || !delay) return realSetTimeout(fn, delay);
+    timers.set(--nextTimer, { delay, fire: fn });
+    return nextTimer;
+  }) as typeof win.setTimeout;
+  win.clearTimeout = (id) => {
+    if (!timers.delete(Number(id))) realClearTimeout(id);
+  };
   calls = [];
   replies = {
     get_status: () => baseStatus(),
@@ -231,7 +253,7 @@ async function clickButton(label: string) {
   });
 }
 
-test("[4] Work Safe explains Both click and disables Move to Personal and Share once in detail pane", async () => {
+test("[4] Work Safe explains Both click, disables Move/Share controls, and refuses inside both handlers", async () => {
   replies.get_spaces_state = () => baseSpaces({ enabled: true, active_scope: "work", work_safe: true });
   await mount(<App />);
 
@@ -250,17 +272,30 @@ test("[4] Work Safe explains Both click and disables Move to Personal and Share 
   expect(shareOnceBtn.disabled).toBe(true);
   expect(shareOnceBtn.getAttribute("title")).toBe("Turn off Work Safe to share clips to Personal");
 
+  // Even if the React handlers are invoked directly while Work Safe is on, both refuse without calling IPC.
+  const invokeReactClick = (el: HTMLElement) => {
+    const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    expect(key).toBeTruthy();
+    const onClick = (el as unknown as Record<string, { onClick?: () => void }>)[key!]?.onClick;
+    expect(typeof onClick).toBe("function");
+    onClick!();
+  };
   await act(async () => {
-    moveBtn.click();
-    shareOnceBtn.click();
+    invokeReactClick(moveBtn);
   });
+  expect(document.body.textContent).toContain("Turn off Work Safe to move clips to Personal");
+  await act(async () => {
+    invokeReactClick(shareOnceBtn);
+  });
+  expect(document.body.textContent).toContain("Turn off Work Safe to share clips to Personal");
   expect(calls.some((c) => c.cmd === "set_clip_space" || c.cmd === "bridge_clip_once")).toBe(false);
 });
 
-test("[5] TeamDispatchStudio keeps Send enabled with ticked rows, labels tick workflow, and shows key hints", async () => {
+test("[5] TeamDispatchStudio sends captured plan with ticked rows, uses real focusable checkbox, resets Shift anchor, and masks overridden secrets", async () => {
   const plans: TeamDispatchPlanDto[] = [];
+  const allClips = [workClip, secondWorkClip, thirdWorkClip];
   replies.screen_items_shield = () => ({});
-  replies.get_item = (args) => [workClip, secondWorkClip].find((i) => i.id === args?.itemId);
+  replies.get_item = (args) => allClips.find((i) => i.id === args?.itemId);
   replies.list_team_circles = () => [circle];
   replies.dispatch_team_batch = (args) => {
     const plan = args?.plan as TeamDispatchPlanDto;
@@ -295,8 +330,8 @@ test("[5] TeamDispatchStudio keeps Send enabled with ticked rows, labels tick wo
     <TeamDispatchStudio
       open
       onClose={mock(() => {})}
-      stagedItemIds={[workClip.id, secondWorkClip.id]}
-      items={[workClip, secondWorkClip]}
+      stagedItemIds={allClips.map((c) => c.id)}
+      items={allClips}
       circles={[circle]}
       activeCircleId={circle.team_circle_id}
       workSafe={false}
@@ -307,57 +342,142 @@ test("[5] TeamDispatchStudio keeps Send enabled with ticked rows, labels tick wo
   const keyBadgesBefore = [...document.querySelectorAll(".person-card .kbd")].map((el) => el.textContent?.trim());
   expect(keyBadgesBefore).toEqual(["⇧1", "⇧2"]);
 
-  // Assign items to Alex first, then tick the second row without unassigning.
-  await clickButton("Select Alex");
-  const rows = [...document.querySelectorAll<HTMLDivElement>(".pool-row")];
-  const checkboxes = [...document.querySelectorAll<HTMLElement>('.pool-row [role="checkbox"]')];
-  expect(checkboxes).toHaveLength(2);
-  expect(checkboxes[1].getAttribute("aria-checked")).toBe("false");
+  // Real focusable button checkboxes toggle without double-toggling via row click.
+  const checkboxes = [...document.querySelectorAll<HTMLButtonElement>('button.row-chk[role="checkbox"]')];
+  expect(checkboxes).toHaveLength(3);
+  expect(checkboxes[0].tagName).toBe("BUTTON");
+  expect(checkboxes[0].tabIndex).toBe(0);
+  expect(checkboxes[0].getAttribute("aria-checked")).toBe("false");
 
+  // Clear selection resets the Shift-click anchor (tick row 0, Clear selection, Shift-click row 2 -> only row 2 ticked).
   await act(async () => {
-    rows[1].click();
+    checkboxes[0].click();
   });
+  expect(checkboxes[0].getAttribute("aria-checked")).toBe("true");
+  await clickButton("Clear selection");
+  expect(checkboxes[0].getAttribute("aria-checked")).toBe("false");
 
+  const rows = [...document.querySelectorAll<HTMLDivElement>(".pool-row")];
+  await act(async () => {
+    rows[2].dispatchEvent(new win.MouseEvent("click", { bubbles: true, shiftKey: true }));
+  });
+  expect(checkboxes.map((c) => c.getAttribute("aria-checked"))).toEqual(["false", "false", "true"]);
+  await clickButton("Clear selection");
+
+  // Assign items to Alex, then tick row 1 without unassigning: Send stays enabled and dispatches the routed plan.
+  await clickButton("Select Alex");
+  await act(async () => {
+    checkboxes[1].click();
+  });
   expect(checkboxes[1].getAttribute("aria-checked")).toBe("true");
   expect(document.body.textContent).toContain("1 ticked to assign — pick a teammate or press 1–9");
-  expect(document.body.textContent).toContain("1 ticked to assign · 2 of 2 ready to send");
+  expect(document.body.textContent).toContain("1 ticked to assign · 3 of 3 ready to send");
   const keyBadgesTicked = [...document.querySelectorAll(".person-card .kbd")].map((el) => el.textContent?.trim());
   expect(keyBadgesTicked).toEqual(["1", "2"]);
 
   const sendBtn = findButton("Send to 1 device");
   expect(sendBtn.disabled).toBe(false);
+  await act(async () => {
+    sendBtn.click();
+  });
+  expect(timers.size).toBe(1);
+  const undoTimer = [...timers.values()][0];
+  await act(async () => {
+    undoTimer.fire();
+  });
+  await act(async () => {
+    await Bun.sleep(20);
+  });
+  expect(plans).toHaveLength(1);
+  expect(plans[0].team_circle_id).toBe(circle.team_circle_id);
+  expect(plans[0].routes).toEqual([
+    {
+      recipient_user_id: "alex",
+      recipient_device_ids: ["alex-pc"],
+      item_ids: allClips.map((c) => c.id),
+      note: null,
+      overridden_secret_item_ids: [],
+    },
+  ]);
 
-  // Clear selection button clears ticked rows cleanly.
-  await clickButton("Clear selection");
-  expect(checkboxes[1].getAttribute("aria-checked")).toBe("false");
-  expect(document.body.textContent).not.toContain("Clear selection");
+  // Privacy: Shield-overridden clip checkbox aria-label uses masked label, never raw secret preview text.
+  const secretClip: PasteItemDto = {
+    ...workClip,
+    id: "00000000-0000-4000-8000-000000000099",
+    preview_text: "sk_live_SUPER_SECRET_TOKEN_999",
+  };
+  replies.screen_items_shield = () => ({
+    [secretClip.id]: [
+      {
+        item_id: secretClip.id,
+        rule_id: "SecretCredential",
+        layer: 3,
+        severity: "block",
+        label: "API key",
+        reason: "Looks like an API key",
+        masked_preview: "sk_l…_999",
+        overridable: true,
+      },
+    ],
+  });
+  await act(async () => root.unmount());
+  const { createRoot } = await import("react-dom/client");
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await mount(
+    <TeamDispatchStudio
+      open
+      onClose={mock(() => {})}
+      stagedItemIds={[secretClip.id]}
+      items={[secretClip]}
+      circles={[circle]}
+      activeCircleId={circle.team_circle_id}
+      workSafe={false}
+    />,
+  );
+  await clickButton("1 Secret left out · Review");
+  await clickButton("Include anyway");
+  await clickButton("Include sensitive item?");
+  const maskedChk = document.querySelector<HTMLButtonElement>('button.row-chk[role="checkbox"]');
+  expect(maskedChk).not.toBeNull();
+  expect(maskedChk!.getAttribute("aria-label")).toBe("Tick Sensitive text to assign");
+  expect(maskedChk!.getAttribute("aria-label")).not.toContain("sk_live_SUPER_SECRET_TOKEN_999");
 });
 
 test("[12] Main footer keeps Copied Stack and Quick Shelf buttons visible down to 760 px", async () => {
+  const css = readFileSync(resolve(import.meta.dir, "../src/styles.css"), "utf8");
+  const styleEl = document.createElement("style");
+  styleEl.textContent = css;
+  document.head.appendChild(styleEl);
+
   await mount(<App />);
 
-  const stackBtn = [...document.querySelectorAll("footer.bottom-bar button.foot-link")].find((b) =>
+  const stackBtn = [...document.querySelectorAll<HTMLButtonElement>("footer.bottom-bar button.foot-link")].find((b) =>
     b.textContent?.includes("Copied Stack"),
   );
-  const shelfBtn = [...document.querySelectorAll("footer.bottom-bar button.foot-link")].find((b) =>
+  const shelfBtn = [...document.querySelectorAll<HTMLButtonElement>("footer.bottom-bar button.foot-link")].find((b) =>
     b.textContent?.includes("Quick Shelf"),
   );
   expect(stackBtn).toBeTruthy();
   expect(shelfBtn).toBeTruthy();
   expect(stackBtn!.closest(".hide-md")).toBeNull();
   expect(shelfBtn!.closest(".hide-md")).toBeNull();
+  expect(win.getComputedStyle(stackBtn!).display).not.toBe("none");
+  expect(win.getComputedStyle(shelfBtn!).display).not.toBe("none");
   expect(stackBtn!.querySelector(".kbd.hide-md")).not.toBeNull();
   expect(shelfBtn!.querySelector(".kbd.hide-md")).not.toBeNull();
+  // Confirm styles.css hides .hide-md below 960px (covering 760px) without hiding .foot-link buttons.
+  expect(css).toMatch(/@media\s*\(max-width:\s*959px\)[\s\S]*?\.hide-md\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  expect(css).not.toMatch(/\.foot-link\s*\{\s*display:\s*none/);
 });
 
-test("[13] Closing PairDeviceModal returns to Settings only when opened from Settings", async () => {
+test("[13] PairDeviceModal Escape returns to Devices and transfers with focus on Pair a device, and Join Team keeps one dialog", async () => {
   await mount(<App />);
 
-  // Path 1: Settings -> Devices and transfers -> Pair a device -> Close returns to Settings.
+  // Path 1: Settings -> Devices and transfers -> Pair a device -> Escape returns to Devices and transfers with focus on Pair a device.
   await clickButton("Settings");
-  expect(document.querySelector('[role="dialog"][aria-label="UniSync Settings"]')).not.toBeNull();
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
   await clickButton("Devices and transfers");
-  const settingsPairBtn = [...document.querySelectorAll('[role="dialog"][aria-label="UniSync Settings"] button')].find(
+  const settingsPairBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"][aria-label="UniSync Settings"] button')].find(
     (b) => b.textContent?.trim() === "Pair a device",
   );
   expect(settingsPairBtn).toBeTruthy();
@@ -367,23 +487,52 @@ test("[13] Closing PairDeviceModal returns to Settings only when opened from Set
   await act(async () => {
     await Bun.sleep(10);
   });
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
   expect(document.querySelector('[role="dialog"][aria-label="Sync my own devices"]')).not.toBeNull();
-  expect(document.querySelector('[role="dialog"][aria-label="UniSync Settings"]')).toBeNull();
 
-  await clickButton("Close pairing dialog");
+  await act(async () => {
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  await act(async () => {
+    await Bun.sleep(20);
+  });
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+  const reopenedSettings = document.querySelector('[role="dialog"][aria-label="UniSync Settings"]');
+  expect(reopenedSettings).not.toBeNull();
+  expect(reopenedSettings!.textContent).toContain("Your devices (");
+  const returnedPairBtn = [...reopenedSettings!.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent?.trim() === "Pair a device",
+  );
+  expect(returnedPairBtn).toBeTruthy();
+  expect(document.activeElement).toBe(returnedPairBtn);
+
+  // Path 2: From Settings -> Pair a device -> "Join or create a team" opens ONLY the Team dialog (Settings must NOT reopen).
+  await act(async () => {
+    returnedPairBtn!.click();
+  });
+  await act(async () => {
+    await Bun.sleep(10);
+  });
+  expect(document.querySelector('[role="dialog"][aria-label="Sync my own devices"]')).not.toBeNull();
+  await clickButton("Sharing with someone else? Join or create a team");
+  const openDialogsAfterTeam = [...document.querySelectorAll('[role="dialog"]')];
+  expect(openDialogsAfterTeam).toHaveLength(1);
+  expect(document.querySelector('[role="dialog"][aria-label="UniSync Settings"]')).toBeNull();
   expect(document.querySelector('[role="dialog"][aria-label="Sync my own devices"]')).toBeNull();
-  expect(document.querySelector('[role="dialog"][aria-label="UniSync Settings"]')).not.toBeNull();
+  // Close Team dialog cleanly.
+  await act(async () => {
+    win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  await act(async () => {
+    await Bun.sleep(10);
+  });
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(0);
 
-  // Close Settings so we can test Path 2 from the main detail strip.
-  await clickButton("Close settings");
-  expect(document.querySelector('[role="dialog"][aria-label="UniSync Settings"]')).toBeNull();
-
-  // Path 2: Detail pane "Pair a device" -> Close stays on main window (does not reopen Settings).
+  // Path 3: Detail pane "Pair a device" -> Close stays on main window (does not reopen Settings).
   await clickButton("Pair a device");
   expect(document.querySelector('[role="dialog"][aria-label="Sync my own devices"]')).not.toBeNull();
   await clickButton("Close pairing dialog");
-  expect(document.querySelector('[role="dialog"][aria-label="Sync my own devices"]')).toBeNull();
-  expect(document.querySelector('[role="dialog"][aria-label="UniSync Settings"]')).toBeNull();
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(0);
 });
 
 test("[17] ClipRow exposes keyboard-reachable selection checkbox on the active row", async () => {
@@ -459,7 +608,6 @@ test("[18] Paused banner renders Save now beside Resume when available and calls
   expect(calls.some((c) => c.cmd === "capture_now")).toBe(true);
   expect(document.body.textContent).toContain("Clipboard saved");
 
-  // When capture_now_available is false, Save now is omitted while Resume stays.
   await act(async () => root.unmount());
   const { createRoot } = await import("react-dom/client");
   root = createRoot(document.body.appendChild(document.createElement("div")));
@@ -470,10 +618,13 @@ test("[18] Paused banner renders Save now beside Resume when available and calls
   expect(noticeUnavailable?.textContent).not.toContain("Save now");
 });
 
-test("[22 + Send to] Detail pane separates Your devices and Teammates with visible labels and offline text", async () => {
+test("[22 + Send to] Detail pane keeps Send to heading above Your devices and Teammates groups with offline text", async () => {
   replies.get_status = () => baseStatus({ peers: [onlinePeer, offlinePeer] });
   replies.list_team_circles = () => [circle];
   await mount(<App />);
+
+  const stripHeading = document.querySelector(".quick-beam-strip > .caps");
+  expect(stripHeading?.textContent?.trim()).toBe("Send to");
 
   const devicesGroup = document.querySelector('.quick-beam-strip [role="group"][aria-label="Your devices"]');
   const teammatesGroup = document.querySelector('.quick-beam-strip [role="group"][aria-label="Teammates"]');

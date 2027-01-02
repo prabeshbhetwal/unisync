@@ -562,6 +562,7 @@ function Sender({
         }`,
       );
       setCheckedIds([]);
+      setLastCheckedAnchor(null);
     },
     [checkedIds, recipients, showToast, selectDefaults, analyzed.routable, routes],
   );
@@ -966,6 +967,7 @@ function Sender({
       }`,
     );
     setCheckedIds([]);
+    setLastCheckedAnchor(null);
     draggedIdsRef.current = [];
   };
 
@@ -1522,6 +1524,7 @@ function Sender({
                         const allChecked =
                           visIds.length > 0 && visIds.every((id) => checkedIds.includes(id));
                         setCheckedIds(allChecked ? [] : visIds);
+                        if (allChecked) setLastCheckedAnchor(null);
                       }}
                     >
                       Select all ({visiblePool.length})
@@ -1550,7 +1553,10 @@ function Sender({
                         <button
                           type="button"
                           className="btn xs"
-                          onClick={() => setCheckedIds([])}
+                          onClick={() => {
+                            setCheckedIds([]);
+                            setLastCheckedAnchor(null);
+                          }}
                         >
                           Clear selection
                         </button>
@@ -1612,6 +1618,9 @@ function Sender({
                       const isPeeked = Boolean(peekUserId && assignedUsers.includes(peekUserId));
                       const isDimmed = Boolean(peekUserId && !isPeeked);
                       const availability = analyzed.availabilityById[it.id];
+                      const rowLabel = isOverridden
+                        ? "Sensitive " + it.primary_type.toLowerCase()
+                        : itemTitle(it);
 
                       return (
                         <div
@@ -1626,14 +1635,19 @@ function Sender({
                           onDragEnd={() => { draggedIdsRef.current = []; setDragOverTarget(null); }}
                           onClick={(e) => handleRowClick(it.id, e.shiftKey)}
                         >
-                          <span
+                          <button
+                            type="button"
                             className={`row-chk${isChecked ? " on" : ""}`}
                             role="checkbox"
                             aria-checked={isChecked}
-                            aria-label={isChecked ? `Untick ${itemTitle(it)}` : `Tick ${itemTitle(it)} to assign`}
+                            aria-label={isChecked ? `Untick ${rowLabel}` : `Tick ${rowLabel} to assign`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRowClick(it.id, e.shiftKey);
+                            }}
                           >
                             {isChecked && <CheckIcon size={10} aria-hidden="true" />}
-                          </span>
+                          </button>
 
                           {isOverridden ? <ShieldWarningIcon size={13} /> : <KindBadge item={it} />}
 
@@ -1647,7 +1661,7 @@ function Sender({
                                 gap: 5,
                               }}
                             >
-                              <span className="trunc">{isOverridden ? "Sensitive " + it.primary_type.toLowerCase() : itemTitle(it)}</span>
+                              <span className="trunc">{rowLabel}</span>
                               {isOverridden && (
                                 <span
                                   className="btn xs amb"
@@ -2095,6 +2109,7 @@ function Sender({
                     setDeviceOnlyRoutes({});
                     setSelectedDevicesByUser({});
                     setCheckedIds([]);
+                    setLastCheckedAnchor(null);
                     setPeekUserId(null);
                   }}
                 >

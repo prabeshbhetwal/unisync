@@ -918,7 +918,6 @@ export function PairDeviceModal({
             type="button"
             className="btn xs cyan"
             onClick={() => {
-              onClose();
               onOpenTeamJoin();
             }}
           >
@@ -938,6 +937,8 @@ export function PairDeviceModal({
 export interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTabId;
+  focusPairButton?: boolean;
+  onPairButtonFocused?: () => void;
   onClose: () => void;
   status: StatusDto;
   appearance: Appearance;
@@ -1008,6 +1009,8 @@ type ShortcutField = "copied_stack" | "quick_shelf" | "paste_next" | "main_windo
 export function SettingsModal({
   open: isOpen,
   initialTab = "general",
+  focusPairButton = false,
+  onPairButtonFocused,
   onClose,
   status,
   appearance,
@@ -1251,9 +1254,18 @@ export function SettingsModal({
   const [backupBusy, setBackupBusy] = useState(false);
   const [pendingImport, setPendingImport] = useState<{ path: string; passphrase: string } | null>(null);
 
-  useEffect(() => {
+  const pairDeviceBtnRef = useRef<HTMLButtonElement>(null);
+
+  useLayoutEffect(() => {
     if (isOpen) setTab(initialTab);
   }, [isOpen, initialTab]);
+
+  useEffect(() => {
+    if (isOpen && focusPairButton && tab === "transfers" && pairDeviceBtnRef.current) {
+      pairDeviceBtnRef.current.focus({ preventScroll: true });
+      onPairButtonFocused?.();
+    }
+  }, [isOpen, focusPairButton, tab, onPairButtonFocused]);
 
   useEffect(() => {
     if (isOpen && tab === "transfers") void onRefreshTransfers?.();
@@ -2354,8 +2366,10 @@ export function SettingsModal({
                   <div className="ws-section-head">
                     <strong>Your devices ({status.peers.length})</strong>
                     <button
+                      ref={pairDeviceBtnRef}
                       type="button"
                       className="btn sm"
+                      data-autofocus={focusPairButton ? "" : undefined}
                       onClick={() => {
                         onClose();
                         onOpenPairDevice();

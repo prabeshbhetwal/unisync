@@ -510,6 +510,7 @@ export default function App() {
   const [teamCircleModal, setTeamCircleModal] = useState<{ open: boolean; tab: "create" | "invite" | "join" }>({ open: false, tab: "create" });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
+  const [settingsFocusPair, setSettingsFocusPair] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [pairReturnToSettings, setPairReturnToSettings] = useState(false);
   const [capturingNow, setCapturingNow] = useState(false);
@@ -1589,6 +1590,10 @@ export default function App() {
 
   /** Moves clips one by one and says exactly how many moved, even when some fail. */
   const moveClipsToSpace = useCallback(async (items: readonly PasteItemDto[], target: SpaceId) => {
+    if (spacesState.enabled && spacesState.work_safe && target === "personal") {
+      notify("Personal clips are hidden", "Turn off Work Safe to move clips to Personal", { tone: "amb" });
+      return false;
+    }
     const name = target === "work" ? "Work" : "Personal";
     const { moved, error } = await moveClips(items, target, item => history.actions.patchItem?.({ ...item, space_id: target }));
     refresh();
@@ -1624,10 +1629,14 @@ export default function App() {
         : undefined,
     });
     return true;
-  }, [history.actions, notify, refresh]);
+  }, [history.actions, notify, refresh, spacesState.enabled, spacesState.work_safe]);
 
   const bridgeClipOnce = useCallback(async (item: PasteItemDto) => {
     const target: SpaceId = resolveClipSpace(item) === "work" ? "personal" : "work";
+    if (spacesState.enabled && spacesState.work_safe && target === "personal") {
+      notify("Personal clips are hidden", "Turn off Work Safe to share clips to Personal", { tone: "amb" });
+      return;
+    }
     const name = target === "work" ? "Work" : "Personal";
     try {
       const result = await api.bridgeClipOnce(item.id, target, 900);
@@ -1636,7 +1645,7 @@ export default function App() {
     } catch (error) {
       notify(`Couldn't share with ${name}`, String(error), { tone: "error" });
     }
-  }, [history.actions, notify]);
+  }, [history.actions, notify, spacesState.enabled, spacesState.work_safe]);
 
   const toggleWorkSafe = useCallback(async () => {
     if (!spacesState.enabled) return;
@@ -3693,6 +3702,7 @@ export default function App() {
 
                     {/* Send to a device or teammate */}
                     <div className="quick-beam-strip">
+                      <span className="caps">Send to</span>
                       <div className="qb-group" role="group" aria-label="Your devices">
                         <span className="caps">Your devices</span>
                         <div className="qb-pills">
@@ -4222,6 +4232,8 @@ export default function App() {
             setPairModalOpen(false);
             if (pairReturnToSettings) {
               setPairReturnToSettings(false);
+              setSettingsTab("transfers");
+              setSettingsFocusPair(true);
               setSettingsOpen(true);
             }
           }}
@@ -4230,6 +4242,9 @@ export default function App() {
           onRefreshNearby={refreshNearby}
           onOpenTeamJoin={() => {
             setPairReturnToSettings(false);
+            setSettingsFocusPair(false);
+            setPairModalOpen(false);
+            setSettingsOpen(false);
             setTeamCircleModal({ open: true, tab: "join" });
           }}
           run={run}
@@ -4239,7 +4254,12 @@ export default function App() {
         <SettingsModal
           open={settingsOpen}
           initialTab={settingsTab}
-          onClose={() => setSettingsOpen(false)}
+          focusPairButton={settingsFocusPair}
+          onPairButtonFocused={() => setSettingsFocusPair(false)}
+          onClose={() => {
+            setSettingsFocusPair(false);
+            setSettingsOpen(false);
+          }}
           status={status}
           appearance={appearance}
           changeAppearance={changeAppearance}
@@ -4266,6 +4286,8 @@ export default function App() {
           onInstallUpdate={installUpdate}
           onOpenPairDevice={() => {
             setPairReturnToSettings(true);
+            setSettingsTab("transfers");
+            setSettingsFocusPair(false);
             void refreshNearby();
             setPairModalOpen(true);
           }}
