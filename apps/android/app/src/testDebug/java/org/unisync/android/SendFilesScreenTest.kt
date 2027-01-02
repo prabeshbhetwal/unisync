@@ -74,12 +74,11 @@ class SendFilesScreenTest {
         } finally {
             release.countDown()
         }
-        compose.waitUntil(5_000) { !model.configuringTransfers }
-        assertFalse(UniSyncPrefs.autoAcceptTransfers(context))
+        compose.waitUntil(5_000) { !UniSyncPrefs.autoAcceptTransfers(context) }
         compose.runOnIdle { visible.value = true }
         compose.mainClock.advanceTimeByFrame()
         toggle.performScrollTo().assertIsOff().assertIsEnabled().performClick()
-        compose.waitUntil(5_000) { snackbar.currentSnackbarData != null }
+        compose.waitUntil(5_000) { compose.runOnIdle { snackbar.currentSnackbarData != null } }
         toggle.assertIsOff().assertIsEnabled()
         assertFalse(UniSyncPrefs.autoAcceptTransfers(context))
         assertEquals("Engine stopped", snackbar.currentSnackbarData?.visuals?.message)
@@ -126,7 +125,7 @@ class SendFilesScreenTest {
         val toggle = compose.onNodeWithText("Automatically accept files from my devices")
         toggle.performScrollTo().assertIsOn().performClick()
         compose.runOnIdle { assertTrue(UniSyncPrefs.autoAcceptTransfers(context)) }
-        compose.waitUntil(5_000) { snackbar.currentSnackbarData != null }
+        compose.waitUntil(5_000) { compose.runOnIdle { snackbar.currentSnackbarData != null } }
         toggle.assertIsOn()
         assertTrue(UniSyncPrefs.autoAcceptTransfers(context))
     }
