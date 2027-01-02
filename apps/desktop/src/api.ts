@@ -260,7 +260,7 @@ function scanTextForLayers1to3(text: string): {
     return {
       layer: 1,
       rule_id: "OtpCode",
-      label: "2FA / OTP Code",
+      label: "Verification code",
       reason: "Ephemeral one-time verification code detected",
       matched: trimmed,
     };
@@ -346,7 +346,7 @@ function scanItemContent(item: PasteItemDto): ShieldFindingDto[] {
       rule_id: "OtpCode",
       layer: 1,
       severity: "block",
-      label: "2FA / OTP Code",
+      label: "Verification code",
       reason: item.otp_info?.service_name
         ? `Ephemeral ${item.otp_info.service_name} 2FA code`
         : "Ephemeral time-limited 2FA code",

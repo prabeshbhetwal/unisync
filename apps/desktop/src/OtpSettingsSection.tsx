@@ -44,7 +44,7 @@ export interface OtpSettingsSectionProps {
 export function OtpSettingsSection({
   initialConfig,
   initialStatus = null,
-  run,
+  run: _run,
   notify,
 }: OtpSettingsSectionProps) {
   const [config, setConfig] = useState<OtpConfigDto>(initialConfig ?? DEFAULT_OTP_CONFIG);
@@ -57,7 +57,6 @@ export function OtpSettingsSection({
   const [savingConfig, setSavingConfig] = useState(false);
   const locked = savingConfig || !configLoaded;
   const imapEditedRef = useRef(false);
-  const extIdsEditedRef = useRef(false);
   const savingConfigRef = useRef(false);
   const validatingRuleRef = useRef(false);
   const ruleRevisionRef = useRef(0);
@@ -70,12 +69,7 @@ export function OtpSettingsSection({
   const [ruleServiceHint, setRuleServiceHint] = useState("");
   const [ruleError, setRuleError] = useState("");
 
-  const [extIdsText, setExtIdsText] = useState(
-    () => initialStatus?.native_host_extension_ids.join(", ") ?? "",
-  );
-  const [registeringHost, setRegisteringHost] = useState(false);
   const [requestingNotif, setRequestingNotif] = useState(false);
-  const [nativeHostHint, setNativeHostHint] = useState("");
 
   const [imapHost, setImapHost] = useState(initialStatus?.imap_summary.host ?? "");
   const [imapPort, setImapPort] = useState(String(initialStatus?.imap_summary.port ?? 993));
@@ -95,7 +89,6 @@ export function OtpSettingsSection({
 
   const syncFromStatus = useCallback((st: OtpCaptureStatusDto) => {
     setCaptureStatus(st);
-    if (!extIdsEditedRef.current) setExtIdsText(st.native_host_extension_ids.join(", "));
     setImapEnabled(st.imap_summary.enabled);
     setImapHasSavedPassword(st.imap_summary.has_password);
     // Saving another option refreshes this too; it must not undo account details still being typed.
@@ -318,37 +311,6 @@ export function OtpSettingsSection({
       notify("Couldn't ask for access", describeError(error).message);
     } finally {
       setRequestingNotif(false);
-    }
-  }
-
-  async function handleRegisterNativeHost() {
-    setRegisteringHost(true);
-    setNativeHostHint("");
-    try {
-      const ids = extIdsText
-        .split(/[\s,]+/)
-        .map(s => s.trim())
-        .filter(Boolean);
-      const res = await api.registerBrowserNativeHost(ids);
-      extIdsEditedRef.current = false;
-      setNativeHostHint(
-        res.warning ||
-          `Connected to ${res.registered_browsers.join(", ")}.`,
-      );
-      notify(
-        "Browser connected",
-        res.registered_browsers.join(", "),
-      );
-      await run(async () => {
-        const refreshed = await api.getOtpCaptureStatus();
-        syncFromStatus(refreshed);
-      });
-    } catch (error) {
-      const msg = describeError(error).message;
-      setNativeHostHint(msg);
-      notify("Couldn't connect the browser", msg);
-    } finally {
-      setRegisteringHost(false);
     }
   }
 
@@ -596,44 +558,6 @@ export function OtpSettingsSection({
               </button>
             </div>
           )}
-
-        <div className="ws-settings-divider" />
-
-        <div className="setting-row">
-          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-            <GlobeIcon size={14} aria-hidden="true" />
-            <strong>Browser extension</strong>
-          </div>
-          <span
-            className="ws-section-meta"
-          >
-            {captureStatus?.native_host_registered
-              ? `Connected (${captureStatus.native_host_browsers.length})`
-              : unknownStatus ?? "Not set up"}
-          </span>
-        </div>
-        <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
-          Lets the UniSync extension for Chrome, Edge, Brave and Firefox fill in codes from this app.
-        </small>
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-          <input
-            className="mono" style={{ flex: 1, minWidth: 0 }}
-            value={extIdsText}
-            onChange={e => { extIdsEditedRef.current = true; setExtIdsText(e.target.value); }}
-            placeholder="Extension IDs, separated by commas (optional)"
-            aria-label="Extension IDs"
-          />
-          <button
-            type="button"
-            className="btn sm"
-            disabled={registeringHost}
-            onClick={() => void handleRegisterNativeHost()}
-          >
-            <ShieldCheckIcon size={13} aria-hidden="true" />
-            {registeringHost ? "Connecting…" : "Connect browsers"}
-          </button>
-        </div>
-        {nativeHostHint && <small style={{ color: "var(--ink-3)", fontSize: 12 }} role="status">{nativeHostHint}</small>}
       </div>
 
       {/* Custom Regex Rules & Suppressed Senders */}
@@ -931,5 +855,128 @@ export function OtpSettingsSection({
         </form>
       </div>
     </section>
+  );
+}
+
+export function BrowserExtensionCard({
+  initialStatus = null,
+  run,
+  notify,
+}: {
+  initialStatus?: OtpCaptureStatusDto | null;
+  run: Run;
+  notify: Notify;
+}) {
+  const [captureStatus, setCaptureStatus] = useState<OtpCaptureStatusDto | null>(initialStatus);
+  const [statusFailed, setStatusFailed] = useState(false);
+  const [extIdsText, setExtIdsText] = useState(
+    () => initialStatus?.native_host_extension_ids.join(", ") ?? "",
+  );
+  const [registeringHost, setRegisteringHost] = useState(false);
+  const [nativeHostHint, setNativeHostHint] = useState("");
+  const extIdsEditedRef = useRef(false);
+
+  const syncStatus = useCallback((st: OtpCaptureStatusDto | null | undefined) => {
+    if (!st) {
+      setStatusFailed(true);
+      return;
+    }
+    setCaptureStatus(st);
+    setStatusFailed(false);
+    if (!extIdsEditedRef.current) setExtIdsText((st.native_host_extension_ids ?? []).join(", "));
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void api.getOtpCaptureStatus().then(
+      st => {
+        if (active) syncStatus(st);
+      },
+      () => {
+        if (active) setStatusFailed(true);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [syncStatus]);
+
+  async function handleRegisterNativeHost() {
+    setRegisteringHost(true);
+    setNativeHostHint("");
+    try {
+      const ids = extIdsText
+        .split(/[\s,]+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      const res = await api.registerBrowserNativeHost(ids);
+      extIdsEditedRef.current = false;
+      setNativeHostHint(
+        res.warning ||
+          `Connected to ${res.registered_browsers.join(", ")}.`,
+      );
+      notify(
+        "Browser connected",
+        res.registered_browsers.join(", "),
+      );
+      await run(async () => {
+        const refreshed = await api.getOtpCaptureStatus();
+        syncStatus(refreshed);
+      });
+    } catch (error) {
+      const msg = describeError(error).message;
+      setNativeHostHint(msg);
+      notify("Couldn't connect the browser", msg);
+    } finally {
+      setRegisteringHost(false);
+    }
+  }
+
+  const unknownStatus = captureStatus ? null : statusFailed ? "Unavailable" : "Checking…";
+
+  return (
+    <div className="settings-card">
+      <div className="setting-row">
+        <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+          <GlobeIcon size={14} aria-hidden="true" />
+          <strong>Browser extension</strong>
+        </div>
+        <span className="ws-section-meta">
+          {captureStatus?.native_host_registered
+            ? `Connected (${captureStatus.native_host_browsers.length})`
+            : unknownStatus ?? "Not set up"}
+        </span>
+      </div>
+      <small style={{ color: "var(--ink-3)", fontSize: 12 }}>
+        Connects the UniSync extension for Chrome, Edge, Brave and Firefox so it shares clipboard history and verification codes with this app.
+      </small>
+      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+        <input
+          className="mono"
+          style={{ flex: 1, minWidth: 0 }}
+          value={extIdsText}
+          onChange={e => {
+            extIdsEditedRef.current = true;
+            setExtIdsText(e.target.value);
+          }}
+          placeholder="Extension IDs, separated by commas (optional)"
+          aria-label="Extension IDs"
+        />
+        <button
+          type="button"
+          className="btn sm"
+          disabled={registeringHost}
+          onClick={() => void handleRegisterNativeHost()}
+        >
+          <ShieldCheckIcon size={13} aria-hidden="true" />
+          {registeringHost ? "Connecting…" : "Connect browsers"}
+        </button>
+      </div>
+      {nativeHostHint && (
+        <small style={{ color: "var(--ink-3)", fontSize: 12 }} role="status">
+          {nativeHostHint}
+        </small>
+      )}
+    </div>
   );
 }

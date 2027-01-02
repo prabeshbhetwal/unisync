@@ -1655,6 +1655,7 @@ kbd {
 }
 
 .row-chk {
+  position: relative;
   width: 16px;
   height: 16px;
   border-radius: 99px;
@@ -1664,10 +1665,15 @@ kbd {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  overflow: hidden;
+  overflow: visible;
   opacity: 0;
   transition: opacity 110ms, background 110ms, border-color 110ms;
   color: var(--us-accent-on-solid);
+}
+.row-chk::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
 }
 /* In the history list the checkbox sits on the corner of the type icon, so rows never move and the
    icon stays readable. */
@@ -3170,6 +3176,7 @@ kbd {
 }
 
 .qs-ord-chk {
+  position: relative;
   width: 18px;
   height: 18px;
   border-radius: 8px;
@@ -3182,6 +3189,11 @@ kbd {
   align-items: center;
   justify-content: center;
   color: var(--us-accent-on-solid);
+}
+.qs-ord-chk::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
 }
 .qs-ord-chk.on {
   background: var(--us-accent-solid);
@@ -3776,7 +3788,7 @@ kbd {
   gap: 3px;
   flex-shrink: 0;
 }
-.recip-tag-remove { width: 20px; height: 24px; display: inline-flex; align-items: center; justify-content: center; }
+.recip-tag-remove { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; }
 .overlap-trigger {
   width: 24px;
   height: 24px;
