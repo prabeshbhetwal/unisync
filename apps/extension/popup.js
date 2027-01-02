@@ -83,6 +83,7 @@ let filter = "all",
   expandedId = "",
   receiptOpenId = "",
   linked = false,
+  desktopSpacesEnabled = null,
   hadActiveUndo = false,
   otpSettings = {
     enabled: true,
@@ -226,12 +227,22 @@ function resolveCaptureContext() {
   };
 }
 
+function spacesVisible() {
+  return !(linked && desktopSpacesEnabled === false);
+}
+
 function renderSpaceBar() {
   const bar = $("space-bar");
-  if (!bar) return;
-  for (const btn of bar.querySelectorAll("[data-space]")) {
-    const active = btn.dataset.space === spaceFilter;
-    btn.setAttribute("aria-pressed", String(active));
+  const showSpaces = spacesVisible();
+  if (!showSpaces && spaceFilter !== "all") {
+    spaceFilter = "all";
+  }
+  if (bar) {
+    bar.hidden = !showSpaces;
+    for (const btn of bar.querySelectorAll("[data-space]")) {
+      const active = btn.dataset.space === spaceFilter;
+      btn.setAttribute("aria-pressed", String(active));
+    }
   }
   const workUse = $("space-work-icon")?.querySelector("use");
   if (workUse) {
@@ -243,6 +254,22 @@ function renderSpaceBar() {
     );
   }
   const ctx = resolveCaptureContext();
+  const targetSpaceLabel = ctx.inferredSpace === "work" ? "Work" : "Personal";
+  const captureBtn = $("capture");
+  const captureBadge = $("capture-space-badge");
+  if (captureBadge) {
+    captureBadge.hidden = !showSpaces;
+    captureBadge.textContent = targetSpaceLabel;
+    captureBadge.classList.toggle("is-work", ctx.inferredSpace === "work");
+    captureBadge.classList.toggle("is-personal", ctx.inferredSpace !== "work");
+  }
+  if (captureBtn) {
+    const captureLabel = showSpaces
+      ? `Capture clipboard to ${targetSpaceLabel}`
+      : "Capture clipboard";
+    captureBtn.title = captureLabel;
+    captureBtn.setAttribute("aria-label", captureLabel);
+  }
   const metaEl = $("space-context-meta");
   const labelEl = $("space-context-label");
   if (metaEl && labelEl) {
@@ -253,11 +280,9 @@ function renderSpaceBar() {
     if (ctx.tabDomain) pieces.push(ctx.tabDomain);
     labelEl.textContent = pieces.length
       ? pieces.join(" · ")
-      : ctx.inferredSpace === "work"
-        ? "Work"
-        : "Personal";
+      : targetSpaceLabel;
     const details = [
-      `Capture Space: ${ctx.inferredSpace === "work" ? "Work" : "Personal"}`,
+      `Capture Space: ${targetSpaceLabel}`,
       ctx.browserProfileHint ? `Profile hint: ${ctx.browserProfileHint}` : null,
       ctx.tabDomain ? `Tab domain: ${ctx.tabDomain}` : null,
     ]
@@ -680,8 +705,8 @@ async function dismissOtp(item) {
   recordOtpAction(item, "dismiss");
   rebuildAllItems();
   render();
-  announce("Dismissed as not an OTP.");
-  toast("Marked as not an OTP");
+  announce("Marked as not a code.");
+  toast("Marked as not a code");
 }
 
 function updateUndo() {
@@ -694,7 +719,7 @@ function updateUndo() {
     const secs = Math.max(0, Math.ceil((item.removedUntil - Date.now()) / 1000));
     const span = $("undo-bar").firstElementChild;
     span.textContent = "";
-    span.append("Clip removed · ");
+    span.append("Deleted · ");
     const secNode = el("span", "", secs + "s");
     secNode.setAttribute("aria-hidden", "true");
     span.append(secNode);
@@ -1110,25 +1135,27 @@ function buildExpandedBody(item, receipt, now) {
   }
 
   if (!item.fromDesktop && !isOtp) {
-    const nextSpace = clipSpace === "work" ? "personal" : "work";
-    const moveBtn = el("button", `chip-act space-move-${nextSpace}`);
-    moveBtn.type = "button";
-    moveBtn.append(
-      createSpaceGlyph(nextSpace, {
-        size: nextSpace === "work" ? 11 : 8,
-        variant: nextSpace === "work" ? "icon" : "pip",
-      }),
-      el("span", "", nextSpace === "work" ? "Move to Work" : "Move to Personal"),
-    );
-    moveBtn.onclick = (e) => {
-      e.stopPropagation();
-      void guard(async () => {
-        await message("SET_ITEM_SPACE", { id: item.id, space: nextSpace });
-        toast(`Moved to ${nextSpace === "work" ? "Work" : "Personal"} Space`);
-      })();
-    };
+    if (spacesVisible()) {
+      const nextSpace = clipSpace === "work" ? "personal" : "work";
+      const moveBtn = el("button", `chip-act space-move-${nextSpace}`);
+      moveBtn.type = "button";
+      moveBtn.append(
+        createSpaceGlyph(nextSpace, {
+          size: nextSpace === "work" ? 11 : 8,
+          variant: nextSpace === "work" ? "icon" : "pip",
+        }),
+        el("span", "", nextSpace === "work" ? "Move to Work" : "Move to Personal"),
+      );
+      moveBtn.onclick = (e) => {
+        e.stopPropagation();
+        void guard(async () => {
+          await message("SET_ITEM_SPACE", { id: item.id, space: nextSpace });
+          toast(`Moved to ${nextSpace === "work" ? "Work" : "Personal"} Space`);
+        })();
+      };
+      acts.append(moveBtn);
+    }
     acts.append(
-      moveBtn,
       chipAction(item.pinned ? "Unpin" : "Pin", () =>
         message("TOGGLE_PIN", { id: item.id }),
       ),
@@ -1140,6 +1167,16 @@ function buildExpandedBody(item, receipt, now) {
           announce("Clip deleted. Undo available for 60 seconds.");
         },
         "danger-chip",
+      ),
+    );
+  } else if (item.fromDesktop && !isOtp) {
+    acts.append(
+      el(
+        "span",
+        "desktop-clip-note",
+        spacesVisible()
+          ? "Manage pin, Space, and delete in UniSync Desktop"
+          : "Manage pin and delete in UniSync Desktop",
       ),
     );
   }
@@ -1538,8 +1575,8 @@ window.addEventListener("keydown", (e) => {
   const input = e.target === $("search");
   const mod = e.ctrlKey || e.metaKey;
 
-  // CD-18: Cmd/Ctrl + ` flips Personal <-> Work Space cleanly
-  if (mod && e.key === "`") {
+  // CD-18: Ctrl+` flips Personal <-> Work Space cleanly (never hijack macOS ⌘` window cycling)
+  if (spacesVisible() && e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
     e.preventDefault();
     setSpaceFilter(spaceFilter === "work" ? "personal" : "work");
     return;
@@ -1597,9 +1634,13 @@ window.addEventListener("keydown", (e) => {
     toggleExpanded(item.id);
     return;
   }
-  if (e.key.toLowerCase() === "p" && !item.fromDesktop) {
+  if (e.key.toLowerCase() === "p") {
     e.preventDefault();
-    void guard(message)("TOGGLE_PIN", { id: item.id });
+    if (item.fromDesktop) {
+      toast("Manage desktop clips in UniSync Desktop");
+    } else {
+      void guard(message)("TOGGLE_PIN", { id: item.id });
+    }
   }
   if (e.key === "Delete" || e.key === "Backspace") {
     if (item.otpInfo && !item.otpDismissed) {
@@ -1696,10 +1737,23 @@ void guard(async () => {
   const state = await message("GET_STATE");
 
   linked = Boolean(state?.desktopActive);
+  if (typeof state?.desktopSpacesEnabled === "boolean") {
+    desktopSpacesEnabled = state.desktopSpacesEnabled;
+  } else if (!linked) {
+    desktopSpacesEnabled = null;
+  }
   status();
+  renderSpaceBar();
   const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
   linked = Boolean(probeRes?.desktopActive);
+  if (typeof probeRes?.desktopSpacesEnabled === "boolean") {
+    desktopSpacesEnabled = probeRes.desktopSpacesEnabled;
+  } else if (!linked) {
+    desktopSpacesEnabled = null;
+  }
   status();
+  renderSpaceBar();
+  render();
   await Promise.all([refreshDesktopOtps(linked), refreshDesktopClips(false)]);
 })();
 

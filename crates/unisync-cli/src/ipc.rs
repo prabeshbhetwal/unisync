@@ -472,6 +472,7 @@ async fn status_payload(engine: &Arc<UniSyncEngine>) -> serde_json::Value {
         "peers": presence.peers,
         "nearby_unpaired": presence.nearby_unpaired,
         "connected_peers": connected_peers,
+        "spaces_enabled": engine.spaces_enabled(),
     })
 }
 

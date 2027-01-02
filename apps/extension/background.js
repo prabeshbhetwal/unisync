@@ -25,6 +25,7 @@ const DEFAULT_SPACE_SETTINGS = Object.freeze({
 });
 
 let activeHost;
+let desktopSpacesEnabled = null;
 let lastProbeAt = 0;
 let queue = Promise.resolve();
 let vaultKeyPromise;
@@ -737,23 +738,32 @@ async function readCachedProbe() {
         await extension.storage.session.get("unisync_desktop_probe");
       if (cached && Date.now() - cached.checkedAt < PROBE_TTL_MS) {
         activeHost = cached.activeHost || undefined;
+        desktopSpacesEnabled =
+          typeof cached.desktopSpacesEnabled === "boolean"
+            ? cached.desktopSpacesEnabled
+            : null;
         lastProbeAt = cached.checkedAt;
-        return { activeHost, fresh: true };
+        return { activeHost, desktopSpacesEnabled, fresh: true };
       }
     }
   } catch {
     /* session storage optional */
   }
-  return { activeHost: undefined, fresh: false };
+  return { activeHost: undefined, desktopSpacesEnabled: null, fresh: false };
 }
 
-async function saveCachedProbe(host) {
+async function saveCachedProbe(host, spacesEnabled = null) {
   activeHost = host || undefined;
+  desktopSpacesEnabled = typeof spacesEnabled === "boolean" ? spacesEnabled : null;
   lastProbeAt = Date.now();
   try {
     if (extension.storage?.session) {
       await extension.storage.session.set({
-        unisync_desktop_probe: { activeHost: activeHost || null, checkedAt: lastProbeAt },
+        unisync_desktop_probe: {
+          activeHost: activeHost || null,
+          desktopSpacesEnabled,
+          checkedAt: lastProbeAt,
+        },
       });
     }
   } catch {
@@ -763,6 +773,7 @@ async function saveCachedProbe(host) {
 
 async function clearCachedProbe() {
   activeHost = undefined;
+  desktopSpacesEnabled = null;
   lastProbeAt = 0;
   try {
     if (extension.storage?.session) {
@@ -778,14 +789,28 @@ async function probe(force = false) {
     const cached = await readCachedProbe();
     // After a worker restart the reason for a missing host is unknown: ask again.
     if (cached.fresh && (cached.activeHost || hostProblem !== null)) {
-      return { ok: true, desktopActive: Boolean(cached.activeHost), hostProblem: hostProblem || "" };
+      return {
+        ok: true,
+        desktopActive: Boolean(cached.activeHost),
+        desktopSpacesEnabled: cached.desktopSpacesEnabled,
+        hostProblem: hostProblem || "",
+      };
     }
   }
   const reply = await native(NATIVE_HOST, { op: "ping", type: "ping" });
   // The host answers even when UniSync is closed; only desktop_active says it is running.
   const running = reply?.ok === true && reply.data?.desktop_active === true;
-  await saveCachedProbe(running ? NATIVE_HOST : undefined);
-  return { ok: true, desktopActive: running, hostProblem: hostProblem || "" };
+  const spacesFlag =
+    running && typeof reply.data?.status?.spaces_enabled === "boolean"
+      ? reply.data.status.spaces_enabled
+      : null;
+  await saveCachedProbe(running ? NATIVE_HOST : undefined, spacesFlag);
+  return {
+    ok: true,
+    desktopActive: running,
+    desktopSpacesEnabled: spacesFlag,
+    hostProblem: hostProblem || "",
+  };
 }
 
 function isNativeReplyFailure(reply, message) {
@@ -1359,6 +1384,7 @@ async function dispatchVault(msg) {
     createdId,
     handledLocal,
     desktopActive: Boolean(cachedProbe.activeHost),
+    desktopSpacesEnabled: cachedProbe.desktopSpacesEnabled,
     version: extension.runtime.getManifest().version,
     lastUpdateCheck: extra.unisync_last_update_check || null,
   };

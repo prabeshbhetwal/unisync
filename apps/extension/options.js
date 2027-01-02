@@ -111,12 +111,12 @@ async function refreshOtpSettings() {
   try {
     const res = await sendRuntimeMessage({ type: "get_otp_settings" });
     if (res?.ok === false) {
-      setOtpStatus(res.error || "Could not load OTP settings.");
+      setOtpStatus(res.error || "Could not load verification code settings.");
       return;
     }
     if (res?.settings) renderOtpSettings(res.settings);
   } catch (err) {
-    setOtpStatus(err?.message || "Could not load OTP settings.");
+    setOtpStatus(err?.message || "Could not load verification code settings.");
   }
 }
 

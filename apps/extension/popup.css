@@ -257,6 +257,30 @@ header .status {
   color: var(--us-accent-fg);
 }
 
+.capture-space-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: var(--us-radius-full);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  background: var(--us-surface-1);
+  color: var(--us-ink-2);
+  border: 1px solid var(--us-rim);
+}
+
+.capture-space-badge.is-work {
+  color: var(--us-sig-work);
+  border-color: var(--us-sig-work-bdr, var(--us-rim));
+}
+
+.desktop-clip-note {
+  font-size: 11px;
+  color: var(--us-ink-3);
+  padding: 2px 4px;
+}
+
 .icon-btn {
   width: 26px;
   height: 26px;
@@ -1235,7 +1259,7 @@ a.entity-chip:hover {
 }
 
 .chip-act {
-  min-height: 23px;
+  min-height: 24px;
   padding: 2px 8px;
   border-radius: var(--us-radius-xs);
   border: 1px solid var(--us-rim);
