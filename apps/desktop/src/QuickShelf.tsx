@@ -1788,6 +1788,9 @@ function VisibleQuickShelf({
         return;
       }
 
+      // A focused list answers its own arrows and letters.
+      if (e.target instanceof HTMLElement && e.target.closest("select")) return;
+
       // Arrow left/right navigation (Shift+Arrow extends multi-select on personal tabs)
       const step = arrowStep(e, inInput ? searchInputRef.current : null, focusedId !== null && focusedId !== firstId);
       if (step !== 0) {

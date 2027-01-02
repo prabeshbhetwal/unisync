@@ -331,6 +331,21 @@ test("More filter keys move menu focus without changing the selected clip", asyn
   }
 });
 
+test("More closes when focus leaves its button, so search keeps its own keys", async () => {
+  win.happyDOM.setViewport({ width: 800 });
+  await mount(<App />);
+  const trigger = document.querySelector<HTMLButtonElement>('.filter-strip [aria-haspopup="menu"]')!;
+  const search = document.querySelector<HTMLInputElement>('input[type="text"], input[type="search"]')!;
+  await clickButton("More");
+  await act(async () => trigger.focus());
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  await act(async () => search.focus());
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement === search).toBe(true);
+  expect((await press("Home")).defaultPrevented).toBe(false);
+  expect(document.activeElement === search).toBe(true);
+});
+
 test("bulk move offers only destinations that change the selected clips", async () => {
   const previous = { history: replies.search_items_page, spaces: replies.get_spaces_state };
   replies.get_spaces_state = { enabled: true, active_scope: "personal", work_safe: false, device_roles: {}, routing_rules: [] };
@@ -1078,6 +1093,29 @@ test("Quick Shelf shows the chosen team save space and keeps saved labels tied t
     replies.get_spaces_state = previous;
     delete replies.list_team_inbox;
     delete replies.promote_team_item;
+  }
+});
+
+test("Quick Shelf leaves arrows and letters to the focused save space list", async () => {
+  const previous = replies.get_spaces_state;
+  replies.get_spaces_state = { enabled: true, active_scope: "personal", work_safe: false, device_roles: {}, routing_rules: [] };
+  replies.list_team_inbox = [{
+    team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha", dispatch_id: "received", sender_display_name: "Ana",
+    items: [{ team_item_id: "short", primary_type: "Text", preview_text: "Relayed text", received_at_ms: Date.now(), total_size_bytes: 12 }],
+  }];
+  try {
+    const search = await openOverlay("shelf");
+    await act(async () => document.querySelector<HTMLButtonElement>(".team-tab")!.click());
+    const destination = document.querySelector<HTMLSelectElement>(".qs-row3 select")!;
+    destination.focus();
+    for (const key of ["ArrowDown", "ArrowUp", "w"]) {
+      expect((await press(key, {}, destination)).defaultPrevented).toBe(false);
+      expect(document.activeElement === destination).toBe(true);
+    }
+    expect(search.value).toBe("");
+  } finally {
+    replies.get_spaces_state = previous;
+    delete replies.list_team_inbox;
   }
 });
 

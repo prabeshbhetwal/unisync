@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   api,
@@ -1964,6 +1964,14 @@ export default function App() {
     };
   }, [moreFiltersVisible, moreFiltersOpen]);
 
+  // More stays open only while focus is on its button or in its menu.
+  const closeMoreFiltersOnLeave = (event: ReactFocusEvent) => {
+    const next = event.relatedTarget;
+    if (next && next !== moreFiltersTrigger.current && !moreFiltersMenu.current?.contains(next)) {
+      setMoreFiltersOpen(false);
+    }
+  };
+
   const selectedIdSet = useMemo(() => new Set(history.multi), [history.multi]);
   const bulkMoveOptions = useMemo(() => {
     if (!spacesState.enabled || !selectedIdSet.size) return [];
@@ -2979,6 +2987,7 @@ export default function App() {
                     aria-expanded={moreFiltersVisible}
                     aria-haspopup="menu"
                     onClick={() => setMoreFiltersOpen(v => !v)}
+                    onBlur={closeMoreFiltersOnLeave}
                   >
                     <span>{overflowChips.find(chip => chip.id === contentFilter)?.label ?? "More"}</span>
                     <ChevronDownIcon size={11} />
@@ -2990,12 +2999,7 @@ export default function App() {
                     className="dropdown-menu"
                     role="menu"
                     aria-label="More content filters"
-                    onBlur={e => {
-                      if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) &&
-                        e.relatedTarget !== moreFiltersTrigger.current) {
-                        setMoreFiltersOpen(false);
-                      }
-                    }}
+                    onBlur={closeMoreFiltersOnLeave}
                   >
                     {overflowChips.map(chip => (
                       <button
