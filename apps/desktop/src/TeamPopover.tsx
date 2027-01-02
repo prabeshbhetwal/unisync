@@ -18,6 +18,8 @@ import type { DiscoveredPeerDto, TeamArrivalOfferDto, TeamCircleDto, TeamJoinPol
 
 type Notify = (title: string, detail?: string) => void;
 
+export const TEAM_JOINED_EVENT = "unisync:team-joined";
+
 function formatTtlRemaining(expiresAtMs: number | null, ttlMode: TeamTtlMode): string {
   if (ttlMode === "persistent" || !expiresAtMs) return "Open until you close it";
   const mins = Math.max(0, Math.round((expiresAtMs - Date.now()) / 60_000));
@@ -279,6 +281,12 @@ export function TeamCircleModal({
       const circle = await api.joinTeamCircleCode(joinCode.trim());
       notify(`Joined ${circle.name}`, "Shared items arrive in Teams.");
       onCircleCreatedOrJoined(circle);
+      const EventCtor = window.CustomEvent ?? globalThis.CustomEvent;
+      if (EventCtor) {
+        window.dispatchEvent(
+          new EventCtor(TEAM_JOINED_EVENT, { detail: { circleId: circle.team_circle_id } }),
+        );
+      }
       setJoinCode("");
       onClose(true);
     } catch {

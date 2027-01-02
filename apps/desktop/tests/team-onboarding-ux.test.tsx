@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { Window } from "happy-dom";
 import { act, type ReactNode } from "react";
@@ -59,6 +60,8 @@ const makeCircle = (overrides: Partial<TeamCircleDto> = {}): TeamCircleDto => ({
 let win: Window;
 let root: Root;
 let calls: { command: string; args: unknown }[];
+let mockedCircles: TeamCircleDto[];
+let nextJoinCircle: TeamCircleDto;
 const globals = new Map<string, PropertyDescriptor | undefined>();
 
 beforeEach(async () => {
@@ -67,6 +70,7 @@ beforeEach(async () => {
     window: win,
     document: win.document,
     HTMLElement: win.HTMLElement,
+    CustomEvent: win.CustomEvent,
     localStorage: win.localStorage,
     IS_REACT_ACT_ENVIRONMENT: true,
   })) {
@@ -74,9 +78,13 @@ beforeEach(async () => {
     Object.defineProperty(globalThis, name, { value, configurable: true });
   }
   calls = [];
+  mockedCircles = [];
+  nextJoinCircle = makeCircle();
   mockWindows("main");
   mockIPC((command, args) => {
     calls.push({ command, args });
+    if (command === "list_team_circles") return mockedCircles;
+    if (command === "join_team_circle_code") return nextJoinCircle;
     return null;
   }, { shouldMockEvents: true });
   const { createRoot } = await import("react-dom/client");
@@ -104,7 +112,7 @@ function findButton(label: string) {
   );
 }
 
-test("[PRO-239 #1] Onboarding advances to the device step when teamReady becomes true", async () => {
+test("[PRO-239 #1] Onboarding advances to the device step on first join AND after Back + second team join", async () => {
   const baseProps = {
     status: baseStatus,
     nearby: [],
@@ -115,18 +123,58 @@ test("[PRO-239 #1] Onboarding advances to the device step when teamReady becomes
     spacesEnabled: false,
   };
 
+  const circle1 = makeCircle({ team_circle_id: "circle-1", name: "Design" });
+  const circle2 = makeCircle({ team_circle_id: "circle-2", name: "Engineering" });
+  const circle3 = makeCircle({ team_circle_id: "circle-3", name: "Ops" });
+
   await mount(<OnboardingFlow {...baseProps} teamReady={false} />);
   expect(document.body.textContent).toContain("Join someone else’s team");
   expect(findButton("Open Teams")).toBeUndefined();
 
-  // After joining a team, teamReady transitions false -> true and advances to step="device".
+  // First join: teamReady transitions false -> true and advances to step="device".
+  mockedCircles = [circle1];
   await mount(<OnboardingFlow {...baseProps} teamReady={true} />);
   expect(document.body.textContent).toContain("This device");
   expect(findButton("Open Teams")).toBeDefined();
 
-  // Navigating Back still works and does not re-trap the user.
+  // Navigate Back to Welcome — must not immediately jump back.
   await act(async () => findButton("Back")!.click());
   expect(document.body.textContent).toContain("Join someone else’s team");
+
+  // Second join via TeamCircleModal code join while teamReady is already true: advances again!
+  nextJoinCircle = circle2;
+  await mount(
+    <>
+      <OnboardingFlow {...baseProps} teamReady={true} />
+      <TeamCircleModal
+        open={true}
+        nearby={[]}
+        onRefreshNearby={mock(async () => {})}
+        initialTab="join"
+        circles={[circle1]}
+        activeCircleId={circle1.team_circle_id}
+        onClose={mock()}
+        onCircleCreatedOrJoined={mock()}
+        notify={mock()}
+      />
+    </>,
+  );
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Team invite code or link"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!.call(input, "654321");
+    input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  await act(async () => findButton("Join")!.click());
+  expect(findButton("Open Teams")).toBeDefined();
+
+  // Navigate Back again, then simulate an async nearby-approval join via unisync://teams-changed.
+  await act(async () => findButton("Back")!.click());
+  expect(document.body.textContent).toContain("Join someone else’s team");
+  mockedCircles = [circle1, circle2, circle3];
+  await act(async () => {
+    await emit("unisync://teams-changed");
+  });
+  expect(findButton("Open Teams")).toBeDefined();
 });
 
 test("[PRO-239 #6] Onboarding PIN pairing instructions point to the real Devices path", async () => {
@@ -198,6 +246,36 @@ test("[PRO-239 #3] Invite tab offers Copy invite link for hosts/co-hosts and is 
   await act(async () => copyLinkBtn!.click());
   expect(calls).toContainEqual({ command: "copy_value", args: { value: hostCircle.qr_uri, promoteItemId: null } });
   expect(notify).toHaveBeenCalledWith("Invite link copied");
+
+  // Co-host also sees the Invite tab and can copy the invite link.
+  const coHostCircle = makeCircle({
+    team_circle_id: "circle-cohost",
+    local_role: "co_host",
+    qr_uri: "unisync://team/circle-cohost?token=xyz",
+  });
+  const coHostNotify = mock();
+  await mount(
+    <TeamCircleModal
+      open={true}
+      nearby={[]}
+      onRefreshNearby={mock(async () => {})}
+      initialTab="invite"
+      circles={[coHostCircle]}
+      activeCircleId={coHostCircle.team_circle_id}
+      onClose={mock()}
+      onCircleCreatedOrJoined={mock()}
+      notify={coHostNotify}
+    />,
+  );
+  expect(findButton("Invite")).toBeDefined();
+  const coHostCopyLink = findButton("Copy invite link");
+  expect(coHostCopyLink).toBeDefined();
+  await act(async () => coHostCopyLink!.click());
+  expect(calls).toContainEqual({
+    command: "copy_value",
+    args: { value: coHostCircle.qr_uri, promoteItemId: null },
+  });
+  expect(coHostNotify).toHaveBeenCalledWith("Invite link copied");
 
   // Regular member cannot see or land on the Invite tab.
   const memberCircle = makeCircle({ local_role: "member" });
