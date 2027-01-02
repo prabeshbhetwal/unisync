@@ -694,10 +694,12 @@ class UniSyncForegroundService : Service() {
                         Log.e(LOG_TAG, "UniSyncBridge.start threw exception", err)
                     }.getOrDefault(false)
                     if (started) {
-                        // Do not leave a running engine accepting files under its default policy.
+                        // Require confirmation of the saved transfer policy before reporting sync ready.
                         if (!applyTransferSettings()) {
-                            startError = "Couldn't apply file transfer settings. Retry sync."
-                            runCatching { UniSyncBridge.stop() }
+                            startError = "Sync is off. Couldn't apply file transfer settings."
+                            runCatching { UniSyncBridge.stop() }.onFailure {
+                                Log.e(LOG_TAG, "Failed to stop sync after transfer setup failed", it)
+                            }
                             return@withContext false
                         }
                         applyPersistedEngineSettings()
@@ -743,7 +745,13 @@ class UniSyncForegroundService : Service() {
         val autoAccept = UniSyncPrefs.autoAcceptTransfers(this)
         val downloadDir = receivedFilesDirectory(this).apply { mkdirs() }.absolutePath
         val result = UniSyncBridge.configureTransfers(autoAccept, downloadDir)
-        result.optBoolean("ok") && result.optJSONObject("data")?.optBoolean("updated") == true
+        val applied = result.optBoolean("ok") && result.optJSONObject("data")?.optBoolean("updated") == true
+        if (!applied) {
+            Log.e(LOG_TAG, "Transfer setup failed: ${result.optString("error", "missing acknowledgement")}")
+        }
+        applied
+    }.onFailure {
+        Log.e(LOG_TAG, "Failed to apply file transfer settings", it)
     }.getOrDefault(false)
 
     private fun applyPersistedEngineSettings() {

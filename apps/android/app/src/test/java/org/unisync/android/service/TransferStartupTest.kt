@@ -18,6 +18,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.util.ReflectionHelpers
 import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -86,11 +87,12 @@ class TransferStartupTest {
     }
 
     @Test
-    fun rejectedSettingStopsStartupAndExplainsHowToRetry() {
+    fun rejectedSettingStopsStartupAndExplainsWhySyncIsOff() {
         assertEquals(EngineState.FAILED, start { JSONObject("""{"ok":false,"error":"unavailable"}""") })
         assertTrue(shadowOf(service).isStoppedBySelf)
         assertTrue(Bridge.stopped)
-        assertEquals("Couldn't apply file transfer settings. Retry sync.", UniSyncForegroundService.startError)
+        assertEquals("Sync is off. Couldn't apply file transfer settings.", UniSyncForegroundService.startError)
+        assertTrue(ShadowLog.getLogsForTag("UniSyncForegroundService").any { it.msg.contains("unavailable") })
         assertFalse(UniSyncPrefs.autoAcceptTransfers(context))
     }
 
@@ -102,6 +104,9 @@ class TransferStartupTest {
     @Test
     fun bridgeFailureDoesNotMarkSyncReady() {
         assertEquals(EngineState.FAILED, start { error("Native transfer service unavailable") })
+        assertTrue(ShadowLog.getLogsForTag("UniSyncForegroundService").any {
+            it.throwable?.message == "Native transfer service unavailable"
+        })
     }
 
     @Test
