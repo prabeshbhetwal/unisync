@@ -260,7 +260,9 @@ class SendFilesScreenTest {
         } finally {
             release.countDown()
         }
-        compose.waitUntil(5_000) { !UniSyncPrefs.autoAcceptTransfers(context) }
+        // Preferences can change in memory before commit finishes and the model posts its result.
+        compose.waitUntil(5_000) { compose.runOnIdle { !model.configuringTransfers } }
+        assertFalse(UniSyncPrefs.autoAcceptTransfers(context))
         compose.runOnIdle { visible.value = true }
         compose.mainClock.advanceTimeByFrame()
         toggle.performScrollTo().assertIsOff().assertIsEnabled().performClick()
