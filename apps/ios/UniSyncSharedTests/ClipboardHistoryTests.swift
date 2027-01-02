@@ -81,7 +81,8 @@ final class ClipboardHistoryTests: XCTestCase {
         var scopes: [Bool] = []
         let controller = QuickShelfController { operation, args in
             guard operation == "shelf.clip.action" else { return [:] }
-            XCTAssertEqual(args["action"] as? String, "delete")
+            XCTAssertEqual(args["action"] as? String, "delete_for_undo")
+            XCTAssertEqual(args["expected_scope"] as? String, "both")
             if let local = args["local_only"] as? Bool { scopes.append(local) }
             return ["ok": true, "item_ids": args["item_ids"] ?? []]
         }
@@ -90,6 +91,33 @@ final class ClipboardHistoryTests: XCTestCase {
         await controller.performClipAction(.delete, itemIds: ids, localOnly: true)
         await controller.performClipAction(.delete, itemIds: ids, localOnly: false)
         XCTAssertEqual(scopes, [true, true, false])
+    }
+
+    @MainActor
+    func testOnlyCommittedRowsWithMatchingRevisionsCanBeUndone() async throws {
+        let ids = (0..<4).map { _ in UUID().uuidString.lowercased() }
+        let receipt: [String: Any] = [
+            "item_id": ids[0], "space": NSNull(),
+            "change": ["Synced": ["revision": ["logical": 5, "physical_ms": 1234,
+                                                "node_id": Array(repeating: 1, count: 16)] as [String: Any]]]
+        ]
+        let result = try await ClipRemoval.delete(ids: ids, localOnly: false, scope: "both") { _, args in
+            XCTAssertEqual(args["item_ids"] as? [String], ids)
+            XCTAssertEqual(args["local_only"] as? Bool, false)
+            // One valid, one mismatched and one missing revision. The last row was never committed.
+            return ["item_ids": Array(ids.prefix(3)), "affected_count": 3,
+                    "undo_revisions": [ids[0]: receipt, ids[1]: receipt, ids[3]: ["item_id": ids[3]]]]
+        }
+        XCTAssertEqual(Array(result.removals.keys), [ids[0]])
+        let removal = try XCTUnwrap(result.removals[ids[0]])
+        let restored = try await removal.undo { operation, args in
+            XCTAssertEqual(operation, "shelf.clip.action")
+            XCTAssertEqual(args["action"] as? String, "undo_delete")
+            XCTAssertEqual(args["item_id"] as? String, ids[0])
+            XCTAssertEqual(args["undo_revision"] as? NSDictionary, receipt as NSDictionary)
+            return ["affected_count": 1, "item_ids": [ids[0]]]
+        }
+        XCTAssertEqual(restored.affectedCount, 1)
     }
 
     func testPurgingMaterializedCopiesLeavesOtherDirectoriesAndSymlinkTargetsAlone() throws {

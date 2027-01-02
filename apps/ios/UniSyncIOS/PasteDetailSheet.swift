@@ -34,9 +34,11 @@ struct PasteDetailSheet: View {
 
     /// Set when the clip is shown beside the list instead of in a sheet.
     private let onClose: (() -> Void)?
+    private var shelfSpaces: ShelfSpacesInfo?
 
-    init(item: PasteItem) {
+    init(item: PasteItem, shelfSpaces: ShelfSpacesInfo? = nil) {
         self.init(draft: ClipDraft(item))
+        self.shelfSpaces = shelfSpaces
     }
 
     init(draft: @autoclosure @escaping () -> ClipDraft, onClose: (() -> Void)? = nil) {
@@ -377,7 +379,7 @@ struct PasteDetailSheet: View {
             .scrollContentBackground(.hidden)
             .background(UniSyncTokens.color("surface.canvas", effectiveScheme))
             .safeAreaInset(edge: .bottom, spacing: 0) { mainActions }
-            .deletesPinnedClip($pinnedDeletion) { close() }
+            .deletesPinnedClip($pinnedDeletion, shelfSpaces: shelfSpaces) { close() }
             .navigationTitle("\(item.type.title) details")
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $sharingWithTeam) {
@@ -466,7 +468,7 @@ struct PasteDetailSheet: View {
                 Button {
                     let current = liveItem
                     if current.pinned { pinnedDeletion = current } else {
-                        store.delete(current)
+                        store.delete(current, shelfSpaces: shelfSpaces)
                         close()
                     }
                 } label: { Label("Delete", systemImage: "trash").labelStyle(.iconOnly) }
