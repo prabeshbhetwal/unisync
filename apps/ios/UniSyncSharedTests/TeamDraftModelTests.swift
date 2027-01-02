@@ -10,11 +10,20 @@ final class TeamDraftModelTests: XCTestCase {
         var teams: [[String: Any]] = []
         var offline = false
         var clipReads = 0
+        var stateReads = 0
+        var completion: [String: Any]?
+        var duringState: () -> Void = {}
 
         func reply(_ operation: String, _ args: [String: Any]) throws -> [String: Any] {
             if offline { throw URLError(.notConnectedToInternet) }
             switch operation {
             case "teams.list": return ["teams": teams]
+            case "teams.state":
+                stateReads += 1
+                duringState()
+                var state: [String: Any] = ["teams": teams, "requests": []]
+                state["lastJoinedRequest"] = completion
+                return state
             case "dispatch.clips":
                 clipReads += 1
                 return ["clips": [["id": TeamDraftModelTests.clip, "review_version": "1", "preview_text": "hi",
@@ -81,18 +90,77 @@ final class TeamDraftModelTests: XCTestCase {
         assertNobodyPicked(model)
     }
 
-    func testAnApprovalAfterComingBackShowsTheNewTeam() async {
+    private let request = "11111111-0000-0000-0000-000000000001"
+
+    /// A store with a request to join that was sent from Team and has not been answered.
+    private func waitingStore() -> UniSyncStore {
+        ClipboardFixture.reply.withLock { $0 = { _, _ in nil } }
+        let store = UniSyncStore()
+        let name = store.copyBoard.name
+        store.teamJoin.track(request)
+        addTeardownBlock { @MainActor in
+            store.teamJoin.cancel(self.request, accepted: true)
+            ClipboardFixture.reply.withLock { $0 = nil }
+            UniSyncIOSBridge.onEvent = nil
+            UIPasteboard.remove(withName: name)
+        }
+        return store
+    }
+
+    func testAnApprovalAfterComingBackShowsTheNewTeamAndEndsTheRequest() async {
         let engine = Engine()
+        let store = waitingStore()
         let model = draft(engine, initialIDs: [Self.clip])
         await model.refreshAll()
         let reads = engine.clipReads
-        await model.refreshIfTeamsChanged()
+        await model.checkPendingJoin(store) { false }
         XCTAssertEqual(engine.clipReads, reads, "Nothing changed, so the draft must not reload")
+        XCTAssertEqual(store.teamJoin.requestID, request)
 
         engine.teams = [Engine.joined("T1")]
-        await model.refreshIfTeamsChanged()
+        engine.completion = ["requestId": request, "teamId": "T1"]
+        await model.checkPendingJoin(store) { false }
+        XCTAssertNil(store.teamJoin.requestID)
+        XCTAssertEqual(store.selectedTeamID, "T1")
         XCTAssertEqual(model.teams.map(\.id), ["T1"])
         XCTAssertEqual(model.sendSelectedClipIDs, [Self.clip])
+        XCTAssertNil(model.activeTeam, "The person has to choose the new team")
+    }
+
+    func testARequestThatEndedWithoutAnAnswerIsClearedAndNotReadAgain() async {
+        let engine = Engine()
+        let store = waitingStore()
+        let model = draft(engine)
+        await model.refreshAll()
+        let start = Date()
+        await model.checkPendingJoin(store, now: start) { false }
+        XCTAssertEqual(store.teamJoin.requestID, request, "One missing read can be a join that is being saved")
+        await model.checkPendingJoin(store, now: start.addingTimeInterval(6)) { false }
+        XCTAssertNil(store.teamJoin.requestID)
+
+        let reads = engine.stateReads
+        await model.checkPendingJoin(store, now: start.addingTimeInterval(9)) { false }
+        XCTAssertEqual(engine.stateReads, reads, "An ended request must not be looked up again")
+    }
+
+    func testAReviewThatStartsDuringTheCheckIsNotInterrupted() async {
+        let engine = Engine()
+        let store = waitingStore()
+        let model = draft(engine, initialIDs: [Self.clip])
+        await model.refreshAll()
+        let reads = engine.clipReads
+        var reviewing = false
+        engine.teams = [Engine.joined("T1")]
+        engine.completion = ["requestId": request, "teamId": "T1"]
+        engine.duringState = { reviewing = true }
+        await model.checkPendingJoin(store) { reviewing }
+        XCTAssertNil(store.teamJoin.requestID)
+        XCTAssertTrue(model.workspaceVerified, "The reviewed send needs the workspace it was checked against")
+        XCTAssertEqual(engine.clipReads, reads)
+        XCTAssertTrue(model.teams.isEmpty)
+
+        await model.refreshAfterReview()
+        XCTAssertEqual(model.teams.map(\.id), ["T1"], "The new team appears once the review is over")
     }
 
     func testAToolOpenedFromOutsideGoesOnTopOfADraft() {

@@ -1626,12 +1626,29 @@ final class TeamDispatchViewModel: ObservableObject {
         if !hasLoadedOnce { leftBeforeLoading = true }
     }
 
-    /// Reloads only when a team was added or removed, so that an open draft is not checked again for nothing.
-    func refreshIfTeamsChanged() async {
-        guard !loadingWorkspace, let payload = try? await transport("teams.list", [:]),
-              let latest = try? TeamDispatchWireCodec.decodeTeamsList(payload),
-              Set(latest.map(\.id)) != Set(teams.map(\.id)) else { return }
-        await refreshAll()
+    private struct JoinSnapshot: Decodable {
+        struct Team: Decodable { let id: String }
+        let teams: [Team]
+        var requests: [TeamJoinState.Request]
+        let lastJoinedRequest: TeamJoinState.Completion?
+    }
+
+    /// Checks once on a request to join that was sent from Team, and clears it when it has ended. Reloads only when
+    /// a team was added or removed, so that an open draft is not checked again for nothing.
+    func checkPendingJoin(_ store: UniSyncStore, now: Date = Date(), reviewing: @MainActor () -> Bool) async {
+        guard let pending = store.teamJoin.requestID, !store.teamActionInProgress,
+              let payload = try? await transport("teams.state", [:]),
+              !Task.isCancelled, !store.teamActionInProgress, store.teamJoin.requestID == pending,
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              var state = try? JSONDecoder().decode(JoinSnapshot.self, from: data) else { return }
+        let active = state.teams.map(\.id)
+        let cancelWasLate = store.teamJoin.cancelling
+        let outcome = store.settleTeamJoin(requests: &state.requests, completion: state.lastJoinedRequest,
+                                           activeTeams: active, now: now)
+        store.announceTeamJoin(outcome, cancelWasLate: cancelWasLate)
+        guard Set(active) != Set(teams.map(\.id)) else { return }
+        // A review or send can have started while the engine was answering. It keeps the draft it was shown.
+        if reviewing() || sending || !retryingDispatchIDs.isEmpty { deferPoolRefresh() } else { await refreshAll() }
     }
 
     func deferPoolRefresh() {
@@ -2781,13 +2798,11 @@ struct TeamDispatchView: View {
             if pendingSend == nil { await viewModel.refreshAll() }
         }
         .navigationDestination(isPresented: $showingTeam) { TeamsView().navigationTitle("Team") }
-        .task {
-            // Someone nearby can approve a request after the person has come back here from Team.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled, store.nativeReady, pendingSend == nil,
-                      store.teamJoin.requestID != nil else { continue }
-                await viewModel.refreshIfTeamsChanged()
+        .task(id: store.teamJoin.requestID) {
+            // Someone nearby can answer a request after the person has come back here from Team.
+            while store.teamJoin.requestID != nil {
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                if store.nativeReady { await viewModel.checkPendingJoin(store) { pendingSend != nil } }
             }
         }
         .sheet(isPresented: $sharingWithSeveralTeams) {
