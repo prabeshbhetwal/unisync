@@ -13,6 +13,8 @@ final class TeamDraftModelTests: XCTestCase {
         var stateReads = 0
         var completion: [String: Any]?
         var duringState: () -> Void = {}
+        var slowList = false
+        var listing = false
 
         func reply(_ operation: String, _ args: [String: Any]) throws -> [String: Any] {
             if offline { throw URLError(.notConnectedToInternet) }
@@ -45,7 +47,13 @@ final class TeamDraftModelTests: XCTestCase {
     }
 
     private func draft(_ engine: Engine, initialIDs: [String] = []) -> TeamDispatchViewModel {
-        TeamDispatchViewModel(initialIDs: initialIDs) { try engine.reply($0, $1) }
+        TeamDispatchViewModel(initialIDs: initialIDs) { operation, args in
+            if operation == "teams.list", engine.slowList {
+                engine.listing = true
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            return try engine.reply(operation, args)
+        }
     }
 
     private func assertNobodyPicked(_ model: TeamDispatchViewModel, line: UInt = #line) {
@@ -161,6 +169,42 @@ final class TeamDraftModelTests: XCTestCase {
 
         await model.refreshAfterReview()
         XCTAssertEqual(model.teams.map(\.id), ["T1"], "The new team appears once the review is over")
+    }
+
+    /// Clearing the request ends the view's polling task while the reload it asked for is still being read.
+    func testTheReloadAfterAnApprovalSurvivesTheEndOfPolling() async {
+        let engine = Engine()
+        let store = waitingStore()
+        let model = draft(engine, initialIDs: [Self.clip])
+        await model.refreshAll()
+        engine.teams = [Engine.joined("T1")]
+        engine.completion = ["requestId": request, "teamId": "T1"]
+        engine.slowList = true
+
+        let polling = Task { await model.checkPendingJoin(store) { false } }
+        while !engine.listing { await Task.yield() }
+        XCTAssertNil(store.teamJoin.requestID)
+        polling.cancel()
+        await polling.value
+        XCTAssertEqual(model.teams.map(\.id), ["T1"])
+        XCTAssertTrue(model.workspaceVerified)
+        XCTAssertEqual(model.sendSelectedClipIDs, [Self.clip])
+    }
+
+    func testACancelledReloadIsTriedAgain() async throws {
+        let engine = Engine()
+        let model = draft(engine, initialIDs: [Self.clip])
+        await model.refreshAll()
+        engine.teams = [Engine.joined("T1")]
+        engine.slowList = true
+        let reload = Task { await model.refreshAll() }
+        while !engine.listing { await Task.yield() }
+        reload.cancel()
+        await reload.value
+        for _ in 0..<100 where !model.workspaceVerified { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(model.workspaceVerified)
+        XCTAssertEqual(model.teams.map(\.id), ["T1"])
+        XCTAssertNil(model.errorMessage)
     }
 
     func testAToolOpenedFromOutsideGoesOnTopOfADraft() {

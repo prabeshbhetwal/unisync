@@ -1635,7 +1635,7 @@ final class TeamDispatchViewModel: ObservableObject {
 
     /// Checks once on a request to join that was sent from Team, and clears it when it has ended. Reloads only when
     /// a team was added or removed, so that an open draft is not checked again for nothing.
-    func checkPendingJoin(_ store: UniSyncStore, now: Date = Date(), reviewing: @MainActor () -> Bool) async {
+    func checkPendingJoin(_ store: UniSyncStore, now: Date = Date(), reviewing: @escaping @MainActor () -> Bool) async {
         guard let pending = store.teamJoin.requestID, !store.teamActionInProgress,
               let payload = try? await transport("teams.state", [:]),
               !Task.isCancelled, !store.teamActionInProgress, store.teamJoin.requestID == pending,
@@ -1647,8 +1647,11 @@ final class TeamDispatchViewModel: ObservableObject {
                                            activeTeams: active, now: now)
         store.announceTeamJoin(outcome, cancelWasLate: cancelWasLate)
         guard Set(active) != Set(teams.map(\.id)) else { return }
-        // A review or send can have started while the engine was answering. It keeps the draft it was shown.
-        if reviewing() || sending || !retryingDispatchIDs.isEmpty { deferPoolRefresh() } else { await refreshAll() }
+        // Settling the request ends the task that called this, so the reload needs a task of its own.
+        await Task {
+            // A review or send can have started while the engine was answering. It keeps the draft it was shown.
+            if reviewing() || sending || !retryingDispatchIDs.isEmpty { deferPoolRefresh() } else { await refreshAll() }
+        }.value
     }
 
     func deferPoolRefresh() {
@@ -1752,7 +1755,13 @@ final class TeamDispatchViewModel: ObservableObject {
         } catch {
             guard revision == workspaceRevision else { return }
             // Keep the draft and the last receipts. `workspaceVerified` stays false, so nothing can be sent.
-            guard !(error is CancellationError), !Task.isCancelled else { return }
+            refreshPending = true
+            if Task.isCancelled {
+                // The caller ended, not the need to reload. A newer reload clears the flag first.
+                Task { await refreshAfterReview() }
+                return
+            }
+            guard !(error is CancellationError) else { return }
             errorMessage = "Couldn’t check your team and clips. Refresh to try again."
         }
     }
