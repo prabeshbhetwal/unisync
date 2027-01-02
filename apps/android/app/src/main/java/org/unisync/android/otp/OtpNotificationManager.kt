@@ -21,6 +21,7 @@ import org.unisync.android.ui.theme.UniSyncPrefs
  * with a copy-only action. Notifications auto-cancel on expiry via `setTimeoutAfter`.
  */
 object OtpNotificationManager {
+    internal const val EXTRA_OPEN_CODE_ID = "org.unisync.android.extra.OPEN_CODE_ID"
     const val OTP_CHANNEL_ID = "unisync_otp_codes"
     private const val OTP_NOTIFICATION_BASE_ID = 14500
     private const val EXTRA_MASKED = "org.unisync.android.extra.OTP_MASKED"
@@ -170,6 +171,8 @@ object OtpNotificationManager {
 
         val openCodesIntent = Intent(appContext, MainActivity::class.java).apply {
             putExtra(UniSyncForegroundService.EXTRA_OPEN_TAB, UniSyncForegroundService.TAB_CODES)
+            putExtra(EXTRA_OPEN_CODE_ID, item.id)
+            data = Uri.Builder().scheme("unisync-otp").authority("open").appendPath(item.id).build()
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val openPi = PendingIntent.getActivity(

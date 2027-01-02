@@ -4025,7 +4025,6 @@ private fun ShelfFilterStrip(
         selected = selectedType,
         label = { it.label },
         onSelect = onSelectType,
-        overflow = true,
         pinned = if (showPinnedToggle) pinnedOnly else null,
         onTogglePinned = onTogglePinnedOnly
     )
