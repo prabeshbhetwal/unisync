@@ -756,7 +756,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             // The newest link wins. An older pairing question must not stay in front of the invite.
             dismissPairingRequest()
             pendingTeamInvite = invite
-            WorkspaceShortcuts.shared.open(.members)
+            WorkspaceShortcuts.shared.request = .members
         case .unreadable:
             message = "This link can’t be read. Ask for a new invite link or QR code."
         }
@@ -1708,12 +1708,17 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     /// Reads which pairing request is open now. No answer counts as none, and the next status read brings it back.
     func readNearbyPairing() async -> NativeNearbyPairing? {
-        statusGeneration += 1
-        let generation = statusGeneration
-        let response = await NativeCalls.run { UniSyncIOSBridge.shared.status() }
-        let status: NativeStatus? = try? Self.decode(response)
-        if let status, generation == statusGeneration { apply(status) }
-        nearbyPairing = status.flatMap(openPairing)
+        for _ in 0..<3 {
+            statusGeneration += 1
+            let generation = statusGeneration
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.status() }
+            // A newer read was started meanwhile, so this answer can be out of date.
+            guard generation == statusGeneration else { continue }
+            let status: NativeStatus? = try? Self.decode(response)
+            if let status { apply(status) }
+            nearbyPairing = status.flatMap(openPairing)
+            break
+        }
         return nearbyPairing
     }
 

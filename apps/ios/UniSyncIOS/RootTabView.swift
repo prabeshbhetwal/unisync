@@ -35,6 +35,8 @@ struct RootTabView: View {
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
+        // A sheet would open above the cover, so a shortcut waits until content is shown again.
+        let requestedTool = onboardingComplete && store.nativeReady && scenePhase == .active && !contentHidden ? shortcuts.request : nil
         let canShowGuide = pendingPanel == nil && navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true && store.pairingRequest == nil
             && store.message == nil && alertMessage == nil
 
@@ -110,9 +112,9 @@ struct RootTabView: View {
             if ready { store.checkForUpdates(automatic: true) }
             #endif
         }
-        // A sheet would open above the cover, so a shortcut waits until content is shown again.
-        .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active && !contentHidden ? shortcuts.request : nil, initial: true) { _, tool in
-            guard let tool else { return }
+        // A newer request cancels the one that is still waiting.
+        .task(id: requestedTool) {
+            guard let tool = await WorkspaceShortcuts.whenScreenSettles(requestedTool) else { return }
             navigation.open(.shelf)
             workspacePath = [tool]
             shortcuts.request = nil

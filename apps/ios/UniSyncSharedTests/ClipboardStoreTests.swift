@@ -1,3 +1,4 @@
+import Combine
 import os
 import UIKit
 import XCTest
@@ -87,6 +88,51 @@ final class ClipboardStoreTests: XCTestCase {
         let after = await store.readNearbyPairing()
         XCTAssertNil(after)
         XCTAssertNil(store.nearbyPairing)
+    }
+
+    /// The older read answers last, with a request that the newer read already knows has ended.
+    func testAnOutOfDateStatusNeverBringsAPairingRequestBack() async {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let newerIsDone = DispatchSemaphore(value: 0)
+        let store = store { operation, _ in
+            guard operation == "status" else { return nil }
+            let read = reads.withLock { $0 += 1; return $0 }
+            if read == 1 { newerIsDone.wait() }
+            let pairing = read == 1 ? #"""
+            {"request_id":"a","device_name":"Mac","platform":"macOS","verification_code":"123456",\#
+            "incoming":true,"approved":false,"expires_at_ms":4000000000000}
+            """# : "null"
+            return #"{"ok":true,"data":{"circle_epoch":0,"peers":[],"nearby_pairing":"# + pairing + "}}"
+        }
+        var published: [String?] = []
+        let watch = store.$nearbyPairing.sink { published.append($0?.request_id) }
+        defer { watch.cancel() }
+        let older = Task { await store.readNearbyPairing() }
+        while reads.withLock({ $0 }) < 1 { await Task.yield() }
+        let newer = await store.readNearbyPairing()
+        XCTAssertNil(newer)
+        newerIsDone.signal()
+        let answer = await older.value
+        XCTAssertNil(answer)
+        XCTAssertNil(store.nearbyPairing)
+        XCTAssertFalse(published.contains("a"))
+    }
+
+    func testOnlyTheLatestToolOpensAndOnlyOnceTheScreenIsStill() async throws {
+        var changing = true
+        let older = Task { await WorkspaceShortcuts.whenScreenSettles(.shelf) { changing } }
+        try await Task.sleep(for: .milliseconds(60))
+        older.cancel()
+        let newer = Task { await WorkspaceShortcuts.whenScreenSettles(.members) { changing } }
+        var opened: WorkspaceTool?
+        let open = Task { opened = await newer.value }
+        try await Task.sleep(for: .milliseconds(2500))
+        XCTAssertNil(opened, "A long animation must not let the sheet open early")
+        changing = false
+        await open.value
+        XCTAssertEqual(opened, .members)
+        let dropped = await older.value
+        XCTAssertNil(dropped)
     }
 
     func testSupersededShelfCopyBeforeDispatchIsSilent() async {
