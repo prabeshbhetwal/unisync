@@ -125,6 +125,8 @@ import org.unisync.android.ui.screens.ClipboardScreen
 import org.unisync.android.ui.screens.CopiedStackCodec
 import org.unisync.android.ui.screens.InAppShare
 import org.unisync.android.ui.screens.OnboardingScreen
+import org.unisync.android.ui.screens.TeamJoinEntry
+import org.unisync.android.ui.screens.TeamsScreenModel
 import org.unisync.android.ui.screens.SelectionActionDock
 import org.unisync.android.ui.screens.SendFilesScreen
 import org.unisync.android.ui.screens.SettingsScreen
@@ -236,7 +238,9 @@ fun UniSyncApp(
     requestedTab: String? = null,
     onConsumeRequestedTab: () -> Unit = {},
     onEnsureProfile: () -> Unit = {},
-    onOpenMigration: (() -> Unit)? = null
+    onOpenMigration: (() -> Unit)? = null,
+    pendingTeamInvite: String? = null,
+    onConsumeTeamInvite: () -> Unit = {}
 ) {
     UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
         var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
@@ -245,6 +249,21 @@ fun UniSyncApp(
         var workspaceRequest by rememberSaveable { mutableStateOf<WorkspacePage?>(null) }
         var deepLinkNonce by rememberSaveable { mutableIntStateOf(0) }
         var contentHidden by rememberSaveable { mutableStateOf(false) }
+        val teams = viewModel<TeamsScreenModel>()
+
+        fun openTeamJoin(entry: TeamJoinEntry) {
+            teams.openJoin(entry)
+            tabOrdinal = AppTab.CLIPBOARD.ordinal
+            workspaceRequest = WorkspacePage.MEMBERS
+            deepLinkNonce++
+        }
+
+        LaunchedEffect(profileReady, prefs.onboardingDone, pendingTeamInvite) {
+            if (profileReady && prefs.onboardingDone && pendingTeamInvite != null) {
+                openTeamJoin(TeamJoinEntry.Invite(pendingTeamInvite))
+                onConsumeTeamInvite()
+            }
+        }
 
         LaunchedEffect(requestedTab) {
             val route = resolveRequestedTab(requestedTab) ?: return@LaunchedEffect
@@ -286,10 +305,7 @@ fun UniSyncApp(
                 workspaceRequest = workspaceRequest,
                 deepLinkNonce = deepLinkNonce,
                 consumeWorkspaceRequest = { workspaceRequest = null },
-                openTeamsMembers = {
-                    tabOrdinal = AppTab.CLIPBOARD.ordinal
-                    workspaceRequest = WorkspacePage.MEMBERS
-                },
+                openTeamJoin = ::openTeamJoin,
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
                 onTabChange = { tabOrdinal = it.ordinal },
                 openCodesRequested = openCodesRequested,
@@ -308,7 +324,7 @@ private fun MainScaffold(
     workspaceRequest: WorkspacePage?,
     deepLinkNonce: Int,
     consumeWorkspaceRequest: () -> Unit,
-    openTeamsMembers: () -> Unit,
+    openTeamJoin: (TeamJoinEntry) -> Unit,
     tab: AppTab,
     onTabChange: (AppTab) -> Unit,
     openCodesRequested: Boolean = false,
@@ -594,11 +610,11 @@ private fun MainScaffold(
                     if (!useTeams) actions.message(result?.optString("error") ?: "Pairing request expired")
                 }
                 if (useTeams) {
-                    openTeamsMembers()
+                    openTeamJoin(TeamJoinEntry.NearbyDevice(prompt.deviceName, prompt.platform))
                     actions.message(if (result?.optBoolean("ok") == true) {
-                        "Personal sync declined. Choose Join team to find a nearby device or use an invite."
+                        "Personal pairing declined. Review the nearby device before sending a team request."
                     } else {
-                        "Couldn’t decline the pairing request. Choose Join team to use Teams."
+                        "The pairing request may have ended. Review the nearby device before sending a team request."
                     })
                 }
             }
@@ -1052,6 +1068,7 @@ private fun MainScaffold(
                                         active = tab == AppTab.CIRCLE,
                                         openScanner = scannerRequested,
                                         onScannerOpened = onConsumeScanner,
+                                        onJoinTeam = { openTeamJoin(TeamJoinEntry.Choose) },
                                         onBack = pairingReturn?.let { destination ->
                                             { pairingReturn = null; onTabChange(destination) }
                                         },

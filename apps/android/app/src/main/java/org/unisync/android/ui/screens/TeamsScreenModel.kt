@@ -15,6 +15,48 @@ import org.json.JSONObject
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.ui.theme.UniSyncPrefs
 
+internal fun teamRoleLabel(role: String): String = when (role) {
+    "Host" -> "Owner"
+    "Co-host" -> "Co-owner"
+    else -> role
+}
+
+private fun teamErrorLabel(message: String): String = when (message) {
+    "Room unavailable. Check that both devices are on the same network or scan the team QR code." ->
+        "Team unavailable. Check that both devices are on the same network or scan the team QR code."
+    "This QR link belongs to another room." -> "This QR link belongs to another team."
+    "Couldn’t join. Check the invite and network with the host, then try again." ->
+        "Couldn’t join. Check the invite and network with the team owner, then try again."
+    "Invite expired. Ask the host for a new one." -> "Invite expired. Ask the team owner for a new one."
+    else -> message
+}
+
+private const val TEAM_INVITE_PREFIX = "unisync://team/v1/"
+
+internal fun teamInviteLink(input: String): String? = input.trim().takeIf {
+    it.startsWith(TEAM_INVITE_PREFIX) && it.length > TEAM_INVITE_PREFIX.length &&
+        it.encodeToByteArray().size <= 8192 && it.none(Char::isWhitespace)
+}
+
+internal sealed interface TeamJoinEntry {
+    data object Choose : TeamJoinEntry
+    data class Invite(val credential: String) : TeamJoinEntry
+    data class NearbyDevice(val name: String, val platform: String) : TeamJoinEntry {
+        fun matches(deviceName: String, devicePlatform: String): Boolean =
+            name == deviceName && platform.equals(devicePlatform, ignoreCase = true)
+    }
+}
+
+internal fun teamInviteProblem(credential: String, hasRoom: Boolean): String? {
+    if (credential.isBlank()) return "Enter the team owner’s six-digit code or paste their team invite link."
+    if (teamInviteLink(credential) != null) return null
+    val digits = credential.trim().replace(" ", "").replace("-", "")
+    if (digits.length != 6 || digits.any { it !in '0'..'9' }) {
+        return "Enter six digits or a UniSync team invite link."
+    }
+    return if (hasRoom) null else "Choose the team for this code. Connect to the same network if it isn’t listed."
+}
+
 private const val SELECTED_TEAM = "teams.selected"
 private const val NEARBY_REQUEST = "teams.nearbyRequest"
 private const val NEARBY_WAITING = "teams.nearbyWaiting"
@@ -25,7 +67,7 @@ internal object TeamPolicyCatalog {
     val durations: LinkedHashMap<String, String> = linkedMapOf(
         "session" to "4 hours",
         "today" to "12 hours",
-        "persistent" to "Until dissolved"
+        "persistent" to "Until closed"
     )
     val joinPolicies: LinkedHashMap<String, String> = linkedMapOf(
         "code_and_nearby" to "Code, QR or nearby approval",
@@ -120,6 +162,16 @@ internal class TeamsScreenModel(application: Application) : AndroidViewModel(app
 
     private var nearby = NearbyTeamJoin(prefs.getString(NEARBY_REQUEST, null), prefs.getBoolean(NEARBY_WAITING, false))
     private var cancelToCheck: String? = null
+    var joinEntry by mutableStateOf<TeamJoinEntry?>(null)
+        private set
+
+    fun openJoin(entry: TeamJoinEntry) {
+        joinEntry = entry
+    }
+
+    fun consumeJoin(entry: TeamJoinEntry) {
+        if (joinEntry === entry) joinEntry = null
+    }
 
     fun select(id: String) {
         selected = id
@@ -141,9 +193,9 @@ internal class TeamsScreenModel(application: Application) : AndroidViewModel(app
         cancelToCheck = null
         when {
             update.joinedTeam != null -> feedback = TeamFeedback(true, "Joined team")
-            update.ended -> feedback = TeamFeedback(false, "The request is no longer pending. Check with the host.")
+            update.ended -> feedback = TeamFeedback(false, "The request is no longer pending. Check with the team owner.")
             cancelCheck != null && cancelCheck == outgoingId ->
-                feedback = TeamFeedback(false, "The request is still pending. Check with the host or try cancelling again.")
+                feedback = TeamFeedback(false, "The request is still pending. Check with the team owner or try cancelling again.")
         }
         return update.joinedTeam
     }
@@ -185,7 +237,7 @@ internal class TeamsScreenModel(application: Application) : AndroidViewModel(app
                     feedback = TeamFeedback(false, when (command.operation) {
                         "nearby" -> "Couldn’t send the request. Check that the other device is still nearby."
                         "respond" -> "Couldn’t respond. Check whether the request is still pending."
-                        else -> e.message ?: "Couldn’t complete this action. Try again."
+                        else -> e.message?.let(::teamErrorLabel) ?: "Couldn’t complete this action. Try again."
                     })
                 }
             } finally {

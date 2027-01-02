@@ -57,7 +57,7 @@ internal fun NearbyPairingDialog(
                 }
                 Text("Your clipboard history will sync with this device. Only pair a device you own.")
                 TextButton(enabled = enabled, onClick = onUseTeams, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text("Share with someone else instead", color = c.accent.fg)
+                    Text("Send to them in a team instead", color = c.accent.fg)
                 }
             }
         },

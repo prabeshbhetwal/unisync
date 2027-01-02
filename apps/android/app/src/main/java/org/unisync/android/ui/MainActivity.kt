@@ -25,6 +25,7 @@ import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.canAutoCaptureOnFocus
 import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.service.UniSyncForegroundService
+import org.unisync.android.ui.screens.teamInviteLink
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncTheme
 import org.unisync.android.ui.theme.rememberUniSyncPrefsState
@@ -35,6 +36,7 @@ import org.unisync.android.ui.theme.resolveDarkTheme
  * `ui/components` and `ui/state` packages; the theme in `ui/theme` (Encrypted Precision, DESIGN.md §10).
  */
 class MainActivity : ComponentActivity() {
+    private var pendingTeamInvite by mutableStateOf<String?>(null)
     private var profileReady by mutableStateOf(false)
     private var requestedTab by mutableStateOf<String?>(null)
     private val migration by viewModels<AndroidMigrationModel>()
@@ -46,6 +48,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val systemDark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
             Configuration.UI_MODE_NIGHT_YES
+        if (savedInstanceState == null) receiveTeamInvite(intent, ignoreHistory = true)
         val initialCanvas = UniSyncPrefs.resolveColors(this, systemDark).surface.canvas
         window.setBackgroundDrawable(ColorDrawable(initialCanvas.toArgb()))
         requestedTab = if (savedInstanceState == null) {
@@ -98,7 +101,9 @@ class MainActivity : ComponentActivity() {
                             startProfile(justSetUp = true)
                         }
                     },
-                    onOpenMigration = if (!profileReady) ({ showMigration = true }) else null
+                    onOpenMigration = if (!profileReady) ({ showMigration = true }) else null,
+                    pendingTeamInvite = pendingTeamInvite,
+                    onConsumeTeamInvite = { pendingTeamInvite = null }
                 )
             }
         }
@@ -113,9 +118,18 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        receiveTeamInvite(intent, ignoreHistory = false)
         extractOpenTab(intent, ignoreLaunchedFromHistory = false)?.let { tab ->
             requestedTab = tab
         }
+    }
+
+    private fun receiveTeamInvite(intent: Intent?, ignoreHistory: Boolean) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        if (!ignoreHistory || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            pendingTeamInvite = intent.dataString?.let(::teamInviteLink)
+        }
+        intent.data = null
     }
 
     companion object {

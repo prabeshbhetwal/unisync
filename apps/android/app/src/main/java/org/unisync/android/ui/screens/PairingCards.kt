@@ -385,7 +385,7 @@ private fun PinPairing(status: EngineStatus?, actions: ClipActions, active: Bool
                 PinDisplay(shown.pin)
                 Text("New PIN in ${secondsLeft}s", style = UniSyncCaption, color = c.text.secondary)
                 val address = shown.listenAddress ?: shown.deviceId
-                val addressLabel = if (shown.listenAddress != null) "Address" else "Device ID"
+                val addressLabel = "Device address or ID"
                 if (address != null) {
                     Text("Enter this PIN and ${addressLabel.lowercase()} on the other device.", style = UniSyncCaption)
                     Text(addressLabel, style = MaterialTheme.typography.labelLarge)
@@ -412,7 +412,7 @@ private fun PinPairing(status: EngineStatus?, actions: ClipActions, active: Bool
                                 actions.message("$addressLabel copied")
                             },
                             modifier = Modifier.heightIn(min = 48.dp)
-                        ) { Text(if (shown.listenAddress != null) "Copy address" else "Copy device ID") }
+                        ) { Text("Copy device address or ID") }
                     }
                     TextButton(onClick = ::newPin, modifier = Modifier.heightIn(min = 48.dp)) { Text("New PIN") }
                 }
@@ -513,7 +513,7 @@ internal fun JoinCircleCard(
             Text("Pair this phone", style = MaterialTheme.typography.titleSmall, color = c.text.primary)
         }
         Text(
-            "Scan a QR code from your Mac, Windows or Linux device, or enter its 6-digit PIN and address.",
+            "Scan a QR code from your Mac, Windows or Linux device, or enter its 6-digit PIN and device address or ID.",
             style = MaterialTheme.typography.bodySmall,
             color = c.text.secondary,
             modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
@@ -551,7 +551,7 @@ internal fun JoinCircleCard(
         OutlinedTextField(
             value = addr,
             onValueChange = { addr = it },
-            label = { Text("Device address") },
+            label = { Text("Device address or ID") },
             placeholder = { Text("192.168.1.24:14129") },
             singleLine = true,
             shape = RoundedCornerShape(8.dp),
