@@ -1231,13 +1231,14 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         #endif
     }
 
-    private func observePasteboardRevisionOnForeground() {
+    func observePasteboardRevisionOnForeground() {
         #if canImport(UIKit)
         let current = copyBoard.changeCount
         if let previous = lastObservedPasteboardChangeCount,
            current != previous,
            current != ownPasteboardChange {
             localClipboardChangedInstant = ContinuousClock.now
+            copyTask?.cancel()
         }
         lastObservedPasteboardChangeCount = current
         #endif
@@ -2103,12 +2104,17 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     /// Runs the copy the person asked for last. Starting another one cancels it.
-    func startCopy(_ work: @escaping @MainActor (_ store: UniSyncStore, _ copy: UUID) async throws -> Void) {
+    @discardableResult
+    func startCopy(
+        onFinish: (@MainActor () -> Void)? = nil,
+        _ work: @escaping @MainActor (_ store: UniSyncStore, _ copy: UUID) async throws -> Void
+    ) -> Task<Void, Never> {
         automaticPasteGeneration += 1
         copyTask?.cancel()
         let copy = UUID()
         userCopy = copy
-        copyTask = Task { [weak self] in
+        let task = Task { [weak self] in
+            defer { onFinish?() }
             guard let self else { return }
             defer { if self.userCopy == copy { self.userCopy = nil } }
             do {
@@ -2123,6 +2129,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 self.message = "Copy failed: \(error.localizedDescription)"
             }
         }
+        copyTask = task
+        return task
     }
 
     /// Judges a clip by its whole stored text, because the list holds only a preview of a large clip.
@@ -2732,9 +2740,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     /// never mistakes its own write for an external local copy or echo.
     func writeInboxClipboard(_ data: Data, typeIdentifier: String, sensitive: Bool) {
         #if canImport(UIKit)
-        automaticPasteGeneration += 1
-        copyTask?.cancel()
-        let board = UIPasteboard.general
+        guard !Task.isCancelled else { return }
+        let board = copyBoard
         var values: [String: Any] = [typeIdentifier: data, ClipboardProvider.origin: Data([1])]
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
         if sensitive {
@@ -2854,7 +2861,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     private func copyItems(
         _ copies: [PasteItem], plainText: Bool = false, onSuccess: @escaping @MainActor () -> Void = {}
     ) {
-        guard appActive, !copies.isEmpty else { return }
+        guard appActive, !copies.isEmpty, !copies.contains(where: { consumingCodes.contains($0.id) }) else { return }
         let burn = otpConfig.burnAfterPaste
         startCopy { store, copy in
             try await ClipboardCopy.selection(copies, burn: burn) {

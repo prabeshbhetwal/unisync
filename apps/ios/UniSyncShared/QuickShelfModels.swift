@@ -2562,13 +2562,17 @@ public final class QuickShelfController: ObservableObject {
                 "promote": promote,
                 "burn_otp": burnOtp,
             ])
+            try Task.checkCancellation()
             let resp = try ShelfCodec.decode(ShelfClipCopyResponse.self, from: raw)
             guard resp.copied, resp.itemId == clip.id, originalSpace == spaces, isVisible(clip) else {
                 errorMessage = "Clip unavailable in this space"
                 return nil
             }
             return resp
+        } catch is CancellationError {
+            return nil
         } catch {
+            guard !Task.isCancelled else { return nil }
             errorMessage = error.localizedDescription
             return nil
         }
@@ -2593,14 +2597,16 @@ public final class QuickShelfController: ObservableObject {
             return false
         }
         if burn {
-            guard let result = await performClipAction(.burnOtp, itemId: clip.id),
+            // Once the code is on the clipboard, deletion must survive a newer copy.
+            let burnTask = Task { await self.performClipAction(.burnOtp, itemId: clip.id) }
+            guard let result = await burnTask.value,
                   result.ok && (result.affectedCount > 0 || clip.burningKeepsClip) else {
                 errorMessage = "Code copied, but it couldn’t be deleted"
                 return false
             }
             noticeMessage = clip.burningKeepsClip
                 ? "Code copied. The clip stays in your history." : "Code copied and deleted"
-        } else if response.promoted {
+        } else if response.promoted && !Task.isCancelled {
             await runQuery()
         }
         return true

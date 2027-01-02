@@ -70,6 +70,130 @@ final class ClipboardStoreTests: XCTestCase {
         return store
     }
 
+    func testSupersededShelfCopyBeforeDispatchIsSilent() async {
+        let store = store()
+        let clip = ShelfClip(id: code.id.uuidString, originDeviceId: "fixture", originDeviceName: "Fixture",
+                             createdMs: 1, previewText: "123456", otpInfo: code.otpInfo)
+        let controller = QuickShelfController { operation, args in
+            store.copy(PasteItem(text: "Newer"))
+            return try await MobileWorkspace.request(operation, args)
+        }
+        store.startCopy { _, _ in
+            await controller.copyToClipboard(clip, mode: .default, burnOtp: true) { _ in
+                XCTFail("Cancelled copy reached the clipboard")
+                return false
+            }
+        }
+        await store.pendingCopy?.value
+        await store.pendingCopy?.value
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(store.copyBoard.string, "Fixture")
+    }
+
+    func testSuccessfulShelfWriteStillBurnsAfterNewCopy() async {
+        let store = store { operation, _ in
+            if operation == "shelf.clip.action" {
+                return #"{"ok":true,"data":{"ok":true,"action":"burn_otp","affected_count":1,"item_ids":[]}}"#
+            }
+            return nil
+        }
+        let clip = ShelfClip(id: code.id.uuidString, originDeviceId: "fixture", originDeviceName: "Fixture",
+                             createdMs: 1, previewText: "123456", otpInfo: code.otpInfo)
+        let controller = QuickShelfController { operation, args in
+            if operation == "shelf.clip.copy" {
+                return ["copied": true, "item_id": clip.id, "text": "123456", "sensitive": true]
+            }
+            return try await MobileWorkspace.request(operation, args)
+        }
+        store.startCopy { store, _ in
+            let copied = await controller.copyToClipboard(clip, mode: .default, burnOtp: true) { response in
+                guard store.writePreparedText(response.text) else { return false }
+                store.copy(PasteItem(text: "Newer"))
+                return true
+            }
+            XCTAssertTrue(copied)
+        }
+        await store.pendingCopy?.value
+        await store.pendingCopy?.value
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertNotNil(controller.noticeMessage)
+        XCTAssertEqual(store.copyBoard.string, "Fixture")
+    }
+
+    func testInboxCopyCannotOvertakeNewerManualCopy() async {
+        let store = store()
+        let loading = PausedCall()
+        var finished = false
+        let inbox = TeamInboxView.startAction(in: store, copying: true, finish: { finished = true }) {
+            await NativeCalls.run { loading.pause() }
+            guard !Task.isCancelled else { return }
+            store.writeInboxClipboard(Data("Older".utf8), typeIdentifier: "public.utf8-plain-text", sensitive: true)
+        }
+        await loading.wait()
+        store.copy(PasteItem(text: "Newer"))
+        await store.pendingCopy?.value
+        loading.resume()
+        await inbox.value
+        XCTAssertTrue(inbox.isCancelled)
+        XCTAssertTrue(finished)
+        XCTAssertEqual(store.copyBoard.string, "Fixture")
+        XCTAssertEqual(store.hapticSuccessCount, 1)
+    }
+
+    func testInboxWriteUsesTheStorePasteboardAndKeepsItsTaskAlive() async {
+        let store = store()
+        let inbox = TeamInboxView.startAction(in: store, copying: true) {
+            store.writeInboxClipboard(Data("Inbox".utf8), typeIdentifier: "public.utf8-plain-text", sensitive: true)
+            XCTAssertFalse(Task.isCancelled)
+        }
+        await inbox.value
+        XCTAssertEqual(store.copyBoard.string, "Inbox")
+        XCTAssertTrue(store.copyBoard.types.contains("org.nspasteboard.ConcealedType"))
+    }
+
+    func testForegroundClipboardChangeSupersedesSlowCopy() async {
+        let loading = PausedCall()
+        let store = store { operation, _ in
+            if operation == "text" { loading.pause() }
+            return nil
+        }
+        store.observePasteboardRevisionOnForeground()
+        store.copy(PasteItem(text: "Older"))
+        await loading.wait()
+        store.copyBoard.string = "Other app"
+        store.observePasteboardRevisionOnForeground()
+        loading.resume()
+        await store.pendingCopy?.value
+        XCTAssertEqual(store.copyBoard.string, "Other app")
+        XCTAssertEqual(store.hapticSuccessCount, 0)
+    }
+
+    func testSelectionCannotRecopyCodeDuringBurn() async {
+        let burn = PausedCall()
+        let deleted = OSAllocatedUnfairLock(initialState: false)
+        let store = store { operation, _ in
+            if operation == "burn" {
+                deleted.withLock { $0 = true }
+                burn.pause()
+            }
+            if operation == "workspace.visible", deleted.withLock({ $0 }) { return #"{"ok":true,"data":{"visible":false}}"# }
+            return nil
+        }
+        store.items = [code]
+        store.selected = [code.id]
+        store.copyOtp(code)
+        await burn.wait()
+        let first = store.pendingCopy
+        store.copySelected()
+        XCTAssertEqual(store.pendingCopy, first)
+        burn.resume()
+        await first?.value
+        await store.pendingCopy?.value
+        await store.waitForRefresh()
+        XCTAssertNil(store.message)
+        XCTAssertEqual(store.hapticSuccessCount, 1)
+    }
+
     func testSelectCopyConsumesCodeAfterWriting() async {
         let burn = PausedCall()
         let store = store { operation, _ in
