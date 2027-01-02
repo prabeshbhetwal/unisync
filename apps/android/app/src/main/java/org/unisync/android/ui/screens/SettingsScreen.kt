@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -112,7 +113,12 @@ private fun appVersion(context: Context): String = runCatching {
 }.getOrElse { "dev" }
 
 // Position of the Software Updates group in the settings list (search field is item 0).
-internal const val SOFTWARE_UPDATES_INDEX = 11
+internal const val SOFTWARE_UPDATES_SECTION = "Software updates"
+
+internal fun softwareUpdatesIndex(sectionTitles: List<String>): Int =
+    sectionTitles.indexOf(SOFTWARE_UPDATES_SECTION)
+
+private data class SettingsListItem(val key: String, val content: @Composable LazyItemScope.() -> Unit)
 
 private const val SOURCE_URL = "https://github.com/prabeshbhetwal/unisync"
 
@@ -134,10 +140,14 @@ fun SettingsScreen(
     otpConfig: OtpConfig = OtpConfig(),
     onOtpConfigUpdated: (OtpConfig) -> Unit = {},
     onOpenCodes: () -> Unit = {},
+    showCodeSetup: Boolean = false,
+    onCodeSetupOpened: () -> Unit = {},
     onWorkspace: (org.unisync.android.ui.WorkspacePage) -> Unit = {},
     onCaptureSettings: () -> Unit = {},
     onOpenDevices: () -> Unit = {},
     initialUpdate: UpdateCheckInfo? = null,
+    showSoftwareUpdates: Boolean = false,
+    onSoftwareUpdatesOpened: () -> Unit = {},
     onUpdateChecked: (UpdateCheckInfo) -> Unit = {},
     listState: LazyListState = rememberLazyListState()
 ) {
@@ -347,21 +357,16 @@ fun SettingsScreen(
     }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(showCodeSetup) {
+        if (showCodeSetup) {
+            searchQuery = "Verification codes"
+            listState.scrollToItem(0)
+            onCodeSetupOpened()
+        }
+    }
 
-    LazyColumn(
-        state = listState,
-        modifier = modifier
-            .fillMaxSize()
-            .imePadding(),
-        contentPadding = PaddingValues(
-            start = UniSyncSpacing.screen,
-            end = UniSyncSpacing.screen,
-            top = 8.dp,
-            bottom = LocalDockInset.current + 20.dp
-        ),
-        verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
-    ) {
-        item {
+    val sections = buildList {
+        add(SettingsListItem("settings-search") {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
@@ -375,13 +380,10 @@ fun SettingsScreen(
                 colors = uniSyncFieldColors(),
                 modifier = Modifier.fillMaxWidth()
             )
-        }
-
-        var matches = 0
+        })
         fun group(title: String, vararg labels: String, content: @Composable LazyItemScope.() -> Unit) {
             if (settingsSearchMatches(searchQuery, title, *labels)) {
-                matches++
-                item(key = title, content = content)
+                add(SettingsListItem(title, content))
             }
         }
 
@@ -664,7 +666,7 @@ fun SettingsScreen(
             }
         }
 
-        group("Software updates", "Update", "Version", "Install") {
+        group(SOFTWARE_UPDATES_SECTION, "Update", "Version", "Install") {
             SettingsGroup("Software updates", UniSyncIcons.Lazy) {
                 Column(
                     modifier = Modifier.padding(vertical = 8.dp),
@@ -833,9 +835,36 @@ fun SettingsScreen(
                 }
             }
         }
-        if (matches == 0) item {
+        if (size == 1) add(SettingsListItem("settings-empty") {
             Text("No settings match your search.", style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = { searchQuery = "" }) { Text("Clear search") }
+        })
+    }
+    LaunchedEffect(showSoftwareUpdates, searchQuery) {
+        if (!showSoftwareUpdates) return@LaunchedEffect
+        if (searchQuery.isNotEmpty()) {
+            searchQuery = ""
+            return@LaunchedEffect
+        }
+        val index = softwareUpdatesIndex(sections.map { it.key })
+        if (index >= 0) listState.scrollToItem(index)
+        onSoftwareUpdatesOpened()
+    }
+    LazyColumn(
+        state = listState,
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentPadding = PaddingValues(
+            start = UniSyncSpacing.screen,
+            end = UniSyncSpacing.screen,
+            top = 8.dp,
+            bottom = LocalDockInset.current + 20.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(UniSyncSpacing.sectionGap)
+    ) {
+        items(sections, key = { it.key }) { section ->
+            section.content(this)
         }
     }
 }
