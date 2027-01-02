@@ -354,6 +354,7 @@ export interface TeamInboxItemDto {
   marked_sensitive: boolean;
   blake3_receipt?: string | null;
   promoted_paste_id: string | null;
+  promoted_space_id?: SpaceId | null;
   saved_file_dir?: string | null;
   is_dismissed: boolean;
   note?: string | null;
@@ -461,8 +462,7 @@ export interface TeamDispatchStudioProps {
   open: boolean;
   onClose: () => void;
   stagedItemIds: string[];
-  /** The person already chosen when the sender opens, if any. */
-  initialRecipientId?: string | null;
+  initialRecipient?: { teamId: string; userId: string } | null;
   items: PasteItemDto[];
   circles: TeamCircleDto[];
   activeCircleId: string | null;
