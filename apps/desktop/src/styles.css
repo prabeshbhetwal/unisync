@@ -1689,7 +1689,11 @@ kbd {
   position: absolute;
   inset: -6px;
 }
+.list-row.on .row-chk {
+  opacity: 0.78;
+}
 .list-row:hover .row-chk,
+.list-row:focus-within .row-chk,
 .row-chk:focus-visible,
 .has-selection .row-chk,
 .row-chk.on {
@@ -1835,6 +1839,7 @@ kbd {
   flex-direction: column;
   gap: 6px;
 }
+.qb-group { display: flex; flex-direction: column; gap: 4px; }
 .qb-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .qb-pill {
   height: 26px;

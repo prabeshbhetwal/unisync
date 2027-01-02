@@ -511,6 +511,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [pairModalOpen, setPairModalOpen] = useState(false);
+  const [pairReturnToSettings, setPairReturnToSettings] = useState(false);
+  const [capturingNow, setCapturingNow] = useState(false);
   const [deliveryItemId, setDeliveryItemId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [pasteStack, setPasteStack] = useState<PasteStackStateDto | null>(null);
@@ -773,6 +775,7 @@ export default function App() {
       setHistoryDragActive(false);
       setSettingsOpen(false);
       setPairModalOpen(false);
+      setPairReturnToSettings(false);
       setTeamCircleModal(prev => prev.open ? { ...prev, open: false } : prev);
       setClipCtxMenu(null);
       setOpenImageId(null);
@@ -2734,6 +2737,19 @@ export default function App() {
     api.openQuickOverlay({ mode, initial_space: effectiveSpaceScope })
       .catch(error => notify(mode === "stack" ? "Couldn't open Copied Stack" : "Couldn't open Quick Shelf", String(error), { tone: "error" }));
   const resumeCapture = () => void run(() => api.setCaptureEnabled(true), "UniSync is saving what you copy again", "Couldn't resume capture");
+  const captureNow = async () => {
+    if (capturingNow) return;
+    setCapturingNow(true);
+    try {
+      const captured = await api.captureNow();
+      notify(captured ? "Clipboard saved" : "Nothing new to save");
+      if (captured) refresh();
+    } catch (error) {
+      notify("Couldn't save the clipboard", String(error), { tone: "error" });
+    } finally {
+      setCapturingNow(false);
+    }
+  };
   const selectedEditable = Boolean(
     selectedItem &&
       !selectedItem.otp_info &&
@@ -2814,12 +2830,15 @@ export default function App() {
                       aria-pressed={splitScope === "clips" && effectiveSpaceScope === "both"}
                       title={spacesState.work_safe ? "Hidden while Work Safe is on" : `Personal and Work clips (${SPACE_KBD.both})`}
                       onClick={() => {
-                        if (spacesState.work_safe) return;
+                        if (spacesState.work_safe) {
+                          notify("Personal clips are hidden", "Turn off Work Safe to see them", { tone: "amb" });
+                          return;
+                        }
                         setSplitScope("clips");
                         setActiveSpace("both");
                       }}
                     >
-                      <SpaceGlyph space="both" size={9} />
+                      {spacesState.work_safe ? <LockIcon size={11} /> : <SpaceGlyph space="both" size={9} />}
                       <span>Both</span>
                     </button>
                   </>
@@ -3067,7 +3086,19 @@ export default function App() {
                 {!status.capture_enabled && (
                   <div className="list-notice amb" role="status">
                     <span>Capture is paused. New copies aren&apos;t saved.</span>
-                    <button type="button" className="btn xs" onClick={resumeCapture}>Resume</button>
+                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                      {status.capture_now_available && (
+                        <button
+                          type="button"
+                          className="btn xs"
+                          disabled={capturingNow}
+                          onClick={() => void captureNow()}
+                        >
+                          {capturingNow ? "Saving…" : "Save now"}
+                        </button>
+                      )}
+                      <button type="button" className="btn xs" onClick={resumeCapture}>Resume</button>
+                    </div>
                   </div>
                 )}
                 {history.stale && !history.listError && (
@@ -3546,6 +3577,12 @@ export default function App() {
                             <button
                               type="button"
                               className="btn xs"
+                              disabled={spacesState.work_safe && selectedSpaceId === "work"}
+                              title={
+                                spacesState.work_safe && selectedSpaceId === "work"
+                                  ? "Turn off Work Safe to move clips to Personal"
+                                  : undefined
+                              }
                               onClick={() => void moveClipsToSpace([selectedItem], selectedSpaceId === "work" ? "personal" : "work")}
                             >
                               <SwapIcon size={11} /> Move to {selectedSpaceId === "work" ? "Personal" : "Work"}
@@ -3553,7 +3590,12 @@ export default function App() {
                             <button
                               type="button"
                               className={`btn xs ${selectedSpaceId === "work" ? "em" : "work"}`}
-                              title={`Shows a copy of this clip in ${selectedSpaceId === "work" ? "Personal" : "Work"} for 15 minutes`}
+                              disabled={spacesState.work_safe && selectedSpaceId === "work"}
+                              title={
+                                spacesState.work_safe && selectedSpaceId === "work"
+                                  ? "Turn off Work Safe to share clips to Personal"
+                                  : `Shows a copy of this clip in ${selectedSpaceId === "work" ? "Personal" : "Work"} for 15 minutes`
+                              }
                               onClick={() => void bridgeClipOnce(selectedItem)}
                             >
                               Share once for 15 min
@@ -3651,45 +3693,60 @@ export default function App() {
 
                     {/* Send to a device or teammate */}
                     <div className="quick-beam-strip">
-                      <span className="caps">Send to</span>
-                      <div className="qb-pills">
-                        {remotePeers.slice(0, 3).map(peer => (
+                      <div className="qb-group" role="group" aria-label="Your devices">
+                        <span className="caps">Your devices</span>
+                        <div className="qb-pills">
+                          {remotePeers.slice(0, 3).map(peer => (
+                            <button
+                              key={peer.device_id}
+                              type="button"
+                              className="qb-pill"
+                              title={peer.connected ? `Send to ${peer.device_name}` : `Queue for ${peer.device_name} (offline)`}
+                              onClick={() => void sendToDevice(selectedItem.id, peer)}
+                            >
+                              <span className={`dot ${peer.connected ? "" : "off"}`} aria-hidden="true" />
+                              <span>{peer.device_name}</span>
+                              {!peer.connected && <span style={{ color: "var(--ink-3)" }}> (offline)</span>}
+                            </button>
+                          ))}
+                          {remotePeers.length === 0 && (
+                            <button
+                              type="button"
+                              className="qb-pill"
+                              onClick={() => {
+                                setPairReturnToSettings(false);
+                                setPairModalOpen(true);
+                              }}
+                            >
+                              <PlusIcon size={11} /> Pair a device
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="qb-group" role="group" aria-label="Teammates">
+                        <span className="caps">Teammates</span>
+                        <div className="qb-pills">
+                          {activeCircle?.members.filter(m => !m.is_self).slice(0, 2).map(m => (
+                            <button
+                              key={m.user_id}
+                              type="button"
+                              className="qb-pill team-qb"
+                              title={`Send to ${m.display_name}`}
+                              onClick={() => openDispatchWithIds([selectedItem.id], { teamId: activeCircle.team_circle_id, userId: m.user_id })}
+                            >
+                              <TeamDiamondMark size={8} />
+                              <span>{m.display_name.split(" ")[0]}</span>
+                            </button>
+                          ))}
                           <button
-                            key={peer.device_id}
-                            type="button"
-                            className="qb-pill"
-                            onClick={() => void sendToDevice(selectedItem.id, peer)}
-                          >
-                            <span className={`dot ${peer.connected ? "" : "off"}`} role="img" aria-label={peer.connected ? "Online" : "Offline"} />
-                            <span>{peer.device_name}</span>
-                          </button>
-                        ))}
-                        {remotePeers.length === 0 && (
-                          <button type="button" className="qb-pill" onClick={() => setPairModalOpen(true)}>
-                            <PlusIcon size={11} /> Pair a device
-                          </button>
-                        )}
-                        <span className="qb-divider" />
-                        {activeCircle?.members.filter(m => !m.is_self).slice(0, 2).map(m => (
-                          <button
-                            key={m.user_id}
                             type="button"
                             className="qb-pill team-qb"
-                            title={`Send to ${m.display_name}`}
-                            onClick={() => openDispatchWithIds([selectedItem.id], { teamId: activeCircle.team_circle_id, userId: m.user_id })}
+                            onClick={() => openDispatchWithIds([selectedItem.id])}
                           >
                             <TeamDiamondMark size={8} />
-                            <span>{m.display_name.split(" ")[0]}</span>
+                            <span>Send to team…</span>
                           </button>
-                        ))}
-                        <button
-                          type="button"
-                          className="qb-pill team-qb"
-                          onClick={() => openDispatchWithIds([selectedItem.id])}
-                        >
-                          <TeamDiamondMark size={8} />
-                          <span>Send to team…</span>
-                        </button>
+                        </div>
                       </div>
                     </div>
 
@@ -3966,6 +4023,7 @@ export default function App() {
                 style={{ flex: 1, justifyContent: "center" }}
                 onClick={() => {
                   setDevicesOpen(false);
+                  setPairReturnToSettings(false);
                   void refreshNearby();
                   setPairModalOpen(true);
                 }}
@@ -4047,14 +4105,14 @@ export default function App() {
               </button>
             </div>
           ) : (
-            <div className="hide-md" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-3)" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-3)", flexShrink: 0 }}>
               <button
                 type="button"
                 className="foot-link"
                 title="Open Copied Stack over any app"
                 onClick={() => void openOverlay("stack")}
               >
-                Copied Stack {stackShortcut && <span className="kbd">{stackShortcut}</span>}
+                Copied Stack {stackShortcut && <span className="kbd hide-md">{stackShortcut}</span>}
               </button>
               <button
                 type="button"
@@ -4062,7 +4120,7 @@ export default function App() {
                 title="Open Quick Shelf over any app"
                 onClick={() => void openOverlay("shelf")}
               >
-                Quick Shelf {shelfShortcut && <span className="kbd">{shelfShortcut}</span>}
+                Quick Shelf {shelfShortcut && <span className="kbd hide-md">{shelfShortcut}</span>}
               </button>
             </div>
           )}
@@ -4160,11 +4218,20 @@ export default function App() {
 
         <PairDeviceModal
           open={pairModalOpen}
-          onClose={() => setPairModalOpen(false)}
+          onClose={() => {
+            setPairModalOpen(false);
+            if (pairReturnToSettings) {
+              setPairReturnToSettings(false);
+              setSettingsOpen(true);
+            }
+          }}
           status={status}
           nearby={nearby}
           onRefreshNearby={refreshNearby}
-          onOpenTeamJoin={() => setTeamCircleModal({ open: true, tab: "join" })}
+          onOpenTeamJoin={() => {
+            setPairReturnToSettings(false);
+            setTeamCircleModal({ open: true, tab: "join" });
+          }}
           run={run}
           notify={notify}
         />
@@ -4198,6 +4265,7 @@ export default function App() {
           onCheckUpdates={checkUpdates}
           onInstallUpdate={installUpdate}
           onOpenPairDevice={() => {
+            setPairReturnToSettings(true);
             void refreshNearby();
             setPairModalOpen(true);
           }}
