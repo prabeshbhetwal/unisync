@@ -64,6 +64,7 @@ final class TeamInviteLinkTests: XCTestCase {
         app.activate()
         let request = app.alerts.buttons["Send to them in a team instead"]
         XCTAssertTrue(request.waitForExistence(timeout: 15))
+        // Opened at once, while the question is still animating in. That used to lose the Team sheet.
         openFromOutside(invite, in: app)
         assertInviteIsReady(in: app)
         XCTAssertFalse(request.exists)

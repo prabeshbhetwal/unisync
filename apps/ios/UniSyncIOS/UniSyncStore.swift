@@ -756,7 +756,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             // The newest link wins. An older pairing question must not stay in front of the invite.
             dismissPairingRequest()
             pendingTeamInvite = invite
-            WorkspaceShortcuts.shared.request = .members
+            WorkspaceShortcuts.shared.open(.members)
         case .unreadable:
             message = "This link can’t be read. Ask for a new invite link or QR code."
         }
