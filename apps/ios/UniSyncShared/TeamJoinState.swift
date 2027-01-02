@@ -140,3 +140,59 @@ enum IncomingLink: Equatable {
         }
     }
 }
+
+/// A member's role as the engine reports it, and the word the app shows for it.
+enum TeamRole: String {
+    case owner = "Host", coOwner = "Co-host", member = "Member"
+
+    var title: String {
+        switch self {
+        case .owner: "Owner"
+        case .coOwner: "Co-owner"
+        case .member: "Member"
+        }
+    }
+
+    /// A role this version does not know is shown as it arrived.
+    static func title(for reported: String) -> String { TeamRole(rawValue: reported)?.title ?? reported }
+}
+
+/// A nearby device carried from a declined pairing request into the Join form.
+struct TeamNearbyHandoff: Equatable {
+    let name: String
+    let platform: String
+
+    /// Pairing and Team number devices differently, so the name decides. The platform only
+    /// separates two devices that share a name.
+    func pick<Device>(from devices: [Device], name: (Device) -> String, platform: (Device) -> String) -> Device? {
+        func same(_ a: String, _ b: String) -> Bool {
+            a.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(b.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+        }
+        let named = devices.filter { same(name($0), self.name) }
+        if named.count <= 1 { return named.first }
+        let exact = named.filter { same(platform($0), self.platform) }
+        return exact.count == 1 ? exact.first : nil
+    }
+}
+
+enum TeamJoinForm {
+    /// Why Join cannot be tapped, in words for the form. Nil when it can.
+    static func blocker(input: String, isLink: Bool, teamsFound: Int, teamChosen: Bool, waiting: Bool) -> String? {
+        if waiting { return "You already have a request waiting. Cancel it to join another way." }
+        if isLink { return nil }
+        if input.count < 6 { return "Enter all 6 digits of the code." }
+        if teamsFound == 0 {
+            return "No team found on this network yet. Join the same network as the team, or scan its QR code."
+        }
+        return teamChosen ? nil : "Choose the team this code is for."
+    }
+
+    /// What the code field keeps from typed or pasted text: a whole invite link, or up to six digits.
+    static func credential(from raw: String) -> String {
+        if let invite = TeamInviteLink.credential(from: raw) { return invite }
+        // The digits inside a damaged link are not a code.
+        if raw.contains("://") { return "" }
+        return String(raw.filter { $0.isASCII && $0.isNumber }.prefix(6))
+    }
+}
