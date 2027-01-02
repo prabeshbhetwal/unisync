@@ -141,7 +141,7 @@ function UndoToast({
   return (
     <div className="undo-toast">
       <span>
-        Clip removed · <span aria-hidden="true">{seconds}s</span>
+        Deleted · <span aria-hidden="true">{seconds}s</span>
       </span>
       <button type="button" className="btn sm" onClick={onUndo}>
         Undo
@@ -651,6 +651,8 @@ export default function App() {
     () => !localStorage.getItem("unisync.welcomed"),
   );
   const [confirmRemove, setConfirmRemove] = useState<Clip | null>(null);
+  const [confirmClearAllIds, setConfirmClearAllIds] = useState<string[] | null>(null);
+  const confirmClearAll = confirmClearAllIds !== null;
   const [pendingCopy, setPendingCopy] = useState<{
     items: Clip[];
     index: number;
@@ -659,6 +661,7 @@ export default function App() {
 
   const dialog = useRef<HTMLDialogElement>(null),
     confirmDialog = useRef<HTMLDialogElement>(null),
+    clearAllDialog = useRef<HTMLDialogElement>(null),
     inspectorDialog = useRef<HTMLDialogElement>(null),
     inspectorTrigger = useRef<HTMLElement | null>(null),
     moreFilterButton = useRef<HTMLButtonElement>(null),
@@ -907,6 +910,18 @@ export default function App() {
   }, [confirmRemove]);
 
   useEffect(() => {
+    const el = clearAllDialog.current;
+    if (confirmClearAll) {
+      if (el && !el.open) el.showModal();
+    } else if (el?.open) {
+      el.close();
+    }
+    return () => {
+      if (el?.open) el.close();
+    };
+  }, [confirmClearAll]);
+
+  useEffect(() => {
     const clearDrag = () => setDrag(false);
     window.addEventListener("dragend", clearDrag);
     window.addEventListener("blur", clearDrag);
@@ -1062,7 +1077,7 @@ export default function App() {
     if (expandedId === item.id) setExpandedId("");
     if (receiptOpenId === item.id) setReceiptOpenId("");
     setInspectorOpen(false);
-    setSrAnnouncement("Clip removed. Undo available for 60 seconds.");
+    setSrAnnouncement("Deleted. Undo available for 60 seconds.");
   }
   function remove(item: Clip) {
     if (item.pinned) {
@@ -1103,8 +1118,32 @@ export default function App() {
       expiresAtMs: undefined,
       otpDismissed: true,
     });
-    setSrAnnouncement("Marked as not an OTP.");
-    notify("Marked as not an OTP");
+    setSrAnnouncement("Marked as not a code.");
+    notify("Marked as not a code");
+  }
+  async function deleteAllSavedClips(snapshotIds: string[]) {
+    if (!snapshotIds.length) return;
+    const requested = new Set(snapshotIds);
+    let deletedCount = 0;
+    await transaction(async (latest) => {
+      const targetIds = latest
+        .filter((i) => requested.has(i.id) && !isExample(i) && !i.removedUntil)
+        .map((i) => i.id);
+      deletedCount = targetIds.length;
+      if (targetIds.length) await purge(targetIds);
+      const purged = new Set(targetIds);
+      return latest.filter((i) => !purged.has(i.id));
+    });
+    if (expandedId && requested.has(expandedId)) setExpandedId("");
+    if (receiptOpenId && requested.has(receiptOpenId)) setReceiptOpenId("");
+    setOrdered((prev) => prev.filter((id) => !requested.has(id)));
+    if (current && requested.has(current.id)) setInspectorOpen(false);
+    if (deletedCount > 0) {
+      setSrAnnouncement(
+        `Deleted ${deletedCount} saved ${deletedCount === 1 ? "clip" : "clips"}.`,
+      );
+      notify("Deleted saved clips");
+    }
   }
   function copyValue(value: string, label: string, item?: Clip) {
     navigator.clipboard.writeText(value).then(
@@ -1268,7 +1307,7 @@ export default function App() {
 
   eventHandlersRef.current = {
     paste(e: ClipboardEvent) {
-      if (editable(e.target) || welcome || confirmRemove || drawerOpen || !e.clipboardData)
+      if (editable(e.target) || welcome || confirmRemove || confirmClearAll || drawerOpen || !e.clipboardData)
         return;
       const clips = transferred(e.clipboardData, captureSpace);
       if (clips.length) {
@@ -1278,7 +1317,7 @@ export default function App() {
     },
     key(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
-      if (welcome || confirmRemove || drawerOpen || e.defaultPrevented) return;
+      if (welcome || confirmRemove || confirmClearAll || drawerOpen || e.defaultPrevented) return;
       if (
         (mod && e.key.toLowerCase() === "k") ||
         (e.key === "/" && !editable(e.target))
@@ -1440,9 +1479,19 @@ export default function App() {
       ? `${relayProblem} Retrying automatically.`
       : `Connected to ${session.base}. Uploaded clips reach only browsers using the same ID and key.`;
 
-  const filterLimit = fullFilters ? contentFilters.length : narrow ? 2 : 4;
-  const primaryChips = contentFilters.slice(0, filterLimit);
-  const overflowChips = contentFilters.slice(filterLimit);
+  useEffect(() => {
+    if (filter === "codes" && filterCounts.codes === 0) {
+      setFilter("all");
+    }
+  }, [filter, filterCounts.codes]);
+
+  const availableFilters = useMemo(
+    () => contentFilters.filter(([id]) => id !== "codes" || filterCounts.codes > 0),
+    [filterCounts.codes],
+  );
+  const filterLimit = fullFilters ? availableFilters.length : narrow ? 2 : 4;
+  const primaryChips = availableFilters.slice(0, filterLimit);
+  const overflowChips = availableFilters.slice(filterLimit);
   const overflowActive = overflowChips.find(([id]) => id === filter);
   const hasFilters = Boolean(query || pinnedOnly || filter !== "all" || spaceFilter !== "all");
   const inspector = current && (
@@ -1462,6 +1511,7 @@ export default function App() {
         );
       }}
       copy={(i, p) => copy([i], p)}
+      copyAndBurnOtp={copyAndBurnOtp}
       promote={(i) => void promote(i)}
       remove={remove}
       burnOtp={burnOtp}
@@ -1585,29 +1635,38 @@ export default function App() {
         <div className="top-right">
           <button
             type="button"
-            className={"btn pill status-pill " + (session ? "em" : "")}
-            title={statusDetail}
-            aria-label={statusDetail}
-            onClick={() => go("relay")}
+            className={"btn pill status-pill hide-mobile " + (session ? "em" : "") + (page === "relay" ? " on-nav" : "")}
+            title={session ? statusDetail : "Open browser-to-browser relay (currently saving in this browser only)"}
+            aria-label={session ? status : "Relay"}
+            aria-describedby="relay-status-desc"
+            aria-current={page === "relay" ? "page" : undefined}
+            onClick={() => go(page === "relay" ? "history" : "relay")}
           >
             {session ? (
               <ShieldCheckIcon size={13} active />
             ) : (
-              <LockIcon size={12} />
+              <PlugIcon size={13} active={page === "relay"} />
             )}
-            <span className="hide-sm">{status}</span>
+            <span className="hide-sm">{session ? status : "Relay"}</span>
           </button>
+          <span id="relay-status-desc" className="sr-only">
+            {statusDetail}
+          </span>
 
           <button
             type="button"
-            className={"btn pill" + (page === "history" ? " pri" : "")}
-            aria-label="Capture clipboard"
-            title="Capture clipboard"
+            className={"btn pill capture-btn" + (page === "history" ? " pri" : "")}
+            aria-label={`Capture clipboard to ${spaceLabels[captureSpace]}`}
+            title={`Capture clipboard to ${spaceLabels[captureSpace]} Space`}
             onClick={capture}
             disabled={!ready}
           >
             <BoltIcon size={13} active />
             <span className="hide-sm">Capture</span>
+            <span className={`capture-space-tag is-${captureSpace}`}>
+              <SpaceGlyph space={captureSpace} size={8} />
+              <span>{spaceLabels[captureSpace]}</span>
+            </span>
           </button>
 
           {session && (
@@ -1625,7 +1684,9 @@ export default function App() {
           )}
 
           <div className="top-nav-icons hide-mobile" role="navigation" aria-label="Workspace pages">
-            {destinations.map(({ id, name, Icon }) => {
+            {destinations
+              .filter(({ id }) => id !== "relay")
+              .map(({ id, name, Icon }) => {
               const isCurrent = page === id;
               return (
                 <button
@@ -2032,6 +2093,15 @@ export default function App() {
         </div>
       ) : (
         <main className="page-wrap">
+          <div className="page-back-bar">
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => go("history")}
+            >
+              Back to Clips
+            </button>
+          </div>
           {page === "relay" ? (
             <RelayPanel
               session={session}
@@ -2075,13 +2145,26 @@ export default function App() {
                       : "The browser may delete this data when space runs low."}
                   </p>
                 )}
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setWelcome(true)}
-                >
-                  About local storage
-                </button>
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setWelcome(true)}
+                  >
+                    About local storage
+                  </button>
+                  <button
+                    type="button"
+                    className="btn rose"
+                    disabled={realClips.length === 0}
+                    onClick={() => {
+                      const ids = realClips.map((c) => c.id);
+                      if (ids.length) setConfirmClearAllIds(ids);
+                    }}
+                  >
+                    Delete saved clips
+                  </button>
+                </div>
               </div>
             </section>
           )}
@@ -2174,7 +2257,8 @@ export default function App() {
         <h1>Your private clipboard</h1>
         <p>
           Clips and attachments are saved in this browser. Organize them in
-          Personal and Work, or link another browser through a relay.
+          Personal and Work, or link another browser through a relay — desktop
+          and phone apps don&apos;t sync with this web page yet.
         </p>
         <p>
           Select a clip to see its details or move it between spaces.
@@ -2212,6 +2296,46 @@ export default function App() {
             }}
           >
             Delete
+          </button>
+        </div>
+      </dialog>
+
+      <dialog
+        ref={clearAllDialog}
+        aria-labelledby="clear-all-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          setConfirmClearAllIds(null);
+        }}
+      >
+        <h1 id="clear-all-title">Delete all clips saved in this browser?</h1>
+        <p>
+          This permanently deletes all {confirmClearAllIds?.length ?? 0} saved{" "}
+          {(confirmClearAllIds?.length ?? 0) === 1 ? "clip" : "clips"} from this
+          browser profile, including pinned clips.
+          {removed.length > 0 ? " Clips already waiting in Undo keep their timer." : ""}
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            className="btn"
+            autoFocus
+            onClick={() => setConfirmClearAllIds(null)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn rose confirm-delete"
+            onClick={() => {
+              const targetIds = confirmClearAllIds ?? [];
+              setConfirmClearAllIds(null);
+              if (targetIds.length) {
+                void deleteAllSavedClips(targetIds).catch((e) => notify(String(e)));
+              }
+            }}
+          >
+            Delete clips
           </button>
         </div>
       </dialog>

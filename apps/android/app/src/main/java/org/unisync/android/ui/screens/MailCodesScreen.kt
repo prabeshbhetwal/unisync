@@ -167,6 +167,8 @@ private fun JSONObject.pauseReason(): String? = when {
 }
 
 internal object MailCodes {
+    fun hasConfiguredAccount(context: Context): Boolean = MailVault.hasAccount(context)
+
     suspend fun resume(context: Context): Unit = withContext(Dispatchers.IO) {
         mailLock.withLock {
             try {

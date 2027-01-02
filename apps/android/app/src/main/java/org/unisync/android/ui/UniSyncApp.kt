@@ -79,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
@@ -128,7 +129,6 @@ import org.unisync.android.ui.screens.OnboardingScreen
 import org.unisync.android.ui.screens.SelectionActionDock
 import org.unisync.android.ui.screens.SendFilesScreen
 import org.unisync.android.ui.screens.SettingsScreen
-import org.unisync.android.ui.screens.SOFTWARE_UPDATES_INDEX
 import org.unisync.android.ui.screens.StackOps
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.state.ClipDropState
@@ -187,6 +187,12 @@ enum class AppTab(val label: String) {
  * Circle and the removed Teams junk drawer are reachable from the Quick Shelf,
  * so they highlight no dock tab.
  */
+internal fun topBarTitle(tab: AppTab): String = when (tab) {
+    AppTab.CIRCLE -> "Devices"
+    AppTab.TEAMS -> "Team"
+    else -> "UniSync"
+}
+
 internal fun dockTabFor(tab: AppTab, filter: ClipFilter): DockTab? = when (tab) {
     AppTab.CLIPBOARD -> if (filter == ClipFilter.CODES) DockTab.CODES else DockTab.CLIPS
     AppTab.SEND -> DockTab.TRANSFERS
@@ -234,6 +240,7 @@ fun UniSyncApp(
     prefs: UniSyncPrefsState,
     profileReady: Boolean = true,
     requestedTab: String? = null,
+    requestedCodeId: String? = null,
     onConsumeRequestedTab: () -> Unit = {},
     onEnsureProfile: () -> Unit = {},
     onOpenMigration: (() -> Unit)? = null
@@ -241,16 +248,20 @@ fun UniSyncApp(
     UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
         var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
         var openCodesRequested by remember { mutableStateOf(false) }
+        var openCodeItemId by rememberSaveable { mutableStateOf<String?>(null) }
         var scannerRequested by remember { mutableStateOf(false) }
         var workspaceRequest by rememberSaveable { mutableStateOf<WorkspacePage?>(null) }
         var deepLinkNonce by rememberSaveable { mutableIntStateOf(0) }
         var contentHidden by rememberSaveable { mutableStateOf(false) }
 
-        LaunchedEffect(requestedTab) {
+        LaunchedEffect(requestedTab, requestedCodeId) {
             val route = resolveRequestedTab(requestedTab) ?: return@LaunchedEffect
             tabOrdinal = route.tab.ordinal
             workspaceRequest = route.workspacePage
-            if (route.openCodes) openCodesRequested = true
+            if (route.openCodes) {
+                openCodeItemId = requestedCodeId
+                openCodesRequested = true
+            }
             scannerRequested = route.openScanner
             deepLinkNonce++
             onConsumeRequestedTab()
@@ -294,6 +305,8 @@ fun UniSyncApp(
                 onTabChange = { tabOrdinal = it.ordinal },
                 openCodesRequested = openCodesRequested,
                 onConsumeOpenCodes = { openCodesRequested = false },
+                notificationCodeId = openCodeItemId,
+                onConsumeNotificationCode = { openCodeItemId = null },
                 scannerRequested = scannerRequested,
                 onConsumeScanner = { scannerRequested = false }
             )
@@ -313,6 +326,8 @@ private fun MainScaffold(
     onTabChange: (AppTab) -> Unit,
     openCodesRequested: Boolean = false,
     onConsumeOpenCodes: () -> Unit = {},
+    notificationCodeId: String? = null,
+    onConsumeNotificationCode: () -> Unit = {},
     scannerRequested: Boolean = false,
     onConsumeScanner: () -> Unit = {}
 ) {
@@ -322,7 +337,6 @@ private fun MainScaffold(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var toSave by rememberSaveable { mutableStateOf<String?>(null) }
-    var showEncryption by rememberSaveable { mutableStateOf(false) }
     var fileChoices by remember { mutableStateOf<List<LocalAttachment>>(emptyList()) }
     var choiceAction by remember { mutableStateOf(FileAction.OPEN) }
     var showShelf by remember { mutableStateOf(false) }
@@ -491,6 +505,9 @@ private fun MainScaffold(
     var filterOrdinal by rememberSaveable { mutableIntStateOf(ClipFilter.ALL.ordinal) }
     val filter = ClipFilter.entries[filterOrdinal.coerceIn(0, ClipFilter.entries.size - 1)]
     var otpConfig by remember { mutableStateOf(OtpConfig()) }
+    var otpConfigReady by remember { mutableStateOf(false) }
+    var showCodeSetup by rememberSaveable { mutableStateOf(false) }
+    var showSoftwareUpdates by rememberSaveable { mutableStateOf(false) }
     var syncing by remember { mutableStateOf(false) }
 
     LaunchedEffect(openCodesRequested) {
@@ -571,7 +588,7 @@ private fun MainScaffold(
     }
 
     UpgradeGuide(
-        blocked = status == null || status?.nearbyPairing?.incoming == true || showEncryption ||
+        blocked = status == null || status?.nearbyPairing?.incoming == true ||
             fileChoices.isNotEmpty() || deletion.confirming,
         onOpenSettings = { onTabChange(AppTab.SETTINGS) }
     )
@@ -664,6 +681,7 @@ private fun MainScaffold(
         }
         if (loadedOtpConfig != null) {
             otpConfig = loadedOtpConfig
+            otpConfigReady = true
             OtpCaptureCoordinator.syncConfigPrefs(context, loadedOtpConfig)
         }
     }
@@ -738,28 +756,7 @@ private fun MainScaffold(
 
     val relayConfigured = bridgeRelayActive || status?.relayConfigured == true || prefs.relayActive
     val chip = buildE2eeChip(status, syncing, relayConfigured)
-    if (showEncryption && status?.nearbyPairing?.incoming != true && fileChoices.isEmpty()) {
-        AlertDialog(
-            onDismissRequest = { showEncryption = false },
-            containerColor = c.surface.floating,
-            titleContentColor = c.text.primary,
-            textContentColor = c.text.secondary,
-            shape = RoundedCornerShape(16.dp),
-            icon = { Icon(UniSyncIcons.E2eeOnline, contentDescription = null, tint = c.accent.fg) },
-            title = { Text("End-to-end encryption") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text("UniSync encrypts clips and file transfers before they leave your device. Only your paired devices can read them.")
-                    Text("If UniSync uses a relay, it carries encrypted data and can’t read your clips or files.")
-                    Text(chip.description, style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = { TextButton(onClick = { showEncryption = false }) { Text("Done") } }
-        )
-    }
+
 
     val visibleItems = items.filter { it.id !in pending }
     val selectedClips = visibleItems.filter { !it.isOtp && it.id in dropState.selectedIds }
@@ -859,8 +856,9 @@ private fun MainScaffold(
                     if (page != null) Spacer(Modifier.statusBarsPadding())
                     if (page == null) UniSyncTopBar(
                         chip = chip,
+                        title = topBarTitle(tab),
                         scrolled = isScrolled,
-                        onChipClick = { showEncryption = true },
+                        onChipClick = { if (tab != AppTab.CIRCLE) openDevices(tab) },
                         hideContent = hideContent,
                         onCaptureNow = (actions::captureNow).takeUnless { tab == AppTab.CAPTURE || selecting }
                     )
@@ -875,7 +873,7 @@ private fun MainScaffold(
                         ) {
                             Text("UniSync v${info.latestVersion} available", Modifier.weight(1f), color = c.text.primary)
                             TextButton(onClick = {
-                                settingsListState.requestScrollToItem(SOFTWARE_UPDATES_INDEX)
+                                showSoftwareUpdates = true
                                 onTabChange(AppTab.SETTINGS)
                             }) { Text("Review") }
                             TextButton(onClick = {
@@ -1029,6 +1027,13 @@ private fun MainScaffold(
                                             undoable.forEach { (id, offer) -> PendingDeletes.undo(id, offer) }
                                         },
                                         otpConfig = otpConfig,
+                                        otpConfigReady = otpConfigReady,
+                                        notificationCodeId = notificationCodeId,
+                                        onConsumeNotificationCode = onConsumeNotificationCode,
+                                        onSetUpCodes = {
+                                            showCodeSetup = true
+                                            onTabChange(AppTab.SETTINGS)
+                                        },
                                         activeOtpCount = activeOtpCount,
                                         onWorkspace = { target, id -> sourceId = id; page = target },
                                         activeSpace = summary.space,
@@ -1069,6 +1074,8 @@ private fun MainScaffold(
                                         actions = actions,
                                         otpConfig = otpConfig,
                                         onOtpConfigUpdated = { otpConfig = it },
+                                        showCodeSetup = showCodeSetup,
+                                        onCodeSetupOpened = { showCodeSetup = false },
                                         onWorkspace = { page = it },
                                         onCaptureSettings = { onTabChange(AppTab.CAPTURE) },
                                         onOpenDevices = { openDevices(AppTab.SETTINGS) },
@@ -1078,6 +1085,8 @@ private fun MainScaffold(
                                             onTabChange(AppTab.CLIPBOARD)
                                         },
                                         initialUpdate = updateInfo,
+                                        showSoftwareUpdates = showSoftwareUpdates,
+                                        onSoftwareUpdatesOpened = { showSoftwareUpdates = false },
                                         onUpdateChecked = { updateInfo = it },
                                         listState = settingsListState
                                     )
@@ -1189,7 +1198,8 @@ internal fun UniSyncTopBar(
     scrolled: Boolean,
     onChipClick: () -> Unit,
     hideContent: () -> Unit,
-    onCaptureNow: (() -> Unit)?
+    onCaptureNow: (() -> Unit)?,
+    title: String = "UniSync"
 ) {
     val c = UniSyncTheme.colors
     val fontScale = LocalDensity.current.fontScale
@@ -1210,46 +1220,56 @@ internal fun UniSyncTopBar(
                 )
         ) {
             val hideTitle = fontScale > 1.3f || maxWidth < 340.dp || (maxWidth < 360.dp && fontScale > 1.1f)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 64.dp)
-                    .padding(start = UniSyncSpacing.screen, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                UniSyncMark(size = 32.dp)
-                if (!hideTitle) Text(
-                    "UniSync",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = c.text.primary,
-                    modifier = Modifier.weight(1f).asHeading(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                E2eeStatusChip(
-                    model = chip,
-                    onClick = onChipClick,
-                    modifier = if (hideTitle) Modifier.weight(1f) else Modifier
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    UniSyncIconButton(
-                        icon = UniSyncIcons.VisibilityOff,
-                        contentDescription = "Hide content",
-                        onClick = hideContent,
-                        tint = c.text.secondary
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 64.dp)
+                        .padding(start = UniSyncSpacing.screen, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    UniSyncMark(size = 32.dp)
+                    if (!hideTitle) Text(
+                        title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = c.text.primary,
+                        modifier = Modifier.weight(1f).asHeading(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    if (onCaptureNow != null) UniSyncIconButton(
-                        icon = UniSyncIcons.Capture,
-                        contentDescription = "Sync clipboard",
-                        onClick = onCaptureNow,
-                        tint = c.accent.fg
+                    E2eeStatusChip(
+                        model = chip,
+                        onClick = onChipClick,
+                        modifier = if (hideTitle) Modifier.weight(1f) else Modifier
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        UniSyncIconButton(
+                            icon = UniSyncIcons.VisibilityOff,
+                            contentDescription = "Hide content",
+                            onClick = hideContent,
+                            tint = c.text.secondary
+                        )
+                        if (onCaptureNow != null) UniSyncIconButton(
+                            icon = UniSyncIcons.Capture,
+                            contentDescription = "Sync clipboard",
+                            onClick = onCaptureNow,
+                            tint = c.accent.fg
+                        )
+                    }
+                }
+                if (hideTitle && title != "UniSync") {
+                    Text(
+                        title,
+                        Modifier.padding(start = UniSyncSpacing.screen, bottom = 8.dp).asHeading(),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = c.text.primary
                     )
                 }
             }
         }
         if (scrolled) {
-            HorizontalDivider(color = c.border.subtle)
+            HorizontalDivider(Modifier.testTag("top-bar-divider"), color = c.border.subtle)
         }
     }
 }

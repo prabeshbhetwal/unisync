@@ -23,6 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -99,6 +100,74 @@ class NavigationAndSelectionDockTest {
     @After
     fun tearDown() {
         scope.cancel()
+    }
+
+    @Test
+    fun clipsShowsActiveSpaceAndOpensSpacesWhenTapped() {
+        var activeSpace by mutableStateOf<String?>(null)
+        var destination: WorkspacePage? = null
+        compose.setContent {
+            UniSyncTheme(themeMode = ThemeMode.LIGHT, accent = AccentName.INDIGO) {
+                ClipboardScreen(
+                    items = emptyList(),
+                    status = null,
+                    query = "",
+                    onQueryChange = {},
+                    filter = ClipFilter.ALL,
+                    onFilterChange = {},
+                    selectedPeerId = null,
+                    onPeerChange = {},
+                    loading = false,
+                    loadFailed = false,
+                    hasMore = false,
+                    onLoadMore = {},
+                    pendingRemovalCount = 0,
+                    pendingSecondsLeft = 0,
+                    nowMs = 0,
+                    actions = remember { syntheticActions() },
+                    onUndoRemovals = {},
+                    activeSpace = activeSpace,
+                    onWorkspace = { page, _ -> destination = page },
+                    onRequestDelete = {}
+                )
+            }
+        }
+
+        compose.onAllNodesWithText("Space: ", substring = true).assertCountEquals(0)
+        compose.runOnIdle { activeSpace = "Work" }
+        compose.onNodeWithText("Space: Work").assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(WorkspacePage.SPACES, destination)
+            activeSpace = null
+        }
+        compose.onNodeWithText("Space: Work").assertDoesNotExist()
+    }
+
+    @Test
+    fun scrolledTopBarShowsDividerBelowItsControls() {
+        var scrolled by mutableStateOf(false)
+        compose.setContent {
+            UniSyncTheme(themeMode = ThemeMode.LIGHT, accent = AccentName.INDIGO) {
+                Column {
+                    UniSyncTopBar(
+                        chip = E2eeChipModel(E2eeState.ONLINE, "E2EE · 1 online", "Encrypted"),
+                        scrolled = scrolled,
+                        onChipClick = {},
+                        hideContent = {},
+                        onCaptureNow = null
+                    )
+                    Box(Modifier.size(48.dp).testTag("below-top-bar"))
+                }
+            }
+        }
+
+        compose.onNodeWithTag("top-bar-divider").assertDoesNotExist()
+        compose.runOnIdle { scrolled = true }
+        val divider = compose.onNodeWithTag("top-bar-divider").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val hideButton = compose.onNodeWithContentDescription("Hide content").getUnclippedBoundsInRoot()
+        val content = compose.onNodeWithTag("below-top-bar").getUnclippedBoundsInRoot()
+        assertTrue(divider.top >= hideButton.bottom)
+        assertEquals(content.top, divider.bottom)
     }
 
     private fun syntheticActions(): ClipActions {

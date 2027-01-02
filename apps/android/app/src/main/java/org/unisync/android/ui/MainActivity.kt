@@ -24,6 +24,7 @@ import org.unisync.android.clipboard.CaptureResult
 import org.unisync.android.clipboard.ClipboardCapture
 import org.unisync.android.clipboard.canAutoCaptureOnFocus
 import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.otp.OtpNotificationManager
 import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.ui.theme.UniSyncTheme
@@ -37,6 +38,7 @@ import org.unisync.android.ui.theme.resolveDarkTheme
 class MainActivity : ComponentActivity() {
     private var profileReady by mutableStateOf(false)
     private var requestedTab by mutableStateOf<String?>(null)
+    private var requestedCodeId by mutableStateOf<String?>(null)
     private val migration by viewModels<AndroidMigrationModel>()
     private var resumed = false
     private var emptyReadRetry: Job? = null
@@ -53,6 +55,8 @@ class MainActivity : ComponentActivity() {
         } else {
             savedInstanceState.getString(UniSyncForegroundService.EXTRA_OPEN_TAB)
         }
+        requestedCodeId = if (savedInstanceState == null) extractOpenCodeId(intent, requestedTab)
+            else savedInstanceState.getString(OtpNotificationManager.EXTRA_OPEN_CODE_ID)
         startProfile(justSetUp = false)
 
         clipboardManager(this).addPrimaryClipChangedListener(clipboardListener)
@@ -88,8 +92,11 @@ class MainActivity : ComponentActivity() {
                     prefs = prefs,
                     profileReady = profileReady,
                     requestedTab = requestedTab,
+                    requestedCodeId = requestedCodeId,
                     onConsumeRequestedTab = {
                         requestedTab = null
+                        requestedCodeId = null
+                        intent?.removeExtra(OtpNotificationManager.EXTRA_OPEN_CODE_ID)
                         intent?.removeExtra(UniSyncForegroundService.EXTRA_OPEN_TAB)
                     },
                     onEnsureProfile = {
@@ -108,17 +115,25 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
         // Only a request still waiting for Compose should survive recreation.
         requestedTab?.let { outState.putString(UniSyncForegroundService.EXTRA_OPEN_TAB, it) }
+        requestedCodeId?.let { outState.putString(OtpNotificationManager.EXTRA_OPEN_CODE_ID, it) }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         extractOpenTab(intent, ignoreLaunchedFromHistory = false)?.let { tab ->
+            requestedCodeId = extractOpenCodeId(intent, tab)
             requestedTab = tab
         }
     }
 
     companion object {
+        internal fun extractOpenCodeId(intent: Intent?, tab: String?): String? =
+            if (tab == UniSyncForegroundService.TAB_CODES) {
+                intent?.getStringExtra(OtpNotificationManager.EXTRA_OPEN_CODE_ID)
+                    ?.takeIf { it.isNotBlank() && it.length <= 256 }
+            } else null
+
         internal fun extractOpenTab(intent: Intent?, ignoreLaunchedFromHistory: Boolean): String? {
             if (intent == null) return null
             if (ignoreLaunchedFromHistory && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {

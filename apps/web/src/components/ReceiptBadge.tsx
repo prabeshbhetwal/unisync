@@ -66,13 +66,18 @@ export function ReceiptBadge({
     >
       <button
         type="button"
-        className={`tick-circle rc-${receipt.state}`}
+        className={`tick-circle tick-hit rc-${receipt.state}`}
         title={`${receipt.label} — ${receipt.detail}`}
         aria-label={`Delivery receipt: ${receipt.label}. ${receipt.detail}`}
         aria-expanded={open}
         onClick={onToggle}
       >
-        <ReceiptGlyph state={receipt.state} />
+        <span
+          className={`tick-circle tick-visual rc-${receipt.state}`}
+          aria-hidden="true"
+        >
+          <ReceiptGlyph state={receipt.state} />
+        </span>
       </button>
       {open && (
         <div

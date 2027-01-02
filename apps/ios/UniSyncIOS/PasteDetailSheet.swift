@@ -696,18 +696,7 @@ struct PasteDetailSheet: View {
     }
 
     private func copyText(_ value: String, toastMessage: String = "Copied", promoteItemID: UUID? = nil) {
-        Task {
-            do {
-                let expiration = try await store.clipboardExpiration(of: item)
-                try await store.requireVisible(item.id)
-                store.writeLocalText(
-                    value, expirationDate: expiration,
-                    toastMessage: toastMessage, promoteItemID: promoteItemID
-                )
-            } catch {
-                close()
-            }
-        }
+        store.copyDerivedText(value, from: item, toast: toastMessage, promote: promoteItemID != nil, onFailure: close)
     }
 
     private func presentDocumentExporter(urls: [URL]) {
