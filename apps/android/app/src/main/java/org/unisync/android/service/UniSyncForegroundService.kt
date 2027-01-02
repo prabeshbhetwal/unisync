@@ -694,6 +694,12 @@ class UniSyncForegroundService : Service() {
                         Log.e(LOG_TAG, "UniSyncBridge.start threw exception", err)
                     }.getOrDefault(false)
                     if (started) {
+                        // Do not leave a running engine accepting files under its default policy.
+                        if (!applyTransferSettings()) {
+                            startError = "Couldn't apply file transfer settings. Retry sync."
+                            runCatching { UniSyncBridge.stop() }
+                            return@withContext false
+                        }
                         applyPersistedEngineSettings()
                         if (UniSyncPrefs.getBoolean(applicationContext, UniSyncPrefs.KEY_LINK_PREVIEWS, false)) {
                             runCatching {
@@ -733,6 +739,13 @@ class UniSyncForegroundService : Service() {
         return START_STICKY
     }
 
+    private fun applyTransferSettings(): Boolean = runCatching {
+        val autoAccept = UniSyncPrefs.autoAcceptTransfers(this)
+        val downloadDir = receivedFilesDirectory(this).apply { mkdirs() }.absolutePath
+        val result = UniSyncBridge.configureTransfers(autoAccept, downloadDir)
+        result.optBoolean("ok") && result.optJSONObject("data")?.optBoolean("updated") == true
+    }.getOrDefault(false)
+
     private fun applyPersistedEngineSettings() {
         runCatching { cleanBridgeCache(applicationContext) }
         runCatching { SendStageManager.refreshTransfers(this) }
@@ -744,9 +757,6 @@ class UniSyncForegroundService : Service() {
 
         applySavedRelay(this)
 
-        val autoAccept = UniSyncPrefs.autoAcceptTransfers(this)
-        val downloadDir = receivedFilesDirectory(this).apply { mkdirs() }.absolutePath
-        runCatching { UniSyncBridge.configureTransfers(autoAccept, downloadDir) }
         runCatching {
             UniSyncBridge.getOtpConfig()?.let { OtpCaptureCoordinator.syncConfigPrefs(this, it) }
         }
