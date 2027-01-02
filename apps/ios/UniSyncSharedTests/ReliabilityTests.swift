@@ -44,6 +44,126 @@ final class ReliabilityTests: XCTestCase {
         XCTAssertEqual(OtpCapturePipeline.extractFallbackOtp(from: message)?.normalizedCode, "482913")
     }
 
+    func testShortcutsFallbackKeepsOnlyCodeAndExpiryAndDropsStaleReplay() throws {
+        let outcome = OtpCapturePipeline.capture(
+            messageText: "Private fixture. Verification code: 482913. Valid for 1 minute. Do not share.",
+            overrideQueueRoot: root
+        )
+        XCTAssertEqual(outcome, .queuedForSync(serviceName: nil))
+        let request = try XCTUnwrap(SharedOtpQueue.drainAll(overrideRoot: root, removing: false).first)
+        XCTAssertEqual(request.input.rawText, "Verification code: 482913. Valid for 60 seconds.")
+        let received = Date(timeIntervalSince1970: Double(request.input.receivedAtMs) / 1000)
+        XCTAssertEqual(SharedOtpQueue.pendingCount(overrideRoot: root, now: received.addingTimeInterval(59)), 1)
+        XCTAssertTrue(SharedOtpQueue.isExpired(request, at: received.addingTimeInterval(60)))
+        XCTAssertTrue(SharedOtpQueue.drainAll(
+            overrideRoot: root, now: received.addingTimeInterval(120), removing: false
+        ).isEmpty)
+        XCTAssertEqual(SharedOtpQueue.pendingCount(overrideRoot: root), 0)
+    }
+
+    func testShortcutsExpiryUsesReceiptTimeAndNeverExtendsQueueRetention() throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let input = OtpCaptureInput(rawText: "Verification code: 482913. Expires in 90 seconds.",
+                                    receivedAtMs: 1_749_999_910_000)
+        try SharedOtpQueue.enqueue(input, overrideRoot: root, now: now)
+        XCTAssertEqual(SharedOtpQueue.pendingCount(overrideRoot: root, now: now), 0)
+        _ = OtpCapturePipeline.capture(messageText: "Verification code: 482913. Valid for 10 minutes.",
+                                       overrideQueueRoot: root)
+        let request = try XCTUnwrap(SharedOtpQueue.drainAll(overrideRoot: root, removing: false).first)
+        XCTAssertEqual(request.input.rawText, "Verification code: 482913. Valid for 600 seconds.")
+        XCTAssertEqual(SharedOtpQueue.pendingCount(overrideRoot: root, now: request.createdAt.addingTimeInterval(300)), 0)
+    }
+
+    func testExclusiveHostRecoversAFreshClipboardClaimOnceAfterRelaunch() throws {
+        let profile = root.appending(path: "profile")
+        let share = try DataDirOwnerLock.tryAcquire(in: profile, role: "ios-share-extension")
+        let entry = SharedQueueEntry(items: [.init(kind: .text, text: "fixture")])
+        try SharedImportQueue.enqueue(entry, overrideRoot: root)
+        XCTAssertNotNil(SharedImportQueue.claimEntry(id: entry.id, overrideRoot: root))
+        XCTAssertThrowsError(try DataDirOwnerLock.tryAcquire(in: profile, role: "ios-app"))
+        XCTAssertNil(SharedImportQueue.claimNextQueuedEntry(overrideRoot: root))
+        share.release()
+
+        let host = try DataDirOwnerLock.tryAcquire(in: profile, role: "ios-app")
+        defer { host.release() }
+        SharedImportQueue.recoverInterruptedImports(overrideRoot: root)
+        let retry = try XCTUnwrap(SharedImportQueue.claimNextQueuedEntry(overrideRoot: root))
+        XCTAssertEqual(retry.id, entry.id)
+        XCTAssertEqual(retry.attempts, 2)
+        XCTAssertNil(SharedImportQueue.claimNextQueuedEntry(overrideRoot: root))
+        SharedImportQueue.markCompleted(id: retry.id, overrideRoot: root)
+        SharedImportQueue.recoverInterruptedImports(overrideRoot: root)
+        XCTAssertTrue(SharedImportQueue.listEntries(overrideRoot: root).isEmpty)
+    }
+
+    @MainActor
+    func testSkippedShareDiscardsItsQueueCopyWithoutApplyingADescription() async throws {
+        let entry = SharedQueueEntry(clipboardDescription: "fixture", items: [.init(kind: .text)])
+        try SharedImportQueue.enqueue(entry, overrideRoot: root)
+        let claim = try XCTUnwrap(SharedImportQueue.claimNextQueuedEntry(overrideRoot: root))
+        let batch = try SharedNativeCapture.captureClipboardEntry(claim, profileDirectory: root, overrideRoot: root)
+        XCTAssertFalse(batch.allCaptured)
+        XCTAssertTrue(batch.capturedItemIDs.isEmpty)
+        let notice = await batch.finishImport(description: claim.clipboardDescription)
+        XCTAssertEqual(notice?.title, "No items were added to history.")
+        XCTAssertTrue(SharedImportQueue.listEntries(overrideRoot: root).isEmpty)
+    }
+
+    func testAnInterruptedBatchRetainsOnlyUnprocessedItems() throws {
+        let skipped = SharedAttachmentItem(kind: .text)
+        let pending = SharedAttachmentItem(kind: .text, text: "pending")
+        try SharedImportQueue.enqueue(SharedQueueEntry(items: [skipped, pending]), overrideRoot: root)
+        let claim = try XCTUnwrap(SharedImportQueue.claimNextQueuedEntry(overrideRoot: root))
+        // The unlinked test bridge fails on the second item.
+        XCTAssertThrowsError(try SharedNativeCapture.captureClipboardEntry(claim, profileDirectory: root, overrideRoot: root))
+        SharedImportQueue.recoverInterruptedImports(overrideRoot: root)
+        XCTAssertEqual(SharedImportQueue.claimNextQueuedEntry(overrideRoot: root)?.items, [pending])
+    }
+
+    func testSuppressionIsNeitherASaveNorAConfirmedDuplicate() throws {
+        var batch = SharedNativeCapture.CaptureBatchResult()
+        let suppressed: NativeCapture = try SharedNativeCapture.decode(#"{"ok":true,"data":{"suppressed":true}}"#)
+        batch.record(suppressed)
+        XCTAssertFalse(batch.allCaptured)
+        XCTAssertTrue(batch.capturedItemIDs.isEmpty)
+        XCTAssertEqual(batch.skippedNotice, "No items were added to history.")
+        batch.record(NativeCapture(id: UUID(), capture_ticket: UUID(), suppressed: nil))
+        XCTAssertEqual(batch.skippedNotice, "Only some items were added to history.")
+        XCTAssertEqual(batch.confirmedDevices(among: ["phone"]) { _ in ["phone"] }, [])
+    }
+
+    func testProcessedImageAndThumbnailAreDiscardedBeforeRetryingTheRest() throws {
+        let image = SharedAttachmentItem(kind: .image, relativePath: "files/image.png", thumbnailRelativePath: "files/thumb.jpg")
+        let pending = SharedAttachmentItem(kind: .text, text: "pending")
+        let entry = SharedQueueEntry(items: [image, pending])
+        let files = try SharedImportQueue.createStagingDirectory(for: entry.id, overrideRoot: root)
+        try Data([1]).write(to: files.appending(path: "image.png"))
+        try Data([2]).write(to: files.appending(path: "thumb.jpg"))
+        try SharedImportQueue.enqueue(entry, overrideRoot: root)
+        let claim = try XCTUnwrap(SharedImportQueue.claimNextQueuedEntry(overrideRoot: root))
+        try SharedImportQueue.finishClipboardItem(image, claim: claim, overrideRoot: root)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: files.path).isEmpty)
+        SharedImportQueue.recoverInterruptedImports(overrideRoot: root)
+        let retry = try XCTUnwrap(SharedImportQueue.claimNextQueuedEntry(overrideRoot: root))
+        XCTAssertEqual(retry.items, [pending])
+        XCTAssertThrowsError(try SharedImportQueue.finishClipboardItem(pending, claim: claim, overrideRoot: root))
+        XCTAssertEqual(SharedImportQueue.listEntries(overrideRoot: root).first?.items, [pending])
+    }
+
+    func testOnlyPeersThatAcknowledgedEveryCapturedItemCanConfirmTheShare() {
+        let first = UUID(), second = UUID()
+        let peers: Set<String> = ["phone", "tablet"]
+        var batch = SharedNativeCapture.CaptureBatchResult()
+        batch.record(NativeCapture(id: first, capture_ticket: nil, suppressed: nil))
+        batch.record(NativeCapture(id: second, capture_ticket: nil, suppressed: nil))
+        XCTAssertNil(batch.skippedNotice)
+        XCTAssertEqual(batch.confirmedDevices(among: peers) { $0 == first ? ["phone"] : ["tablet"] }, [])
+        XCTAssertEqual(batch.confirmedDevices(among: peers) {
+            $0 == first ? ["phone", "tablet", "self"] : ["tablet", "self"]
+        }, ["tablet"])
+        XCTAssertNil(batch.confirmedDevices(among: peers) { $0 == first ? ["phone"] : nil })
+    }
+
     func testStagingSweepRemovesOnlyOldFoldersWithoutAManifest() throws {
         let paths = try UniSyncSharedContainer.ensureSharedPaths(overrideRoot: root)
         let abandoned = paths.entries.appending(path: UUID().uuidString, directoryHint: .isDirectory)

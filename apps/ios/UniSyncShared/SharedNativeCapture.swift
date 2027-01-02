@@ -30,19 +30,54 @@ enum SharedNativeCapture {
     }
 
     struct CaptureBatchResult: Sendable {
-        let capturedItemIDs: [UUID]
-        let hasBinaryAttachments: Bool
-        let tickets: [UUID: UUID]
-        var allCaptured = true
+        private(set) var capturedItemIDs: [UUID] = []
+        private(set) var tickets: [UUID: UUID] = [:]
+        var hasBinaryAttachments = false
+        private var skipped = false
+        var allCaptured: Bool { !skipped && !capturedItemIDs.isEmpty }
 
-        @MainActor func applyDescription(_ description: String?) async throws {
-            guard let description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            guard !capturedItemIDs.isEmpty else { throw SharedBridgeError(message: "No new capture for this description.") }
-            let draft = MultiTeamShareState(clipboardDescription: description)
-            for id in capturedItemIDs {
-                guard let ticket = tickets[id] else { throw SharedBridgeError(message: "Capture ticket unavailable.") }
-                try await draft.saveDescription(id: id, ticket: ticket)
+        mutating func record(_ captured: NativeCapture?) {
+            guard let captured, let id = captured.id, captured.suppressed != true else {
+                skipped = true
+                return
             }
+            capturedItemIDs.append(id)
+            tickets[id] = captured.capture_ticket
+        }
+
+        var skippedNotice: String? {
+            if capturedItemIDs.isEmpty { return "No items were added to history." }
+            return allCaptured ? nil : "Only some items were added to history."
+        }
+
+        func confirmedDevices(
+            among remotePeerIDs: Set<String>, acknowledgements: (UUID) -> [String]?
+        ) -> Set<String>? {
+            guard allCaptured else { return [] }
+            var acknowledged = remotePeerIDs
+            for itemID in capturedItemIDs {
+                guard let ids = acknowledgements(itemID) else { return nil }
+                acknowledged.formIntersection(ids)
+                if acknowledged.isEmpty { break }
+            }
+            return acknowledged
+        }
+
+        @MainActor func finishImport(description: String?) async -> (title: String, detail: String)? {
+            if !capturedItemIDs.isEmpty, let description,
+               !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let draft = MultiTeamShareState(clipboardDescription: description)
+                do {
+                    for id in capturedItemIDs {
+                        guard let ticket = tickets[id] else { throw SharedBridgeError(message: "Capture ticket unavailable.") }
+                        try await draft.saveDescription(id: id, ticket: ticket)
+                    }
+                } catch {
+                    return (skippedNotice ?? "Saved to history.", "Couldn’t save the description. " + error.localizedDescription)
+                }
+            }
+            guard let skippedNotice else { return nil }
+            return (skippedNotice, "UniSync can skip protected, duplicate or empty items.")
         }
 
         func deliveryStatus(_ id: UUID, bridge: UniSyncIOSBridge) -> String {
@@ -57,27 +92,26 @@ enum SharedNativeCapture {
         }
     }
 
-    /// Captures all attachments in `entry` into the running `UniSyncEngine`'s clipboard history.
+    /// Captures attachments and retires processed queue items, including skipped content.
     /// Caller MUST already hold `DataDirOwnerLock` and have started `UniSyncIOSBridge`.
     static func captureClipboardEntry(
         _ entry: SharedQueueEntry,
         profileDirectory: URL,
-        bridge: UniSyncIOSBridge = .shared
+        bridge: UniSyncIOSBridge = .shared,
+        overrideRoot: URL? = nil
     ) throws -> CaptureBatchResult {
         let importsRoot = profileDirectory.appending(path: "clipboard-imports", directoryHint: .isDirectory)
         let stagingDir = importsRoot.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         var createdStaging = false
         var stagedFiles: [URL] = []
         var fileFormats: [String] = []
-        var hasBinaryAttachments = false
-        var capturedItemIDs: [UUID] = []
-        var tickets: [UUID: UUID] = [:]
+        var batch = CaptureBatchResult()
 
-        var allCaptured = true
-        func remember(_ captured: NativeCapture) {
-            guard let id = captured.id, captured.suppressed != true else { allCaptured = false; return }
-            capturedItemIDs.append(id)
-            tickets[id] = captured.capture_ticket
+        func remember(_ captured: NativeCapture?, item: SharedAttachmentItem? = nil) throws {
+            batch.record(captured)
+            if entry.status == .importing {
+                try SharedImportQueue.finishClipboardItem(item, claim: entry, overrideRoot: overrideRoot)
+            }
         }
 
         defer {
@@ -102,7 +136,10 @@ enum SharedNativeCapture {
             case .text, .url:
                 let text = item.text ?? ""
                 let rtf = item.rtfBase64.flatMap { Data(base64Encoded: $0) }
-                guard !text.isEmpty || item.html != nil || rtf != nil else { allCaptured = false; continue }
+                guard !text.isEmpty || item.html != nil || rtf != nil else {
+                    try remember(nil, item: item)
+                    continue
+                }
                 let input = NativeTextInput(
                     text: text,
                     html: item.html,
@@ -110,12 +147,12 @@ enum SharedNativeCapture {
                     formats: item.advertisedFormats
                 )
                 let captured: NativeCapture = try decode(bridge.capture(input))
-                remember(captured)
+                try remember(captured, item: item)
 
             case .image:
-                hasBinaryAttachments = true
+                batch.hasBinaryAttachments = true
                 guard let rel = item.relativePath,
-                      let fileURL = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: rel) else {
+                      let fileURL = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: rel, overrideRoot: overrideRoot) else {
                     throw SharedBridgeError(message: "Shared image file is missing from the queue.")
                 }
                 let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
@@ -124,7 +161,7 @@ enum SharedNativeCapture {
                     let bytes = try Data(contentsOf: fileURL, options: .mappedIfSafe)
                     let thumb: Data?
                     if let thumbRel = item.thumbnailRelativePath,
-                       let thumbURL = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: thumbRel) {
+                       let thumbURL = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: thumbRel, overrideRoot: overrideRoot) {
                         thumb = try? Data(contentsOf: thumbURL)
                     } else {
                         thumb = makeThumbnail(from: bytes)
@@ -136,7 +173,7 @@ enum SharedNativeCapture {
                         formats: item.advertisedFormats
                     )
                     let captured: NativeCapture = try decode(bridge.capture(image: bytes, metadata: metadata))
-                    remember(captured)
+                    try remember(captured, item: item)
                 } else {
                     try ensureStaging()
                     let copied = try copyIntoStaging(fileURL, destinationDir: stagingDir)
@@ -145,9 +182,9 @@ enum SharedNativeCapture {
                 }
 
             case .video, .file:
-                hasBinaryAttachments = true
+                batch.hasBinaryAttachments = true
                 guard let rel = item.relativePath,
-                      let fileURL = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: rel) else {
+                      let fileURL = SharedImportQueue.resolveFileURL(entryID: entry.id, relativePath: rel, overrideRoot: overrideRoot) else {
                     throw SharedBridgeError(message: "Shared attachment file is missing from the queue.")
                 }
                 try ensureStaging()
@@ -161,16 +198,18 @@ enum SharedNativeCapture {
             let captured: NativeCapture = try decode(
                 bridge.capture(files: NativeFilesInput(paths: stagedFiles.map(\.path), formats: fileFormats))
             )
-            remember(captured)
+            try remember(captured)
+        }
+        if entry.status == .importing, entry.items.isEmpty {
+            SharedImportQueue.markCompleted(id: entry.id, overrideRoot: overrideRoot)
         }
 
-        let batch = CaptureBatchResult(capturedItemIDs: capturedItemIDs, hasBinaryAttachments: hasBinaryAttachments, tickets: tickets, allCaptured: allCaptured)
         let cleanTags = entry.tags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         if !cleanTags.isEmpty {
-            for itemID in capturedItemIDs {
-                if let ticket = tickets[itemID] {
+            for itemID in batch.capturedItemIDs {
+                if let ticket = batch.tickets[itemID] {
                     _ = batch.request("share.tag", id: itemID, ticket: ticket, tags: cleanTags, bridge: bridge)
                 } else {
                     _ = bridge.setTags(itemID, tags: cleanTags)

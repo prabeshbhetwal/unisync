@@ -491,16 +491,15 @@ public enum SharedImportQueue {
         }) ?? []
     }
 
-    /// Recovers entries left in `.importing` when iOS suspended or terminated the main app mid-import.
-    public static func recoverInterruptedImports(staleAfter seconds: TimeInterval = 30, overrideRoot: URL? = nil) {
+    /// Only the serial host drain holding the shared profile lock may recover claims.
+    /// The previous owner can no longer be importing, even if the claim is milliseconds old.
+    public static func recoverInterruptedImports(staleAfter seconds: TimeInterval = 0, overrideRoot: URL? = nil) {
         guard let paths = try? UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot) else { return }
         let now = Date()
         _ = try? withQueueLock(paths.queueLock) {
             for var entry in readAllEntriesUnlocked(entriesRoot: paths.entries) where entry.status == .importing {
-                let reference = entry.lastAttemptAt ?? entry.createdAt
-                // Only the host's exclusive drain calls recovery. No second process can be
-                // offering files while it owns the engine, even immediately after a restart.
-                guard entry.destination == .directTransfer || now.timeIntervalSince(reference) >= seconds else { continue }
+                if seconds > 0, entry.destination == .clipboard,
+                   now.timeIntervalSince(entry.lastAttemptAt ?? entry.createdAt) < seconds { continue }
                 let entryDir = paths.entries.appending(path: entry.id.uuidString, directoryHint: .isDirectory)
                 if entry.destination == .directTransfer {
                     if entry.resolvedTargetRecipients.isEmpty {
@@ -596,6 +595,7 @@ public enum SharedImportQueue {
     /// always modify the latest manifest, never replace it with their initial snapshot.
     private static func updateClaim(
         _ claim: SharedQueueEntry,
+        destination: SharedDestination = .directTransfer,
         overrideRoot: URL?,
         change: (inout SharedQueueEntry) throws -> Void
     ) throws {
@@ -604,16 +604,43 @@ public enum SharedImportQueue {
             let dir = paths.entries.appending(path: claim.id.uuidString, directoryHint: .isDirectory)
             let url = dir.appending(path: manifestFileName)
             var entry = try decoder.decode(SharedQueueEntry.self, from: Data(contentsOf: url))
-            guard entry.id == claim.id, entry.destination == .directTransfer,
+            guard entry.id == claim.id, claim.destination == destination, entry.destination == destination,
                   entry.status == .importing, entry.attempts == claim.attempts else {
                 throw SharedBridgeError(message: "This transfer is no longer pending.")
             }
             try change(&entry)
-            if entry.status == .failed && entry.resolvedTargetRecipients.isEmpty {
+            let finished = destination == .clipboard
+                ? entry.items.isEmpty
+                : entry.status == .failed && entry.resolvedTargetRecipients.isEmpty
+            if finished {
                 try FileManager.default.removeItem(at: dir)
             } else {
                 try writeManifestAtomically(entry, to: url)
             }
+        }
+    }
+
+    /// A later attachment can fail or be interrupted. Never replay the earlier captures or
+    /// leave skipped content in the retry manifest.
+    static func finishClipboardItem(_ item: SharedAttachmentItem?, claim: SharedQueueEntry, overrideRoot: URL?) throws {
+        var remaining = false
+        try updateClaim(claim, destination: .clipboard, overrideRoot: overrideRoot) { entry in
+            // The final native file capture handles all remaining staged files together.
+            if let item {
+                entry.items.removeAll { $0.id == item.id }
+            } else {
+                entry.items.removeAll()
+            }
+            remaining = !entry.items.isEmpty
+        }
+        guard remaining, let item, item.kind == .image else { return }
+        let paths = try UniSyncSharedContainer.ensureSharedPaths(overrideRoot: overrideRoot)
+        let root = paths.entries.resolvingSymlinksInPath().appending(path: claim.id.uuidString)
+        for path in [item.relativePath, item.thumbnailRelativePath].compactMap({ $0 }) {
+            let url = root.appending(path: path)
+            guard path == "files/\(url.lastPathComponent)",
+                  url.resolvingSymlinksInPath().path == url.path else { continue }
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -882,6 +909,14 @@ public enum SharedOtpQueue {
     private static let lockFileName = "otp-queue.lock"
     private static let maxLifetimeSeconds: TimeInterval = 300
 
+    static func isExpired(_ request: SharedOtpCaptureRequest, at now: Date = Date()) -> Bool {
+        guard now.timeIntervalSince(request.createdAt) < maxLifetimeSeconds else { return true }
+        let receivedAt = request.input.receivedAtMs == 0
+            ? request.createdAt : Date(timeIntervalSince1970: Double(request.input.receivedAtMs) / 1000)
+        let lifetime = OtpCapturePipeline.expiryHintSeconds(in: request.input.rawText).map(Double.init) ?? maxLifetimeSeconds
+        return now >= receivedAt.addingTimeInterval(min(maxLifetimeSeconds, lifetime))
+    }
+
     private static var encoder: JSONEncoder {
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -952,7 +987,7 @@ public enum SharedOtpQueue {
             for file in files where file.pathExtension == "json" {
                 guard let data = try? Data(contentsOf: file),
                       let req = try? decoder.decode(SharedOtpCaptureRequest.self, from: data),
-                      now.timeIntervalSince(req.createdAt) <= maxLifetimeSeconds else {
+                      !isExpired(req, at: now) else {
                     try? manager.removeItem(at: file)
                     continue
                 }
@@ -995,12 +1030,10 @@ public enum SharedOtpQueue {
         ) else { return }
         for file in files where file.pathExtension == "json" {
             guard let data = try? Data(contentsOf: file),
-                  let req = try? decoder.decode(SharedOtpCaptureRequest.self, from: data) else {
+                  let req = try? decoder.decode(SharedOtpCaptureRequest.self, from: data),
+                  !isExpired(req, at: now) else {
                 try? manager.removeItem(at: file)
                 continue
-            }
-            if now.timeIntervalSince(req.createdAt) > maxLifetimeSeconds {
-                try? manager.removeItem(at: file)
             }
         }
     }
@@ -1096,9 +1129,10 @@ public enum OtpCapturePipeline {
             return .noCodeFound
         }
 
-        // Only persist the code-only minimal text if we must hand off to a suspended main app.
+        // Only persist the code and a canonical duration the engine can read at the original receipt time.
+        let expiry = expiryHintSeconds(in: trimmedText).map { ". Valid for \($0) seconds." } ?? ""
         let sanitizedInput = OtpCaptureInput(
-            rawText: "Verification code: \(fallbackInfo.code)",
+            rawText: "Verification code: \(fallbackInfo.code)\(expiry)",
             sender: fallbackInfo.serviceName ?? input.sender,
             channel: channel,
             receivedAtMs: input.receivedAtMs
@@ -1184,6 +1218,22 @@ public enum OtpCapturePipeline {
         case .failed(let err):
             return .failed(err)
         }
+    }
+
+    // Keep fallback durations and bounds aligned with unisync-core's parse_expiry_hint_secs.
+    fileprivate static func expiryHintSeconds(in text: String) -> Int? {
+        let explicit = text.firstMatch(of: #/(?i)(?:valid\s+for|expires?\s+in|good\s+for|for\s+the\s+next|within|válid[oa]\s+por|expira\s+en|valide\s+pendant|expire\s+dans|gültig\s+für|gueltig\s+fuer|läuft\s+in|in)\s+([0-9]{1,4})\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|minutos?|segundos?|secondes?|minuten?|sekunden?)\b/#)
+        let loose = text.contains(#/(?i)expir|valid|timeout/#)
+            ? text.firstMatch(of: #/(?i)\b([0-9]{1,4})\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b/#) : nil
+        guard let match = explicit ?? loose ?? text.firstMatch(of: #/([0-9]{1,3})\s*(分钟|分鐘|分|秒|분|초)/#),
+              let amount = Int(match.1), amount > 0 else { return nil }
+        let seconds: Int
+        switch match.2.lowercased().first {
+        case "h": seconds = amount * 3600
+        case "s", "秒", "초": seconds = amount
+        default: seconds = amount * 60
+        }
+        return min(3600, max(60, seconds))
     }
 
     /// Lightweight local Swift OTP extractor used ONLY when the Rust FFI engine is unlinked

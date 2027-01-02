@@ -389,14 +389,14 @@ final class ShareExtensionModel: ObservableObject {
     ) async -> ShareOutcomeKind {
         guard UniSyncIOSBridge.shared.available else {
             return .queued(
-                title: "Saved for UniSync",
+                title: "Queued for UniSync",
                 detail: "Open UniSync to finish syncing with your devices."
             )
         }
 
         guard let profileDir = UniSyncSharedContainer.extensionProfileDirectoryIfInitialized() else {
             return .queued(
-                title: "Saved for UniSync",
+                title: "Queued for UniSync",
                 detail: "Open UniSync once to finish setup and sync with your devices."
             )
         }
@@ -407,8 +407,8 @@ final class ShareExtensionModel: ObservableObject {
             guard let ownerLock = try? await DataDirOwnerLock.acquireForShareExtension(in: profileDir) else {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return ShareOutcomeKind.queued(
-                    title: "Saved for UniSync",
-                    detail: "Open UniSync if this item is still waiting to sync."
+                    title: "Check UniSync",
+                    detail: "Open UniSync to see which items were added to history."
                 )
             }
 
@@ -448,8 +448,8 @@ final class ShareExtensionModel: ObservableObject {
             } catch {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return .queued(
-                    title: "Saved for UniSync",
-                    detail: "Saved safely. Open UniSync to finish syncing."
+                    title: "Queued for UniSync",
+                    detail: "Open UniSync to finish importing."
                 )
             }
 
@@ -471,8 +471,8 @@ final class ShareExtensionModel: ObservableObject {
         guard !Task.isCancelled, ContinuousClock.now < deadline,
               let claimed = SharedImportQueue.claimEntry(id: entry.id) else {
             return .queued(
-                title: "Queued for UniSync",
-                detail: "Saved in the UniSync queue and awaiting handoff."
+                title: "Check UniSync",
+                detail: "Open UniSync to see which items were added to history."
             )
         }
 
@@ -484,18 +484,14 @@ final class ShareExtensionModel: ObservableObject {
                 profileDirectory: profileDir,
                 bridge: bridge
             )
-            do { try await captureResult.applyDescription(claimed.clipboardDescription) }
-            catch {
-                SharedImportQueue.markCompleted(id: claimed.id)
-                return .queued(title: "Saved without description", detail: error.localizedDescription)
+            if let notice = await captureResult.finishImport(description: claimed.clipboardDescription) {
+                return .queued(title: notice.title, detail: notice.detail)
             }
-            // The item is now durably stored in unisync.db; remove the redundant queue copy.
-            SharedImportQueue.markCompleted(id: claimed.id)
         } catch {
             SharedImportQueue.requeueInterrupted(id: claimed.id)
             return .queued(
-                title: "Saved for UniSync",
-                detail: "Saved safely. Open UniSync to retry."
+                title: "Import interrupted",
+                detail: "Open UniSync to check history and retry any remaining items."
             )
         }
 
@@ -513,13 +509,6 @@ final class ShareExtensionModel: ObservableObject {
             )
         }
 
-        guard !captureResult.capturedItemIDs.isEmpty else {
-            return .queued(
-                title: "Saved to history",
-                detail: "This content was already present in your UniSync clipboard history."
-            )
-        }
-
         guard !Task.isCancelled, ContinuousClock.now < deadline else { return unconfirmed }
         _ = bridge.refreshConnectivity()
 
@@ -530,19 +519,15 @@ final class ShareExtensionModel: ObservableObject {
 
         // Poll durable replica ACKs for EVERY newly captured item ID before claiming delivery.
         while ContinuousClock.now < deadline && !Task.isCancelled {
-            var everyItemAcked = true
-            var unionAcked: Set<String> = []
-            for itemID in captureResult.capturedItemIDs {
-                guard !Task.isCancelled, ContinuousClock.now < deadline else { return unconfirmed }
-                guard let status: NativeClipboardDeliveryStatus = try? SharedNativeCapture.decode(
+            guard let confirmed = captureResult.confirmedDevices(among: remotePeerIDs, acknowledgements: { itemID in
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
+                let status: NativeClipboardDeliveryStatus? = try? SharedNativeCapture.decode(
                     captureResult.deliveryStatus(itemID, bridge: bridge)
-                ) else { return unconfirmed }
-                let remoteAcks = status.acknowledged_device_ids.filter { remotePeerIDs.contains($0) }
-                if remoteAcks.isEmpty { everyItemAcked = false }
-                unionAcked.formUnion(remoteAcks)
-            }
-            if everyItemAcked && !unionAcked.isEmpty {
-                acknowledgedDeviceIDs = unionAcked
+                )
+                return status?.acknowledged_device_ids
+            }) else { return unconfirmed }
+            if !confirmed.isEmpty {
+                acknowledgedDeviceIDs = confirmed
                 if let refreshed = SharedNativeCapture.decodeStatus(bridge.status()) {
                     for peer in refreshed.peers where !peer.is_self {
                         peerNamesByID[peer.device_id] = peer.device_name
@@ -561,13 +546,13 @@ final class ShareExtensionModel: ObservableObject {
             .joined(separator: ", ")
         if captureResult.hasBinaryAttachments {
             return .delivered(
-                title: "Shared to your devices",
-                detail: "Acknowledged by \(names). Large attachments download on demand while UniSync is open."
+                title: "Shared to \(names)",
+                detail: "Large attachments download on demand while UniSync is open."
             )
         }
         return .delivered(
-            title: "Shared to your devices",
-            detail: "Delivery confirmed by \(names)."
+            title: "Shared to \(names)",
+            detail: "Delivery confirmed for every item."
         )
     }
 

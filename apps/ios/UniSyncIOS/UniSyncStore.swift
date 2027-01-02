@@ -1085,7 +1085,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         refreshPending = false
         seedBackgroundArrivals = false
         reloadHistoryPending = false
-        queueDrainTask?.cancel()
+        let inFlightDrain = queueDrainTask
+        inFlightDrain?.cancel()
         queueDrainRequested = false
         for task in materializationTasks.values { task.cancel() }
         if userCopy != nil {
@@ -1104,10 +1105,10 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             let lockToRelease = self.ownerLock
             self.ownerLock = nil
 
-            await NativeCalls.run {
-                _ = UniSyncIOSBridge.shared.stop()
-                lockToRelease?.release()
-            }
+            await NativeCalls.run { _ = UniSyncIOSBridge.shared.stop() }
+            // Finish the cancelled claim's queue writes before another owner can recover it.
+            await inFlightDrain?.value
+            if let lockToRelease { await NativeCalls.run { lockToRelease.release() } }
             await inFlightRefresh?.value
 
             // Only transition to `.suspended` AFTER stop() + lock.release() have completed.
@@ -1723,7 +1724,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func drainSharedQueue() {
         guard UniSyncSharedContainer.isAvailable else { return }
-        guard nativeReady else {
+        guard nativeReady, profileResolution.isSharedAppGroup, ownerLock != nil else {
             refreshSharedQueueSnapshot()
             return
         }
@@ -1757,7 +1758,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     guard self.canDrainSharedQueue, self.nativeReady, !Task.isCancelled else { break }
                     do {
                         try await NativeCalls.run {
-                            let _: NativeRecord? = try Self.decodeOptional(UniSyncIOSBridge.shared.captureOtp(request.input))
+                            if !SharedOtpQueue.isExpired(request) {
+                                let _: NativeRecord? = try Self.decodeOptional(UniSyncIOSBridge.shared.captureOtp(request.input))
+                            }
                             try SharedOtpQueue.acknowledge(request.id)
                         }
                     } catch { continue }
@@ -1783,9 +1786,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                             try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profileDir)
                         }.value
                         self.rememberTickets(batch.tickets)
-                        do { try await batch.applyDescription(entry.clipboardDescription) }
-                        catch { self.message = "Clip saved. Couldn’t save the description. " + error.localizedDescription }
-                        await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
+                        if let notice = await batch.finishImport(description: entry.clipboardDescription) {
+                            self.message = notice.title + " " + notice.detail
+                        }
                         self.refresh()
                     } catch {
                         if Task.isCancelled || !self.nativeReady || error is CancellationError {
