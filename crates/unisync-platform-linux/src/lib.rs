@@ -343,6 +343,13 @@ mod platform {
         fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError> {
             x11_backend::clear_x11_clipboard()
         }
+
+        fn clear_x11_clipboard_if_matches(
+            &mut self,
+            expected: &str,
+        ) -> Result<bool, LinuxPlatformError> {
+            x11_backend::clear_x11_clipboard_if_matches(expected)
+        }
     }
 
     /// Clears the Linux clipboard (Wayland via `wl-copy --clear` with automatic XWayland

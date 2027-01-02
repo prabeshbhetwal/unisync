@@ -53,7 +53,7 @@ const STAGING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const STAGING_GC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const CHANGED_DEBOUNCE: Duration = Duration::from_millis(100);
 const TRANSFER_PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
-const OTP_PASTE_GRACE_PERIOD: Duration = Duration::from_millis(350);
+pub(crate) const OTP_PASTE_GRACE_PERIOD: Duration = Duration::from_millis(350);
 const OVERLAY_IPC_FILE_NAME: &str = "overlay-ipc.json";
 const MAX_OVERLAY_IPC_LINE_BYTES: usize = 256;
 
@@ -1355,9 +1355,28 @@ fn remember_external_foreground_window(app: &AppHandle, win: &tauri::WebviewWind
     }
 }
 
+/// Returns `true` ONLY when storage confirms `item_id` is absent, deleted, consumed, or expired.
+/// Preserves prior dismissals on transient storage read errors so an I/O hiccup or the 100-row
+/// cap of `list_active_otps()` never resurrects a dismissed OTP card.
+fn is_confirmed_inactive_otp(engine: &UniSyncEngine, item_id: Uuid) -> bool {
+    match engine.storage().get_item(item_id) {
+        Ok(Some(rec)) => {
+            let now = u64::try_from(paste_stack::now_unix_ms()).unwrap_or(0);
+            !event_pump::is_unconsumed_active_otp(&rec)
+                || rec.expires_at_ms.is_some_and(|exp| exp <= now)
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+fn prune_inactive_hud_dismissed_otps(engine: &UniSyncEngine, dismissed: &mut HashSet<Uuid>) {
+    dismissed.retain(|id| !is_confirmed_inactive_otp(engine, *id));
+}
+
 /// Collects active, unexpired, non-deleted, unconsumed OTP records currently eligible for live
 /// HUD/overlay display, respecting `otp_config.enabled` and optional per-session HUD dismissals
-/// (pruning any dismissed IDs that are no longer live/unconsumed in storage).
+/// (pruning ONLY dismissed IDs confirmed expired/consumed/deleted in storage).
 pub(crate) fn collect_visible_active_otps(
     engine: &UniSyncEngine,
     hud_dismissed_otp_ids: Option<&Mutex<HashSet<Uuid>>>,
@@ -1367,13 +1386,8 @@ pub(crate) fn collect_visible_active_otps(
     }
     let live = engine.list_active_otps().unwrap_or_default();
     if let Some(dismissed_lock) = hud_dismissed_otp_ids {
-        let live_ids: HashSet<Uuid> = live
-            .iter()
-            .filter(|rec| event_pump::is_unconsumed_active_otp(rec))
-            .map(|r| r.id)
-            .collect();
         let mut dismissed = lock_unpoisoned(dismissed_lock);
-        dismissed.retain(|id| live_ids.contains(id));
+        prune_inactive_hud_dismissed_otps(engine, &mut dismissed);
         live.into_iter()
             .filter(|rec| {
                 event_pump::is_unconsumed_active_otp(rec) && !dismissed.contains(&rec.id)
@@ -1389,28 +1403,24 @@ pub(crate) fn collect_visible_active_otps(
 /// Dismisses a single active OTP from the Ambient HUD satellite without touching Paste Stack,
 /// Team Arrival Blades, remaining active OTPs, or clipboard history.
 ///
-/// - When `item_id` is `Some(id)`, dismisses ONLY that single active OTP ID.
+/// - When `item_id` is `Some(id)`, dismisses ONLY that single active OTP ID (verified directly
+///   via storage rather than the 100-row `list_active_otps` window).
 /// - When `item_id` is `None`, dismisses ONLY the single currently visible primary (top) active
 ///   OTP ID so any secondary active OTPs remain visible.
-/// - Prunes previously dismissed IDs that are no longer active/unconsumed in storage.
+/// - Prunes ONLY previously dismissed IDs confirmed inactive/expired/consumed/deleted in storage.
 pub(crate) fn dismiss_otp_from_hud(
     engine: &UniSyncEngine,
     hud_dismissed_otp_ids: &Mutex<HashSet<Uuid>>,
     item_id: Option<Uuid>,
 ) -> Option<Uuid> {
-    let live = engine.list_active_otps().unwrap_or_default();
-    let live_ids: HashSet<Uuid> = live
-        .iter()
-        .filter(|rec| event_pump::is_unconsumed_active_otp(rec))
-        .map(|rec| rec.id)
-        .collect();
     let mut dismissed = lock_unpoisoned(hud_dismissed_otp_ids);
-    dismissed.retain(|id| live_ids.contains(id));
+    prune_inactive_hud_dismissed_otps(engine, &mut dismissed);
 
     let target_id = match item_id {
-        Some(id) if live_ids.contains(&id) => Some(id),
-        Some(_) => None,
-        None => live
+        Some(id) => (!is_confirmed_inactive_otp(engine, id)).then_some(id),
+        None => engine
+            .list_active_otps()
+            .unwrap_or_default()
             .into_iter()
             .find(|rec| event_pump::is_unconsumed_active_otp(rec) && !dismissed.contains(&rec.id))
             .map(|rec| rec.id),
@@ -1424,9 +1434,9 @@ pub(crate) fn dismiss_otp_from_hud(
 
 /// Reconciles `hud_dismissed_otp_ids` after saving [`OtpConfig`].
 ///
-/// When OTP remains enabled, preserves dismissals for all still-active OTPs and ONLY prunes IDs
-/// that have expired, been consumed, burned, or deleted so saving OTP settings never resurrects
-/// previously dismissed OTP cards.
+/// When OTP remains enabled, preserves dismissals for all still-active OTPs (even beyond the
+/// 100-row `list_active_otps` cap and across transient storage errors) and ONLY prunes IDs
+/// confirmed expired, consumed, burned, or deleted.
 pub(crate) fn reconcile_hud_dismissed_otps_after_config_update(
     engine: &UniSyncEngine,
     hud_dismissed_otp_ids: &Mutex<HashSet<Uuid>>,
@@ -1436,14 +1446,8 @@ pub(crate) fn reconcile_hud_dismissed_otps_after_config_update(
         lock_unpoisoned(hud_dismissed_otp_ids).clear();
         return;
     }
-    let live_ids: HashSet<Uuid> = engine
-        .list_active_otps()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(event_pump::is_unconsumed_active_otp)
-        .map(|rec| rec.id)
-        .collect();
-    lock_unpoisoned(hud_dismissed_otp_ids).retain(|id| live_ids.contains(id));
+    let mut dismissed = lock_unpoisoned(hud_dismissed_otp_ids);
+    prune_inactive_hud_dismissed_otps(engine, &mut dismissed);
 }
 
 /// Loads and validates an active, unexpired, non-deleted, unconsumed OTP record for manual
@@ -1453,13 +1457,16 @@ pub(crate) fn load_live_manual_otp_record(
     engine: &UniSyncEngine,
     item_id: Uuid,
 ) -> Result<PasteRecord, String> {
-    engine
-        .list_active_otps()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|rec| rec.id == item_id)
-        .filter(event_pump::is_unconsumed_active_otp)
-        .ok_or_else(|| "Verification code is no longer available".to_string())
+    let now = u64::try_from(paste_stack::now_unix_ms()).unwrap_or(0);
+    match engine.storage().get_item(item_id).map_err(|e| e.to_string())? {
+        Some(rec)
+            if event_pump::is_unconsumed_active_otp(&rec)
+                && !rec.expires_at_ms.is_some_and(|exp| exp <= now) =>
+        {
+            Ok(rec)
+        }
+        _ => Err("Verification code is no longer available".to_string()),
+    }
 }
 
 /// Records an active paste grace deadline for `item_id`, pruning any already-elapsed entries.
@@ -1624,10 +1631,10 @@ fn sync_otp_pill_visibility(app: &AppHandle, state: &Arc<AppState>) {
     sync_ambient_hud(app, state);
 }
 
-pub(crate) async fn write_ephemeral_otp_clipboard(
-    state: &Arc<AppState>,
-    record: &PasteRecord,
-) -> Result<String, String> {
+/// Extracts `(display_code, paste_code)` for ephemeral OTP clipboard writes across all desktop
+/// platforms (Windows, macOS, and Linux) so a plain-clipboard capture retaining surrounding SMS
+/// prose still writes ONLY the normalized verification code — never the full message body.
+pub(crate) fn resolve_ephemeral_otp_codes(record: &PasteRecord) -> Result<(String, String), String> {
     let (display_code, paste_code) = if let Some(ref otp) = record.otp_info {
         let norm = otp.normalized_code.trim();
         let paste = if !norm.is_empty() {
@@ -1647,6 +1654,14 @@ pub(crate) async fn write_ephemeral_otp_clipboard(
     if paste_code.is_empty() {
         return Err("Verification code is empty".into());
     }
+    Ok((display_code, paste_code))
+}
+
+pub(crate) async fn write_ephemeral_otp_clipboard(
+    state: &Arc<AppState>,
+    record: &PasteRecord,
+) -> Result<String, String> {
+    let (display_code, paste_code) = resolve_ephemeral_otp_codes(record)?;
 
     #[cfg(windows)]
     {
@@ -1662,7 +1677,19 @@ pub(crate) async fn write_ephemeral_otp_clipboard(
             .await
             .map_err(|e| e.to_string())??;
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        // Write ONLY the normalized verification code (never the full captured SMS/clipboard body)
+        // so Linux `clear_clipboard_if_matches` always matches on expiry/burn and never leaks prose.
+        let code_for_linux = paste_code.clone();
+        tokio::task::spawn_blocking(move || {
+            unisync_platform_linux::write_clipboard_text(&code_for_linux)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         state.write_to_os_clipboard(record.clone(), true).await?;
     }
@@ -10763,6 +10790,117 @@ mod tests {
         assert_eq!(cleared_codes, vec!["778899".to_string()]);
         assert!(lock_unpoisoned(&tracked).tracked_ids().is_empty());
         assert!(remaining_otp_paste_grace(&paste_grace, otp.id).is_none());
+
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn hud_dismissal_survives_more_than_100_newer_active_otps_and_enabled_config_save() {
+        let (_dir, engine) = test_engine("OTP-H4-Over100", PlatformKind::Windows).await;
+        let dismissed = Mutex::new(HashSet::<Uuid>::new());
+
+        // 1. Capture OTP #1 and dismiss it from the Ambient HUD.
+        let first = engine
+            .capture_otp(OtpCaptureInput {
+                raw_text: "Your Alpha verification code is 100001".into(),
+                title: Some("Alpha".into()),
+                sender: Some("Alpha".into()),
+                app_id: Some("com.apple.MobileSMS".into()),
+                app_name: Some("Messages".into()),
+                channel: unisync_protocol::OtpChannel::Sms,
+                received_at_ms: 0,
+            })
+            .await
+            .expect("capture first OTP")
+            .expect("first OTP extracted");
+        assert_eq!(
+            dismiss_otp_from_hud(&engine, &dismissed, Some(first.id)),
+            Some(first.id)
+        );
+
+        // 2. Insert 105 newer active OTPs so `list_active_otps()` (LIMIT 100) excludes `first.id`.
+        let mut newer_ids = Vec::with_capacity(105);
+        for i in 0..105u32 {
+            let code = format!("{:06}", 200_000 + i);
+            let rec = engine
+                .capture_otp(OtpCaptureInput {
+                    raw_text: format!("Service {i} verification code is {code}"),
+                    title: Some(format!("Svc{i}")),
+                    sender: Some(format!("Svc{i}")),
+                    app_id: Some("com.apple.MobileSMS".into()),
+                    app_name: Some("Messages".into()),
+                    channel: unisync_protocol::OtpChannel::Sms,
+                    received_at_ms: 0,
+                })
+                .await
+                .expect("capture newer OTP")
+                .expect("newer OTP extracted");
+            newer_ids.push(rec.id);
+        }
+
+        // 3. Save an enabled OTP config AND query visible OTPs — `first.id` MUST NOT be pruned!
+        let enabled_cfg = OtpConfig {
+            enabled: true,
+            mask_by_default: true,
+            ..Default::default()
+        };
+        reconcile_hud_dismissed_otps_after_config_update(&engine, &dismissed, &enabled_cfg);
+        assert!(
+            lock_unpoisoned(&dismissed).contains(&first.id),
+            "saving enabled OTP settings must NOT discard active dismissals beyond LIMIT 100"
+        );
+        let _ = collect_visible_active_otps(&engine, Some(&dismissed));
+        assert!(
+            lock_unpoisoned(&dismissed).contains(&first.id),
+            "collect_visible_active_otps must NOT discard active dismissals beyond LIMIT 100"
+        );
+
+        // 4. Delete newer rows until `first.id` re-enters the top-100 window -> MUST stay hidden!
+        for id in newer_ids.iter().rev().take(10) {
+            let _ = engine.delete_item(*id, true).await;
+        }
+        let visible = collect_visible_active_otps(&engine, Some(&dismissed));
+        assert!(
+            !visible.iter().any(|r| r.id == first.id),
+            "previously dismissed OTP #1 must stay hidden after newer rows are deleted"
+        );
+
+        // 5. Once `first.id` itself is deleted, pruning removes it cleanly.
+        let _ = engine.delete_item(first.id, true).await;
+        reconcile_hud_dismissed_otps_after_config_update(&engine, &dismissed, &enabled_cfg);
+        assert!(!lock_unpoisoned(&dismissed).contains(&first.id));
+
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn resolve_ephemeral_otp_codes_writes_only_normalized_code_not_full_message() {
+        let (_dir, engine) = test_engine("OTP-M4-CodeOnly", PlatformKind::Linux).await;
+        let full_msg = "GitHub: Your sign-in verification code is 482-910. Never share it.";
+        let rec = engine
+            .capture_local_text(
+                full_msg.into(),
+                None,
+                None,
+                &unisync_core::ClipboardProbe::default(),
+            )
+            .await
+            .expect("capture full OTP message")
+            .expect("record captured");
+        assert!(
+            rec.otp_info.is_some(),
+            "plain clipboard capture of OTP message must carry otp_info"
+        );
+        assert!(
+            rec.plain_text_preview().unwrap_or_default().contains("Never share it"),
+            "original record retains full message text"
+        );
+
+        let (display_code, paste_code) =
+            resolve_ephemeral_otp_codes(&rec).expect("extract ephemeral OTP codes");
+        assert_eq!(paste_code, "482910");
+        assert!(!paste_code.contains("Never share it"));
+        assert!(!display_code.contains("Never share it"));
 
         engine.shutdown();
     }

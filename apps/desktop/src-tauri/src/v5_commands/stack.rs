@@ -144,6 +144,14 @@ pub async fn paste_stack_next_inner(
         };
 
         let is_otp = rec.otp_info.is_some();
+        if is_otp
+            && !is_paste_stack_otp_still_live(
+                &rec,
+                u64::try_from(now_unix_ms()).unwrap_or(0),
+            )
+        {
+            return Ok(result_dto);
+        }
         let fallback_codes = rec
             .otp_info
             .as_ref()
@@ -185,6 +193,14 @@ pub async fn paste_stack_next_inner(
 
         if let Err(err) = overlay_windows::restore_target_and_paste(&state.overlays).await {
             warn!(item_id = %item_id, error = %err, "paste_stack_next auto-paste fallback to clipboard only");
+        } else if is_otp {
+            // Record the shared 350ms paste grace deadline BEFORE releasing `paste_lock` so an
+            // immediate burn/Delete/expiry event cannot wipe the clipboard before the target reads it.
+            crate::record_otp_paste_grace(
+                &state.otp_paste_grace_until,
+                item_id,
+                std::time::Instant::now() + crate::OTP_PASTE_GRACE_PERIOD,
+            );
         }
 
         (item_id, result_dto, is_otp, fallback_codes)
@@ -257,6 +273,16 @@ pub fn undo_paste_stack_pop(
     Ok(dto)
 }
 
+/// Returns `true` iff a queued OTP record in Paste Stack is still active, unconsumed,
+/// non-deleted, and unexpired at `now_ms`.
+pub(crate) fn is_paste_stack_otp_still_live(
+    record: &unisync_protocol::PasteRecord,
+    now_ms: u64,
+) -> bool {
+    crate::event_pump::is_unconsumed_active_otp(record)
+        && !record.expires_at_ms.is_some_and(|exp| exp <= now_ms)
+}
+
 /// Replaces legacy `920ms` `paste_sequential` sleep loop (`CD-07`):
 /// loads all items into [`crate::paste_stack::PasteStackState`] in FIFO order, arms the stack,
 /// shows the Ambient HUD Paste Stack pill, and triggers the first item paste cleanly.
@@ -287,4 +313,131 @@ pub async fn paste_sequential_via_stack(
     // Pop and paste the first item immediately; subsequent items are user-paced via Paste Next (`CD-07`).
     let _ = paste_stack_next_inner(app, state, plain_text_only).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_engine;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use unisync_core::{OtpCaptureInput, OtpConfig};
+    use unisync_protocol::{OtpChannel, PlatformKind};
+
+    #[tokio::test]
+    async fn paste_stack_skips_consumed_otp_and_defers_immediate_burn_during_grace() {
+        let (_dir, engine) = test_engine("PasteStack-M4-OtpGrace", PlatformKind::Windows).await;
+        engine
+            .set_otp_config(OtpConfig {
+                enabled: true,
+                burn_after_paste: true,
+                auto_clear_clipboard_on_expiry: true,
+                ..Default::default()
+            })
+            .expect("enable burn_after_paste");
+
+        // 1. Consumed (but unburned) OTP must fail `is_paste_stack_otp_still_live`.
+        let consumed_otp = engine
+            .capture_otp(OtpCaptureInput {
+                raw_text: "Your GitHub verification code is 551122".into(),
+                title: Some("GitHub".into()),
+                sender: Some("GitHub".into()),
+                app_id: Some("com.apple.MobileSMS".into()),
+                app_name: Some("Messages".into()),
+                channel: OtpChannel::Sms,
+                received_at_ms: 0,
+            })
+            .await
+            .expect("capture otp")
+            .expect("otp extracted");
+        assert!(is_paste_stack_otp_still_live(
+            &consumed_otp,
+            u64::try_from(now_unix_ms()).unwrap_or(0)
+        ));
+        let _ = engine.consume_otp(consumed_otp.id, false).await;
+        let reloaded = engine
+            .storage()
+            .get_item(consumed_otp.id)
+            .expect("get item")
+            .expect("item still present when burn=false");
+        assert!(
+            !reloaded.is_deleted,
+            "consumed without burn remains non-deleted"
+        );
+        assert!(
+            !is_paste_stack_otp_still_live(
+                &reloaded,
+                u64::try_from(now_unix_ms()).unwrap_or(0)
+            ),
+            "consumed-but-unburned OTP must NOT be pasted by Paste Stack"
+        );
+
+        // 2. Live OTP pasted from Paste Stack records the shared 350ms grace deadline so an
+        //    immediate Delete/burn waits until after the grace period elapses.
+        let live_otp = engine
+            .capture_otp(OtpCaptureInput {
+                raw_text: "Your Stripe verification code is 994411".into(),
+                title: Some("Stripe".into()),
+                sender: Some("Stripe".into()),
+                app_id: Some("com.apple.MobileSMS".into()),
+                app_name: Some("Messages".into()),
+                channel: OtpChannel::Sms,
+                received_at_ms: 0,
+            })
+            .await
+            .expect("capture live otp")
+            .expect("live otp extracted");
+        let paste_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let tracked = Arc::new(Mutex::new(crate::otp_bridge::TrackedClipboardOtps::default()));
+        let paste_grace = Arc::new(Mutex::new(HashMap::<Uuid, Instant>::new()));
+
+        let paste_done_at = {
+            let _guard = paste_lock.lock().await;
+            crate::lock_unpoisoned(&tracked).track(live_otp.id, "994411", "994411");
+            crate::record_otp_paste_grace(
+                &paste_grace,
+                live_otp.id,
+                Instant::now() + crate::OTP_PASTE_GRACE_PERIOD,
+            );
+            Instant::now()
+        };
+
+        let cleared_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let eng_c = Arc::clone(&engine);
+        let pl_c = Arc::clone(&paste_lock);
+        let tr_c = Arc::clone(&tracked);
+        let pg_c = Arc::clone(&paste_grace);
+        let ca_c = Arc::clone(&cleared_at);
+        let id = live_otp.id;
+        let clear_task = tokio::spawn(async move {
+            crate::clear_tracked_otp_clipboard_with(
+                &eng_c,
+                &pl_c,
+                &tr_c,
+                &pg_c,
+                id,
+                vec!["994411".into()],
+                move |_codes| async move {
+                    *crate::lock_unpoisoned(&ca_c) = Some(Instant::now());
+                },
+            )
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            crate::lock_unpoisoned(&cleared_at).is_none(),
+            "immediate Delete/burn after Paste Stack OTP paste must NOT clear before 350ms grace"
+        );
+        clear_task.await.expect("clear task finished");
+        let cleared_instant = crate::lock_unpoisoned(&cleared_at)
+            .expect("clipboard cleared after grace period elapsed");
+        assert!(
+            cleared_instant.duration_since(paste_done_at) >= Duration::from_millis(300),
+            "clear must honor full 350ms paste grace window"
+        );
+
+        engine.shutdown();
+    }
 }

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 use unisync_protocol::{
     ClipboardDownloadMode, ClipboardDownloadPolicy, HlcTimestamp, PasteRecord,
@@ -966,11 +966,17 @@ impl<T> X11CommandQueue<T> {
         guard.pop_front()
     }
 
+    /// Signals cancellation strictly lock-free (`SeqCst` atomic + `X11OwnerToken::cancel`)
+    /// without touching the queue mutex at all.
+    pub fn cancel_lock_free(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.token.cancel();
+    }
+
     /// Signals cancellation lock-free and opportunistically drains any queued items without
     /// blocking on the queue mutex.
     pub fn cancel_and_drain(&self) -> Vec<T> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.token.cancel();
+        self.cancel_lock_free();
         self.try_drain()
     }
 
@@ -980,6 +986,71 @@ impl<T> X11CommandQueue<T> {
             Ok(mut guard) => guard.drain(..).collect(),
             Err(TryLockError::Poisoned(err)) => err.into_inner().drain(..).collect(),
             Err(TryLockError::WouldBlock) => Vec::new(),
+        }
+    }
+}
+
+/// Signal kind drained by the dedicated X11 wake worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X11WakeKind {
+    Write,
+    Cancel,
+}
+
+#[derive(Debug, Default)]
+struct X11WakeMailboxState {
+    pending_write: bool,
+    cancelled: bool,
+}
+
+/// Non-blocking coalescing wake mailbox decoupling X11 callers from potentially backpressured
+/// `wake_conn` socket writes/flushes during both command dispatch and timeout cancellation.
+///
+/// The dedicated wake thread drops the internal lock BEFORE performing X11 I/O, so neither
+/// `signal_write()` nor `signal_cancel()` can ever stall on an unwritable X11 wake socket.
+#[derive(Debug, Default)]
+pub struct X11WakeMailbox {
+    state: Mutex<X11WakeMailboxState>,
+    cv: Condvar,
+}
+
+impl X11WakeMailbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests a write wake without performing any blocking I/O. Returns `false` if already
+    /// cancelled.
+    pub fn signal_write(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled {
+            return false;
+        }
+        st.pending_write = true;
+        self.cv.notify_one();
+        true
+    }
+
+    /// Signals terminal cancellation without performing any blocking I/O.
+    pub fn signal_cancel(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        st.pending_write = false;
+        self.cv.notify_all();
+    }
+
+    /// Blocks the dedicated wake worker until either a write wake or terminal cancel arrives.
+    pub fn wait_next(&self) -> X11WakeKind {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.cancelled {
+                return X11WakeKind::Cancel;
+            }
+            if st.pending_write {
+                st.pending_write = false;
+                return X11WakeKind::Write;
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1016,18 +1087,26 @@ pub trait LinuxClipboardClearBackend {
     fn mark_wayland_unsupported(&mut self);
     fn read_x11_text(&mut self) -> Result<Option<String>, LinuxPlatformError>;
     fn clear_x11_clipboard(&mut self) -> Result<(), LinuxPlatformError>;
+    /// Atomic match-and-clear hook for X11 so live backends can re-verify clipboard text and
+    /// ICCCM ownership timestamp inside the selection-owner thread before clearing.
+    fn clear_x11_clipboard_if_matches(
+        &mut self,
+        expected: &str,
+    ) -> Result<bool, LinuxPlatformError> {
+        let current = self.read_x11_text()?;
+        if !clipboard_text_matches_expected(current.as_deref(), expected) {
+            return Ok(false);
+        }
+        self.clear_x11_clipboard()?;
+        Ok(true)
+    }
 }
 
 fn clear_x11_if_matches<B: LinuxClipboardClearBackend>(
     expected: &str,
     backend: &mut B,
 ) -> Result<bool, LinuxPlatformError> {
-    let current = backend.read_x11_text()?;
-    if !clipboard_text_matches_expected(current.as_deref(), expected) {
-        return Ok(false);
-    }
-    backend.clear_x11_clipboard()?;
-    Ok(true)
+    backend.clear_x11_clipboard_if_matches(expected)
 }
 
 /// Reads the active Linux clipboard (Wayland with automatic XWayland fallback, or X11) and
@@ -1107,6 +1186,9 @@ fn is_compositor_unsupported_stderr(stderr: &str) -> bool {
         || normalized.contains("does not support")
         || normalized.contains("doesn't seem to support")
         || normalized.contains("does not seem to support")
+        || normalized.contains("requires a compositor that supports")
+        || normalized.contains("built without support for")
+        || normalized.contains("without support for")
         || normalized.contains("not supported")
         || normalized.contains("unsupported")
         || normalized.contains("no data control")
@@ -1127,7 +1209,9 @@ fn is_compositor_unsupported_stderr(stderr: &str) -> bool {
         && (normalized.contains("compositor doesn't support")
             || normalized.contains("compositor does not support")
             || normalized.contains("compositor doesn't seem to support")
-            || normalized.contains("compositor does not seem to support"))
+            || normalized.contains("compositor does not seem to support")
+            || normalized.contains("watch mode requires a compositor that supports")
+            || normalized.contains("wl-clipboard was built without support for"))
         && normalized.contains("protocol")
 }
 
@@ -1997,8 +2081,60 @@ mod tests {
     }
 
     #[test]
+    fn x11_wake_mailbox_never_blocks_caller_on_unwritable_wake_socket_or_stalled_owner() {
+        use std::sync::mpsc;
+
+        let wake = Arc::new(X11WakeMailbox::new());
+        let (entered_blocked_flush_tx, entered_blocked_flush_rx) = mpsc::channel();
+        let (release_flush_tx, release_flush_rx) = mpsc::channel::<()>();
+
+        let wake_worker = Arc::clone(&wake);
+        let worker = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            loop {
+                match wake_worker.wait_next() {
+                    X11WakeKind::Write => {
+                        seen.push(X11WakeKind::Write);
+                        // Simulate a backpressured / unwritable X11 wake socket stalling flush().
+                        let _ = entered_blocked_flush_tx.send(());
+                        let _ = release_flush_rx.recv();
+                    }
+                    X11WakeKind::Cancel => {
+                        seen.push(X11WakeKind::Cancel);
+                        break;
+                    }
+                }
+            }
+            seen
+        });
+
+        // First wake enters simulated blocked flush().
+        assert!(wake.signal_write());
+        entered_blocked_flush_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake worker must enter simulated blocking flush");
+
+        // Second dispatch wake AND timeout cancellation MUST both return promptly even while
+        // the wake socket flush is completely wedged!
+        let start = Instant::now();
+        assert!(wake.signal_write());
+        wake.signal_cancel();
+        assert!(!wake.signal_write());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "wake signaling and cancellation must never block on wedged X11 wake I/O (took {elapsed:?})"
+        );
+
+        let _ = release_flush_tx.send(());
+        let seen = worker.join().expect("wake worker must exit cleanly");
+        assert_eq!(seen, vec![X11WakeKind::Write, X11WakeKind::Cancel]);
+    }
+
+    #[test]
     fn classifies_wl_clipboard_2_2_1_and_2_3_0_verbatim_diagnostics() {
-        // 1. Verbatim upstream wl-clipboard 2.2.1 & 2.3.0 unsupported data-control diagnostics.
+        // 1. Verbatim upstream wl-clipboard 2.2.1 & 2.3.0 unsupported data-control diagnostics
+        //    including all four watch-mode / build-time messages from src/util/misc.c.
         let unsupported = [
             "The compositor does not seem to support the data-control protocol",
             "The compositor does not seem to support the data-control protocol\n",
@@ -2006,6 +2142,12 @@ mod tests {
             "The compositor does not seem to support the ext-data-control protocol",
             "Compositor doesn't support the wlr-data-control protocol",
             "Compositor doesn't support the ext-data-control protocol",
+            "Watch mode requires a compositor that supports the wlr-data-control protocol",
+            "Watch mode requires a compositor that supports the data-control protocol",
+            "Watch mode requires a compositor that supports the wlr-data-control or ext-data-control protocol",
+            "wl-clipboard was built without support for the wlr-data-control protocol",
+            "wl-clipboard was built without support for the data-control protocol",
+            "wl-clipboard was built without support for the wlr-data-control or ext-data-control protocol",
         ];
         for stderr in unsupported {
             assert_eq!(

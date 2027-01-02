@@ -16,12 +16,15 @@ use crate::media::{
     text_preempts_linux_image, trim_rtf_nul_padding, LinuxCaptureSelection,
     LinuxSnapshotDisposition,
 };
-use crate::state::{X11CommandQueue, X11OwnerGenerationFence, X11OwnerToken};
+use crate::state::{
+    clipboard_text_matches_expected, X11CommandQueue, X11OwnerGenerationFence, X11OwnerToken,
+    X11WakeKind, X11WakeMailbox,
+};
 use crate::{LinuxClipboardSnapshot, LinuxPlatformError};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use unisync_core::{
@@ -105,8 +108,9 @@ struct PendingWriteCommand {
 }
 
 struct PendingClearCommand {
+    expected_text: Option<String>,
     cancelled: Arc<AtomicBool>,
-    ack: mpsc::Sender<Result<(), LinuxPlatformError>>,
+    ack: mpsc::Sender<Result<bool, LinuxPlatformError>>,
 }
 
 enum OwnerCommand {
@@ -174,44 +178,39 @@ impl OwnerThreadShared {
         *lock_unpoisoned(&self.current_plain_text) = text;
     }
 
-    /// Cancels this owner lock-free and drains any queued commands without blocking on the
-    /// queue mutex so timeout cancellation can NEVER deadlock against a stalled X11 worker.
-    fn cancel(&self) {
-        let drained = self.queue.cancel_and_drain();
-        for cmd in drained {
+    /// Marks this owner cancelled strictly lock-free (zero mutex wait).
+    fn cancel_lock_free(&self) {
+        self.queue.cancel_lock_free();
+    }
+
+    /// Opportunistically drains and fails any queued commands without blocking on the queue mutex.
+    fn drain_cancelled(&self) {
+        for cmd in self.queue.try_drain() {
             cmd.cancel_with_error();
         }
+    }
+
+    /// Cancels this owner lock-free and opportunistically drains queued commands without blocking.
+    fn cancel(&self) {
+        self.cancel_lock_free();
+        self.drain_cancelled();
     }
 }
 
 struct X11OwnerHandle {
     display_key: String,
     shared: Arc<OwnerThreadShared>,
-    wake_conn: Mutex<RustConnection>,
-    wake_atom: Atom,
+    wake: Arc<X11WakeMailbox>,
 }
 
 impl X11OwnerHandle {
-    /// Cancels this owner thread, advances the monotonic generation fence, fails any queued
-    /// commands, and sends a best-effort cancel wake event BEFORE dropping the cached handle.
+    /// Cancels this owner thread strictly lock-free, advances the monotonic generation fence,
+    /// signals the offloaded wake worker to send a best-effort cancel event (zero blocking X11
+    /// I/O on the caller thread!), and opportunistically drains queued commands.
     fn cancel_and_wake(&self) {
-        self.shared.cancel();
-        let wake_msg = ClientMessageEvent::new(
-            32,
-            self.shared.owner_window,
-            self.wake_atom,
-            [WAKE_CMD_CANCEL, 0, 0, 0, 0],
-        );
-        let wake_guard = match self.wake_conn.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        };
-        if let Some(wake_conn) = wake_guard {
-            let _ = wake_conn
-                .send_event(false, self.shared.owner_window, EventMask::NO_EVENT, wake_msg)
-                .and_then(|_| wake_conn.flush());
-        }
+        self.shared.cancel_lock_free();
+        self.wake.signal_cancel();
+        self.shared.drain_cancelled();
     }
 }
 
@@ -330,27 +329,82 @@ fn get_or_start_owner() -> Result<Arc<X11OwnerHandle>, LinuxPlatformError> {
         owner_window,
         current_plain_text: Mutex::new(None),
     });
+    let wake = Arc::new(X11WakeMailbox::new());
     let thread_shared = shared.clone();
     let thread_key = key.clone();
+    let wake_for_owner = Arc::clone(&wake);
 
     if let Err(err) = std::thread::Builder::new()
         .name("unisync-x11-selection".into())
         .spawn(move || {
             run_x11_owner_loop(owner_conn, atoms, thread_shared, &thread_key);
+            wake_for_owner.signal_cancel();
         })
     {
         shared.cancel();
+        wake.signal_cancel();
+        return Err(err.into());
+    }
+
+    let wake_for_worker = Arc::clone(&wake);
+    let wake_atom = atoms.wake;
+    if let Err(err) = std::thread::Builder::new()
+        .name("unisync-x11-wake".into())
+        .spawn(move || {
+            run_x11_wake_loop(wake_conn, owner_window, wake_atom, wake_for_worker);
+        })
+    {
+        shared.cancel();
+        wake.signal_cancel();
         return Err(err.into());
     }
 
     let handle = Arc::new(X11OwnerHandle {
         display_key: key,
         shared,
-        wake_conn: Mutex::new(wake_conn),
-        wake_atom: atoms.wake,
+        wake,
     });
     *guard = Some(handle.clone());
     Ok(handle)
+}
+
+fn run_x11_wake_loop(
+    wake_conn: RustConnection,
+    owner_window: Window,
+    wake_atom: Atom,
+    wake: Arc<X11WakeMailbox>,
+) {
+    loop {
+        match wake.wait_next() {
+            X11WakeKind::Write => {
+                let wake_msg = ClientMessageEvent::new(
+                    32,
+                    owner_window,
+                    wake_atom,
+                    [WAKE_CMD_WRITE, 0, 0, 0, 0],
+                );
+                if wake_conn
+                    .send_event(false, owner_window, EventMask::NO_EVENT, wake_msg)
+                    .and_then(|_| wake_conn.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            X11WakeKind::Cancel => {
+                let wake_msg = ClientMessageEvent::new(
+                    32,
+                    owner_window,
+                    wake_atom,
+                    [WAKE_CMD_CANCEL, 0, 0, 0, 0],
+                );
+                let _ = wake_conn
+                    .send_event(false, owner_window, EventMask::NO_EVENT, wake_msg)
+                    .and_then(|_| wake_conn.flush());
+                break;
+            }
+        }
+    }
 }
 
 struct ActiveIncrTransfer {
@@ -556,9 +610,28 @@ fn run_x11_owner_loop(
                                 }
                                 continue;
                             }
+                            if let Some(ref expected) = cmd.expected_text {
+                                let still_matches = current.is_some()
+                                    && clipboard_text_matches_expected(
+                                        shared.current_plain_text().as_deref(),
+                                        expected,
+                                    );
+                                if !still_matches {
+                                    let _ = cmd.ack.send(Ok(false));
+                                    continue;
+                                }
+                            }
+                            // Use our ICCCM ownership timestamp when clearing our own selection so
+                            // a newer external owner that claimed CLIPBOARD in the meantime is
+                            // never overwritten (unlike blind CURRENT_TIME).
+                            let clear_ts = current
+                                .as_ref()
+                                .map(|served| served.ownership_time)
+                                .unwrap_or(CURRENT_TIME);
                             let clear_res = conn
-                                .set_selection_owner(NONE, atoms.clipboard, CURRENT_TIME)
+                                .set_selection_owner(NONE, atoms.clipboard, clear_ts)
                                 .and_then(|_| conn.flush())
+                                .map(|()| true)
                                 .map_err(|e| {
                                     LinuxPlatformError::BackendUnavailable(format!(
                                         "set_selection_owner(NONE): {e}"
@@ -948,13 +1021,13 @@ fn handle_selection_request(
     }
 }
 
-fn dispatch_owner_command(
+fn dispatch_owner_command<T>(
     handle: &Arc<X11OwnerHandle>,
     cmd: OwnerCommand,
     cmd_cancelled: &Arc<AtomicBool>,
-    ack_rx: mpsc::Receiver<Result<(), LinuxPlatformError>>,
+    ack_rx: mpsc::Receiver<Result<T, LinuxPlatformError>>,
     timeout_msg: &'static str,
-) -> Result<(), LinuxPlatformError> {
+) -> Result<T, LinuxPlatformError> {
     let enqueued = handle
         .shared
         .queue
@@ -966,34 +1039,23 @@ fn dispatch_owner_command(
         ));
     }
 
-    let wake_msg = ClientMessageEvent::new(
-        32,
-        handle.shared.owner_window,
-        handle.wake_atom,
-        [WAKE_CMD_WRITE, 0, 0, 0, 0],
-    );
-    let wake_res = {
-        let wake_conn = lock_unpoisoned(&handle.wake_conn);
-        wake_conn
-            .send_event(false, handle.shared.owner_window, EventMask::NO_EVENT, wake_msg)
-            .and_then(|_| wake_conn.flush())
-    };
-    if let Err(err) = wake_res {
-        // Cancel command & owner thread + advance generation fence BEFORE dropping cached handle.
+    // Signal the dedicated wake thread without doing blocking X11 I/O on the caller thread,
+    // so a backpressured X11 socket cannot stall before `OWNER_ACK_TIMEOUT` begins.
+    if !handle.wake.signal_write() {
         cmd_cancelled.store(true, Ordering::Release);
         handle.cancel_and_wake();
         invalidate_owner_if_matching(handle.shared.owner_window);
-        return Err(LinuxPlatformError::BackendUnavailable(format!(
-            "failed waking X11 selection owner: {err}"
-        )));
+        return Err(LinuxPlatformError::BackendUnavailable(
+            "X11 selection owner wake worker stopped before dispatch".into(),
+        ));
     }
 
     match ack_rx.recv_timeout(OWNER_ACK_TIMEOUT) {
         Ok(res) => res,
         Err(_) => {
             // Owner thread disconnected or wedged: mark command cancelled, cancel/fence the old
-            // owner thread lock-free, and send a best-effort cancel wake signal BEFORE dropping
-            // the cached handle so a delayed old owner can never reclaim X11 CLIPBOARD.
+            // owner thread strictly lock-free, and signal the wake thread off-thread BEFORE
+            // dropping the cached handle so a delayed old owner can never reclaim X11 CLIPBOARD.
             cmd_cancelled.store(true, Ordering::Release);
             handle.cancel_and_wake();
             invalidate_owner_if_matching(handle.shared.owner_window);
@@ -1042,6 +1104,7 @@ pub fn clear_x11_clipboard() -> Result<(), LinuxPlatformError> {
         let (ack_tx, ack_rx) = mpsc::channel();
         let cmd_cancelled = Arc::new(AtomicBool::new(false));
         let cmd = OwnerCommand::Clear(PendingClearCommand {
+            expected_text: None,
             cancelled: cmd_cancelled.clone(),
             ack: ack_tx,
         });
@@ -1051,7 +1114,8 @@ pub fn clear_x11_clipboard() -> Result<(), LinuxPlatformError> {
             &cmd_cancelled,
             ack_rx,
             "timed out waiting for X11 clipboard clear",
-        );
+        )
+        .map(|_| ());
     }
 
     let (conn, _) = RustConnection::connect(Some(&key)).map_err(|e| {
@@ -1070,6 +1134,110 @@ pub fn clear_x11_clipboard() -> Result<(), LinuxPlatformError> {
         .map_err(|e| {
             LinuxPlatformError::BackendUnavailable(format!("set_selection_owner(NONE): {e}"))
         })
+}
+
+/// Atomically verifies the current X11 `CLIPBOARD` text matches `expected` (trimmed) and clears
+/// it only while selection ownership has not changed.
+///
+/// - When UniSync owns `CLIPBOARD`, re-checks `current_plain_text` inside the owner loop and
+///   releases using our exact ICCCM `ownership_time` so a newer external copy is never wiped.
+/// - When an external client owns `CLIPBOARD`, verifies `owner_before == owner_after` right
+///   before clearing so a concurrent user copy is not cleared.
+pub fn clear_x11_clipboard_if_matches(expected: &str) -> Result<bool, LinuxPlatformError> {
+    if expected.trim().is_empty() {
+        return Ok(false);
+    }
+    let key = current_display_key();
+    if key.is_empty() {
+        return Err(LinuxPlatformError::BackendUnavailable(
+            "DISPLAY environment variable is not set".into(),
+        ));
+    }
+
+    let (conn, screen_num) = RustConnection::connect(Some(&key)).map_err(|e| {
+        LinuxPlatformError::BackendUnavailable(format!("cannot open X11 display {key}: {e}"))
+    })?;
+    let atoms = X11Atoms::intern(&conn)?;
+
+    let owner_before = conn
+        .get_selection_owner(atoms.clipboard)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_selection_owner: {e}")))?
+        .reply()
+        .map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("get_selection_owner reply: {e}"))
+        })?
+        .owner;
+    if owner_before == NONE {
+        return Ok(false);
+    }
+
+    if let Some(handle) = active_owner_handle_for_display(&key) {
+        if handle.shared.owner_window == owner_before {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            let cmd_cancelled = Arc::new(AtomicBool::new(false));
+            let cmd = OwnerCommand::Clear(PendingClearCommand {
+                expected_text: Some(expected.to_string()),
+                cancelled: cmd_cancelled.clone(),
+                ack: ack_tx,
+            });
+            return dispatch_owner_command(
+                &handle,
+                cmd,
+                &cmd_cancelled,
+                ack_rx,
+                "timed out waiting for guarded X11 clipboard clear",
+            );
+        }
+    }
+
+    let screen = &conn.setup().roots[screen_num];
+    let req_win = conn
+        .generate_id()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 generate_id: {e}")))?;
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        req_win,
+        screen.root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 create_window: {e}")))?;
+    conn.flush()
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("x11 flush: {e}")))?;
+
+    let read_res = read_x11_plain_text_with_window(&conn, atoms, req_win, owner_before);
+    let _ = conn.destroy_window(req_win);
+    let _ = conn.flush();
+
+    let current = read_res?;
+    if !clipboard_text_matches_expected(current.as_deref(), expected) {
+        return Ok(false);
+    }
+
+    let owner_after = conn
+        .get_selection_owner(atoms.clipboard)
+        .map_err(|e| LinuxPlatformError::BackendUnavailable(format!("get_selection_owner: {e}")))?
+        .reply()
+        .map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("get_selection_owner reply: {e}"))
+        })?
+        .owner;
+    if owner_after != owner_before {
+        return Ok(false);
+    }
+
+    conn.set_selection_owner(NONE, atoms.clipboard, CURRENT_TIME)
+        .and_then(|_| conn.flush())
+        .map_err(|e| {
+            LinuxPlatformError::BackendUnavailable(format!("set_selection_owner(NONE): {e}"))
+        })?;
+    Ok(true)
 }
 
 /// Reads current plain text from the X11 `CLIPBOARD` selection (including text currently owned
