@@ -233,6 +233,11 @@ function spacesVisible() {
   return !(linked && desktopSpacesEnabled === false);
 }
 
+function resolveBrowserSaveSpace(ctx = resolveCaptureContext()) {
+  if (linked && desktopWorkSafe === true) return "work";
+  return normalizeSpace(ctx.inferredSpace, "personal");
+}
+
 function renderSpaceBar() {
   const bar = $("space-bar");
   const showSpaces = spacesVisible();
@@ -258,6 +263,8 @@ function renderSpaceBar() {
   const ctx = resolveCaptureContext();
   const targetSpace = captureDisplaySpace({ ...ctx, linked, desktopWorkSafe });
   const targetSpaceLabel = { personal: "Personal", work: "Work", auto: "Auto" }[targetSpace];
+  const browserSpace = resolveBrowserSaveSpace(ctx);
+  const browserSpaceLabel = browserSpace === "work" ? "Work" : "Personal";
   const captureBtn = $("capture");
   const captureBadge = $("capture-space-badge");
   if (captureBadge) {
@@ -267,9 +274,15 @@ function renderSpaceBar() {
     captureBadge.classList.toggle("is-personal", targetSpace === "personal");
   }
   if (captureBtn) {
-    const captureLabel = !showSpaces ? "Capture clipboard" : targetSpace === "auto"
-      ? "Capture clipboard using desktop routing"
-      : `Capture clipboard to ${targetSpaceLabel}`;
+    const captureLabel = !showSpaces
+      ? linked
+        ? "Capture clipboard (text to Desktop; images in this browser)"
+        : "Capture clipboard"
+      : linked
+        ? targetSpace === "auto"
+          ? `Capture clipboard (text via Desktop routing; images to ${browserSpaceLabel} in this browser)`
+          : `Capture clipboard to ${targetSpaceLabel} (text to Desktop; images in this browser)`
+        : `Capture clipboard to ${browserSpaceLabel}`;
     captureBtn.title = captureLabel;
     captureBtn.setAttribute("aria-label", captureLabel);
   }
@@ -522,11 +535,34 @@ function status() {
   $("host-notice").hidden = linked;
 }
 function updateDesktopConnection(probe) {
+  const wasLinked = linked;
   linked = Boolean(probe?.desktopActive);
-  desktopSpacesEnabled = linked ? probe.desktopSpacesEnabled ?? null : null;
-  desktopWorkSafe = linked ? probe.desktopWorkSafe ?? null : null;
+  if (!linked) {
+    desktopSpacesEnabled = null;
+    desktopWorkSafe = null;
+  } else {
+    if (typeof probe?.desktopSpacesEnabled === "boolean") {
+      desktopSpacesEnabled = probe.desktopSpacesEnabled;
+    } else if (probe && "desktopSpacesEnabled" in probe && probe.desktopSpacesEnabled === null) {
+      desktopSpacesEnabled = null;
+    }
+    if (typeof probe?.desktopWorkSafe === "boolean") {
+      desktopWorkSafe = probe.desktopWorkSafe;
+    } else if (probe && "desktopWorkSafe" in probe && probe.desktopWorkSafe === null) {
+      desktopWorkSafe = null;
+    }
+  }
   status();
   renderSpaceBar();
+  if (linked && !wasLinked && typeof desktopSpacesEnabled !== "boolean") {
+    void sendRuntimeMessage({ type: "PROBE_DESKTOP", force: true })
+      .then((fresh) => {
+        if (fresh && typeof fresh.desktopActive === "boolean") {
+          updateDesktopConnection(fresh);
+        }
+      })
+      .catch(() => {});
+  }
 }
 window.addEventListener("offline", status);
 window.addEventListener("online", status);
@@ -1423,12 +1459,13 @@ async function save(item) {
       })
     : undefined;
   const ctx = resolveCaptureContext();
+  const targetSpace = resolveBrowserSaveSpace(ctx);
   return message("SAVE_CLIP", {
     item: {
       ...meta,
       data,
       size: blob?.size,
-      space: normalizeSpace(meta.space ?? ctx.inferredSpace, "personal"),
+      space: targetSpace,
       tabDomain: ctx.tabDomain,
       browserProfileHint: ctx.browserProfileHint,
     },
@@ -1451,7 +1488,14 @@ async function saveMany(items) {
   }
   render();
   const ctx = resolveCaptureContext();
-  toast(`Captured in ${ctx.inferredSpace === "work" ? "Work" : "Personal"} Space`);
+  const savedSpace = resolveBrowserSaveSpace(ctx);
+  if (!spacesVisible()) {
+    toast("Captured in this browser");
+  } else if (linked) {
+    toast(`Captured in ${savedSpace === "work" ? "Work" : "Personal"} Space in this browser`);
+  } else {
+    toast(`Captured in ${savedSpace === "work" ? "Work" : "Personal"} Space`);
+  }
 }
 
 $("capture").onclick = guard(async () => {
@@ -1742,9 +1786,17 @@ void guard(async () => {
     spaceFilter = normalizeSpaceFilter(spaceSettings.spaceFilter);
   }
   activeTabDomain = directDomain || spaceRes?.tab_domain || "";
-  const state = await message("GET_STATE");
-  const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP", force: state.desktopActive });
-  updateDesktopConnection(probeRes);
+  renderSpaceBar();
+  let state = null;
+  try {
+    state = await message("GET_STATE");
+  } finally {
+    const probeRes = await sendRuntimeMessage({
+      type: "PROBE_DESKTOP",
+      force: Boolean(state?.desktopActive),
+    }).catch(() => null);
+    if (probeRes) updateDesktopConnection(probeRes);
+  }
   render();
   await Promise.all([refreshDesktopOtps(linked), refreshDesktopClips(false)]);
 })();

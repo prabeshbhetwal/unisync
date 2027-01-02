@@ -266,3 +266,238 @@ test("popup keyboard, filter overflow, and connection settings work at 392 pixel
   await expect(options.locator("#clear-status")).toContainText("deleted");
   await expect(card).toHaveCount(0);
 });
+
+async function openMockedPopup(
+  options: Page,
+  config: {
+    probe?: { desktopActive: boolean; desktopSpacesEnabled?: boolean | null; desktopWorkSafe?: boolean | null };
+    probeAfterReconnect?: { desktopActive: boolean; desktopSpacesEnabled?: boolean | null; desktopWorkSafe?: boolean | null };
+    otpReply?: { desktopActive: boolean; items?: unknown[]; settings?: Record<string, unknown>; desktopSpacesEnabled?: boolean | null; desktopWorkSafe?: boolean | null };
+    desktopClips?: unknown[];
+    vaultCorrupted?: boolean;
+    imageBlob?: boolean;
+    clipText?: string;
+    spaceFilter?: string;
+  },
+) {
+  const page = await options.context().newPage();
+  await page.setViewportSize({ width: 392, height: 600 });
+  await page.addInitScript((cfg) => {
+    window.close = () => {};
+    let probeCalls = 0;
+    const origSend = chrome.runtime.sendMessage.bind(chrome.runtime);
+    (chrome.runtime as unknown as { sendMessage: (...args: unknown[]) => unknown }).sendMessage = (
+      ...args: unknown[]
+    ) => {
+      const msg = args[0] as { type?: string; force?: boolean } | undefined;
+      const cb = args[1] as ((reply: unknown) => void) | undefined;
+      const finish = (reply: unknown) => {
+        if (typeof cb === "function") {
+          setTimeout(() => cb(reply), 0);
+          return undefined;
+        }
+        return Promise.resolve(reply);
+      };
+      if (msg?.type === "PROBE_DESKTOP" && cfg.probe) {
+        probeCalls += 1;
+        const reply = probeCalls > 1 && cfg.probeAfterReconnect ? cfg.probeAfterReconnect : cfg.probe;
+        return finish({ ok: true, hostProblem: "", ...reply });
+      }
+      if (msg?.type === "get_active_otps" && cfg.otpReply) {
+        return finish({ ok: true, items: [], settings: {}, ...cfg.otpReply });
+      }
+      if (msg?.type === "NATIVE_LIST" && cfg.desktopClips) {
+        return finish({ ok: true, items: cfg.desktopClips });
+      }
+      if (msg?.type === "GET_STATE" && cfg.vaultCorrupted) {
+        return finish({ vaultCorrupted: true, error: "Could not unlock vault." });
+      }
+      if (msg?.type === "get_space_settings" && cfg.spaceFilter) {
+        return finish({
+          ok: true,
+          settings: { defaultSpace: "auto", spaceFilter: cfg.spaceFilter, browserProfileHint: "" },
+        });
+      }
+      return origSend(msg as Parameters<typeof chrome.runtime.sendMessage>[0], cb as never);
+    };
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        readText: async () => cfg.clipText ?? "",
+        read: async () => {
+          if (!cfg.imageBlob) return [];
+          const png = new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" });
+          return [{ types: ["image/png"], getType: async () => png }];
+        },
+        writeText: async () => {},
+      },
+    });
+  }, config);
+  await page.goto(new URL("popup.html", options.url()).href);
+  return page;
+}
+
+async function assertHeaderFits392(page: Page) {
+  for (const selector of ["#status", "#capture", "#appearance", "#open-options"]) {
+    const el = page.locator(selector);
+    await expect(el).toBeVisible();
+    const box = await el.boundingBox();
+    expect(box, `${selector} boundingBox`).not.toBeNull();
+    expect(box!.x, `${selector} left >= 0`).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width, `${selector} right <= 392`).toBeLessThanOrEqual(392.1);
+  }
+  for (const selector of ["#capture", "#appearance", "#open-options"]) {
+    const box = (await page.locator(selector).boundingBox())!;
+    expect(box.width, `${selector} width >= 24`).toBeGreaterThanOrEqual(24);
+    expect(box.height, `${selector} height >= 24`).toBeGreaterThanOrEqual(24);
+  }
+}
+
+test("[PRO-239 #1] popup header fits within 392px in disconnected, connected, Work, Auto, and Spaces-off states", async ({ optionsPage: options }) => {
+  // 1. Disconnected + Personal / Work badge
+  const localPage = await openMockedPopup(options, {
+    probe: { desktopActive: false },
+    spaceFilter: "personal",
+  });
+  await expect(localPage.locator("#status")).toHaveText("This browser");
+  await expect(localPage.locator("#capture-space-badge")).toHaveText("Personal");
+  await assertHeaderFits392(localPage);
+  await localPage.locator("#space-work").click();
+  await expect(localPage.locator("#capture-space-badge")).toHaveText("Work");
+  await assertHeaderFits392(localPage);
+  await localPage.close();
+
+  // 2. Connected + Personal / Work / Auto badge
+  const connectedPage = await openMockedPopup(options, {
+    probe: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: false },
+    otpReply: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: false },
+    spaceFilter: "personal",
+  });
+  await expect(connectedPage.locator("#status")).toHaveText("Desktop connected");
+  await expect(connectedPage.locator("#capture-space-badge")).toHaveText("Personal");
+  await assertHeaderFits392(connectedPage);
+
+  await connectedPage.locator("#space-work").click();
+  await expect(connectedPage.locator("#capture-space-badge")).toHaveText("Work");
+  await assertHeaderFits392(connectedPage);
+
+  await connectedPage.locator("#space-all").click();
+  await expect(connectedPage.locator("#capture-space-badge")).toHaveText("Auto");
+  await assertHeaderFits392(connectedPage);
+  await connectedPage.close();
+
+  // 3. Connected + Work Safe + Personal filter
+  const workSafePage = await openMockedPopup(options, {
+    probe: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: true },
+    otpReply: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: true },
+    spaceFilter: "personal",
+  });
+  await expect(workSafePage.locator("#capture-space-badge")).toHaveText("Work");
+  await assertHeaderFits392(workSafePage);
+  await workSafePage.close();
+
+  // 4. Connected + Spaces off on Desktop
+  const noSpacesPage = await openMockedPopup(options, {
+    probe: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
+    otpReply: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
+  });
+  await expect(noSpacesPage.locator("#status")).toHaveText("Desktop connected");
+  await expect(noSpacesPage.locator("#space-bar")).toBeHidden();
+  await expect(noSpacesPage.locator("#capture-space-badge")).toBeHidden();
+  await assertHeaderFits392(noSpacesPage);
+  await noSpacesPage.close();
+});
+
+test("[PRO-239 #2, #3, #4, #8, #19, #21] image capture space, reconnect Spaces-off, vault-locked Space bar, Ctrl+` shortcut, and desktop-clip copy", async ({ optionsPage: options }) => {
+  // Finding 2a: Work Safe on + Personal filter + image on clipboard saves as Work in browser and matches badge
+  const workSafeImg = await openMockedPopup(options, {
+    probe: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: true },
+    otpReply: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: true },
+    spaceFilter: "personal",
+    imageBlob: true,
+    clipText: "",
+  });
+  await expect(workSafeImg.locator("#capture-space-badge")).toHaveText("Work");
+  await expect(workSafeImg.locator("#capture")).toHaveAccessibleName(
+    "Capture clipboard to Work (text to Desktop; images in this browser)",
+  );
+  await workSafeImg.locator("#capture").click();
+  await expect(workSafeImg.locator("#toast")).toHaveText("Captured in Work Space in this browser");
+  await expect(workSafeImg.locator("li.clip-item")).toHaveCount(0);
+  await workSafeImg.locator("#space-work").click();
+  await expect(workSafeImg.locator("li.clip-item").first()).toHaveAttribute("data-space", "work");
+  await workSafeImg.close();
+
+  // Finding 2b: Desktop Spaces off + image on clipboard says "Captured in this browser" (never "Personal Space")
+  const spacesOffImg = await openMockedPopup(options, {
+    probe: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
+    otpReply: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
+    imageBlob: true,
+    clipText: "",
+  });
+  await expect(spacesOffImg.locator("#space-bar")).toBeHidden();
+  await expect(spacesOffImg.locator("#capture")).toHaveAccessibleName(
+    "Capture clipboard (text to Desktop; images in this browser)",
+  );
+  await spacesOffImg.locator("#capture").click();
+  await expect(spacesOffImg.locator("#toast")).toHaveText("Captured in this browser");
+  await spacesOffImg.close();
+
+  // Finding 3: Reconnect via get_active_otps (omitting desktopSpacesEnabled) triggers a fresh probe and keeps Spaces hidden
+  const reconnectPage = await openMockedPopup(options, {
+    probe: { desktopActive: false },
+    probeAfterReconnect: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
+    otpReply: { desktopActive: true, items: [], settings: {} },
+  });
+  await expect(reconnectPage.locator("#status")).toHaveText("Desktop connected");
+  await expect(reconnectPage.locator("#space-bar")).toBeHidden();
+  await reconnectPage.close();
+
+  // Finding 4: Vault corruption error on GET_STATE still renders the Space bar
+  const lockedVault = await openMockedPopup(options, {
+    probe: { desktopActive: false },
+    vaultCorrupted: true,
+  });
+  await expect(lockedVault.locator("#vault-recovery")).toBeVisible();
+  await expect(lockedVault.locator("#space-bar")).toBeVisible();
+  await lockedVault.close();
+
+  // #8 + #19 + #21: Ctrl+` cycles Space (Meta+` does not), desktop clip explains management, delete says "Deleted ·"
+  const uxPage = await openMockedPopup(options, {
+    probe: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: false },
+    otpReply: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: false },
+    desktopClips: [
+      {
+        id: "desk-clip-1",
+        text: "Desktop synced clip",
+        kind: "text",
+        copiedAt: Date.now(),
+        fromDesktop: true,
+        space: "work",
+      },
+    ],
+    spaceFilter: "all",
+  });
+  await expect(uxPage.locator("#space-all")).toHaveAttribute("aria-pressed", "true");
+  await uxPage.keyboard.press("Meta+Backquote");
+  await expect(uxPage.locator("#space-all")).toHaveAttribute("aria-pressed", "true");
+  await uxPage.keyboard.press("Control+Backquote");
+  await expect(uxPage.locator("#space-work")).toHaveAttribute("aria-pressed", "true");
+  await uxPage.keyboard.press("Control+Backquote");
+  await expect(uxPage.locator("#space-personal")).toHaveAttribute("aria-pressed", "true");
+  await uxPage.keyboard.press("Control+Backquote");
+  await expect(uxPage.locator("#space-work")).toHaveAttribute("aria-pressed", "true");
+  await uxPage.locator("#space-all").click();
+
+  const deskCard = uxPage.locator("li.clip-item").filter({ hasText: "Desktop synced clip" });
+  await deskCard.locator(".card-hit").click();
+  await expect(deskCard).toContainText("Manage pin, Space, and delete in UniSync Desktop");
+  await expect(deskCard.getByRole("button", { name: "Delete", exact: true })).toHaveCount(0);
+
+  // Local clip deletion uses "Deleted · " (not "Clip removed")
+  const localCard = uxPage.locator("li.clip-item").filter({ hasNotText: "Desktop synced clip" }).first();
+  await localCard.locator(".card-hit").click();
+  await localCard.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(uxPage.locator("#undo-bar")).toContainText("Deleted ·");
+  await expect(uxPage.locator("#undo-bar")).not.toContainText("Clip removed");
+  await uxPage.close();
+});

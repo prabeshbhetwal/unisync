@@ -1172,11 +1172,14 @@ async function getActiveOtps(hostname = "", force = false) {
     if (cached && genBeforeSession === otpCacheGeneration) {
       const rankNow = Date.now();
       const ranked = rankOtpItems(otpCache.items, hostname, rankNow);
+      const cachedProbe = await readCachedProbe();
       return {
         ok: true,
         items: ranked,
         settings,
         desktopActive: otpCache.desktopActive,
+        desktopSpacesEnabled: otpCache.desktopActive ? cachedProbe.desktopSpacesEnabled : null,
+        desktopWorkSafe: otpCache.desktopActive ? cachedProbe.desktopWorkSafe : null,
         cached: true,
       };
     }
@@ -1231,29 +1234,38 @@ async function getActiveOtps(hostname = "", force = false) {
     await saveSessionOtpCache(merged, desktopActive, fetchNow, genAtStart, fetchSeq);
     // A mutation or newer fetch may have completed while session.set was pending.
     if (genAtStart !== otpCacheGeneration) continue;
+    const cachedProbe = await readCachedProbe();
     return {
       ok: true,
       items: rankOtpItems(otpCache.items, hostname, Date.now()),
       settings,
       desktopActive: otpCache.desktopActive,
+      desktopSpacesEnabled: otpCache.desktopActive ? cachedProbe.desktopSpacesEnabled : null,
+      desktopWorkSafe: otpCache.desktopActive ? cachedProbe.desktopWorkSafe : null,
       cached: false,
     };
   }
 
+  const cachedProbe = await readCachedProbe();
   if (otpCache.items !== null && otpCache.generation === otpCacheGeneration) {
     return {
       ok: true,
       items: rankOtpItems(otpCache.items, hostname, Date.now()),
       settings,
       desktopActive: otpCache.desktopActive,
+      desktopSpacesEnabled: otpCache.desktopActive ? cachedProbe.desktopSpacesEnabled : null,
+      desktopWorkSafe: otpCache.desktopActive ? cachedProbe.desktopWorkSafe : null,
       cached: true,
     };
   }
+  const active = Boolean(activeHost);
   return {
     ok: true,
     items: [],
     settings,
-    desktopActive: Boolean(activeHost),
+    desktopActive: active,
+    desktopSpacesEnabled: active ? cachedProbe.desktopSpacesEnabled : null,
+    desktopWorkSafe: active ? cachedProbe.desktopWorkSafe : null,
     cached: false,
   };
 }
