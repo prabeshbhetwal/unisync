@@ -516,6 +516,9 @@ mod tests {
         assert_eq!(pong["ok"], true);
         assert_eq!(pong["id"], "p1");
         assert_eq!(pong["data"]["desktop_active"], true);
+        let spaces = engine.get_spaces_state();
+        assert_eq!(pong["data"]["status"]["spaces_enabled"], spaces.enabled);
+        assert_eq!(pong["data"]["status"]["work_safe"], spaces.work_safe);
 
         // 2. copy + list + pin + delete + restore
         write_native_message(

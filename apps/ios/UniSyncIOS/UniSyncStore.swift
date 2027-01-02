@@ -110,8 +110,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published var selected: [UUID] = []
     @Published private(set) var downloadingItemIDs: Set<UUID> = []
     @Published private(set) var extractingOcrIDs: Set<UUID> = []
-    @Published var pendingDeletes: [PendingDeleteToast] = []
-    @Published var visibleDeleteToast: PendingDeleteToast?
+    @Published private(set) var pendingDeletes: [PendingDeleteToast] = []
+    @Published private var deleteToastID: UUID?
+    var visibleDeleteToast: PendingDeleteToast? {
+        pendingDeletes.last { $0.id == deleteToastID && $0.expiresAt > deletionTime() }
+    }
     @Published var arrival: ArrivalToast?
     @Published var statusToast: StatusToast?
     @Published var message: String?
@@ -202,6 +205,15 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     )
 
     private var deletionWrites: [UUID: Task<Bool, Never>] = [:]
+    private var removalReceipts: [UUID: ClipRemoval] = [:]
+    private var retainedDeletes: [(toast: PendingDeleteToast, scope: DeleteScope?)] = []
+    private var deleteScope: DeleteScope?
+    #if UNISYNC_STORE_TESTS
+    var deletionTime: () -> Date = { Date() }
+    #else
+    private func deletionTime() -> Date { Date() }
+    #endif
+    private var undoInProgress = Set<UUID>()
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var arrivalDismissTask: Task<Void, Never>?
     private var statusToastDismissTask: Task<Void, Never>?
@@ -742,7 +754,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     func dismissDeleteToast() {
         deleteToastDismissTask?.cancel()
         deleteToastDismissTask = nil
-        visibleDeleteToast = nil
+        deleteToastID = nil
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -1116,7 +1128,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         refreshPending = false
         seedBackgroundArrivals = false
         reloadHistoryPending = false
-        queueDrainTask?.cancel()
+        let inFlightDrain = queueDrainTask
+        inFlightDrain?.cancel()
         queueDrainRequested = false
         for task in materializationTasks.values { task.cancel() }
         if userCopy != nil {
@@ -1135,10 +1148,10 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             let lockToRelease = self.ownerLock
             self.ownerLock = nil
 
-            await NativeCalls.run {
-                _ = UniSyncIOSBridge.shared.stop()
-                lockToRelease?.release()
-            }
+            await NativeCalls.run { _ = UniSyncIOSBridge.shared.stop() }
+            // Finish the cancelled claim's queue writes before another owner can recover it.
+            await inFlightDrain?.value
+            if let lockToRelease { await NativeCalls.run { lockToRelease.release() } }
             await inFlightRefresh?.value
 
             // Only transition to `.suspended` AFTER stop() + lock.release() have completed.
@@ -1307,6 +1320,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
                 guard !Task.isCancelled, self.nativeReady else { return }
                 let summary: WorkspaceSummary? = try? Self.decode(responses.7)
+                self.reconcileDeleteScope(summary.map { DeleteScope($0.access) })
                 if let summary, summary != self.workspaceSummary {
                     if summary.work_safe && self.workspaceSummary?.work_safe != true {
                         self.purgeMaterializedClips()
@@ -1772,7 +1786,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func drainSharedQueue() {
         guard UniSyncSharedContainer.isAvailable else { return }
-        guard nativeReady else {
+        guard nativeReady, ownerLock != nil else {
             refreshSharedQueueSnapshot()
             return
         }
@@ -1780,7 +1794,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             queueDrainRequested = true
             return
         }
-        let profileDir = profileDirectory
+        let profile = profileResolution
 
         queueDrainTask = Task { [weak self] in
             guard let self else { return }
@@ -1793,9 +1807,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             }
 
             let initialEntries = await Task.detached(priority: .utility) {
-                SharedImportQueue.recoverInterruptedImports()
-                return SharedImportQueue.listEntries()
+                SharedImportQueue.beginDrain(into: profile)
             }.value
+            guard let initialEntries else {
+                self.refreshSharedQueueSnapshot()
+                return
+            }
             self.sharedQueueEntries = initialEntries
 
             if self.canDrainSharedQueue && self.nativeReady {
@@ -1806,7 +1823,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     guard self.canDrainSharedQueue, self.nativeReady, !Task.isCancelled else { break }
                     do {
                         try await NativeCalls.run {
-                            let _: NativeRecord? = try Self.decodeOptional(UniSyncIOSBridge.shared.captureOtp(request.input))
+                            if !SharedOtpQueue.isExpired(request) {
+                                let _: NativeRecord? = try Self.decodeOptional(UniSyncIOSBridge.shared.captureOtp(request.input))
+                            }
                             try SharedOtpQueue.acknowledge(request.id)
                         }
                     } catch { continue }
@@ -1829,12 +1848,12 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 case .clipboard:
                     do {
                         let batch = try await Task.detached(priority: .userInitiated) {
-                            try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profileDir)
+                            try SharedNativeCapture.captureClipboardEntry(entry, profileDirectory: profile.directory)
                         }.value
                         self.rememberTickets(batch.tickets)
-                        do { try await batch.applyDescription(entry.clipboardDescription) }
-                        catch { self.message = "Clip saved. Couldn’t save the description. " + error.localizedDescription }
-                        await Task.detached { SharedImportQueue.markCompleted(id: entry.id) }.value
+                        if let notice = batch.notice {
+                            self.message = notice.title + " " + notice.detail
+                        }
                         self.refresh()
                     } catch {
                         if Task.isCancelled || !self.nativeReady || error is CancellationError {
@@ -3431,20 +3450,64 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    func delete(_ item: PasteItem) {
+    // Match the original effective Space, including the distinction between
+    // disabled Spaces and the combined feed. Work Safe always selects Work.
+    private struct DeleteScope: Equatable {
+        let name: String
+        let spaces: Bool
+        let workOnly: Bool
+
+        init(_ access: WorkspaceSummary.Access) {
+            spaces = access.spaces
+            name = !spaces ? "both" : (access.workSafe ? "work" : access.scope)
+            workOnly = access.workOnly && name != "work"
+        }
+    }
+
+    private func reconcileDeleteScope(_ scope: DeleteScope?) {
+        guard scope != deleteScope else { return }
+        deleteScope = scope
+        // Only filter what Clips can offer. The original receipt and timers
+        // keep running while the user is in a different Space.
+        let now = deletionTime()
+        pendingDeletes = retainedDeletes.compactMap {
+            $0.scope == scope && $0.toast.expiresAt > now ? $0.toast : nil
+        }
+    }
+
+    private func canUndo(_ deletion: PendingDeleteToast) -> Bool {
+        deletion.expiresAt > deletionTime() && pendingDeletes.contains {
+            $0.id == deletion.id && $0.expiresAt == deletion.expiresAt
+        }
+    }
+
+    func delete(_ item: PasteItem, shelfSpaces: ShelfSpacesInfo? = nil) {
         guard !nativeMode || nativeReady else {
             message = "Sync isn’t running yet. Try again in a moment."
             return
         }
-        guard deleteTasks[item.id] == nil, deletionWrites[item.id] == nil else { return }
+        guard deleteTasks[item.id] == nil, deletionWrites[item.id] == nil, !undoInProgress.contains(item.id) else { return }
         // A detail opened from Quick Shelf can refer to a clip outside the loaded feed.
         let index = items.firstIndex(where: { $0.id == item.id }) ?? items.count
         guard index < items.count || nativeReady else { return }
+        // Quick Shelf can finish a Space change before the feed's next summary arrives.
+        let scope = shelfSpaces.map {
+            DeleteScope(.init(scope: $0.effectiveScope.rawValue, spaces: $0.enabled,
+                              workSafe: $0.enabled && $0.workSafe, workOnly: workspaceSummary?.work_only ?? false))
+        } ?? workspaceSummary.map { DeleteScope($0.access) } ?? recentPage.map {
+            DeleteScope(.init(scope: $0.scope, spaces: $0.spaces, workSafe: $0.workSafe, workOnly: false))
+        }
+        guard !nativeMode || scope != nil else {
+            message = "Wait for your Space to load and try again."
+            return
+        }
+        reconcileDeleteScope(scope)
         if index < items.count { items.remove(at: index) }
         selected.removeAll { $0 == item.id }
-        let toast = PendingDeleteToast(item: item, index: index, expiresAt: Date().addingTimeInterval(60))
+        let toast = PendingDeleteToast(item: item, index: index, expiresAt: deletionTime().addingTimeInterval(60))
+        retainedDeletes.append((toast, scope))
         pendingDeletes.append(toast)
-        visibleDeleteToast = toast
+        deleteToastID = toast.id
         hapticWarningCount += 1
         Self.announce("Clip deleted. Undo available")
 
@@ -3452,43 +3515,36 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         // The deletion's own 60-second limit removes the toast when it is kept for assistive technology.
         deleteToastDismissTask = Self.keepsActionToasts ? nil : Task { [weak self] in
             try? await Task.sleep(for: .seconds(8))
-            guard !Task.isCancelled, let self, self.visibleDeleteToast?.id == toast.id else { return }
-            self.visibleDeleteToast = nil
+            guard !Task.isCancelled, let self, self.deleteToastID == toast.id else { return }
+            self.deleteToastID = nil
             self.deleteToastDismissTask = nil
         }
 
         deleteTasks[item.id] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(60))
             guard !Task.isCancelled, let self else { return }
-            self.pendingDeletes.removeAll { $0.item.id == item.id }
-            if self.visibleDeleteToast?.id == item.id {
-                self.visibleDeleteToast = nil
-            }
-            self.deleteTasks[item.id] = nil
+            self.finishDeletion(toast)
         }
 
         if nativeMode {
             let itemID = item.id
             let localOnly = localOnlyDeletes
             deletionWrites[itemID] = Task { [weak self] in
-                let response = await NativeCalls.run {
-                    UniSyncIOSBridge.shared.deleteItem(itemID, localOnly: localOnly)
-                }
                 guard let self else { return false }
-                self.deletionWrites[itemID] = nil
+                defer { self.deletionWrites[itemID] = nil }
                 do {
-                    let result: NativeDeleteResult = try Self.decode(response)
-                    guard result.deleted else { throw NativeError(message: "The clip wasn’t deleted.") }
+                    guard let scope else { throw NativeError(message: "Wait for your Space to load and try again.") }
+                    let id = itemID.uuidString.lowercased()
+                    let result = try await ClipRemoval.delete(
+                        ids: [id], localOnly: localOnly, scope: scope.name, using: MobileWorkspace.request
+                    )
+                    guard let receipt = result.removals[id] else { throw NativeError(message: "The clip wasn’t deleted.") }
+                    if self.deleteTasks[itemID] != nil { self.removalReceipts[itemID] = receipt }
                     self.purgeMaterializedClips([itemID])
                     self.refresh()
                     return true
                 } catch {
-                    self.deleteTasks[itemID]?.cancel()
-                    self.deleteTasks[itemID] = nil
-                    self.pendingDeletes.removeAll { $0.item.id == itemID }
-                    if self.visibleDeleteToast?.id == toast.id {
-                        self.dismissDeleteToast()
-                    }
+                    self.finishDeletion(toast)
                     // Never reinsert a snapshot after a Space change.
                     self.refresh()
                     self.message = "Could not delete item: \(error.localizedDescription)"
@@ -3498,14 +3554,20 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    private func finishDeletion(_ deletion: PendingDeleteToast) {
+        let id = deletion.id
+        deleteTasks.removeValue(forKey: id)?.cancel()
+        removalReceipts[id] = nil
+        retainedDeletes.removeAll { $0.toast.id == id }
+        pendingDeletes.removeAll { $0.id == id }
+        if deleteToastID == id { dismissDeleteToast() }
+    }
+
     func undo(_ deletion: PendingDeleteToast) {
-        guard deletion.expiresAt > Date(), let index = pendingDeletes.firstIndex(where: { $0.item.id == deletion.item.id }) else { return }
-        deleteTasks[deletion.item.id]?.cancel(); deleteTasks[deletion.item.id] = nil
-        pendingDeletes.remove(at: index)
-        if visibleDeleteToast?.id == deletion.id {
-            dismissDeleteToast()
-        }
+        let itemID = deletion.id
+        guard canUndo(deletion) else { return }
         guard nativeMode else {
+            finishDeletion(deletion)
             if !items.contains(where: { $0.id == deletion.item.id }) {
                 items = PasteItem.promoteInList(items, promoted: deletion.item)
             }
@@ -3513,21 +3575,35 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
             return
         }
-        let itemID = deletion.item.id
+        guard undoInProgress.insert(itemID).inserted else { return }
         let write = deletionWrites[itemID]
         Task { [weak self] in
-            if let write, await !write.value { return }
-            let response = await NativeCalls.run {
-                UniSyncIOSBridge.shared.restoreItem(itemID)
-            }
             guard let self else { return }
+            defer { self.undoInProgress.remove(itemID) }
+            if let write, await !write.value { return }
+            guard self.canUndo(deletion), let receipt = self.removalReceipts[itemID] else { return }
+            // A Space change can reach the engine before the next feed refresh.
+            guard let access = await self.currentAccess(), DeleteScope(access) == self.deleteScope,
+                  self.canUndo(deletion) else {
+                self.refresh()
+                return
+            }
             do {
-                let result: NativeRestoreResult = try Self.decode(response)
-                guard result.restored else { throw NativeError(message: "Clip was not restored.") }
+                let result = try await receipt.undo(using: MobileWorkspace.request)
+                guard self.removalReceipts[itemID] === receipt else { self.refresh(); return }
+                let stillVisible = self.canUndo(deletion)
+                self.finishDeletion(deletion)
+                guard stillVisible else { self.refresh(); return }
+                guard result.affectedCount == 1 else {
+                    self.message = "Undo unavailable. This clip changed or expired."
+                    self.refresh()
+                    return
+                }
                 self.hapticSuccessCount += 1
                 self.showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
                 self.refresh()
             } catch {
+                guard self.canUndo(deletion), self.removalReceipts[itemID] === receipt else { self.refresh(); return }
                 self.message = "Could not restore item: \(error.localizedDescription)"
                 self.refresh()
             }

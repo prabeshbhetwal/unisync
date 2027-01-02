@@ -1,6 +1,7 @@
 const extension = globalThis.browser ?? globalThis.chrome;
 import {
   bytes,
+  captureDisplaySpace,
   classify,
   classifySmartLens,
   clipHeadline,
@@ -83,6 +84,8 @@ let filter = "all",
   expandedId = "",
   receiptOpenId = "",
   linked = false,
+  desktopSpacesEnabled = null,
+  desktopWorkSafe = null,
   hadActiveUndo = false,
   otpSettings = {
     enabled: true,
@@ -226,12 +229,28 @@ function resolveCaptureContext() {
   };
 }
 
+function spacesVisible() {
+  return !(linked && desktopSpacesEnabled === false);
+}
+
+function resolveBrowserSaveSpace(ctx = resolveCaptureContext()) {
+  if (!spacesVisible()) return "personal";
+  if (linked && desktopWorkSafe === true) return "work";
+  return normalizeSpace(ctx.inferredSpace, "personal");
+}
+
 function renderSpaceBar() {
   const bar = $("space-bar");
-  if (!bar) return;
-  for (const btn of bar.querySelectorAll("[data-space]")) {
-    const active = btn.dataset.space === spaceFilter;
-    btn.setAttribute("aria-pressed", String(active));
+  const showSpaces = spacesVisible();
+  if (!showSpaces && spaceFilter !== "all") {
+    spaceFilter = "all";
+  }
+  if (bar) {
+    bar.hidden = !showSpaces;
+    for (const btn of bar.querySelectorAll("[data-space]")) {
+      const active = btn.dataset.space === spaceFilter;
+      btn.setAttribute("aria-pressed", String(active));
+    }
   }
   const workUse = $("space-work-icon")?.querySelector("use");
   if (workUse) {
@@ -243,6 +262,31 @@ function renderSpaceBar() {
     );
   }
   const ctx = resolveCaptureContext();
+  const targetSpace = captureDisplaySpace({ ...ctx, linked, desktopWorkSafe });
+  const targetSpaceLabel = { personal: "Personal", work: "Work", auto: "Auto" }[targetSpace];
+  const browserSpace = resolveBrowserSaveSpace(ctx);
+  const browserSpaceLabel = browserSpace === "work" ? "Work" : "Personal";
+  const captureBtn = $("capture");
+  const captureBadge = $("capture-space-badge");
+  if (captureBadge) {
+    captureBadge.hidden = !showSpaces;
+    captureBadge.textContent = targetSpaceLabel;
+    captureBadge.classList.toggle("is-work", targetSpace === "work");
+    captureBadge.classList.toggle("is-personal", targetSpace === "personal");
+  }
+  if (captureBtn) {
+    const captureLabel = !showSpaces
+      ? linked
+        ? "Capture clipboard (text to Desktop; images in this browser)"
+        : "Capture clipboard"
+      : linked
+        ? targetSpace === "auto"
+          ? `Capture clipboard (text via Desktop routing; images to ${browserSpaceLabel} in this browser)`
+          : `Capture clipboard to ${targetSpaceLabel} (text to Desktop; images in this browser)`
+        : `Capture clipboard to ${browserSpaceLabel}`;
+    captureBtn.title = captureLabel;
+    captureBtn.setAttribute("aria-label", captureLabel);
+  }
   const metaEl = $("space-context-meta");
   const labelEl = $("space-context-label");
   if (metaEl && labelEl) {
@@ -253,11 +297,9 @@ function renderSpaceBar() {
     if (ctx.tabDomain) pieces.push(ctx.tabDomain);
     labelEl.textContent = pieces.length
       ? pieces.join(" · ")
-      : ctx.inferredSpace === "work"
-        ? "Work"
-        : "Personal";
+      : targetSpaceLabel;
     const details = [
-      `Capture Space: ${ctx.inferredSpace === "work" ? "Work" : "Personal"}`,
+      `Capture Space: ${targetSpaceLabel}`,
       ctx.browserProfileHint ? `Profile hint: ${ctx.browserProfileHint}` : null,
       ctx.tabDomain ? `Tab domain: ${ctx.tabDomain}` : null,
     ]
@@ -390,8 +432,7 @@ async function refreshDesktopOtps(force = false) {
     if (request !== desktopOtpRequest) return;
     if (res?.settings) otpSettings = { ...otpSettings, ...res.settings };
     if (typeof res?.desktopActive === "boolean" && res.desktopActive !== linked) {
-      linked = res.desktopActive;
-      status();
+      updateDesktopConnection(res);
     }
     desktopOtps = Array.isArray(res?.items) ? res.items.filter((i) => i.fromDesktop) : [];
     reconcileDesktopOtps();
@@ -490,9 +531,44 @@ $("reset-vault").onclick = guard(async () => {
 });
 
 function status() {
-  $("status").textContent = linked ? "Desktop connected" : navigator.onLine ? "This browser" : "Offline";
-  $("status").classList.toggle("linked", linked);
+  const full = linked ? "Desktop connected" : navigator.onLine ? "This browser" : "Offline";
+  const short = linked ? "Desktop" : navigator.onLine ? "Browser" : "Offline";
+  const statusEl = $("status");
+  statusEl.textContent = short;
+  statusEl.title = full;
+  statusEl.setAttribute("aria-label", full);
+  statusEl.classList.toggle("linked", linked);
   $("host-notice").hidden = linked;
+}
+function updateDesktopConnection(probe) {
+  const wasLinked = linked;
+  linked = Boolean(probe?.desktopActive);
+  if (!linked) {
+    desktopSpacesEnabled = null;
+    desktopWorkSafe = null;
+  } else {
+    if (typeof probe?.desktopSpacesEnabled === "boolean") {
+      desktopSpacesEnabled = probe.desktopSpacesEnabled;
+    } else if (probe && "desktopSpacesEnabled" in probe && probe.desktopSpacesEnabled === null) {
+      desktopSpacesEnabled = null;
+    }
+    if (typeof probe?.desktopWorkSafe === "boolean") {
+      desktopWorkSafe = probe.desktopWorkSafe;
+    } else if (probe && "desktopWorkSafe" in probe && probe.desktopWorkSafe === null) {
+      desktopWorkSafe = null;
+    }
+  }
+  status();
+  renderSpaceBar();
+  if (linked && !wasLinked && typeof desktopSpacesEnabled !== "boolean") {
+    void sendRuntimeMessage({ type: "PROBE_DESKTOP", force: true })
+      .then((fresh) => {
+        if (fresh && typeof fresh.desktopActive === "boolean") {
+          updateDesktopConnection(fresh);
+        }
+      })
+      .catch(() => {});
+  }
 }
 window.addEventListener("offline", status);
 window.addEventListener("online", status);
@@ -680,8 +756,8 @@ async function dismissOtp(item) {
   recordOtpAction(item, "dismiss");
   rebuildAllItems();
   render();
-  announce("Dismissed as not an OTP.");
-  toast("Marked as not an OTP");
+  announce("Marked as not a code.");
+  toast("Marked as not a code");
 }
 
 function updateUndo() {
@@ -694,7 +770,7 @@ function updateUndo() {
     const secs = Math.max(0, Math.ceil((item.removedUntil - Date.now()) / 1000));
     const span = $("undo-bar").firstElementChild;
     span.textContent = "";
-    span.append("Clip removed · ");
+    span.append("Deleted · ");
     const secNode = el("span", "", secs + "s");
     secNode.setAttribute("aria-hidden", "true");
     span.append(secNode);
@@ -1110,25 +1186,27 @@ function buildExpandedBody(item, receipt, now) {
   }
 
   if (!item.fromDesktop && !isOtp) {
-    const nextSpace = clipSpace === "work" ? "personal" : "work";
-    const moveBtn = el("button", `chip-act space-move-${nextSpace}`);
-    moveBtn.type = "button";
-    moveBtn.append(
-      createSpaceGlyph(nextSpace, {
-        size: nextSpace === "work" ? 11 : 8,
-        variant: nextSpace === "work" ? "icon" : "pip",
-      }),
-      el("span", "", nextSpace === "work" ? "Move to Work" : "Move to Personal"),
-    );
-    moveBtn.onclick = (e) => {
-      e.stopPropagation();
-      void guard(async () => {
-        await message("SET_ITEM_SPACE", { id: item.id, space: nextSpace });
-        toast(`Moved to ${nextSpace === "work" ? "Work" : "Personal"} Space`);
-      })();
-    };
+    if (spacesVisible()) {
+      const nextSpace = clipSpace === "work" ? "personal" : "work";
+      const moveBtn = el("button", `chip-act space-move-${nextSpace}`);
+      moveBtn.type = "button";
+      moveBtn.append(
+        createSpaceGlyph(nextSpace, {
+          size: nextSpace === "work" ? 11 : 8,
+          variant: nextSpace === "work" ? "icon" : "pip",
+        }),
+        el("span", "", nextSpace === "work" ? "Move to Work" : "Move to Personal"),
+      );
+      moveBtn.onclick = (e) => {
+        e.stopPropagation();
+        void guard(async () => {
+          await message("SET_ITEM_SPACE", { id: item.id, space: nextSpace });
+          toast(`Moved to ${nextSpace === "work" ? "Work" : "Personal"} Space`);
+        })();
+      };
+      acts.append(moveBtn);
+    }
     acts.append(
-      moveBtn,
       chipAction(item.pinned ? "Unpin" : "Pin", () =>
         message("TOGGLE_PIN", { id: item.id }),
       ),
@@ -1140,6 +1218,16 @@ function buildExpandedBody(item, receipt, now) {
           announce("Clip deleted. Undo available for 60 seconds.");
         },
         "danger-chip",
+      ),
+    );
+  } else if (item.fromDesktop && !isOtp) {
+    acts.append(
+      el(
+        "span",
+        "desktop-clip-note",
+        spacesVisible()
+          ? "Manage pin, Space, and delete in UniSync Desktop"
+          : "Manage pin and delete in UniSync Desktop",
       ),
     );
   }
@@ -1377,12 +1465,13 @@ async function save(item) {
       })
     : undefined;
   const ctx = resolveCaptureContext();
+  const targetSpace = resolveBrowserSaveSpace(ctx);
   return message("SAVE_CLIP", {
     item: {
       ...meta,
       data,
       size: blob?.size,
-      space: normalizeSpace(meta.space ?? ctx.inferredSpace, "personal"),
+      space: targetSpace,
       tabDomain: ctx.tabDomain,
       browserProfileHint: ctx.browserProfileHint,
     },
@@ -1405,19 +1494,24 @@ async function saveMany(items) {
   }
   render();
   const ctx = resolveCaptureContext();
-  toast(`Captured in ${ctx.inferredSpace === "work" ? "Work" : "Personal"} Space`);
+  const savedSpace = resolveBrowserSaveSpace(ctx);
+  if (!spacesVisible()) {
+    toast("Captured in this browser");
+  } else if (linked) {
+    toast(`Captured in ${savedSpace === "work" ? "Work" : "Personal"} Space in this browser`);
+  } else {
+    toast(`Captured in ${savedSpace === "work" ? "Work" : "Personal"} Space`);
+  }
 }
 
 $("capture").onclick = guard(async () => {
   const detectedDomain = await detectActiveTabDomain();
   if (detectedDomain) {
     activeTabDomain = detectedDomain;
-    renderSpaceBar();
   }
+  const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP", force: linked });
+  updateDesktopConnection(probeRes);
   const ctx = resolveCaptureContext();
-  const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
-  linked = Boolean(probeRes?.desktopActive);
-  status();
   if (linked) {
     let clipboardText = "";
     try {
@@ -1437,7 +1531,10 @@ $("capture").onclick = guard(async () => {
       });
       if (copyRes?.handled) {
         await Promise.all([refreshDesktopOtps(true), refreshDesktopClips(false)]);
-        toast("Captured to UniSync Desktop");
+        const savedSpace = normalizeSpace(copyRes.data?.space, "");
+        toast(savedSpace && spacesVisible()
+          ? `Captured in ${savedSpace === "work" ? "Work" : "Personal"} Space on Desktop`
+          : "Captured to UniSync Desktop");
         return;
       }
     }
@@ -1538,8 +1635,8 @@ window.addEventListener("keydown", (e) => {
   const input = e.target === $("search");
   const mod = e.ctrlKey || e.metaKey;
 
-  // CD-18: Cmd/Ctrl + ` flips Personal <-> Work Space cleanly
-  if (mod && e.key === "`") {
+  // CD-18: Ctrl+` flips Personal <-> Work Space cleanly (never hijack macOS ⌘` window cycling)
+  if (spacesVisible() && e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
     e.preventDefault();
     setSpaceFilter(spaceFilter === "work" ? "personal" : "work");
     return;
@@ -1597,9 +1694,13 @@ window.addEventListener("keydown", (e) => {
     toggleExpanded(item.id);
     return;
   }
-  if (e.key.toLowerCase() === "p" && !item.fromDesktop) {
+  if (e.key.toLowerCase() === "p") {
     e.preventDefault();
-    void guard(message)("TOGGLE_PIN", { id: item.id });
+    if (item.fromDesktop) {
+      toast("Manage desktop clips in UniSync Desktop");
+    } else {
+      void guard(message)("TOGGLE_PIN", { id: item.id });
+    }
   }
   if (e.key === "Delete" || e.key === "Backspace") {
     if (item.otpInfo && !item.otpDismissed) {
@@ -1692,14 +1793,17 @@ void guard(async () => {
   }
   activeTabDomain = directDomain || spaceRes?.tab_domain || "";
   renderSpaceBar();
-
-  const state = await message("GET_STATE");
-
-  linked = Boolean(state?.desktopActive);
-  status();
-  const probeRes = await sendRuntimeMessage({ type: "PROBE_DESKTOP" });
-  linked = Boolean(probeRes?.desktopActive);
-  status();
+  let state = null;
+  try {
+    state = await message("GET_STATE");
+  } finally {
+    const probeRes = await sendRuntimeMessage({
+      type: "PROBE_DESKTOP",
+      force: Boolean(state?.desktopActive),
+    }).catch(() => null);
+    if (probeRes) updateDesktopConnection(probeRes);
+  }
+  render();
   await Promise.all([refreshDesktopOtps(linked), refreshDesktopClips(false)]);
 })();
 

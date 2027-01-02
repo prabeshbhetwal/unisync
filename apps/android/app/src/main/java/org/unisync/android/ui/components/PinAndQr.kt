@@ -190,7 +190,12 @@ private fun encodeQr(text: String): BitMatrix? = runCatching {
  * and restores the previous brightness immediately on disposal.
  */
 @Composable
-fun QrCodeCard(content: String, modifier: Modifier = Modifier, size: Dp = 240.dp) {
+fun QrCodeCard(
+    content: String,
+    modifier: Modifier = Modifier,
+    size: Dp = 240.dp,
+    description: String = "QR code for pairing"
+) {
     SecureWindow()
     val context = LocalContext.current
     DisposableEffect(Unit) {
@@ -218,7 +223,7 @@ fun QrCodeCard(content: String, modifier: Modifier = Modifier, size: Dp = 240.dp
             .clip(plate)
             .background(Color.White)
             .padding(16.dp)
-            .semantics { contentDescription = "QR code for pairing" },
+            .semantics { contentDescription = description },
         contentAlignment = Alignment.Center
     ) {
         if (matrix == null) {

@@ -109,12 +109,6 @@ private final class StagingCleanupGuard: @unchecked Sendable {
     }
 }
 
-enum ShareOutcomeKind: Equatable, Sendable {
-    case delivered(title: String, detail: String)
-    case queued(title: String, detail: String)
-    case teamResult(String)
-}
-
 @MainActor
 final class ShareExtensionModel: ObservableObject {
     enum Phase: Equatable {
@@ -389,14 +383,14 @@ final class ShareExtensionModel: ObservableObject {
     ) async -> ShareOutcomeKind {
         guard UniSyncIOSBridge.shared.available else {
             return .queued(
-                title: "Saved for UniSync",
+                title: "Queued for UniSync",
                 detail: "Open UniSync to finish syncing with your devices."
             )
         }
 
         guard let profileDir = UniSyncSharedContainer.extensionProfileDirectoryIfInitialized() else {
             return .queued(
-                title: "Saved for UniSync",
+                title: "Queued for UniSync",
                 detail: "Open UniSync once to finish setup and sync with your devices."
             )
         }
@@ -407,8 +401,8 @@ final class ShareExtensionModel: ObservableObject {
             guard let ownerLock = try? await DataDirOwnerLock.acquireForShareExtension(in: profileDir) else {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return ShareOutcomeKind.queued(
-                    title: "Saved for UniSync",
-                    detail: "Open UniSync if this item is still waiting to sync."
+                    title: "Queued for UniSync",
+                    detail: "Open UniSync to see which items were added to history."
                 )
             }
 
@@ -448,127 +442,20 @@ final class ShareExtensionModel: ObservableObject {
             } catch {
                 UniSyncSharedContainer.postQueueChangedNotification()
                 return .queued(
-                    title: "Saved for UniSync",
-                    detail: "Saved safely. Open UniSync to finish syncing."
+                    title: "Queued for UniSync",
+                    detail: "Open UniSync to finish importing."
                 )
             }
 
-            return await Self.deliverClipboardEntry(entry: entry, profileDir: profileDir, bridge: bridge, deadline: deadline)
+            return await SharedNativeCapture.deliverClipboardEntry(
+                id: entry.id, profileDirectory: profileDir, bridge: bridge, deadline: deadline
+            )
         }
         return await withTaskCancellationHandler {
             await delivery.value
         } onCancel: {
             delivery.cancel()
         }
-    }
-
-    private nonisolated static func deliverClipboardEntry(
-        entry: SharedQueueEntry,
-        profileDir: URL,
-        bridge: UniSyncIOSBridge,
-        deadline: ContinuousClock.Instant
-    ) async -> ShareOutcomeKind {
-        guard !Task.isCancelled, ContinuousClock.now < deadline,
-              let claimed = SharedImportQueue.claimEntry(id: entry.id) else {
-            return .queued(
-                title: "Queued for UniSync",
-                detail: "Saved in the UniSync queue and awaiting handoff."
-            )
-        }
-
-        let captureResult: SharedNativeCapture.CaptureBatchResult
-        do {
-            try Task.checkCancellation()
-            captureResult = try SharedNativeCapture.captureClipboardEntry(
-                claimed,
-                profileDirectory: profileDir,
-                bridge: bridge
-            )
-            do { try await captureResult.applyDescription(claimed.clipboardDescription) }
-            catch {
-                SharedImportQueue.markCompleted(id: claimed.id)
-                return .queued(title: "Saved without description", detail: error.localizedDescription)
-            }
-            // The item is now durably stored in unisync.db; remove the redundant queue copy.
-            SharedImportQueue.markCompleted(id: claimed.id)
-        } catch {
-            SharedImportQueue.requeueInterrupted(id: claimed.id)
-            return .queued(
-                title: "Saved for UniSync",
-                detail: "Saved safely. Open UniSync to retry."
-            )
-        }
-
-        let unconfirmed = ShareOutcomeKind.queued(
-            title: "Saved to history",
-            detail: "Delivery could not be confirmed. Open UniSync to check sync status."
-        )
-        guard !Task.isCancelled, ContinuousClock.now < deadline,
-              let initialStatus = SharedNativeCapture.decodeStatus(bridge.status()) else { return unconfirmed }
-        let remotePeers = initialStatus.peers.filter { !$0.is_self }
-        if remotePeers.isEmpty {
-            return .queued(
-                title: "Saved to history · Waiting for a device",
-                detail: "Saved to UniSync on this device. Pair a device in UniSync to sync it."
-            )
-        }
-
-        guard !captureResult.capturedItemIDs.isEmpty else {
-            return .queued(
-                title: "Saved to history",
-                detail: "This content was already present in your UniSync clipboard history."
-            )
-        }
-
-        guard !Task.isCancelled, ContinuousClock.now < deadline else { return unconfirmed }
-        _ = bridge.refreshConnectivity()
-
-        let remotePeerIDs = Set(remotePeers.map(\.device_id))
-        var peerNamesByID: [String: String] = Dictionary(
-            remotePeers.map { ($0.device_id, $0.device_name) }, uniquingKeysWith: { _, latest in latest })
-        var acknowledgedDeviceIDs: Set<String> = []
-
-        // Poll durable replica ACKs for EVERY newly captured item ID before claiming delivery.
-        while ContinuousClock.now < deadline && !Task.isCancelled {
-            var everyItemAcked = true
-            var unionAcked: Set<String> = []
-            for itemID in captureResult.capturedItemIDs {
-                guard !Task.isCancelled, ContinuousClock.now < deadline else { return unconfirmed }
-                guard let status: NativeClipboardDeliveryStatus = try? SharedNativeCapture.decode(
-                    captureResult.deliveryStatus(itemID, bridge: bridge)
-                ) else { return unconfirmed }
-                let remoteAcks = status.acknowledged_device_ids.filter { remotePeerIDs.contains($0) }
-                if remoteAcks.isEmpty { everyItemAcked = false }
-                unionAcked.formUnion(remoteAcks)
-            }
-            if everyItemAcked && !unionAcked.isEmpty {
-                acknowledgedDeviceIDs = unionAcked
-                if let refreshed = SharedNativeCapture.decodeStatus(bridge.status()) {
-                    for peer in refreshed.peers where !peer.is_self {
-                        peerNamesByID[peer.device_id] = peer.device_name
-                    }
-                }
-                break
-            }
-            try? await Task.sleep(until: min(deadline, ContinuousClock.now + .milliseconds(300)), clock: .continuous)
-        }
-
-        guard !acknowledgedDeviceIDs.isEmpty else { return unconfirmed }
-
-        let names = acknowledgedDeviceIDs
-            .map { peerNamesByID[$0] ?? String($0.prefix(8)) }
-            .sorted()
-            .joined(separator: ", ")
-        if captureResult.hasBinaryAttachments {
-            return .delivered(
-                title: "Shared to your devices",
-                detail: "Acknowledged by \(names). Large attachments download on demand while UniSync is open."
-            )
-        }
-        return .delivered(
-            title: "Shared to your devices",
-            detail: "Delivery confirmed by \(names)."
-        )
     }
 
     func thumbnailImage(for item: SharedAttachmentItem) -> UIImage? {

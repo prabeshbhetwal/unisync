@@ -459,6 +459,7 @@ async fn status_payload(engine: &Arc<UniSyncEngine>) -> serde_json::Value {
             })
         })
         .collect();
+    let spaces = engine.get_spaces_state();
     serde_json::json!({
         "device_id": engine.device_id().to_hex(),
         "device_name": prof.device_name,
@@ -472,6 +473,8 @@ async fn status_payload(engine: &Arc<UniSyncEngine>) -> serde_json::Value {
         "peers": presence.peers,
         "nearby_unpaired": presence.nearby_unpaired,
         "connected_peers": connected_peers,
+        "spaces_enabled": spaces.enabled,
+        "work_safe": spaces.work_safe,
     })
 }
 

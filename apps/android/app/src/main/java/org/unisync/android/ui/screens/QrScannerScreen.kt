@@ -82,11 +82,24 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Presents a contextual camera rationale before launching the system permission prompt,
  * draws a 240 dp accent reticle, and supports a torch toggle.
  */
+internal fun qrCameraPermissionMessage(teamInvite: Boolean, denied: Boolean): String = when {
+    teamInvite && denied ->
+        "Camera permission was denied. Enable it in Android Settings or paste the link in Join team."
+    teamInvite ->
+        "UniSync uses the camera to scan the team owner’s invite. Frames stay on this phone and are never stored."
+    denied ->
+        "Camera permission was denied. You can enable it in Android Settings or paste the pairing link manually in Devices."
+    else ->
+        "UniSync uses the camera only while scanning a pairing QR code on your other device. Frames stay on this phone and are never stored."
+}
+
 @Composable
 fun QrScannerScreen(
     onScanned: (String) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    teamInvite: Boolean = false,
+    onPasteLink: () -> Unit = onDismiss
 ) {
     val c = UniSyncTheme.colors
     val view = LocalView.current
@@ -115,7 +128,7 @@ fun QrScannerScreen(
                         onClick = onDismiss,
                         tint = c.text.primary
                     )
-                    Text("Scan QR code", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge, color = c.text.primary)
+                    Text(if (teamInvite) "Scan team QR" else "Scan QR code", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge, color = c.text.primary)
                 }
 
                 UniSyncCard(modifier = Modifier.fillMaxWidth()) {
@@ -126,17 +139,13 @@ fun QrScannerScreen(
                     ) {
                         GlyphCircle(UniSyncIcons.Camera, tint = c.accent.fg, size = 56.dp)
                         Text(
-                            "Camera access for QR pairing",
+                            if (teamInvite) "Camera access for team invites" else "Camera access for QR pairing",
                             style = MaterialTheme.typography.titleMedium,
                             color = c.text.primary,
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            if (camera.denied) {
-                                "Camera permission was denied. You can enable it in Android Settings or paste the pairing link manually in Devices."
-                            } else {
-                                "UniSync uses the camera only while scanning a pairing QR code on your other device. Frames stay on this phone and are never stored."
-                            },
+                            qrCameraPermissionMessage(teamInvite, camera.denied),
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.text.secondary,
                             textAlign = TextAlign.Center
@@ -162,7 +171,7 @@ fun QrScannerScreen(
                             )
                         }
                         OutlinedButton(
-                            onClick = onDismiss,
+                            onClick = onPasteLink,
                             shape = CircleShape,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -184,6 +193,8 @@ fun QrScannerScreen(
             onScanned(uri)
         },
         onDismiss = onDismiss,
+        teamInvite = teamInvite,
+        onPasteLink = onPasteLink,
         modifier = modifier
     )
 }
@@ -192,6 +203,8 @@ fun QrScannerScreen(
 private fun CameraScannerViewport(
     onScanned: (String) -> Unit,
     onDismiss: () -> Unit,
+    teamInvite: Boolean,
+    onPasteLink: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val c = UniSyncTheme.colors
@@ -204,7 +217,10 @@ private fun CameraScannerViewport(
     var camera by remember { mutableStateOf<Camera?>(null) }
     var torchOn by remember { mutableStateOf(false) }
     var hasFlash by remember { mutableStateOf(false) }
-    var hint by remember { mutableStateOf("Point at the QR code on your other device") }
+    var cameraFailed by remember { mutableStateOf(false) }
+    var hint by remember {
+        mutableStateOf(if (teamInvite) "Point at the team owner’s invite QR code" else "Point at the QR code on your other device")
+    }
 
     val previewView = remember(context) {
         PreviewView(context).apply {
@@ -232,12 +248,16 @@ private fun CameraScannerViewport(
                             analysis.setAnalyzer(analysisExecutor) { image ->
                                 decodeQrFrame(image, qrReader)?.let { raw ->
                                     val trimmed = raw.trim()
-                                    if (trimmed.startsWith("unisync://")) {
+                                    val valid = if (teamInvite) teamInviteLink(trimmed) != null else trimmed.startsWith("unisync://")
+                                    if (valid) {
                                         if (decodedOnce.compareAndSet(false, true)) {
                                             mainExecutor.execute { onScanned(trimmed) }
                                         }
                                     } else {
-                                        mainExecutor.execute { hint = "That QR code isn't a UniSync pairing link" }
+                                        mainExecutor.execute {
+                                            hint = if (teamInvite) "That QR code isn’t a UniSync team invite"
+                                                else "That QR code isn't a UniSync pairing link"
+                                        }
                                     }
                                 }
                             }
@@ -252,7 +272,9 @@ private fun CameraScannerViewport(
                     camera = bound
                     hasFlash = bound.cameraInfo.hasFlashUnit()
                 }.onFailure {
-                    hint = "Couldn't open the camera. Paste the pairing link instead."
+                    cameraFailed = true
+                    hint = if (teamInvite) "Couldn’t open the camera. Paste the team invite link instead."
+                        else "Couldn't open the camera. Paste the pairing link instead."
                 }
             },
             mainExecutor
@@ -264,6 +286,19 @@ private fun CameraScannerViewport(
             }
             analysisExecutor.shutdown()
         }
+    }
+
+    if (teamInvite && cameraFailed) {
+        Column(
+            modifier.fillMaxSize().padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(hint)
+            OutlinedButton(onClick = onPasteLink) { Text("Paste link instead") }
+            OutlinedButton(onClick = onDismiss) { Text("Close scanner") }
+        }
+        return
     }
 
     Box(
@@ -343,6 +378,15 @@ private fun CameraScannerViewport(
                     contentDescription = "Close scanner",
                     onClick = onDismiss,
                     tint = Color.White
+                )
+            }
+            if (teamInvite) {
+                Text(
+                    "Scan team QR",
+                    Modifier.weight(1f).padding(horizontal = 8.dp).asHeading(),
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center
                 )
             }
             if (hasFlash) {
