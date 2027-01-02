@@ -234,6 +234,7 @@ function spacesVisible() {
 }
 
 function resolveBrowserSaveSpace(ctx = resolveCaptureContext()) {
+  if (!spacesVisible()) return "personal";
   if (linked && desktopWorkSafe === true) return "work";
   return normalizeSpace(ctx.inferredSpace, "personal");
 }
@@ -530,8 +531,13 @@ $("reset-vault").onclick = guard(async () => {
 });
 
 function status() {
-  $("status").textContent = linked ? "Desktop connected" : navigator.onLine ? "This browser" : "Offline";
-  $("status").classList.toggle("linked", linked);
+  const full = linked ? "Desktop connected" : navigator.onLine ? "This browser" : "Offline";
+  const short = linked ? "Desktop" : navigator.onLine ? "Browser" : "Offline";
+  const statusEl = $("status");
+  statusEl.textContent = short;
+  statusEl.title = full;
+  statusEl.setAttribute("aria-label", full);
+  statusEl.classList.toggle("linked", linked);
   $("host-notice").hidden = linked;
 }
 function updateDesktopConnection(probe) {

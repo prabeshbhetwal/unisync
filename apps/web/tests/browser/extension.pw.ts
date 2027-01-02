@@ -278,6 +278,8 @@ async function openMockedPopup(
     imageBlob?: boolean;
     clipText?: string;
     spaceFilter?: string;
+    browserProfileHint?: string;
+    tabDomain?: string;
   },
 ) {
   const page = await options.context().newPage();
@@ -312,10 +314,15 @@ async function openMockedPopup(
       if (msg?.type === "GET_STATE" && cfg.vaultCorrupted) {
         return finish({ vaultCorrupted: true, error: "Could not unlock vault." });
       }
-      if (msg?.type === "get_space_settings" && cfg.spaceFilter) {
+      if (msg?.type === "get_space_settings" && (cfg.spaceFilter || cfg.browserProfileHint)) {
         return finish({
           ok: true,
-          settings: { defaultSpace: "auto", spaceFilter: cfg.spaceFilter, browserProfileHint: "" },
+          settings: {
+            defaultSpace: "auto",
+            spaceFilter: cfg.spaceFilter || "all",
+            browserProfileHint: cfg.browserProfileHint || "",
+          },
+          tab_domain: cfg.tabDomain || "",
         });
       }
       return origSend(msg as Parameters<typeof chrome.runtime.sendMessage>[0], cb as never);
@@ -350,6 +357,26 @@ async function assertHeaderFits392(page: Page) {
     expect(box.width, `${selector} width >= 24`).toBeGreaterThanOrEqual(24);
     expect(box.height, `${selector} height >= 24`).toBeGreaterThanOrEqual(24);
   }
+  // Connection status text must never truncate and header text must stay >= 12px (DESIGN.md).
+  const metrics = await page.evaluate(() => {
+    const status = document.getElementById("status")!;
+    const capture = document.getElementById("capture")!;
+    const badge = document.getElementById("capture-space-badge")!;
+    return {
+      statusScrollWidth: status.scrollWidth,
+      statusClientWidth: status.clientWidth,
+      statusFontSize: parseFloat(getComputedStyle(status).fontSize),
+      captureFontSize: parseFloat(getComputedStyle(capture).fontSize),
+      badgeHidden: badge.hidden,
+      badgeFontSize: parseFloat(getComputedStyle(badge).fontSize),
+    };
+  });
+  expect(metrics.statusScrollWidth, "#status must not truncate").toBeLessThanOrEqual(metrics.statusClientWidth);
+  expect(metrics.statusFontSize, "#status font-size >= 12px").toBeGreaterThanOrEqual(12);
+  expect(metrics.captureFontSize, "#capture font-size >= 12px").toBeGreaterThanOrEqual(12);
+  if (!metrics.badgeHidden) {
+    expect(metrics.badgeFontSize, "#capture-space-badge font-size >= 12px").toBeGreaterThanOrEqual(12);
+  }
 }
 
 test("[PRO-239 #1] popup header fits within 392px in disconnected, connected, Work, Auto, and Spaces-off states", async ({ optionsPage: options }) => {
@@ -358,7 +385,9 @@ test("[PRO-239 #1] popup header fits within 392px in disconnected, connected, Wo
     probe: { desktopActive: false },
     spaceFilter: "personal",
   });
-  await expect(localPage.locator("#status")).toHaveText("This browser");
+  await expect(localPage.locator("#status")).toHaveText("Browser");
+  await expect(localPage.locator("#status")).toHaveAttribute("title", "This browser");
+  await expect(localPage.locator("#status")).toHaveAccessibleName("This browser");
   await expect(localPage.locator("#capture-space-badge")).toHaveText("Personal");
   await assertHeaderFits392(localPage);
   await localPage.locator("#space-work").click();
@@ -372,7 +401,9 @@ test("[PRO-239 #1] popup header fits within 392px in disconnected, connected, Wo
     otpReply: { desktopActive: true, desktopSpacesEnabled: true, desktopWorkSafe: false },
     spaceFilter: "personal",
   });
-  await expect(connectedPage.locator("#status")).toHaveText("Desktop connected");
+  await expect(connectedPage.locator("#status")).toHaveText("Desktop");
+  await expect(connectedPage.locator("#status")).toHaveAttribute("title", "Desktop connected");
+  await expect(connectedPage.locator("#status")).toHaveAccessibleName("Desktop connected");
   await expect(connectedPage.locator("#capture-space-badge")).toHaveText("Personal");
   await assertHeaderFits392(connectedPage);
 
@@ -400,7 +431,8 @@ test("[PRO-239 #1] popup header fits within 392px in disconnected, connected, Wo
     probe: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
     otpReply: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
   });
-  await expect(noSpacesPage.locator("#status")).toHaveText("Desktop connected");
+  await expect(noSpacesPage.locator("#status")).toHaveText("Desktop");
+  await expect(noSpacesPage.locator("#status")).toHaveAccessibleName("Desktop connected");
   await expect(noSpacesPage.locator("#space-bar")).toBeHidden();
   await expect(noSpacesPage.locator("#capture-space-badge")).toBeHidden();
   await assertHeaderFits392(noSpacesPage);
@@ -427,10 +459,12 @@ test("[PRO-239 #2, #3, #4, #8, #19, #21] image capture space, reconnect Spaces-o
   await expect(workSafeImg.locator("li.clip-item").first()).toHaveAttribute("data-space", "work");
   await workSafeImg.close();
 
-  // Finding 2b: Desktop Spaces off + image on clipboard says "Captured in this browser" (never "Personal Space")
+  // Finding 2b + #3: Desktop Spaces off on a work profile/site saves as Personal (not Work) and says "Captured in this browser"
   const spacesOffImg = await openMockedPopup(options, {
     probe: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
     otpReply: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
+    browserProfileHint: "Work Profile",
+    tabDomain: "linear.app",
     imageBlob: true,
     clipText: "",
   });
@@ -440,6 +474,7 @@ test("[PRO-239 #2, #3, #4, #8, #19, #21] image capture space, reconnect Spaces-o
   );
   await spacesOffImg.locator("#capture").click();
   await expect(spacesOffImg.locator("#toast")).toHaveText("Captured in this browser");
+  await expect(spacesOffImg.locator("li.clip-item").first()).toHaveAttribute("data-space", "personal");
   await spacesOffImg.close();
 
   // Finding 3: Reconnect via get_active_otps (omitting desktopSpacesEnabled) triggers a fresh probe and keeps Spaces hidden
@@ -448,7 +483,8 @@ test("[PRO-239 #2, #3, #4, #8, #19, #21] image capture space, reconnect Spaces-o
     probeAfterReconnect: { desktopActive: true, desktopSpacesEnabled: false, desktopWorkSafe: false },
     otpReply: { desktopActive: true, items: [], settings: {} },
   });
-  await expect(reconnectPage.locator("#status")).toHaveText("Desktop connected");
+  await expect(reconnectPage.locator("#status")).toHaveText("Desktop");
+  await expect(reconnectPage.locator("#status")).toHaveAccessibleName("Desktop connected");
   await expect(reconnectPage.locator("#space-bar")).toBeHidden();
   await reconnectPage.close();
 

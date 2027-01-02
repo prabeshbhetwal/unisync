@@ -1799,7 +1799,7 @@ async function dispatchContentScript(msg, sender) {
     host ? (await getActiveOtps(host)).items.filter((item) => item.site_match) : [];
   switch (msg?.type) {
     case "get_active_otps": {
-      const reply = await getActiveOtps(host);
+      const { desktopSpacesEnabled: _s, desktopWorkSafe: _w, ...reply } = await getActiveOtps(host);
       return { ...reply, items: host ? reply.items.filter((item) => item.site_match) : [] };
     }
     case "consume_otp":
