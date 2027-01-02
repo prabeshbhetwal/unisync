@@ -14,6 +14,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -24,6 +25,8 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -37,7 +40,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.unisync.android.nativebridge.EngineStatus
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.service.UniSyncForegroundService
 import org.unisync.android.nativebridge.NearbyPairingPrompt
 import org.unisync.android.ui.screens.NearbyPairingDialog
 import org.unisync.android.ui.screens.TeamsScreen
@@ -59,17 +64,26 @@ import org.unisync.android.ui.theme.UniSyncTheme
 @Config(sdk = [35], qualifiers = "w411dp-h900dp")
 class TeamInviteUiTest {
     private val compose = createComposeRule()
+    private val engineStatus: MutableStateFlow<EngineStatus?> by lazy {
+        val field = UniSyncBridge::class.java.getDeclaredField("_status").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        field.get(UniSyncBridge) as MutableStateFlow<EngineStatus?>
+    }
 
     @get:Rule
     val rules: RuleChain = RuleChain.outerRule(object : ExternalResource() {
         private var previous: ((String, String) -> String)? = null
+        private var previousStatus: EngineStatus? = null
 
         override fun before() {
+            previousStatus = engineStatus.value
+            engineStatus.value = null
             previous = UniSyncBridge.workspaceInvokerForTesting
             UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{}}""" }
         }
 
         override fun after() {
+            engineStatus.value = previousStatus
             UniSyncBridge.workspaceInvokerForTesting = previous
         }
     }).around(compose)
@@ -82,7 +96,7 @@ class TeamInviteUiTest {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage(context.packageName)
         val activity = context.packageManager.resolveActivity(intent, 0)
         assertEquals(MainActivity::class.java.name, activity?.activityInfo?.name)
-        assertEquals(link, teamInviteLink(" $link "))
+        assertEquals(link, teamInviteLink(" \t$link\r\n"))
         assertNull(teamInviteLink("unisync://team/v1/"))
         assertNull(teamInviteLink("unisync://pair/v1/test-payload"))
     }
@@ -102,6 +116,8 @@ class TeamInviteUiTest {
             "$inviteLink=",
             "$inviteLink%00",
             "$inviteLink\u0000",
+            "$inviteLink\t",
+            " $inviteLink",
             "unisync://team/v1/AB"
         ).forEach { badLink ->
             val invalid = Intent(Intent.ACTION_VIEW, Uri.parse(badLink))
@@ -190,6 +206,135 @@ class TeamInviteUiTest {
     }
 
     @Test
+    fun coldInviteDoesNotOverrideLocalOnboardingChoice() {
+        finishOnboardingWithInvite("Use on this phone only", "Start using UniSync")
+    }
+
+    @Test
+    fun coldInviteDoesNotOverrideDeviceOnboardingChoice() {
+        finishOnboardingWithInvite("Sync my own devices", "Open devices")
+    }
+
+    @Test
+    fun codeNotificationDiscardsAnInviteHeldBehindThePrivacyCover() {
+        val prefs = onboardedPrefs()
+        var requestedTab by mutableStateOf<String?>(null)
+        lateinit var model: TeamsScreenModel
+        compose.setContent {
+            model = viewModel()
+            UniSyncApp(prefs, requestedTab = requestedTab, requestedCodeId = "code-id",
+                onConsumeRequestedTab = { requestedTab = null })
+        }
+
+        clickDescription("Hide content")
+        compose.runOnIdle {
+            queueInvite(model)
+            assertNotNull(model.pendingInvite)
+            model.openJoin(TeamJoinEntry.Invite(inviteLink))
+            requestedTab = UniSyncForegroundService.TAB_CODES
+        }
+        compose.onNodeWithText("Content hidden").assertIsDisplayed()
+        assertNoQueuedJoin(model)
+        clickText("Show content")
+        compose.onNodeWithText("Team QR link ready").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Hide content").assertIsDisplayed()
+    }
+
+    @Test
+    fun leavingTeamsDiscardsAnEntryBeforeTheFormCanConsumeIt() {
+        val prefs = onboardedPrefs()
+        val lifecycle = TestLifecycle(Lifecycle.State.STARTED)
+        var requestedTab by mutableStateOf<String?>("teams")
+        lateinit var model: TeamsScreenModel
+        compose.setContent {
+            model = viewModel()
+            CompositionLocalProvider(LocalLifecycleOwner provides lifecycle) {
+                UniSyncApp(prefs, requestedTab = requestedTab, onConsumeRequestedTab = { requestedTab = null })
+            }
+        }
+
+        compose.onNodeWithContentDescription("Back").assertIsDisplayed()
+        compose.runOnIdle {
+            queueInvite(model)
+            model.openJoin(TeamJoinEntry.Invite(inviteLink))
+        }
+        compose.runOnIdle { assertNotNull(model.joinEntry) }
+        clickDescription("Back")
+        assertNoQueuedJoin(model)
+        compose.runOnIdle {
+            lifecycle.registry.currentState = Lifecycle.State.RESUMED
+            requestedTab = "teams"
+        }
+        compose.onNodeWithContentDescription("Back").assertIsDisplayed()
+        compose.onNodeWithText("Team QR link ready").assertDoesNotExist()
+    }
+
+    @Test
+    fun stoppingTheAppDiscardsTheHeldInviteAndUnconsumedEntry() {
+        val prefs = onboardedPrefs()
+        val lifecycle = TestLifecycle(Lifecycle.State.RESUMED)
+        lateinit var model: TeamsScreenModel
+        compose.setContent {
+            model = viewModel()
+            CompositionLocalProvider(LocalLifecycleOwner provides lifecycle) { UniSyncApp(prefs) }
+        }
+
+        clickDescription("Hide content")
+        compose.runOnIdle {
+            queueInvite(model)
+            model.openJoin(TeamJoinEntry.Invite(inviteLink))
+            lifecycle.registry.currentState = Lifecycle.State.STARTED
+        }
+        compose.runOnIdle {
+            assertNotNull(model.pendingInvite)
+            assertNotNull(model.joinEntry)
+            lifecycle.registry.currentState = Lifecycle.State.CREATED
+        }
+        assertNoQueuedJoin(model)
+        compose.runOnIdle { lifecycle.registry.currentState = Lifecycle.State.RESUMED }
+        clickText("Show content")
+        compose.onNodeWithText("Team QR link ready").assertDoesNotExist()
+    }
+
+    @Test
+    fun failedPersonalPairingDeclineDoesNotCoverNearbyTeamJoin() {
+        val prefs = onboardedPrefs()
+        publishPairingPrompt("pairing request")
+        compose.setContent { UniSyncApp(prefs) }
+
+        compose.onNodeWithText("Pair with Test phone?").assertIsDisplayed()
+        clickText("Send to them in a team instead")
+        compose.waitUntil(timeoutMillis = 6_000) {
+            compose.onAllNodesWithText("Cancel").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Cancel").assertIsDisplayed()
+        compose.onNodeWithText("Pair with Test phone?").assertDoesNotExist()
+        assertEquals("pairing request", engineStatus.value?.nearbyPairing?.requestId)
+    }
+
+    @Test
+    fun firstStatusSnapshotDoesNotCoverTheAlreadyOpenJoinForm() {
+        val prefs = onboardedPrefs()
+        lateinit var model: TeamsScreenModel
+        compose.setContent {
+            model = viewModel()
+            UniSyncApp(prefs)
+        }
+
+        compose.runOnIdle { queueInvite(model) }
+        compose.onNodeWithText("Team QR link ready").assertIsDisplayed()
+        assertNoQueuedJoin(model)
+        compose.runOnIdle { publishPairingPrompt("late status") }
+        compose.onNodeWithText("Team QR link ready").assertIsDisplayed()
+        compose.onNodeWithText("Pair with Test phone?").assertDoesNotExist()
+
+        clickDescription("Back")
+        compose.onNodeWithText("Pair with Test phone?").assertDoesNotExist()
+        compose.runOnIdle { publishPairingPrompt("fresh request") }
+        compose.onNodeWithText("Pair with Test phone?").assertIsDisplayed()
+    }
+
+    @Test
     fun joinExplainsInvalidOrMissingRoomButAcceptsPlainDigits() {
         assertNotNull(teamInviteProblem("", hasRoom = true))
         assertNotNull(teamInviteProblem("12345", hasRoom = true))
@@ -238,4 +383,61 @@ class TeamInviteUiTest {
         assertFalse(suggested.matches("Pixel", "windows"))
         assertFalse(suggested.matches("Another phone", "android"))
     }
+
+    private fun finishOnboardingWithInvite(choice: String, finish: String) {
+        val prefs = UniSyncPrefsState(RuntimeEnvironment.getApplication())
+        prefs.updateOnboardingDone(false)
+        lateinit var model: TeamsScreenModel
+        compose.setContent {
+            model = viewModel()
+            UniSyncApp(prefs)
+        }
+
+        compose.runOnIdle { queueInvite(model) }
+        clickText(choice)
+        clickText("Continue")
+        clickText(finish)
+        assertNoQueuedJoin(model)
+        compose.onNodeWithText("Team QR link ready").assertDoesNotExist()
+    }
+
+    private fun onboardedPrefs() = UniSyncPrefsState(RuntimeEnvironment.getApplication()).apply {
+        updateOnboardingDone(true)
+    }
+
+    private fun queueInvite(model: TeamsScreenModel) {
+        model.receiveInviteIntent(Intent(Intent.ACTION_VIEW, Uri.parse(inviteLink)), ignoreHistory = false)
+    }
+
+    private fun assertNoQueuedJoin(model: TeamsScreenModel) {
+        compose.runOnIdle {
+            assertNull(model.pendingInvite)
+            assertNull(model.joinEntry)
+        }
+    }
+
+    private fun clickText(label: String) {
+        compose.onNodeWithText(label).performSemanticsAction(SemanticsActions.OnClick) { it() }
+    }
+
+    private fun clickDescription(label: String) {
+        compose.onNodeWithContentDescription(label).performSemanticsAction(SemanticsActions.OnClick) { it() }
+    }
+
+    private fun publishPairingPrompt(requestId: String) {
+        engineStatus.value = UniSyncBridge.parseEngineStatus(JSONObject()
+            .put("device_id", "test-phone")
+            .put("nearby_pairing", JSONObject()
+                .put("request_id", requestId)
+                .put("device_name", "Test phone")
+                .put("platform", "android")
+                .put("verification_code", "")
+                .put("incoming", true)))
+    }
+
+    private class TestLifecycle(initial: Lifecycle.State) : LifecycleOwner {
+        val registry = LifecycleRegistry.createUnsafe(this).apply { currentState = initial }
+        override val lifecycle: Lifecycle = registry
+    }
+
 }

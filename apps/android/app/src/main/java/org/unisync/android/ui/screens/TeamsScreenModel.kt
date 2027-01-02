@@ -37,8 +37,9 @@ private const val TEAM_INVITE_PREFIX = "unisync://team/v1/"
 
 private val TEAM_INVITE_TOKEN = Regex("[A-Za-z0-9_-]+")
 
-internal fun teamInviteLink(input: String): String? {
-    val link = input.trim(' ')
+internal fun teamInviteLink(input: String): String? = strictTeamInviteLink(input.trim())
+
+private fun strictTeamInviteLink(link: String): String? {
     if (!link.startsWith(TEAM_INVITE_PREFIX) || link.length > 8192) return null
     val token = link.removePrefix(TEAM_INVITE_PREFIX)
     if (!TEAM_INVITE_TOKEN.matches(token)) return null
@@ -183,7 +184,7 @@ internal class TeamsScreenModel(application: Application) : AndroidViewModel(app
         val uri = intent.dataString
         intent.data = null
         if (ignoreHistory && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
-        val link = uri?.let(::teamInviteLink) ?: return
+        val link = uri?.let(::strictTeamInviteLink) ?: return
         pendingInvite = TeamJoinEntry.Invite(link)
     }
 
@@ -199,6 +200,11 @@ internal class TeamsScreenModel(application: Application) : AndroidViewModel(app
 
     fun consumeJoin(entry: TeamJoinEntry) {
         if (joinEntry === entry) joinEntry = null
+    }
+
+    fun clearJoin() {
+        pendingInvite = null
+        joinEntry = null
     }
 
     fun select(id: String) {

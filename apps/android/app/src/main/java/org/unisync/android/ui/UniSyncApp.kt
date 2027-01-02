@@ -259,18 +259,31 @@ fun UniSyncApp(
         var contentHidden by rememberSaveable { mutableStateOf(false) }
         val teams = viewModel<TeamsScreenModel>()
         val pendingInvite = teams.pendingInvite
+        var teamJoinRouteActive by rememberSaveable { mutableStateOf(false) }
+        val requestedRoute = resolveRequestedTab(requestedTab)
         val activityLifecycle = LocalLifecycleOwner.current.lifecycle
         val lifecycleState by activityLifecycle.currentStateAsState()
 
+        fun clearTeamJoin() {
+            teams.clearJoin()
+            if (teamJoinRouteActive && workspaceRequest == WorkspacePage.MEMBERS) {
+                workspaceRequest = null
+            }
+            teamJoinRouteActive = false
+        }
+
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { clearTeamJoin() }
+
         fun openTeamJoin(entry: TeamJoinEntry) {
             teams.openJoin(entry)
+            teamJoinRouteActive = true
             tabOrdinal = AppTab.CLIPBOARD.ordinal
             workspaceRequest = WorkspacePage.MEMBERS
             deepLinkNonce++
         }
 
-        LaunchedEffect(profileReady, prefs.onboardingDone, contentHidden, lifecycleState, pendingInvite) {
-            if (profileReady && prefs.onboardingDone && !contentHidden &&
+        LaunchedEffect(profileReady, prefs.onboardingDone, contentHidden, lifecycleState, pendingInvite, requestedRoute) {
+            if (profileReady && prefs.onboardingDone && !contentHidden && requestedRoute == null &&
                 activityLifecycle.currentState == Lifecycle.State.RESUMED &&
                 pendingInvite != null && teams.takePendingInvite(pendingInvite)
             ) {
@@ -279,7 +292,8 @@ fun UniSyncApp(
         }
 
         LaunchedEffect(requestedTab, requestedCodeId) {
-            val route = resolveRequestedTab(requestedTab) ?: return@LaunchedEffect
+            val route = requestedRoute ?: return@LaunchedEffect
+            clearTeamJoin()
             tabOrdinal = route.tab.ordinal
             workspaceRequest = route.workspacePage
             if (route.openCodes) {
@@ -295,6 +309,7 @@ fun UniSyncApp(
             OnboardingScreen(
                 prefs = prefs,
                 onStartLocal = {
+                    clearTeamJoin()
                     onEnsureProfile()
                     tabOrdinal = AppTab.CLIPBOARD.ordinal
                     prefs.updateOnboardingDone(true)
@@ -306,6 +321,7 @@ fun UniSyncApp(
                     prefs.updateOnboardingDone(true)
                 },
                 onPairDevice = {
+                    clearTeamJoin()
                     onEnsureProfile()
                     tabOrdinal = AppTab.CIRCLE.ordinal
                     prefs.updateOnboardingDone(true)
@@ -322,9 +338,14 @@ fun UniSyncApp(
                 deepLinkNonce = deepLinkNonce,
                 consumeWorkspaceRequest = { workspaceRequest = null },
                 openTeamJoin = ::openTeamJoin,
-                teamInviteInFlight = pendingInvite != null || teams.joinEntry is TeamJoinEntry.Invite,
+                teamInviteInFlight = pendingInvite != null || teams.joinEntry != null,
+                teamJoinRouteActive = teamJoinRouteActive,
+                onCompetingNavigation = ::clearTeamJoin,
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
-                onTabChange = { tabOrdinal = it.ordinal },
+                onTabChange = {
+                    clearTeamJoin()
+                    tabOrdinal = it.ordinal
+                },
                 openCodesRequested = openCodesRequested,
                 onConsumeOpenCodes = { openCodesRequested = false },
                 notificationCodeId = openCodeItemId,
@@ -345,6 +366,8 @@ private fun MainScaffold(
     consumeWorkspaceRequest: () -> Unit,
     openTeamJoin: (TeamJoinEntry) -> Unit,
     teamInviteInFlight: Boolean,
+    teamJoinRouteActive: Boolean,
+    onCompetingNavigation: () -> Unit,
     tab: AppTab,
     onTabChange: (AppTab) -> Unit,
     openCodesRequested: Boolean = false,
@@ -378,6 +401,13 @@ private fun MainScaffold(
     var sourceId by rememberSaveable(tab) { mutableStateOf<String?>(null) }
     var handledDeepLinkNonce by rememberSaveable { mutableIntStateOf(0) }
     var summary by remember { mutableStateOf(WorkspaceSummary()) }
+
+    fun navigateToPage(target: WorkspacePage?, source: String? = null) {
+        onCompetingNavigation()
+        sourceId = source
+        page = target
+    }
+
     LaunchedEffect(deepLinkNonce, workspaceRequest) {
         if (workspaceRequest != null) {
             showShelf = false
@@ -549,8 +579,7 @@ private fun MainScaffold(
     // Floating dock navigation: reselecting the active destination scrolls it to the top.
     fun onDockSelected(target: DockTab) {
         pairingReturn = null
-        page = null
-        sourceId = null
+        navigateToPage(null)
         if (dropState.selectionArmed || dropState.selectionActive) dropState.clear()
         when (target) {
             DockTab.CLIPS -> {
@@ -611,9 +640,11 @@ private fun MainScaffold(
         }
     }
 
-    val pairingPrompt = rememberVisiblePairingPrompt(status?.nearbyPairing, teamInviteInFlight)
+    // The Join form consumes its launch entry before the engine necessarily supplies its first status.
+    val joiningTeam = teamInviteInFlight || (teamJoinRouteActive && page == WorkspacePage.MEMBERS)
+    val pairingPrompt = rememberVisiblePairingPrompt(status?.nearbyPairing, joiningTeam)
     UpgradeGuide(
-        blocked = status == null || status?.nearbyPairing?.incoming == true || teamInviteInFlight ||
+        blocked = status == null || status?.nearbyPairing?.incoming == true || joiningTeam ||
             fileChoices.isNotEmpty() || deletion.confirming,
         onOpenSettings = { onTabChange(AppTab.SETTINGS) }
     )
@@ -944,8 +975,7 @@ private fun MainScaffold(
                                 onSendSelectedToTeam = {
                                     val ids = selectedClips.joinToString(",") { it.id }
                                     dropState.clear()
-                                    sourceId = ids
-                                    page = WorkspacePage.DISPATCH
+                                    navigateToPage(WorkspacePage.DISPATCH, ids)
                                 }
                             )
                         }
@@ -1023,8 +1053,7 @@ private fun MainScaffold(
                                     onTabChange(AppTab.SEND)
                                 }
                             ) {
-                                page = null
-                                sourceId = null
+                                navigateToPage(null)
                             }
                         } else Crossfade(
                             targetState = tab,
@@ -1068,7 +1097,7 @@ private fun MainScaffold(
                                             onTabChange(AppTab.SETTINGS)
                                         },
                                         activeOtpCount = activeOtpCount,
-                                        onWorkspace = { target, id -> sourceId = id; page = target },
+                                        onWorkspace = ::navigateToPage,
                                         activeSpace = summary.space,
                                         listState = clipboardListState,
                                         dropState = dropState,
@@ -1098,7 +1127,7 @@ private fun MainScaffold(
                                         },
                                         listState = circleListState
                                     )
-                                    AppTab.TEAMS -> WorkspaceHome(summary, teamsListState) { page = it }
+                                    AppTab.TEAMS -> WorkspaceHome(summary, teamsListState) { navigateToPage(it) }
                                     AppTab.CAPTURE -> CaptureScreen(
                                         prefs = prefs,
                                         actions = actions,
@@ -1112,7 +1141,7 @@ private fun MainScaffold(
                                         onOtpConfigUpdated = { otpConfig = it },
                                         showCodeSetup = showCodeSetup,
                                         onCodeSetupOpened = { showCodeSetup = false },
-                                        onWorkspace = { page = it },
+                                        onWorkspace = { navigateToPage(it) },
                                         onCaptureSettings = { onTabChange(AppTab.CAPTURE) },
                                         onOpenDevices = { openDevices(AppTab.SETTINGS) },
                                         onOpenCodes = {
@@ -1147,8 +1176,7 @@ private fun MainScaffold(
                             onOpenPage = { target ->
                                 showShelf = false
                                 dropState.clear()
-                                sourceId = null
-                                page = target
+                                navigateToPage(target)
                             },
                             onOpenCircle = {
                                 showShelf = false
