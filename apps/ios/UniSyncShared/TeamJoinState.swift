@@ -101,3 +101,49 @@ struct TeamJoinState {
         return .unconfirmed
     }
 }
+
+/// A team invite as a link: what the invite QR holds and what Share sends.
+enum TeamInviteLink {
+    static let prefix = "unisync://team/v1/"
+    static let maxBytes = 8192
+
+    /// The invite to put in the Join form, or nil when the text is not a team invite.
+    /// The system may change the case of the scheme and host, so those are matched loosely.
+    /// The rest is one base64url value. A query, fragment or extra path means the link was altered.
+    static func credential(from text: String) -> String? {
+        let link = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard link.lowercased().hasPrefix(prefix), link.utf8.count <= maxBytes else { return nil }
+        let token = link.dropFirst(prefix.count)
+        let allowed = token.utf8.allSatisfy { byte in
+            switch byte {
+            case UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"),
+                 UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "-"), UInt8(ascii: "_"): true
+            default: false
+            }
+        }
+        return token.isEmpty || !allowed ? nil : prefix + token
+    }
+
+    /// What Join sends. A link goes in the exact form the engine accepts, whatever was pasted. A code needs its team.
+    static func joinArguments(for text: String, room: String?) -> [String: String]? {
+        if let invite = credential(from: text) { return ["credential": invite] }
+        guard let room else { return nil }
+        return ["credential": text.trimmingCharacters(in: .whitespacesAndNewlines), "id": room]
+    }
+}
+
+/// What a unisync:// link opened from another app asks for.
+enum IncomingLink: Equatable {
+    case pairing
+    case team(String)
+    /// Opens no screen. Devices would show who is nearby, even while content is hidden.
+    case unreadable
+
+    init(_ url: URL) {
+        if let invite = TeamInviteLink.credential(from: url.absoluteString) {
+            self = .team(invite)
+        } else {
+            self = url.host?.lowercased() == "pair" ? .pairing : .unreadable
+        }
+    }
+}

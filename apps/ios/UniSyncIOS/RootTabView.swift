@@ -26,13 +26,17 @@ struct RootTabView: View {
     @ObservedObject private var shortcuts = WorkspaceShortcuts.shared
     @State private var workspacePath: [WorkspaceTool] = []
     @State private var incomingPairing: NativeNearbyPairing?
+    @State private var pairingHold = NearbyPairingHold()
     @State private var alertMessage: String?
     #if DEBUG && targetEnvironment(simulator)
     @State private var seededUITestClipboard = false
+    @State private var wasInBackground = false
     #endif
 
     var body: some View {
         let effectiveScheme = appearance.effectiveScheme(for: scheme)
+        // A sheet would open above the cover, so a shortcut waits until content is shown again.
+        let requestedTool = onboardingComplete && store.nativeReady && scenePhase == .active && !contentHidden ? shortcuts.request : nil
         let canShowGuide = pendingPanel == nil && navigation.panel == nil && scenePhase == .active && incomingPairing == nil && store.nearbyPairing?.incoming != true && store.pairingRequest == nil
             && store.message == nil && alertMessage == nil
 
@@ -60,11 +64,17 @@ struct RootTabView: View {
         }
         #if DEBUG && targetEnvironment(simulator)
         .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .background { wasInBackground = true }
             if phase == .active { seedUITestClipboard() }
         }
         #endif
         .sensoryFeedback(.selection, trigger: navigation.tab)
-        .sheet(item: $navigation.panel, onDismiss: { workspacePath = [] }) { panel in
+        // One panel can replace another. The path then belongs to the new panel.
+        .sheet(item: $navigation.panel, onDismiss: {
+            guard navigation.panel == nil else { return }
+            workspacePath = []
+            releaseHeldPairing()
+        }) { panel in
             Group {
                 switch panel {
                 case .circle:
@@ -80,7 +90,7 @@ struct RootTabView: View {
             .modifier(pairingAlert(inPanel: true))
             .modifier(pairingConfirmation(inPanel: true))
             .alert("UniSync", isPresented: Binding(
-                get: { store.message != nil && incomingPairing == nil },
+                get: { store.message != nil && shownPairing == nil },
                 set: { if !$0 { store.message = nil } }
             )) { Button("OK") { store.message = nil } }
             message: { Text(store.message ?? "") }
@@ -102,9 +112,9 @@ struct RootTabView: View {
             if ready { store.checkForUpdates(automatic: true) }
             #endif
         }
-        // A sheet would open above the cover, so a shortcut waits until content is shown again.
-        .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active && !contentHidden ? shortcuts.request : nil, initial: true) { _, tool in
-            guard let tool else { return }
+        // A newer request cancels the one that is still waiting.
+        .task(id: requestedTool) {
+            guard let tool = await WorkspaceShortcuts.whenScreenSettles(requestedTool) else { return }
             navigation.open(.shelf)
             workspacePath = [tool]
             shortcuts.request = nil
@@ -115,7 +125,14 @@ struct RootTabView: View {
             store.requestedTab = nil
         }
         .onChange(of: store.nearbyPairing, initial: true) { _, prompt in
-            incomingPairing = prompt?.incoming == true && prompt?.approved != true ? prompt : nil
+            incomingPairing = prompt.flatMap { $0.needsAnswer() ? $0 : nil }
+        }
+        .onChange(of: store.pendingTeamInvite, initial: true) { _, invite in
+            if invite != nil { pairingHold.teamInviteOpened(over: incomingPairing) }
+        }
+        // Back from Team leaves More open. Opening another page never shortens the path.
+        .onChange(of: workspacePath) { old, new in
+            if new.count < old.count { releaseHeldPairing() }
         }
         .modifier(ToastOverlay())
         .overlay {
@@ -165,8 +182,9 @@ struct RootTabView: View {
         .onChange(of: store.message, initial: true) { _, message in
             alertMessage = message
         }
+        // The cover disables everything here, including OK, so a message waits until content is shown again.
         .alert("UniSync", isPresented: Binding(
-            get: { navigation.panel == nil && alertMessage != nil && upgradeGuide == nil && incomingPairing == nil },
+            get: { navigation.panel == nil && alertMessage != nil && upgradeGuide == nil && shownPairing == nil && !contentHidden },
             set: { presented in
                 if !presented, navigation.panel == nil {
                     alertMessage = nil
@@ -188,9 +206,22 @@ struct RootTabView: View {
         .sensoryFeedback(.warning, trigger: store.hapticWarningCount)
     }
 
+    private var shownPairing: NativeNearbyPairing? { pairingHold.shown(incomingPairing, contentHidden: contentHidden) }
+
+    /// The request can have ended while it waited, so the engine is asked before the question is shown again.
+    private func releaseHeldPairing() {
+        let hold = pairingHold
+        guard hold.heldID != nil else { return }
+        Task {
+            let open = await store.readNearbyPairing()
+            guard pairingHold.release(hold) else { return }
+            incomingPairing = open.flatMap { $0.needsAnswer() ? $0 : nil }
+        }
+    }
+
     private func pairingAlert(inPanel: Bool) -> NearbyPairingAlert {
         let ownsPrompt = inPanel ? navigation.panel != nil : navigation.panel == nil
-        return NearbyPairingAlert(prompt: ownsPrompt && upgradeGuide == nil ? incomingPairing : nil) { prompt, choice in
+        return NearbyPairingAlert(prompt: ownsPrompt && upgradeGuide == nil ? shownPairing : nil) { prompt, choice in
             guard incomingPairing == prompt else { return }
             incomingPairing = nil
             store.respondToNearbyPairing(prompt, approve: choice == .approve)
@@ -206,7 +237,7 @@ struct RootTabView: View {
     private func pairingConfirmation(inPanel: Bool) -> PairingConfirmation {
         let ownsRequest = inPanel == (navigation.panel != nil)
         return PairingConfirmation(
-            request: ownsRequest && onboardingComplete && upgradeGuide == nil ? store.pairingRequest : nil)
+            request: ownsRequest && onboardingComplete && upgradeGuide == nil && !contentHidden ? store.pairingRequest : nil)
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -218,6 +249,11 @@ struct RootTabView: View {
         // Stands in for the Shortcuts app, which UI tests cannot drive.
         if contentHidden, let tool = environment["UNISYNC_UI_TEST_SHORTCUT_WHILE_HIDDEN"] {
             shortcuts.request = WorkspaceTool(rawValue: tool)
+        }
+        if wasInBackground, store.uiTestPairing == nil, let name = environment["UNISYNC_UI_TEST_NEARBY_PAIRING"] {
+            store.uiTestPairing = NativeNearbyPairing(
+                request_id: UUID().uuidString, device_name: name, platform: "macOS", verification_code: "123456",
+                incoming: true, approved: nil, expires_at_ms: UInt64(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000))
         }
         guard !seededUITestClipboard else { return }
 

@@ -60,6 +60,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published var selectedTeamID = ""
     @Published var teamActionInProgress = false
     var teamNotice: (text: String, success: Bool, teamID: String?)?
+    /// A team invite opened from outside the app. Team puts it in the Join form and clears it.
+    @Published var pendingTeamInvite: String?
     private static let teamRequestKey = "teams.pendingRequestID"
     var teamJoin = TeamJoinState(requestID: UserDefaults.standard.string(forKey: UniSyncStore.teamRequestKey)) {
         didSet {
@@ -759,11 +761,17 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "unisync" else { return }
-        guard url.host?.lowercased() == "pair" else {
-            showCircle = true
-            return
+        switch IncomingLink(url) {
+        case .pairing:
+            requestPairing(link: url.absoluteString)
+        case .team(let invite):
+            // The newest link wins. An older pairing question must not stay in front of the invite.
+            dismissPairingRequest()
+            pendingTeamInvite = invite
+            WorkspaceShortcuts.shared.request = .members
+        case .unreadable:
+            message = "This link can’t be read. Ask for a new invite link or QR code."
         }
-        requestPairing(link: url.absoluteString)
     }
 
     private func updateCircleSyncingFlag() {
@@ -1712,6 +1720,34 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    /// Reads which pairing request is open now. No answer counts as none, and the next status read brings it back.
+    func readNearbyPairing() async -> NativeNearbyPairing? {
+        for _ in 0..<3 {
+            statusGeneration += 1
+            let generation = statusGeneration
+            let response = await NativeCalls.run { UniSyncIOSBridge.shared.status() }
+            // A newer read was started meanwhile, so this answer can be out of date.
+            guard generation == statusGeneration else { continue }
+            let status: NativeStatus? = try? Self.decode(response)
+            if let status { apply(status) }
+            nearbyPairing = status.flatMap(openPairing)
+            break
+        }
+        return nearbyPairing
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// Stands in for a nearby device that asks to pair, which needs a second device.
+    var uiTestPairing: NativeNearbyPairing? { didSet { refreshPresence() } }
+    #endif
+
+    private func openPairing(in status: NativeStatus) -> NativeNearbyPairing? {
+        #if DEBUG && targetEnvironment(simulator)
+        if let uiTestPairing { return uiTestPairing }
+        #endif
+        return status.nearby_pairing
+    }
+
     private func apply(_ status: NativeStatus) {
         if let id = status.device_id, !id.isEmpty {
             localDeviceID = id
@@ -1732,7 +1768,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         if updatedCircle != circle { circle = updatedCircle }
         let updatedNearby = (status.nearby_unpaired ?? []).filter(\.supports_nearby_pairing)
         if updatedNearby != nearbyDevices { nearbyDevices = updatedNearby }
-        if status.nearby_pairing != nearbyPairing { nearbyPairing = status.nearby_pairing }
+        let pairing = openPairing(in: status)
+        if pairing != nearbyPairing { nearbyPairing = pairing }
         publishRuntimeSnapshot(active: appActive)
     }
 
@@ -2430,6 +2467,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     func respondToNearbyPairing(_ prompt: NativeNearbyPairing, approve: Bool) {
+        #if DEBUG && targetEnvironment(simulator)
+        uiTestPairing = nil
+        #endif
         Task { [weak self] in
             let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.respondToNearbyPairing(prompt.id, approve: approve)

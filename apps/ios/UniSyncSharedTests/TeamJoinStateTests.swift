@@ -80,4 +80,69 @@ final class TeamJoinStateTests: XCTestCase {
         XCTAssertEqual(state.reconcile(requests: &requests,
             completion: .init(requestId: request, teamId: circle), activeTeams: [circle]), .joined(circle))
     }
+
+    func testOnlyTeamInviteLinksReachTheJoinForm() {
+        let token = "AbC-123_x"
+        XCTAssertEqual(TeamInviteLink.credential(from: " unisync://team/v1/\(token)\n"), "unisync://team/v1/\(token)")
+        // iOS may hand back the scheme and host in another case. The token keeps its case.
+        XCTAssertEqual(TeamInviteLink.credential(from: "UniSync://Team/v1/\(token)"), "unisync://team/v1/\(token)")
+        XCTAssertNil(TeamInviteLink.credential(from: "unisync://pair/v1/\(token)"))
+        XCTAssertNil(TeamInviteLink.credential(from: "unisync://team/v1/"))
+        XCTAssertNil(TeamInviteLink.credential(from: "123456"))
+        XCTAssertNil(TeamInviteLink.credential(from: "unisync://team/v1/" + String(repeating: "a", count: TeamInviteLink.maxBytes)))
+        for altered in ["?from=mail", "#top", "/more", "%20", "é"] {
+            XCTAssertNil(TeamInviteLink.credential(from: "unisync://team/v1/\(token)\(altered)"), altered)
+        }
+    }
+
+    func testAPastedInviteIsSentInTheFormTheEngineAccepts() {
+        XCTAssertEqual(TeamInviteLink.joinArguments(for: " UniSync://TEAM/v1/AbC-1\n", room: nil),
+                       ["credential": "unisync://team/v1/AbC-1"])
+        // A link already names its team, so a team picked for a code is not sent with it.
+        XCTAssertEqual(TeamInviteLink.joinArguments(for: "unisync://team/v1/AbC", room: "r1"),
+                       ["credential": "unisync://team/v1/AbC"])
+        XCTAssertEqual(TeamInviteLink.joinArguments(for: " 123456 ", room: "r1"), ["credential": "123456", "id": "r1"])
+        XCTAssertNil(TeamInviteLink.joinArguments(for: "123456", room: nil))
+    }
+
+    func testAPairingRequestWaitsBehindATeamInviteAndWhileContentIsHidden() {
+        func request(_ id: String) -> NativeNearbyPairing {
+            .init(request_id: id, device_name: "Mac", platform: "macOS", verification_code: "", incoming: true, approved: nil)
+        }
+        var hold = NearbyPairingHold()
+        XCTAssertEqual(hold.shown(request("a"), contentHidden: false), request("a"))
+        XCTAssertNil(hold.shown(request("a"), contentHidden: true))
+        hold.teamInviteOpened(over: request("a"))
+        XCTAssertNil(hold.shown(request("a"), contentHidden: false))
+        XCTAssertEqual(hold.shown(request("b"), contentHidden: false), request("b"), "A newer request is still asked")
+        let leaving = hold
+        hold.teamInviteOpened(over: request("a"))
+        XCTAssertFalse(hold.release(leaving), "A newer invite is open, and it still holds the request")
+        XCTAssertNil(hold.shown(request("a"), contentHidden: false))
+        XCTAssertTrue(hold.release(hold))
+        XCTAssertEqual(hold.shown(request("a"), contentHidden: false), request("a"), "The request was not answered")
+    }
+
+    func testAnEndedPairingRequestIsNotAskedAgain() throws {
+        func request(_ extra: String) throws -> NativeNearbyPairing {
+            try JSONDecoder().decode(NativeNearbyPairing.self, from: Data("""
+            {"request_id":"a","device_name":"Mac","platform":"macOS","verification_code":"123456","incoming":true\(extra)}
+            """.utf8))
+        }
+        let now = Date(timeIntervalSince1970: 1_000)
+        let hold = NearbyPairingHold()
+        XCTAssertNotNil(hold.shown(try request(#","expires_at_ms":1000001"#), contentHidden: false, now: now))
+        XCTAssertNil(hold.shown(try request(#","expires_at_ms":1000000"#), contentHidden: false, now: now))
+        XCTAssertNil(hold.shown(try request(#","approved":true"#), contentHidden: false, now: now))
+    }
+
+    func testUnreadableLinksNeverOpenAScreen() throws {
+        func route(_ link: String) throws -> IncomingLink { IncomingLink(try XCTUnwrap(URL(string: link))) }
+        XCTAssertEqual(try route("unisync://team/v1/AbC"), .team("unisync://team/v1/AbC"))
+        XCTAssertEqual(try route("UNISYNC://PAIR/v1/AbC"), .pairing)
+        for link in ["unisync://team/v1/", "unisync://team/v1/AbC?from=mail", "unisync://team/v2/AbC",
+                     "unisync://elsewhere/v1/AbC", "unisync://teams/v1/AbC", "unisync:team/v1/AbC"] {
+            XCTAssertEqual(try route(link), .unreadable, link)
+        }
+    }
 }
