@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import XCTest
 
 final class CopiedStackTests: XCTestCase {
@@ -513,6 +514,57 @@ final class CopiedStackTests: XCTestCase {
         XCTAssertTrue(controller.state.locked)
         XCTAssertTrue(controller.state.items.isEmpty)
         XCTAssertEqual(controller.lastError, .locked("Session locked"))
+    }
+
+    @MainActor
+    func testSupersededStackWritesStillAcknowledgePasteAndJoin() async {
+        let store = UniSyncStore()
+        defer { UIPasteboard.remove(withName: store.copyBoard.name) }
+        for join in [false, true] {
+            let clip = SyntheticClip.make(text: "Fixture")
+            let backend = SyntheticStackBackend(clips: [clip])
+            let transport = backend.makeTransport()
+            let controller = CopiedStackController { op, args in
+                try Task.checkCancellation()
+                return try await transport(op, args)
+            }
+            await controller.bootstrap(initialIDs: [clip.id])
+            store.startCopy { store, _ in
+                @MainActor func write() {
+                    XCTAssertTrue(store.writePreparedText("Written"))
+                    store.startCopy { _, _ in }
+                }
+                if join {
+                    _ = await controller.joinAll { _, _, validate in try await validate(); write() }
+                } else {
+                    _ = await controller.pasteNext { _, validate in try await validate(); write() }
+                }
+            }
+            await store.pendingCopy?.value
+            XCTAssertEqual(backend.recordedOps.filter { $0 == "stack.ack" }.count, 1)
+            XCTAssertEqual(controller.state.count, 0)
+        }
+    }
+
+    @MainActor
+    func testBusyRecopyDoesNotCancelThePendingStackWrite() async {
+        let store = UniSyncStore()
+        defer { UIPasteboard.remove(withName: store.copyBoard.name) }
+        let clip = SyntheticClip.make(text: "Fixture")
+        let backend = SyntheticStackBackend(clips: [clip])
+        let controller = CopiedStackController(transport: backend.makeTransport())
+        await controller.bootstrap(initialIDs: [clip.id])
+        controller.startCopy(in: store) {
+            _ = await controller.pasteNext { _, validate in
+                XCTAssertTrue(controller.isMutating)
+                controller.startCopy(in: store) { XCTFail("Busy re-copy was started") }
+                try await validate()
+                XCTAssertTrue(store.writePreparedText("First copy"))
+            }
+        }
+        await store.pendingCopy?.value
+        XCTAssertEqual(store.copyBoard.string, "First copy")
+        XCTAssertEqual(controller.state.count, 0)
     }
 
     @MainActor

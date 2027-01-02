@@ -66,7 +66,7 @@ import org.unisync.android.ui.state.absoluteTime
 import org.unisync.android.ui.theme.UniSyncSpacing
 import org.unisync.android.ui.theme.UniSyncTheme
 
-private enum class MatchKind(val key: String, val title: String, val hint: String) {
+internal enum class MatchKind(val key: String, val title: String, val hint: String) {
     APP("app_id", "App or capture source", "Try Android Share, Quick Tile or UniSync keyboard. Android* matches any source starting with Android."),
     DOMAIN("domain", "Domain", "example.org also matches its subdomains. Applies to copied links and code domain hints."),
     SCHEDULE("schedule", "Schedule", "Use mon-fri 09:00-17:30 or 22:00-06:00. Times are in this device’s time zone."),
@@ -76,6 +76,24 @@ private enum class MatchKind(val key: String, val title: String, val hint: Strin
     UNKNOWN("", "Unsupported rule", "Update UniSync to edit this rule.");
 
     val supportedOnAndroid: Boolean get() = this == APP || this == DOMAIN || this == SCHEDULE
+}
+
+internal const val WORK_SAFE_LABEL = "Work Safe"
+internal const val SPACE_VIEW_LABEL = "History view and new captures"
+internal const val DEVICE_ROLES_LABEL = "Device roles"
+
+internal fun spaceViewLabel(scope: String) = scope.spaceLabel()
+
+internal fun captureDestinationLabel(role: String?, scope: String, workSafe: Boolean): String = when {
+    workSafe -> "New clipboard clips are captured in Work while Work Safe is on."
+    role == "work" || role == "personal" -> "New clipboard clips are captured in ${role.spaceLabel()} because of this device’s role."
+    else -> "New clipboard clips that match no rule or automatic suggestion are captured in ${if (scope == "work") "Work" else "Personal"}."
+}
+
+internal fun deviceRoleLabel(role: String): String = when (role) {
+    "personal" -> "Personal only"
+    "work" -> "Work only"
+    else -> "Both"
 }
 
 private fun String.spaceLabel() = replaceFirstChar { it.uppercase() }
@@ -111,7 +129,7 @@ private data class SpaceDevice(
         val receives = when (allowed and mask) {
             1 -> "Personal only"
             2 -> "Work only"
-            3 -> "Both spaces"
+            3 -> "Personal and Work"
             else -> "No matching space"
         }
         return "$platform · $receives"
@@ -127,11 +145,7 @@ private data class SpacesState(
     val rules: List<RoutingRule>
 ) {
     val captureHint: String
-        get() = when (devices.firstOrNull { it.local }?.role) {
-            "work" -> "The device role sends all new captures to Work."
-            "personal" -> "The device role sends all new captures to Personal."
-            else -> if (scope == "work") "Unmatched captures go to Work." else "Unmatched captures go to Personal."
-        }
+        get() = captureDestinationLabel(devices.firstOrNull { it.local }?.role, scope, workSafe)
 }
 
 private fun JSONObject.spaceRows(key: String): List<JSONObject> =
@@ -255,19 +269,19 @@ fun SpacesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     if (state.enabled) {
                         SettingsDivider()
                         SpaceSwitch(
-                            "Work Safe", "Hide Personal clips while sharing your screen and send new captures to Work.",
+                            WORK_SAFE_LABEL, "Hide Personal clips while sharing your screen and send new captures to Work.",
                             state.workSafe, !busy
                         ) { toggle("work_safe", it) }
                         SettingsDivider()
                         if (state.workSafe) {
-                            SettingRow("Work only", subtitle = "Turn off Work Safe to switch spaces or see device roles and routing rules.") {
+                            SettingRow("History view: Work", subtitle = state.captureHint) {
                                 UniSyncPill("Locked", style = PillStyle.INFO, icon = UniSyncIcons.LocalOnly)
                             }
                         } else {
-                            SettingRow("Show in history", subtitle = state.captureHint)
+                            SettingRow(SPACE_VIEW_LABEL, subtitle = state.captureHint)
                             SegmentedControl(
                                 options = listOf("personal", "work", "both"), selected = state.scope,
-                                label = { it.spaceLabel() }, modifier = Modifier.fillMaxWidth().alpha(if (busy) 0.5f else 1f),
+                                label = ::spaceViewLabel, modifier = Modifier.fillMaxWidth().alpha(if (busy) 0.5f else 1f),
                                 onSelect = { if (!busy && it != state.scope) request("scope", JSONObject().put("scope", it)) }
                             )
                             SpaceNote("Open a clip’s details to move it or share it once to the other space for up to 15 minutes.")
@@ -277,13 +291,13 @@ fun SpacesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             }
             if (state.workSafe || loading == "work_safe") return@LazyColumn
             item {
-                SettingsGroup("Device roles", UniSyncIcons.Circle) {
+                SettingsGroup(DEVICE_ROLES_LABEL, UniSyncIcons.Circle) {
                     SpaceNote("A single space on this device takes priority over rules. Other devices can only receive spaces they also allow.")
                     state.devices.forEach { device ->
                         SettingsDivider()
                         SettingRow(device.name, subtitle = device.description)
                         SegmentedControl(
-                            listOf("personal", "work", "dual"), device.role, { it.spaceLabel() },
+                            listOf("personal", "work", "dual"), device.role, ::deviceRoleLabel,
                             onSelect = { role ->
                                 if (!busy && role != device.role) request("role", JSONObject().put("device_id", device.id).put("role", role))
                             },
@@ -302,7 +316,7 @@ fun SpacesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     SettingsDivider()
                     SpaceNote(when {
                         !state.enabled -> "Enable Spaces to use your rules."
-                        state.devices.any { it.local && it.role != "dual" } -> "Set this device to Dual to use your rules."
+                        state.devices.any { it.local && it.role != "dual" } -> "Set this device’s role to Both to use your rules."
                         !state.autoDetect -> "App and domain matches are off. Schedules still run."
                         else -> "Lower priority numbers run first. A matching rule takes priority over automatic detection."
                     })
@@ -389,7 +403,7 @@ private fun SpaceRuleEditor(
                         Icon(UniSyncIcons.Expand, contentDescription = "Match type")
                     }
                     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                        MatchKind.entries.filterNot { it == MatchKind.UNKNOWN }.forEach { choice ->
+                        MatchKind.entries.filter { it.supportedOnAndroid }.forEach { choice ->
                             DropdownMenuItem(text = { Text(choice.title) }, onClick = { kind = choice; expanded = false })
                         }
                     }
