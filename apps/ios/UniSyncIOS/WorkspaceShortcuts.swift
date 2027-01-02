@@ -10,6 +10,17 @@ enum WorkspaceTool: String, AppEnum, Sendable {
     }
 }
 
+/// A page in More. Send to team is not a shortcut, so it is not a `WorkspaceTool`.
+enum WorkspacePage: Hashable {
+    case tool(WorkspaceTool), send
+
+    /// An unsent draft lives in Send to team, so a tool opened from outside goes on top of it.
+    static func opening(_ tool: WorkspaceTool, from path: [WorkspacePage]) -> [WorkspacePage] {
+        guard let draft = path.firstIndex(of: .send) else { return [.tool(tool)] }
+        return path[...draft] + [.tool(tool)]
+    }
+}
+
 /// Keep only the requested destination while the app starts and unlocks its profile.
 @MainActor final class WorkspaceShortcuts: ObservableObject {
     static let shared = WorkspaceShortcuts()

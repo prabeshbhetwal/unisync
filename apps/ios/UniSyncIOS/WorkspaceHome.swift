@@ -31,7 +31,7 @@ struct WorkspaceSummary: Decodable, Sendable, Equatable {
 
 struct WorkspaceHome: View {
     @Environment(\.dismiss) private var dismiss
-    @Binding var path: [WorkspaceTool]
+    @Binding var path: [WorkspacePage]
     @EnvironmentObject private var store: UniSyncStore
     @EnvironmentObject private var appearance: UniSyncAppearance
     @Environment(\.colorScheme) private var scheme
@@ -42,10 +42,10 @@ struct WorkspaceHome: View {
         NavigationStack(path: $path) {
             List {
                 Section {
-                    NavigationLink(value: WorkspaceTool.shelf) {
+                    NavigationLink(value: WorkspacePage.tool(.shelf)) {
                         Label("Quick Shelf", systemImage: "tray.2")
                     }
-                    NavigationLink(value: WorkspaceTool.stack) {
+                    NavigationLink(value: WorkspacePage.tool(.stack)) {
                         Label("Copied Stack", systemImage: "square.stack")
                     }
                     NavigationLink {
@@ -62,17 +62,15 @@ struct WorkspaceHome: View {
                             Image(systemName: "laptopcomputer.and.iphone")
                         }
                     }
-                    NavigationLink(value: WorkspaceTool.members) {
+                    NavigationLink(value: WorkspacePage.tool(.members)) {
                         Label("Team", systemImage: "person.3")
                     }
                     .badge(summary?.requests ?? 0)
-                    NavigationLink(value: WorkspaceTool.inbox) {
+                    NavigationLink(value: WorkspacePage.tool(.inbox)) {
                         Label("Team inbox", systemImage: "tray")
                     }
                     .badge((summary?.unread ?? 0) + (summary?.offers ?? 0))
-                    NavigationLink {
-                        TeamDispatchView().navigationTitle("Send to team")
-                    } label: {
+                    NavigationLink(value: WorkspacePage.send) {
                         Label("Send to team", systemImage: "paperplane")
                     }
                     NavigationLink {
@@ -92,12 +90,14 @@ struct WorkspaceHome: View {
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(for: WorkspaceTool.self) { tool in
-                switch tool {
-                case .members: TeamsView().navigationTitle("Team")
-                case .shelf: QuickShelfView().navigationTitle("Quick Shelf")
-                case .stack: CopiedStackView().navigationTitle("Copied Stack")
-                case .inbox: TeamInboxView().navigationTitle("Team inbox")
+            .navigationDestination(for: WorkspacePage.self) { page in
+                switch page {
+                case .send:
+                    TeamDispatchView(openTeam: { path.append(.tool(.members)) }).navigationTitle("Send to team")
+                case .tool(.members): TeamsView().navigationTitle("Team")
+                case .tool(.shelf): QuickShelfView().navigationTitle("Quick Shelf")
+                case .tool(.stack): CopiedStackView().navigationTitle("Copied Stack")
+                case .tool(.inbox): TeamInboxView().navigationTitle("Team inbox")
                 }
             }
             .scrollContentBackground(.hidden)

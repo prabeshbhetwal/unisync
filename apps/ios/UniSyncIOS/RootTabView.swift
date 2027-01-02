@@ -24,7 +24,7 @@ struct RootTabView: View {
     @State private var pendingPanel: DockNavigation.Panel?
     @State private var pendingTool: WorkspaceTool?
     @ObservedObject private var shortcuts = WorkspaceShortcuts.shared
-    @State private var workspacePath: [WorkspaceTool] = []
+    @State private var workspacePath: [WorkspacePage] = []
     @State private var incomingPairing: NativeNearbyPairing?
     @State private var alertMessage: String?
     #if DEBUG && targetEnvironment(simulator)
@@ -106,7 +106,7 @@ struct RootTabView: View {
         .onChange(of: onboardingComplete && store.nativeReady && scenePhase == .active && !contentHidden ? shortcuts.request : nil, initial: true) { _, tool in
             guard let tool else { return }
             navigation.open(.shelf)
-            workspacePath = [tool]
+            workspacePath = WorkspacePage.opening(tool, from: workspacePath)
             shortcuts.request = nil
         }
         .onChange(of: store.requestedTab, initial: true) { _, target in
@@ -131,7 +131,7 @@ struct RootTabView: View {
         ), onDismiss: {
             if let pendingPanel {
                 navigation.open(pendingPanel)
-                if let pendingTool { workspacePath = [pendingTool] }
+                if let pendingTool { workspacePath = [.tool(pendingTool)] }
                 self.pendingPanel = nil
                 pendingTool = nil
             }
@@ -196,7 +196,7 @@ struct RootTabView: View {
             store.respondToNearbyPairing(prompt, approve: choice == .approve)
             if choice == .teams {
                 navigation.open(.shelf)
-                workspacePath = [.members]
+                workspacePath = WorkspacePage.opening(.members, from: workspacePath)
                 store.showToast("Tap Join team, then choose a nearby device.",
                                 symbol: "person.3", kind: .info, duration: .seconds(7))
             }
