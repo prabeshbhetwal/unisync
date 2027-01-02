@@ -651,7 +651,8 @@ export default function App() {
     () => !localStorage.getItem("unisync.welcomed"),
   );
   const [confirmRemove, setConfirmRemove] = useState<Clip | null>(null);
-  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [confirmClearAllIds, setConfirmClearAllIds] = useState<string[] | null>(null);
+  const confirmClearAll = confirmClearAllIds !== null;
   const [pendingCopy, setPendingCopy] = useState<{
     items: Clip[];
     index: number;
@@ -1120,23 +1121,29 @@ export default function App() {
     setSrAnnouncement("Marked as not a code.");
     notify("Marked as not a code");
   }
-  async function deleteAllSavedClips() {
-    const ids = items.filter((i) => !isExample(i) && !i.removedUntil).map((i) => i.id);
-    if (!ids.length) return;
+  async function deleteAllSavedClips(snapshotIds: string[]) {
+    if (!snapshotIds.length) return;
+    const requested = new Set(snapshotIds);
+    let deletedCount = 0;
     await transaction(async (latest) => {
       const targetIds = latest
-        .filter((i) => !isExample(i) && !i.removedUntil)
+        .filter((i) => requested.has(i.id) && !isExample(i) && !i.removedUntil)
         .map((i) => i.id);
+      deletedCount = targetIds.length;
       if (targetIds.length) await purge(targetIds);
       const purged = new Set(targetIds);
       return latest.filter((i) => !purged.has(i.id));
     });
-    setExpandedId("");
-    setReceiptOpenId("");
-    setOrdered([]);
-    setInspectorOpen(false);
-    setSrAnnouncement("Deleted saved clips.");
-    notify("Deleted saved clips");
+    if (expandedId && requested.has(expandedId)) setExpandedId("");
+    if (receiptOpenId && requested.has(receiptOpenId)) setReceiptOpenId("");
+    setOrdered((prev) => prev.filter((id) => !requested.has(id)));
+    if (current && requested.has(current.id)) setInspectorOpen(false);
+    if (deletedCount > 0) {
+      setSrAnnouncement(
+        `Deleted ${deletedCount} saved ${deletedCount === 1 ? "clip" : "clips"}.`,
+      );
+      notify("Deleted saved clips");
+    }
   }
   function copyValue(value: string, label: string, item?: Clip) {
     navigator.clipboard.writeText(value).then(
@@ -1324,8 +1331,8 @@ export default function App() {
         go(page === "settings" ? "history" : "settings");
         return;
       }
-      // CD-18: Ctrl+` cycles Space filter (Personal -> Work -> All); never hijack macOS ⌘`
-      if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
+      // CD-18: Cmd+` / Ctrl+` cycles Space filter (Personal -> Work -> All)
+      if (mod && e.key === "`") {
         e.preventDefault();
         setPage("history");
         setSpaceFilter((prev) =>
@@ -1630,7 +1637,8 @@ export default function App() {
             type="button"
             className={"btn pill status-pill hide-mobile " + (session ? "em" : "") + (page === "relay" ? " on-nav" : "")}
             title={session ? statusDetail : "Open browser-to-browser relay (currently saving in this browser only)"}
-            aria-label={session ? statusDetail : "Relay — This browser"}
+            aria-label={session ? status : "Relay"}
+            aria-describedby="relay-status-desc"
             aria-current={page === "relay" ? "page" : undefined}
             onClick={() => go(page === "relay" ? "history" : "relay")}
           >
@@ -1641,6 +1649,9 @@ export default function App() {
             )}
             <span className="hide-sm">{session ? status : "Relay"}</span>
           </button>
+          <span id="relay-status-desc" className="sr-only">
+            {statusDetail}
+          </span>
 
           <button
             type="button"
@@ -2146,7 +2157,10 @@ export default function App() {
                     type="button"
                     className="btn rose"
                     disabled={realClips.length === 0}
-                    onClick={() => setConfirmClearAll(true)}
+                    onClick={() => {
+                      const ids = realClips.map((c) => c.id);
+                      if (ids.length) setConfirmClearAllIds(ids);
+                    }}
                   >
                     Delete saved clips
                   </button>
@@ -2172,7 +2186,7 @@ export default function App() {
           </span>
         </span>
         <span className="status-bar-hints hide-md">
-          {MOD_GLYPH}K Search · {IS_MAC ? "⌃`" : "Ctrl+`"} Space · ↵ Copy
+          {MOD_GLYPH}K Search · {MOD_GLYPH}` Space · ↵ Copy
         </span>
         <span className="status-bar-right">UniSync Web</span>
       </footer>
@@ -2291,14 +2305,14 @@ export default function App() {
         aria-labelledby="clear-all-title"
         onCancel={(e) => {
           e.preventDefault();
-          setConfirmClearAll(false);
+          setConfirmClearAllIds(null);
         }}
       >
         <h1 id="clear-all-title">Delete all clips saved in this browser?</h1>
         <p>
-          This permanently deletes all {realClips.length} saved{" "}
-          {realClips.length === 1 ? "clip" : "clips"} from this browser profile,
-          including pinned clips.
+          This permanently deletes all {confirmClearAllIds?.length ?? 0} saved{" "}
+          {(confirmClearAllIds?.length ?? 0) === 1 ? "clip" : "clips"} from this
+          browser profile, including pinned clips.
           {removed.length > 0 ? " Clips already waiting in Undo keep their timer." : ""}
         </p>
         <div className="actions">
@@ -2306,7 +2320,7 @@ export default function App() {
             type="button"
             className="btn"
             autoFocus
-            onClick={() => setConfirmClearAll(false)}
+            onClick={() => setConfirmClearAllIds(null)}
           >
             Cancel
           </button>
@@ -2314,8 +2328,11 @@ export default function App() {
             type="button"
             className="btn rose confirm-delete"
             onClick={() => {
-              setConfirmClearAll(false);
-              void deleteAllSavedClips().catch((e) => notify(String(e)));
+              const targetIds = confirmClearAllIds ?? [];
+              setConfirmClearAllIds(null);
+              if (targetIds.length) {
+                void deleteAllSavedClips(targetIds).catch((e) => notify(String(e)));
+              }
             }}
           >
             Delete clips

@@ -2744,9 +2744,11 @@ dialog::backdrop {
   .app button,
   .app summary,
   .app a.btn,
+  .app .btn,
   .app input:not([type="file"]) {
     min-height: 44px;
   }
+  .app .btn,
   .app .icon-only,
   .app .search-clear,
   .app .row-chk,

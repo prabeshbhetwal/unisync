@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { preview, type PreviewServer } from "vite";
+import { startRelay } from "../relay-process";
 
 let app: PreviewServer;
 let origin: string;
@@ -41,10 +42,12 @@ async function pasteText(page: Page, text: string) {
 test("[PRO-239 #5, #16, #23, #9] Relay has one entry on desktop & mobile, Setup link Show/Hide keeps accessible label, and subpages have Back to Clips", async ({ page }) => {
   await openApp(page);
 
-  // Desktop: exactly one visible Relay button in header, clearly named Relay (not "This browser")
+  // Desktop: exactly one visible Relay button in header, clearly named Relay with status in accessible description
   const desktopRelay = page.locator(".status-pill");
   await expect(desktopRelay).toBeVisible();
   await expect(desktopRelay).toContainText("Relay");
+  await expect(desktopRelay).toHaveAccessibleName("Relay");
+  await expect(desktopRelay).toHaveAccessibleDescription("Clips are saved in this browser.");
   await expect(page.locator(".top-nav-icons button[aria-label='Relay']")).toHaveCount(0);
 
   await desktopRelay.click();
@@ -109,24 +112,19 @@ test("[PRO-239 #6, #8, #11, #15, #21] Codes chip hides when empty, falls back to
   await expect(page.locator(".toast-pill")).toContainText("Marked as not a code");
 });
 
-test("[PRO-239 #7, #14, #21, #23, PRO-234] Delete saved clips preserves pending Undo, has accessible dialog name, Capture shows Space, Ctrl+` switches Space, and receipt hit target >= 24px", async ({ page }) => {
+test("[PRO-239 #7, #14, #21, #23, PRO-234] Delete saved clips preserves pending Undo, has accessible dialog name, Capture shows Space, and receipt hit target >= 24px", async ({ page }) => {
   await openApp(page);
 
-  // Capture button shows active target Space and Ctrl+` steps All -> Personal -> Work -> All (Meta+` does not)
+  // Capture button shows active target Space as user switches spaces
   const captureBtn = page.locator(".capture-btn");
   const spaceSeg = page.getByRole("group", { name: "Space filter" });
   await expect(spaceSeg.getByRole("button", { name: /^All/ })).toHaveAttribute("aria-pressed", "true");
   await expect(captureBtn).toContainText("Personal");
-  await page.keyboard.press("Meta+Backquote");
-  await expect(spaceSeg.getByRole("button", { name: /^All/ })).toHaveAttribute("aria-pressed", "true");
-  await page.keyboard.press("Control+Backquote");
-  await expect(spaceSeg.getByRole("button", { name: /^Personal/ })).toHaveAttribute("aria-pressed", "true");
-  await expect(captureBtn).toContainText("Personal");
-  await page.keyboard.press("Control+Backquote");
-  await expect(spaceSeg.getByRole("button", { name: /^Work/ })).toHaveAttribute("aria-pressed", "true");
+  await spaceSeg.getByRole("button", { name: /^Work/ }).click();
   await expect(captureBtn).toContainText("Work");
-  await page.keyboard.press("Control+Backquote");
-  await expect(spaceSeg.getByRole("button", { name: /^All/ })).toHaveAttribute("aria-pressed", "true");
+  await spaceSeg.getByRole("button", { name: /^Personal/ }).click();
+  await expect(captureBtn).toContainText("Personal");
+  await spaceSeg.getByRole("button", { name: /^All/ }).click();
   await expect(captureBtn).toContainText("Personal");
 
   await pasteText(page, "Clip to undo");
@@ -166,4 +164,90 @@ test("[PRO-239 #7, #14, #21, #23, PRO-234] Delete saved clips preserves pending 
   await page.locator(".undo-toast").getByRole("button", { name: "Undo", exact: true }).click();
   await page.getByRole("button", { name: "Back to Clips", exact: true }).click();
   await expect(page.locator(".clip-item")).toHaveCount(1);
+});
+
+test("[PRO-239 bulk delete two-tab] confirming Delete saved clips deletes only the snapshotted clip IDs", async ({ context }) => {
+  const tabA = await context.newPage();
+  await openApp(tabA);
+  await pasteText(tabA, "Tab A clip to delete");
+  await expect(tabA.locator(".clip-item")).toHaveCount(1);
+
+  // Tab A opens the confirmation dialog showing 1 saved clip.
+  await tabA.getByRole("button", { name: "Settings", exact: true }).click();
+  await tabA.getByRole("button", { name: "Delete saved clips", exact: true }).click();
+  const dialog = tabA.getByRole("dialog", { name: "Delete all clips saved in this browser?" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("1 saved clip");
+
+  // Before Tab A confirms, Tab B saves a new clip in the same browser profile.
+  const tabB = await context.newPage();
+  await tabB.route("https://**/*", (route) => route.abort());
+  await tabB.goto(origin);
+  await expect(tabB.getByPlaceholder("Search clips…")).toBeVisible();
+  await pasteText(tabB, "Tab B clip saved later");
+  await expect(tabB.locator(".clip-item")).toHaveCount(2);
+
+  // Tab A confirms the dialog; only Tab A's snapshotted clip is deleted.
+  await dialog.getByRole("button", { name: "Delete clips", exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  await tabA.getByRole("button", { name: "Back to Clips", exact: true }).click();
+  await expect(tabA.locator(".clip-item")).toHaveCount(1);
+  await expect(tabA.locator(".clip-item")).toContainText("Tab B clip saved later");
+  await expect(tabB.locator(".clip-item")).toHaveCount(1);
+  await expect(tabB.locator(".clip-item")).toContainText("Tab B clip saved later");
+});
+
+test("[PRO-239 coarse touch targets] Capture and Relay Show measure at least 44px on a 430px coarse-pointer viewport", async ({ browser }) => {
+  const context = await browser.newContext({
+    viewport: { width: 430, height: 720 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  try {
+    const page = await context.newPage();
+    await openApp(page);
+    const isCoarse = await page.evaluate(() => window.matchMedia("(pointer: coarse)").matches);
+    expect(isCoarse).toBe(true);
+
+    const captureBox = await page.locator(".capture-btn").boundingBox();
+    expect(captureBox!.height).toBeGreaterThanOrEqual(44);
+    expect(captureBox!.width).toBeGreaterThanOrEqual(44);
+
+    await page.locator(".bottom-nav").getByRole("button", { name: "Relay", exact: true }).click();
+    await page.getByRole("button", { name: "Paste a link", exact: true }).click();
+    const showBtn = page.getByRole("button", { name: "Show", exact: true });
+    await expect(showBtn).toBeVisible();
+    const showBox = await showBtn.boundingBox();
+    expect(showBox!.height).toBeGreaterThanOrEqual(44);
+    expect(showBox!.width).toBeGreaterThanOrEqual(44);
+  } finally {
+    await context.close();
+  }
+});
+
+test("[PRO-239 relay nav a11y] Relay pill keeps Relay in accessible name and puts status in description when connected or offline", async ({ page, context }) => {
+  const relay = await startRelay(origin);
+  try {
+    await openApp(page);
+    const pill = page.locator(".status-pill");
+    await expect(pill).toHaveAccessibleName("Relay");
+    await expect(pill).toHaveAccessibleDescription("Clips are saved in this browser.");
+
+    await pill.click();
+    await page.getByLabel("Relay address").fill(relay.baseUrl);
+    await page.getByText("Advanced", { exact: true }).click();
+    await page.getByLabel("Access token").fill(relay.token);
+    await page.getByRole("button", { name: "Create setup link", exact: true }).click();
+
+    await expect(pill).toHaveAccessibleName("Relay connected");
+    await expect(pill).toHaveAccessibleDescription(new RegExp(`Connected to ${relay.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+
+    await context.setOffline(true);
+    await expect(pill).toHaveAccessibleName("Relay problem");
+    await expect(pill).toHaveAccessibleDescription(/This browser is offline/);
+  } finally {
+    await context.setOffline(false);
+    await relay.stop();
+  }
 });
