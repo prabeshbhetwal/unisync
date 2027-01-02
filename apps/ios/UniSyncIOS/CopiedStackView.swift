@@ -454,7 +454,7 @@ struct CopiedStackView: View {
                 }
 
                 Button {
-                    Task { await performPasteNext(plainTextOnly: false) }
+                    store.startCopy { _, _ in await performPasteNext(plainTextOnly: false) }
                 } label: {
                     HStack(spacing: 8) {
                         if controller.isMutating {
@@ -489,7 +489,7 @@ struct CopiedStackView: View {
                                 disabled: !state.armed || controlsBusy,
                                 identifier: "copiedStack.copyNextPlain"
                             ) {
-                                Task { await performPasteNext(plainTextOnly: true) }
+                                store.startCopy { _, _ in await performPasteNext(plainTextOnly: true) }
                             }
                         }
 
@@ -520,14 +520,14 @@ struct CopiedStackView: View {
                                 TitledSection("Copy and remove joined text") {
                                     ForEach(CopiedStackJoinSeparator.allCases) { sep in
                                         Button("Join with \(sep.title)") {
-                                            Task { await performJoinAll(separator: sep.rawValue, clear: true) }
+                                            store.startCopy { _, _ in await performJoinAll(separator: sep.rawValue, clear: true) }
                                         }
                                     }
                                 }
                                 TitledSection("Copy text and keep queue") {
                                     ForEach(CopiedStackJoinSeparator.allCases) { sep in
                                         Button("Join with \(sep.title) (Keep)") {
-                                            Task { await performJoinAll(separator: sep.rawValue, clear: false) }
+                                            store.startCopy { _, _ in await performJoinAll(separator: sep.rawValue, clear: false) }
                                         }
                                     }
                                 }
@@ -654,7 +654,7 @@ struct CopiedStackView: View {
 
             if canRecopy {
                 Button("Re-Copy") {
-                    Task { await performPasteNext(plainTextOnly: false, entryID: staged.entryId) }
+                    store.startCopy { _, _ in await performPasteNext(plainTextOnly: false, entryID: staged.entryId) }
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(appearance.accent.fg(for: effectiveScheme))
@@ -988,7 +988,7 @@ struct CopiedStackView: View {
                     }
                     if !item.stale && !item.workSafeHidden && !item.isExpired {
                         Button("Copy clip now", systemImage: "doc.on.doc") {
-                            Task { await performPasteNext(plainTextOnly: false, entryID: item.entryId) }
+                            store.startCopy { _, _ in await performPasteNext(plainTextOnly: false, entryID: item.entryId) }
                         }
                     }
                     Divider()
@@ -1353,24 +1353,25 @@ struct CopiedStackView: View {
                 guard !otp.normalizedCode.isEmpty, !item.isOtpExpired(at: Date()) else {
                     throw CopiedStackError.transport("This verification code has expired.")
                 }
-                previousChange = UIPasteboard.general.changeCount
-                store.writeLocalText(
+                previousChange = store.copyBoard.changeCount
+                store.writePreparedText(
                     otp.normalizedCode, expirationDate: item.clipboardExpiration(fullText: nil), toastMessage: nil
                 )
             } else {
                 try await store.writeClipboard(item, plainText: plainTextOnly, beforeWrite: {
                     try await validate()
                     try requireClipboardAccess(ids: [item.id])
-                    previousChange = UIPasteboard.general.changeCount
+                    previousChange = store.copyBoard.changeCount
                 })
             }
-            guard let previousChange, UIPasteboard.general.changeCount != previousChange else {
+            guard let previousChange, store.copyBoard.changeCount != previousChange else {
                 throw CopiedStackError.transport("Couldn’t confirm the clipboard write.")
             }
             #else
             throw CopiedStackError.transport("Clipboard staging requires iOS.")
             #endif
         }
+        guard !Task.isCancelled else { return }
         guard let staged = response?.staged else {
             warningHapticCount += 1
             return
@@ -1389,15 +1390,16 @@ struct CopiedStackView: View {
             }
             try await validate()
             try requireClipboardAccess(ids: ids.compactMap(UUID.init(uuidString:)))
-            let previousChange = UIPasteboard.general.changeCount
-            store.writeLocalText(text, expirationDate: expiration, toastMessage: nil)
-            guard UIPasteboard.general.changeCount != previousChange else {
+            let previousChange = store.copyBoard.changeCount
+            store.writePreparedText(text, expirationDate: expiration, toastMessage: nil)
+            guard store.copyBoard.changeCount != previousChange else {
                 throw CopiedStackError.transport("Couldn’t confirm the clipboard write.")
             }
             #else
             throw CopiedStackError.transport("Clipboard staging requires iOS.")
             #endif
         }
+        guard !Task.isCancelled else { return }
         guard let response, response.joinedCount > 0 else {
             warningHapticCount += 1
             return

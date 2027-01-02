@@ -1849,7 +1849,7 @@ public final class QuickShelfController: ObservableObject {
     private var debounceTask: Task<Void, Never>?
     private var stateGeneration = 0
     private var changingSpace = false
-    private var copying = Set<String>()
+    private(set) var copying = Set<String>()
 
     public init(
         searchDebounceMilliseconds: UInt64 = 180,
@@ -2588,6 +2588,7 @@ public final class QuickShelfController: ObservableObject {
         guard let response = await copyClip(clip, mode: mode, promote: !burn && !clip.isAttachment, burnOtp: burn),
               !Task.isCancelled, isVisible(clip) else { return false }
         guard await write(response) else {
+            if Task.isCancelled { return false }
             errorMessage = "Could not write to the clipboard"
             return false
         }

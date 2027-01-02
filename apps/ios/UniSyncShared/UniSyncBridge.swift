@@ -344,6 +344,8 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
         return operation.withCString { op in
             arguments.withCString { args in take(c_workspace(op, args)) }
         }
+        #elseif UNISYNC_STORE_TESTS
+        return ClipboardFixture.request(operation, arguments)
         #else
         return unavailable
         #endif
@@ -395,6 +397,8 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     func itemText(_ id: UUID) -> String {
         #if UNISYNC_FFI_LINKED
         return id.uuidString.withCString { take(c_item_text($0)) }
+        #elseif UNISYNC_STORE_TESTS
+        return ClipboardFixture.request("text", id.uuidString)
         #else
         return unavailable
         #endif
@@ -421,6 +425,8 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func clipboardDownloadPolicy() -> String {
         #if UNISYNC_FFI_LINKED
         return take(c_get_clipboard_download_policy())
+        #elseif UNISYNC_STORE_TESTS
+        return ClipboardFixture.request("policy", "")
         #else
         return unavailable
         #endif
@@ -824,6 +830,8 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func consumeOtp(_ id: UUID, burn: Bool) -> String {
         #if UNISYNC_FFI_LINKED
         return id.uuidString.withCString { take(c_consume_otp($0, burn)) }
+        #elseif UNISYNC_STORE_TESTS
+        return ClipboardFixture.request(burn ? "burn" : "consume", id.uuidString)
         #else
         return unavailable
         #endif

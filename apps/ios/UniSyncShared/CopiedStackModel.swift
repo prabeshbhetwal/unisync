@@ -1399,6 +1399,8 @@ public final class CopiedStackController: ObservableObject {
             hasLoadedOnce = true
             lastError = nil
             return value
+        } catch is CancellationError where Task.isCancelled {
+            return nil
         } catch {
             guard current == generation else { return nil }
             if !CopiedStackError.from(error).isLocked,

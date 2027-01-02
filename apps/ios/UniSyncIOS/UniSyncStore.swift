@@ -227,6 +227,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     private var pairingOffer: UUID?
     private var pairingRequestTask: Task<Void, Never>?
     private var copyTask: Task<Void, Never>?
+    private var consumingCodes = Set<UUID>()
     /// Set while a copy the person asked for is still being prepared.
     private var userCopy: UUID?
     private var appActive = false
@@ -239,7 +240,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     private(set) var engineStartsForUITests = 0
     #endif
     private var ownPasteboardChange: Int? {
-        didSet { localClipboardChangedInstant = .now }
+        didSet { if userCopy != nil { localClipboardChangedInstant = .now } }
     }
     private var lastObservedPasteboardChangeCount: Int?
     private var localClipboardChangedInstant: ContinuousClock.Instant?
@@ -317,6 +318,32 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         syncingBatchTextRecipients.contains(Self.retryKey(batchID: batchID, peerID: peerID))
     }
 
+    #if UNISYNC_STORE_TESTS
+    let copyBoard = UIPasteboard.withUniqueName()
+    var pendingCopy: Task<Void, Never>? { copyTask }
+
+    func waitForRefresh() async {
+        await eventRefresh?.value
+        await refreshTask?.value
+    }
+
+    init() {
+        sharedDefaults = UserDefaults(suiteName: UUID().uuidString)!
+        localOnlyDeletes = false
+        automaticClipboardSync = true
+        autoAcceptTransfers = false
+        deviceName = "Fixture"
+        relayURL = ""
+        hasRelayToken = false
+        profileDirectory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        profileResolution = ProfileResolution(directory: profileDirectory, isSharedAppGroup: false, migratedFromLegacy: false)
+        appActive = true
+        nativeState = .ready
+        UniSyncIOSBridge.onEvent = { [weak self] in self?.receive($0) }
+    }
+    #else
+    var copyBoard: UIPasteboard { .general }
+
     init() {
         let defaults = UniSyncSharedContainer.sharedDefaults()
         UniSyncSharedContainer.migrateLegacyAutomaticClipboardSyncDefaultIfNeeded(shared: defaults)
@@ -361,6 +388,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         UniSyncIOSBridge.onEvent = { [weak self] in self?.receive($0) }
         nativeState = .suspended
     }
+
+    #endif
 
     private var historyQuery: ClipboardHistoryQuery {
         ClipboardHistoryQuery(
@@ -1204,7 +1233,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     private func observePasteboardRevisionOnForeground() {
         #if canImport(UIKit)
-        let current = UIPasteboard.general.changeCount
+        let current = copyBoard.changeCount
         if let previous = lastObservedPasteboardChangeCount,
            current != previous,
            current != ownPasteboardChange {
@@ -1501,7 +1530,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         if let last = lastAutoAppliedRemote, last.id == item.id,
            (item.copiedAt, item.copiedLogical) <= (last.copiedAt, last.logical) { return }
 
-        let currentCount = UIPasteboard.general.changeCount
+        let currentCount = copyBoard.changeCount
         if let observed = lastObservedPasteboardChangeCount,
            currentCount != observed,
            currentCount != ownPasteboardChange {
@@ -1521,7 +1550,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 guard self.canAutoApplyRemotePaste(generation: generation) else { return }
                 try await self.writeClipboard(item, plainText: false, canWriteText: {
                     guard self.canAutoApplyRemotePaste(generation: generation) else { return false }
-                    let unchanged = UIPasteboard.general.changeCount == currentCount
+                    let unchanged = self.copyBoard.changeCount == currentCount
                     if !unchanged { self.observePasteboardRevisionOnForeground() }
                     return unchanged
                 })
@@ -1639,7 +1668,6 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         case .remotePaste(let id):
             lastSyncActivity = .now
             if appActive {
-                automaticPasteGeneration += 1
                 pendingArrival = RemoteArrival(
                     id: id,
                     automaticPasteGeneration: automaticClipboardSync ? automaticPasteGeneration : nil,
@@ -2050,20 +2078,32 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    func copyDerivedText(_ value: String, from item: PasteItem, toast: String) {
-        startCopy { store, _ in try await store.writeDerived(value, from: item, toast: toast) }
+    func copyDerivedText(
+        _ value: String, from item: PasteItem, toast: String, promote: Bool = true,
+        onFailure: (() -> Void)? = nil
+    ) {
+        startCopy { store, _ in
+            do { try await store.writeDerived(value, from: item, toast: toast, promote: promote) }
+            catch {
+                guard !Task.isCancelled else { return }
+                guard let onFailure else { throw error }
+                onFailure()
+            }
+        }
     }
 
-    private func writeDerived(_ value: String, from item: PasteItem, toast: String) async throws {
+    private func writeDerived(_ value: String, from item: PasteItem, toast: String, promote: Bool = true) async throws {
         let expiration = try await clipboardExpiration(of: item)
         try await requireVisible(item.id)
         // A newer copy cancels this one, even when this one finishes loading later.
         try Task.checkCancellation()
-        writeLocalText(value, expirationDate: expiration, toastMessage: toast, promoteItemID: item.id)
+        guard writePreparedText(value, expirationDate: expiration, toastMessage: toast, promoteItemID: promote ? item.id : nil) else {
+            throw ClipboardCopy.Failure.unconfirmedWrite
+        }
     }
 
     /// Runs the copy the person asked for last. Starting another one cancels it.
-    private func startCopy(_ work: @escaping @MainActor (_ store: UniSyncStore, _ copy: UUID) async throws -> Void) {
+    func startCopy(_ work: @escaping @MainActor (_ store: UniSyncStore, _ copy: UUID) async throws -> Void) {
         automaticPasteGeneration += 1
         copyTask?.cancel()
         let copy = UUID()
@@ -2072,6 +2112,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             guard let self else { return }
             defer { if self.userCopy == copy { self.userCopy = nil } }
             do {
+                try Task.checkCancellation()
                 try await work(self, copy)
             } catch is CancellationError {
                 return
@@ -2112,6 +2153,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     private func copyCode(_ item: PasteItem, burn: Bool) {
         #if canImport(UIKit)
+        guard !consumingCodes.contains(item.id) else { return }
         startCopy { store, _ in
             try await store.writeCode(item)
             store.hapticSuccessCount += 1
@@ -2131,7 +2173,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     private func consumeCopiedCode(_ item: PasteItem, burn: Bool) async throws -> Bool {
         let deleted: Bool
         if nativeMode {
-            defer { refresh() }
+            consumingCodes.insert(item.id)
+            defer {
+                consumingCodes.remove(item.id)
+                refresh()
+            }
             let result: NativeOtpConsumeResult = try await NativeCalls.run {
                 try Self.decode(UniSyncIOSBridge.shared.consumeOtp(item.id, burn: burn))
             }
@@ -2686,6 +2732,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     /// never mistakes its own write for an external local copy or echo.
     func writeInboxClipboard(_ data: Data, typeIdentifier: String, sensitive: Bool) {
         #if canImport(UIKit)
+        automaticPasteGeneration += 1
         copyTask?.cancel()
         let board = UIPasteboard.general
         var values: [String: Any] = [typeIdentifier: data, ClipboardProvider.origin: Data([1])]
@@ -2702,17 +2749,22 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         #endif
     }
 
-    func writeLocalText(
+    func writeLocalText(_ value: String, expirationDate: Date?, toastMessage: String) {
+        automaticPasteGeneration += 1
+        copyTask?.cancel()
+        writePreparedText(value, expirationDate: expirationDate, toastMessage: toastMessage)
+    }
+
+    @discardableResult
+    func writePreparedText(
         _ value: String,
         html: String? = nil,
         expirationDate: Date? = nil,
         toastMessage: String? = "Copied",
         promoteItemID: UUID? = nil
-    ) {
+    ) -> Bool {
         #if canImport(UIKit)
-        // The newest copy wins over one that is still loading.
-        copyTask?.cancel()
-        guard setLocalText(value, html: html, expirationDate: expirationDate) else { return }
+        guard !Task.isCancelled, setLocalText(value, html: html, expirationDate: expirationDate) else { return false }
         hapticSuccessCount += 1
         if let toastMessage {
             showToast(toastMessage, symbol: "doc.on.doc.fill", kind: .success)
@@ -2722,6 +2774,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 await self?.promoteRecopiedItem(promoteItemID)
             }
         }
+        return true
+        #else
+        return false
         #endif
     }
 
@@ -2772,7 +2827,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     #if canImport(UIKit)
     private func setLocalText(_ value: String, html: String? = nil, expirationDate: Date?) -> Bool {
-        let pasteboard = UIPasteboard.general
+        let pasteboard = copyBoard
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
         options[.expirationDate] = expirationDate
         var values: [String: Any] = [UTType.utf8PlainText.identifier: value, ClipboardProvider.origin: Data([1])]
@@ -2786,8 +2841,13 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     private func writeCode(_ item: PasteItem) async throws {
-        try await ClipboardCopy.writeCode(item, requireVisible: requireVisible) { code, expiry in
-            setLocalText(code, expirationDate: expiry)
+        do {
+            try await ClipboardCopy.writeCode(item, requireVisible: requireVisible) { code, expiry in
+                setLocalText(code, expirationDate: expiry)
+            }
+        } catch {
+            if !Task.isCancelled { refresh() }
+            throw error
         }
     }
 
@@ -2849,7 +2909,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         guard userCopy == copy else { throw CancellationError() }
         let expiration = expirations.compactMap { $0 }.min()
         if let expiration, expiration <= Date() { throw ClipboardCopy.Failure.unavailableCode }
-        let pasteboard = UIPasteboard.general
+        let pasteboard = copyBoard
         let before = pasteboard.changeCount
         if onlyText {
             var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
@@ -2880,7 +2940,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         beforeWrite: @MainActor () async throws -> Void = {}
     ) async throws {
         try await requireVisible(item.id)
-        let pasteboard = UIPasteboard.general
+        let pasteboard = copyBoard
         let expiration = item.clipboardExpiration(fullText: nil)
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
         options[.expirationDate] = expiration
