@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
-import { api, getDeviceTintSlot } from "./api";
+import { api, DEVICE_TINTS, getDeviceTintSlot } from "./api";
 import { AppearanceControls } from "./appearance";
 import { Brand } from "./brand";
 import { copyValue, formatSize, platformName, presenceDetail, timeAgo, Transport } from "./clips";
@@ -43,7 +43,7 @@ import {
   WifiIcon,
 } from "./icons";
 import { VerificationMotif } from "./motif";
-import { OtpSettingsSection } from "./OtpSettingsSection";
+import { BrowserExtensionCard, OtpSettingsSection } from "./OtpSettingsSection";
 import { PastePermissionRow } from "./PastePermission";
 import { RemotePhoneControlsCard } from "./RemotePhoneControlsCard";
 import { resolveDeviceTintColor } from "./ShelfPopover";
@@ -466,6 +466,7 @@ export function JoinReview({ details, address, joining, onBack, onJoin }: {
 }
 
 type JoinInput = { mode: "pin"; address: string; pin: string } | { mode: "qr"; uri: string };
+const pairingTabs = ["radar", "offer", "join"] as const;
 
 export function PairDeviceModal({
   open: isOpen,
@@ -487,6 +488,7 @@ export function PairDeviceModal({
   notify: Notify;
 }) {
   const [tab, setTab] = useState<"radar" | "offer" | "join">("radar");
+  const pairingId = useId();
   const [offerMode, setOfferMode] = useState<"QrSecret" | "Pin6">("Pin6");
   const [offer, setOffer] = useState<PairingOfferDto | null>(null);
   const [qrUrl, setQrUrl] = useState("");
@@ -636,20 +638,68 @@ export function PairDeviceModal({
           </button>
         </div>
 
-        <div className="seg" style={{ alignSelf: "flex-start" }} role="tablist">
-          <button type="button" className={tab === "radar" ? "on" : ""} onClick={() => setTab("radar")}>
+        <div
+          className="seg"
+          style={{ alignSelf: "flex-start" }}
+          role="tablist"
+          aria-label="Pairing method"
+          onKeyDown={e => {
+            if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            const idx = pairingTabs.indexOf(tab);
+            let nextIdx = -1;
+            if (e.key === "ArrowRight") nextIdx = (idx + 1) % pairingTabs.length;
+            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + pairingTabs.length) % pairingTabs.length;
+            else if (e.key === "Home") nextIdx = 0;
+            else if (e.key === "End") nextIdx = pairingTabs.length - 1;
+            if (nextIdx === -1) return;
+            e.preventDefault();
+            setTab(pairingTabs[nextIdx]);
+            e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIdx]?.focus();
+          }}
+        >
+          <button
+            type="button"
+            id={`${pairingId}-tab-radar`}
+            role="tab"
+            aria-selected={tab === "radar"}
+            aria-controls={`${pairingId}-panel-radar`}
+            tabIndex={tab === "radar" ? 0 : -1}
+            className={tab === "radar" ? "on" : ""}
+            onClick={() => setTab("radar")}
+          >
             Nearby ({unpairedNearby.length})
           </button>
-          <button type="button" className={tab === "offer" ? "on" : ""} onClick={() => setTab("offer")}>
+          <button
+            type="button"
+            id={`${pairingId}-tab-offer`}
+            role="tab"
+            aria-selected={tab === "offer"}
+            aria-controls={`${pairingId}-panel-offer`}
+            tabIndex={tab === "offer" ? 0 : -1}
+            className={tab === "offer" ? "on" : ""}
+            onClick={() => setTab("offer")}
+          >
             Show PIN / QR
           </button>
-          <button type="button" className={tab === "join" ? "on" : ""} onClick={() => setTab("join")}>
+          <button
+            type="button"
+            id={`${pairingId}-tab-join`}
+            role="tab"
+            aria-selected={tab === "join"}
+            aria-controls={`${pairingId}-panel-join`}
+            tabIndex={tab === "join" ? 0 : -1}
+            className={tab === "join" ? "on" : ""}
+            onClick={() => setTab("join")}
+          >
             Enter PIN / Link
           </button>
         </div>
 
+        {pairingTabs.filter(id => id !== tab).map(id => (
+          <div key={id} role="tabpanel" id={`${pairingId}-panel-${id}`} aria-labelledby={`${pairingId}-tab-${id}`} hidden />
+        ))}
         {tab === "radar" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div role="tabpanel" id={`${pairingId}-panel-radar`} aria-labelledby={`${pairingId}-tab-radar`} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span className="caps">Personal pairing shares clipboard history, including past items.</span>
               <button
@@ -708,6 +758,7 @@ export function PairDeviceModal({
                         setAddr(peer.addr);
                         setJoinMode("pin");
                         setTab("join");
+                        document.getElementById(`${pairingId}-tab-join`)?.focus();
                       }
                     }}
                   >
@@ -720,7 +771,7 @@ export function PairDeviceModal({
         )}
 
         {tab === "offer" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+          <div role="tabpanel" id={`${pairingId}-panel-offer`} aria-labelledby={`${pairingId}-tab-offer`} style={{ display: "flex", flexDirection: "column", gap: 9 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <div className="seg">
                 <button type="button" className={offerMode === "Pin6" ? "on" : ""} onClick={() => setOfferMode("Pin6")}>
@@ -802,12 +853,12 @@ export function PairDeviceModal({
           </div>
         )}
 
-        {tab === "join" && review && (
-          <JoinReview details={review.details} address={review.input.mode === "pin" ? review.input.address : undefined} joining={joining}
-            onBack={() => setReview(null)} onJoin={() => void handleJoinSubmit(review)} />
-        )}
-
-        {tab === "join" && !review && (
+        {tab === "join" && (
+          <div role="tabpanel" id={`${pairingId}-panel-join`} aria-labelledby={`${pairingId}-tab-join`}>
+          {review ? (
+            <JoinReview details={review.details} address={review.input.mode === "pin" ? review.input.address : undefined} joining={joining}
+              onBack={() => setReview(null)} onJoin={() => void handleJoinSubmit(review)} />
+          ) : (
           <form
             style={{ display: "flex", flexDirection: "column", gap: 9 }}
             onSubmit={e => {
@@ -857,6 +908,8 @@ export function PairDeviceModal({
               Continue <ArrowRightIcon size={12} />
             </button>
           </form>
+          )}
+          </div>
         )}
 
         <div className="ws-settings-divider" />
@@ -996,6 +1049,32 @@ export function SettingsModal({
   const [relayToken, setRelayToken] = useState("");
   const [refreshingPlugins, setRefreshingPlugins] = useState(false);
   const [capturingNow, setCapturingNow] = useState(false);
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
+  const [deviceAliasDraft, setDeviceAliasDraft] = useState("");
+  const [devicePrefsById, setDevicePrefsById] = useState<Record<string, { display_name: string; color_slot: number }>>({});
+
+  const refreshDevicePrefs = useCallback(() => {
+    void api.getShelfTabState("both").then(
+      state => {
+        if (!state) return;
+        const map: Record<string, { display_name: string; color_slot: number }> = {};
+        for (const list of [state.devices, state.zero_clip_devices, state.archived_devices]) {
+          if (!Array.isArray(list)) continue;
+          for (const d of list) {
+            map[d.device_id] = { display_name: d.display_name, color_slot: d.color_slot };
+          }
+        }
+        setDevicePrefsById(map);
+      },
+      () => {},
+    );
+  }, []);
+
+  useEffect(() => {
+    if (isOpen && tab === "transfers") {
+      refreshDevicePrefs();
+    }
+  }, [isOpen, tab, refreshDevicePrefs]);
 
   // Hotkey Recorder & Save State
   const [recordingField, setRecordingField] = useState<ShortcutField | null>(null);
@@ -1476,11 +1555,11 @@ export function SettingsModal({
   // The words after each name are what people look for there, so the search box finds them. A test checks that every setting's own name is here.
   const navItems: readonly { id: SettingsTabId; label: string; words: string; Icon: typeof SettingsIcon }[] = [
     { id: "general", label: "General", words: "name this device open at login start appearance theme dark light accent color density text size history and storage keep images and files days storage limit mb clear delete everything that isn’t pinned unpinned list", Icon: SettingsIcon },
-    { id: "transfers", label: "Devices and transfers", words: "your devices pair phone remove send files to your devices folder save incoming files without asking relay address access token phone controls control this computer from your phone", Icon: UsersGroupIcon },
+    { id: "transfers", label: "Devices and transfers", words: "your devices pair phone remove alias rename color browser extension connect browsers send files to your devices folder save incoming files without asking relay address access token phone controls control this computer from your phone", Icon: UsersGroupIcon },
     { id: "clipboard", label: "Clipboard and privacy", words: "history and sync save clipboard history sync the clipboard with your devices save the clipboard now download limit the size attachments privacy and ignored apps passwords notify when clips arrive show link titles delete only on this device save copies when the app is unknown clips from your other devices", Icon: ClipboardIcon },
     { id: "hotkeys", label: "Shortcuts", words: "keyboard keys hotkeys your shortcut sets copied stack quick shelf paste queue pasting from the quick windows paste with 1–9 alone standard set keep plain-text paste copied stack only open the main window ctrl+v moves to the next queued clip accessibility permission allow automatic paste on mac automatic paste is allowed", Icon: KeyboardIcon },
     { id: "spaces", label: "Personal and Work", words: "use separate personal and work spaces work safe what each device receives sort clips automatically rules routing website app", Icon: LayersIcon },
-    { id: "otp", label: "Verification codes", words: "otp 2fa sms messages find verification codes auto-copy incoming codes clear the clipboard when a code expires delete codes after pasting hide codes until you show them keep codes for browser extension your own rules codes from email imap codes from windows macos mac messages desktop linux notifications", Icon: ShieldKeyholeIcon },
+    { id: "otp", label: "Verification codes", words: "otp 2fa sms messages find verification codes auto-copy incoming codes clear the clipboard when a code expires delete codes after pasting hide codes until you show them keep codes for your own rules codes from email imap codes from windows macos mac messages desktop linux notifications", Icon: ShieldKeyholeIcon },
     { id: "updates", label: "Updates and backup", words: "software updates version automatically check for updates install encrypted backup export import passphrase license unisync", Icon: SparklesIcon },
     { id: "developer", label: "AI tools and plugins", words: "ai tools run the mcp server token claude developer plugins", Icon: TerminalIcon },
   ];
@@ -1638,7 +1717,7 @@ export function SettingsModal({
                   <label className="setting-row">
                     <span className="setting-label">
                       <span>Use separate spaces</span>
-                      <small>Keeps work clips apart from personal ones. {OS === "mac" ? "Press ⌘1, ⌘2 or ⌘3 to switch." : `Press ${formatShortcut("CmdOrCtrl+`", OS)} to switch.`}</small>
+                      <small>Keeps work clips apart from personal ones. {OS === "mac" ? `Press ⌘1, ⌘2 or ⌘3 in the main window, or ${formatShortcut("Ctrl+`", OS)} in quick windows.` : `Press ${formatShortcut("Ctrl+`", OS)} to switch.`}</small>
                     </span>
                     <input
                       className="switch"
@@ -2016,7 +2095,7 @@ export function SettingsModal({
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+S", OS)}</span> Send to a team</div>
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+E", OS)} / {formatShortcut("CmdOrCtrl+Shift+E", OS)}</span> Add to the queue / queue the selection</div>
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+S", OS)}</span> Reverse the queue order</div>
-                    <div><span className="kbd">{OS === "mac" ? "⌘1 / ⌘2 / ⌘3" : formatShortcut("CmdOrCtrl+`", OS)}</span> Switch space</div>
+                    <div><span className="kbd">{OS === "mac" ? `⌘1 / ⌘2 / ⌘3 · ${formatShortcut("Ctrl+`", OS)}` : formatShortcut("Ctrl+`", OS)}</span> Switch space</div>
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+I", OS)}</span> Open or close Team Inbox</div>
                     <div><span className="kbd">{formatShortcut("CmdOrCtrl+Shift+H", OS)}</span> Hide or show clip content</div>
                   </div>
@@ -2288,37 +2367,150 @@ export function SettingsModal({
                   <div className="dev-list" style={{ maxHeight: 290 }}>
                     {sortCirclePeers(status.peers).map(peer => {
                       const summary = peerPresenceSummary(peer);
-                      const slot = getDeviceTintSlot(peer.device_id, undefined, peer.color_slot);
+                      const savedPref = devicePrefsById[peer.device_id];
+                      const displayedName = savedPref?.display_name || peer.device_name;
+                      const slot = getDeviceTintSlot(peer.device_id, undefined, savedPref?.color_slot ?? peer.color_slot);
                       const tint = resolveDeviceTintColor(slot);
+                      const isEditing = editingDeviceId === peer.device_id;
                       return (
-                        <div className="dev-row" key={peer.device_id}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                            <PlatformIcon platform={peer.platform} size={15} color={tint} active={peer.connected || peer.is_self} />
-                            <span className={`dot ${summary.online ? "" : "off"}`} />
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 12, fontWeight: 600 }} className="trunc">{peer.device_name}</div>
-                              <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>{summary.detail}</div>
+                        <div key={peer.device_id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div className="dev-row">
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                              <PlatformIcon platform={peer.platform} size={15} color={tint} active={peer.connected || peer.is_self} />
+                              <span className={`dot ${summary.online ? "" : "off"}`} aria-hidden="true" />
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12, fontWeight: 600 }} className="trunc">{displayedName}</div>
+                                <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>{summary.detail}</div>
+                              </div>
                             </div>
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                            {!peer.is_self && <Transport peer={peer} showTier />}
-                            {!peer.is_self && (
+                            <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                              {!peer.is_self && <Transport peer={peer} showTier />}
                               <button
                                 type="button"
-                                className="btn xs icon-only"
-                                title={`Remove ${peer.device_name}`}
-                                aria-label={`Remove ${peer.device_name}`}
-                                onClick={() => setRevokePeer(peer)}
+                                className={`btn xs ${isEditing ? "accent" : ""}`}
+                                aria-expanded={isEditing}
+                                aria-label={`Customize ${displayedName}`}
+                                onClick={() => {
+                                  if (isEditing) {
+                                    setEditingDeviceId(null);
+                                  } else {
+                                    setEditingDeviceId(peer.device_id);
+                                    setDeviceAliasDraft(displayedName);
+                                  }
+                                }}
                               >
-                                <TrashIcon size={11} />
+                                {isEditing ? "Done" : "Customize"}
                               </button>
-                            )}
+                              {!peer.is_self && (
+                                <button
+                                  type="button"
+                                  className="btn xs icon-only"
+                                  title={`Remove ${displayedName}`}
+                                  aria-label={`Remove ${displayedName}`}
+                                  onClick={() => setRevokePeer(peer)}
+                                >
+                                  <TrashIcon size={11} />
+                                </button>
+                              )}
+                            </div>
                           </div>
+                          {isEditing && (
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                                padding: "8px 10px",
+                                borderRadius: 10,
+                                background: "var(--surface-well)",
+                                border: "1px solid var(--rim-lo)",
+                              }}
+                            >
+                              <form
+                                style={{ display: "flex", gap: 6, alignItems: "center" }}
+                                onSubmit={e => {
+                                  e.preventDefault();
+                                  const nextName = deviceAliasDraft.trim();
+                                  if (!nextName) return;
+                                  void run(
+                                    async () => {
+                                      if (peer.is_self) {
+                                        await api.setDeviceName(nextName);
+                                      } else {
+                                        await api.setDeviceTabPref({
+                                          device_id: peer.device_id,
+                                          local_alias: nextName,
+                                        });
+                                      }
+                                      setDevicePrefsById(prev => ({
+                                        ...prev,
+                                        [peer.device_id]: {
+                                          display_name: nextName,
+                                          color_slot: prev[peer.device_id]?.color_slot ?? slot,
+                                        },
+                                      }));
+                                      refreshDevicePrefs();
+                                    },
+                                    `Renamed to ${nextName}`,
+                                  );
+                                }}
+                              >
+                                <input
+                                  style={{ flex: 1, minWidth: 0 }}
+                                  value={deviceAliasDraft}
+                                  maxLength={64}
+                                  onChange={e => setDeviceAliasDraft(e.target.value)}
+                                  placeholder={peer.is_self ? "Device name" : "Alias for this device"}
+                                  aria-label={peer.is_self ? "Device name" : `Alias for ${displayedName}`}
+                                />
+                                <button type="submit" className="btn xs pri" disabled={!deviceAliasDraft.trim()}>
+                                  Save name
+                                </button>
+                              </form>
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                <span className="caps">Color</span>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }} role="group" aria-label={`Color for ${displayedName}`}>
+                                  {DEVICE_TINTS.map(t => (
+                                    <button
+                                      key={t.slot}
+                                      type="button"
+                                      title={t.name}
+                                      aria-label={`Use ${t.name} for ${displayedName}`}
+                                      className={`tint-choice${slot === t.slot ? " on" : ""}`}
+                                      aria-pressed={slot === t.slot}
+                                      style={{ color: resolveDeviceTintColor(t.slot) }}
+                                      onClick={() =>
+                                        void run(
+                                          async () => {
+                                            await api.setDeviceTabPref({
+                                              device_id: peer.device_id,
+                                              color_slot: t.slot,
+                                            });
+                                            setDevicePrefsById(prev => ({
+                                              ...prev,
+                                              [peer.device_id]: {
+                                                display_name: prev[peer.device_id]?.display_name ?? displayedName,
+                                                color_slot: t.slot,
+                                              },
+                                            }));
+                                            refreshDevicePrefs();
+                                          },
+                                          `Updated color for ${displayedName}`,
+                                        )
+                                      }
+                                    />
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
                   </div>
                 </div>
+
+                <BrowserExtensionCard run={run} notify={notify} />
 
                 <RemotePhoneControlsCard
                   personalPeers={status.peers}
@@ -2372,8 +2564,9 @@ export function SettingsModal({
                               );
                             }}
                           >
-                            <span className={`dot ${peer.connected ? "" : "off"}`} />
-                            {peer.device_name}
+                            <span className={`dot ${peer.connected ? "" : "off"}`} aria-hidden="true" />
+                            <span>{peer.device_name}</span>
+                            {!peer.connected && <span style={{ color: "var(--ink-3)" }}> (offline)</span>}
                           </button>
                         );
                       })}

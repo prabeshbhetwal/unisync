@@ -981,8 +981,8 @@ function VisibleCopiedStack({
         return;
       }
 
-      // CD-18: ⌘` / Ctrl+` Cross-Space Peek
-      if ((mod || e.ctrlKey) && (e.key === "`" || e.code === "Backquote")) {
+      // CD-18: Ctrl+` Cross-Space Peek (never hijack macOS ⌘` window cycling)
+      if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
         e.preventDefault();
         if (spacesEnabled && !workSafe) {
           setPeekOtherSpace((v) => !v);

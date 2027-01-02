@@ -691,7 +691,7 @@ describe("Trusted Phone Controls (Opt-In) UI", () => {
     };
     await click("MacBook Pro");
     expect([...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "MacBook Pro")?.className).not.toContain("accent");
-    await click("MacBook Pro"); await click("Pixel 9 Pro");
+    await click("MacBook Pro"); await click("Pixel 9 Pro (offline)");
     await click("Add files…"); await click("Add folder…");
     const note = document.querySelector<HTMLInputElement>('input[placeholder="Add a note (optional)"]')!;
     await act(async () => {

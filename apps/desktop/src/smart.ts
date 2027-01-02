@@ -28,7 +28,7 @@ export interface SmartViewDef {
 export const SMART_VIEWS: readonly SmartViewDef[] = [
   {
     id: "codes",
-    name: "Codes (OTP)",
+    name: "Verification codes",
     shortName: "Codes",
     description: "Verification codes from your linked devices.",
     emptyHint: "Verification codes captured from SMS, notifications, email, or clipboard appear here and expire automatically.",

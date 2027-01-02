@@ -1594,8 +1594,8 @@ function VisibleQuickShelf({
         return;
       }
 
-      // CD-18: ⌘` / Ctrl+` Space flip
-      if ((mod || e.ctrlKey) && (e.key === "`" || e.code === "Backquote")) {
+      // CD-18: Ctrl+` Space flip (never hijack macOS ⌘` window cycling)
+      if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
         e.preventDefault();
         cycleSpace();
         return;
@@ -1980,14 +1980,15 @@ function VisibleQuickShelf({
   const handleDeviceContextMenu = (e: ReactMouseEvent<HTMLButtonElement>, dev: DeviceTabDto) => {
     e.preventDefault();
     e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
     setClipCtxMenu(null);
     setTeamCtxMenu(null);
     setOverflowOpen(false);
     setTypeMenuOpen(false);
     setCtxMenu({
       device: dev,
-      x: e.clientX,
-      y: e.clientY,
+      x: rect.width > 0 ? Math.round(rect.left) : e.clientX,
+      y: rect.height > 0 ? Math.round(rect.bottom + 4) : e.clientY,
       renaming: false,
       renameDraft: dev.display_name,
     });
@@ -2300,9 +2301,15 @@ function VisibleQuickShelf({
           className="dropdown-menu"
           style={{
             position: "fixed",
-            // The window ends at the shelf, so the menu always opens inside it.
-            left: `clamp(8px, ${ctxMenu.x}px, calc(100vw - 236px))`,
-            top: 8,
+            // Anchor to the clicked device tab while keeping the menu inside the shelf window.
+            left: Math.max(8, Math.min(ctxMenu.x, Math.max(8, viewportW - 236))),
+            top: Math.max(
+              8,
+              Math.min(
+                ctxMenu.y,
+                Math.max(8, (typeof window !== "undefined" ? window.innerHeight : 320) - 180),
+              ),
+            ),
             maxHeight: "calc(100vh - 16px)",
             overflowY: "auto",
             zIndex: 80,
@@ -2469,7 +2476,7 @@ function VisibleQuickShelf({
                 title={
                   workSafe
                     ? "Work Safe is on, so Personal clips are hidden"
-                    : `Switch between Work, Personal and Both (${formatShortcut("Mod+`", os)})`
+                    : `Switch between Work, Personal and Both (${formatShortcut("Ctrl+`", os)})`
                 }
                 onClick={cycleSpace}
               >
@@ -2823,8 +2830,7 @@ function VisibleQuickShelf({
                       <span className="trunc">{bundle.sender_display_name}</span>
                       <button
                         type="button"
-                        className="btn xs cyan"
-                        style={{ height: 18, fontSize: 12, padding: "0 5px" }}
+                        className="btn xs cyan qs-team-save-btn"
                         disabled={isShieldedPreview || Boolean(item.promoted_paste_id)}
                         onClick={(e) => {
                           if (isMacCtrlContextClick(e, isMac)) {
@@ -2957,11 +2963,10 @@ function VisibleQuickShelf({
                       </span>
                     </div>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 9, flexShrink: 0 }}>
                       <button
                         type="button"
-                        className="btn xs icon-only"
-                        style={{ width: 18, height: 18, border: "none", color: "var(--ink-3)" }}
+                        className="btn xs icon-only qs-preview-btn"
                         title="Quick Look (Space)"
                         aria-label="Preview"
                         onClick={(e) => {

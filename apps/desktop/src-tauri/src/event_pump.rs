@@ -236,9 +236,9 @@ pub(crate) fn format_tray_with_attention(
     let mut parts: Vec<String> = Vec::with_capacity(4);
     if attention.active_otp_count > 0 {
         parts.push(if attention.active_otp_count == 1 {
-            "1 OTP".to_string()
+            "1 code".to_string()
         } else {
-            format!("{} OTPs", attention.active_otp_count)
+            format!("{} codes", attention.active_otp_count)
         });
     }
     if attention.pending_team_offers > 0 {
@@ -1684,11 +1684,11 @@ mod tests {
         );
         assert_eq!(
             lbl,
-            "Connected · 1 peer online · 1 OTP · 2 team offers · 1 transfer"
+            "Connected · 1 peer online · 1 code · 2 team offers · 1 transfer"
         );
         assert_eq!(
             tip,
-            "UniSync — 1 peer online · 1 OTP · 2 team offers · 1 transfer"
+            "UniSync — 1 peer online · 1 code · 2 team offers · 1 transfer"
         );
 
         let pairing = TrayAttentionSnapshot {
@@ -1704,8 +1704,8 @@ mod tests {
             "UniSync — Listening".into(),
             &pairing,
         );
-        assert_eq!(p_lbl, "Pairing request from PraBookPro · 1 OTP");
-        assert_eq!(p_tip, "UniSync — Pairing request from PraBookPro · 1 OTP");
+        assert_eq!(p_lbl, "Pairing request from PraBookPro · 1 code");
+        assert_eq!(p_tip, "UniSync — Pairing request from PraBookPro · 1 code");
     }
 
     #[test]
@@ -2183,7 +2183,7 @@ mod tests {
             "UniSync — 1 peer online".into(),
             &attention,
         );
-        assert!(tip.contains("1 OTP"), "tooltip must mention active OTP: {tip}");
+        assert!(tip.contains("1 code"), "tooltip must mention active verification code: {tip}");
         assert!(
             tip.contains("1 team offer"),
             "tooltip must mention pending team offer: {tip}"
