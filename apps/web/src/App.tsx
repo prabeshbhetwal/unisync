@@ -1121,12 +1121,15 @@ export default function App() {
     notify("Marked as not a code");
   }
   async function deleteAllSavedClips() {
-    const ids = items.filter((i) => !isExample(i)).map((i) => i.id);
+    const ids = items.filter((i) => !isExample(i) && !i.removedUntil).map((i) => i.id);
     if (!ids.length) return;
     await transaction(async (latest) => {
-      const targetIds = latest.filter((i) => !isExample(i)).map((i) => i.id);
+      const targetIds = latest
+        .filter((i) => !isExample(i) && !i.removedUntil)
+        .map((i) => i.id);
       if (targetIds.length) await purge(targetIds);
-      return latest.filter(isExample);
+      const purged = new Set(targetIds);
+      return latest.filter((i) => !purged.has(i.id));
     });
     setExpandedId("");
     setReceiptOpenId("");
@@ -1469,9 +1472,15 @@ export default function App() {
       ? `${relayProblem} Retrying automatically.`
       : `Connected to ${session.base}. Uploaded clips reach only browsers using the same ID and key.`;
 
+  useEffect(() => {
+    if (filter === "codes" && filterCounts.codes === 0) {
+      setFilter("all");
+    }
+  }, [filter, filterCounts.codes]);
+
   const availableFilters = useMemo(
-    () => contentFilters.filter(([id]) => id !== "codes" || filterCounts.codes > 0 || filter === "codes"),
-    [filterCounts.codes, filter],
+    () => contentFilters.filter(([id]) => id !== "codes" || filterCounts.codes > 0),
+    [filterCounts.codes],
   );
   const filterLimit = fullFilters ? availableFilters.length : narrow ? 2 : 4;
   const primaryChips = availableFilters.slice(0, filterLimit);
@@ -1619,18 +1628,18 @@ export default function App() {
         <div className="top-right">
           <button
             type="button"
-            className={"btn pill status-pill " + (session ? "em" : "") + (page === "relay" ? " on-nav" : "")}
-            title={statusDetail}
-            aria-label={statusDetail}
+            className={"btn pill status-pill hide-mobile " + (session ? "em" : "") + (page === "relay" ? " on-nav" : "")}
+            title={session ? statusDetail : "Open browser-to-browser relay (currently saving in this browser only)"}
+            aria-label={session ? statusDetail : "Relay — This browser"}
             aria-current={page === "relay" ? "page" : undefined}
             onClick={() => go(page === "relay" ? "history" : "relay")}
           >
             {session ? (
               <ShieldCheckIcon size={13} active />
             ) : (
-              <LockIcon size={12} />
+              <PlugIcon size={13} active={page === "relay"} />
             )}
-            <span className="hide-sm">{status}</span>
+            <span className="hide-sm">{session ? status : "Relay"}</span>
           </button>
 
           <button
@@ -2279,16 +2288,18 @@ export default function App() {
 
       <dialog
         ref={clearAllDialog}
+        aria-labelledby="clear-all-title"
         onCancel={(e) => {
           e.preventDefault();
           setConfirmClearAll(false);
         }}
       >
-        <h1>Delete all clips saved in this browser?</h1>
+        <h1 id="clear-all-title">Delete all clips saved in this browser?</h1>
         <p>
           This permanently deletes all {realClips.length} saved{" "}
           {realClips.length === 1 ? "clip" : "clips"} from this browser profile,
           including pinned clips.
+          {removed.length > 0 ? " Clips already waiting in Undo keep their timer." : ""}
         </p>
         <div className="actions">
           <button

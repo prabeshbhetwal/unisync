@@ -271,11 +271,6 @@ export function Inspector({
               <ClipView
                 item={item}
                 detail
-                onCopyOtp={async (clipItem) => {
-                  if (await copy(clipItem)) flashCopied("main");
-                }}
-                onBurnOtp={burnOtp}
-                onDismissOtp={dismissOtp}
                 onCopyValue={(val, label) =>
                   copyRawValue(val, label, "ent-" + val)
                 }

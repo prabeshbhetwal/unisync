@@ -205,10 +205,11 @@ export function RelayPanel({
               <button type="button" aria-pressed={mode === "join"} onClick={() => setMode("join")}>Paste a link</button>
             </div>
             {mode === "join" ? (
-              <label>
-                Setup link
+              <div className="relay-link-field">
+                <label htmlFor="relay-setup-link">Setup link</label>
                 <div className="relay-secret-row">
                   <input
+                    id="relay-setup-link"
                     type={showJoinLink ? "text" : "password"}
                     autoComplete="off"
                     value={joinLink}
@@ -220,7 +221,8 @@ export function RelayPanel({
                     type="button"
                     className="btn sm"
                     aria-pressed={showJoinLink}
-                    aria-label={showJoinLink ? "Hide setup link" : "Show setup link"}
+                    aria-controls="relay-setup-link"
+                    title={showJoinLink ? "Hide" : "Show"}
                     onClick={() => setShowJoinLink((v) => !v)}
                   >
                     {showJoinLink ? "Hide" : "Show"}
@@ -229,7 +231,7 @@ export function RelayPanel({
                 <span id="relay-link-help" className="field-help">
                   {joinLink && !parsedLink ? "Enter a complete UniSync setup link." : "Paste the setup link from your other browser."}
                 </span>
-              </label>
+              </div>
             ) : (
               <label>
                 Relay address

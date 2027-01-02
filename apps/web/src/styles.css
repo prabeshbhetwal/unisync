@@ -2879,6 +2879,16 @@ dialog::backdrop {
   align-items: center;
   margin-bottom: 12px;
 }
+.relay-link-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.relay-link-field > label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--us-ink-1);
+}
 .relay-secret-row {
   display: flex;
   align-items: center;
