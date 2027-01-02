@@ -9,7 +9,7 @@ import {
   parseJwtEntity,
 } from "./smart";
 import { formatColorModes, stripTrackingParams } from "./smart-actions";
-import { teamCopyLabel, teamTextIsCut } from "./team-inbox";
+import { teamCopyLabel, teamSavedLabel, teamTextIsCut } from "./team-inbox";
 import type {
   DetectedEntityDto,
   PasteItemDto,
@@ -1526,7 +1526,7 @@ export function buildTeamInboxContextMenuSections(
 
   primaryEntries.push({
     id: "team-save",
-    label: item.promoted_paste_id ? "Saved to My Clips" :
+    label: item.promoted_paste_id ? teamSavedLabel(item, Boolean(options.saveDestination)) :
       options.saveDestination ? `Save to ${options.saveDestination}` : "Save to My Clips",
     icon: item.promoted_paste_id ? "check" : "inbox",
     disabled: concealed || Boolean(item.promoted_paste_id),

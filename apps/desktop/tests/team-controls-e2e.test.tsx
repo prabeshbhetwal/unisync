@@ -390,9 +390,10 @@ test("Team Inbox says when text is cut short and copies all of it from the saved
 
 test("Team Inbox shows the chosen save destination and limits both save actions to Work in Work Safe", async () => {
   const cut = { ...teamItem, preview_text: "a".repeat(160), total_size_bytes: 500 };
-  const inbox = (workSafe: boolean) => <TeamInbox
-    bundles={[teamBundle(cut)]} spacesEnabled defaultPromoteSpace="work" workSafe={workSafe}
-    onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={mock()}
+  const notify = mock();
+  const inbox = (workSafe: boolean, item: object = cut) => <TeamInbox
+    bundles={[teamBundle(item)]} spacesEnabled defaultPromoteSpace="work" workSafe={workSafe}
+    onRefreshInbox={mock(async () => {})} onRefreshHistory={mock()} onBackToMyClips={mock()} notify={notify}
   />;
   await mount(inbox(false));
   const destination = document.querySelector("select")!;
@@ -401,6 +402,7 @@ test("Team Inbox shows the chosen save destination and limits both save actions 
   expect(button("Save to Personal and copy all")).toBeDefined();
   await click("Save to Personal");
   expect(calls).toContainEqual({ command: "promote_team_item", args: { teamItemId: "item", targetSpace: "personal" } });
+  expect(notify).toHaveBeenCalledWith("Saved to Personal");
 
   await mount(inbox(true));
   expect([...destination.options].map(option => option.value)).toEqual(["work"]);
@@ -410,6 +412,10 @@ test("Team Inbox shows the chosen save destination and limits both save actions 
     { command: "promote_team_item", args: { teamItemId: "item", targetSpace: "work" } },
     { command: "paste_item", args: { itemId: "saved-clip", plainTextOnly: false, autoPaste: false, promote: true } },
   ]);
+  expect(notify).toHaveBeenCalledWith("Saved to Work and copied", "From Alex");
+  await mount(inbox(false, { ...cut, promoted_paste_id: "saved-clip", promoted_space_id: "work" }));
+  expect(destination.value).toBe("personal");
+  expect(button("Saved to Work").disabled).toBe(true);
 });
 
 test("Team Inbox Save all promotes each item into Personal and preserves history on native failure", async () => {

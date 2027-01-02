@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
-import type { TeamInboxBundleDto, TeamInboxItemDto } from "./types";
+import type { SpaceId, TeamInboxBundleDto, TeamInboxItemDto } from "./types";
 
 /** Longest text the team summary carries. Anything longer arrives cut short. */
 const TEAM_PREVIEW_LIMIT = 160;
@@ -12,6 +12,15 @@ export function teamTextIsCut(item: TeamInboxItemDto): boolean {
   if (item.primary_type === "Image" || item.primary_type === "File" || item.primary_type === "Color") return false;
   if ([...item.preview_text].length < TEAM_PREVIEW_LIMIT) return false;
   return item.total_size_bytes !== new TextEncoder().encode(item.preview_text).length;
+}
+
+export function teamSpaceName(space: SpaceId) {
+  return space === "work" ? "Work" : "Personal";
+}
+
+export function teamSavedLabel(item: TeamInboxItemDto, spacesEnabled: boolean) {
+  if (!spacesEnabled) return "Saved to My Clips";
+  return item.promoted_space_id ? `Saved to ${teamSpaceName(item.promoted_space_id)}` : "Saved";
 }
 
 /** What the copy action does for this item, in the words shown on its button. */

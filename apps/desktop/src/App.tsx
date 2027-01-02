@@ -1703,6 +1703,25 @@ export default function App() {
     const bare = !event.metaKey && !event.ctrlKey && !event.altKey;
     const key = event.key.toLowerCase();
 
+    const filterMenu = moreFiltersMenu.current;
+    if (filterMenu) {
+      if (key === "escape") {
+        event.preventDefault();
+        setMoreFiltersOpen(false);
+        return;
+      }
+      if (["arrowdown", "arrowup", "home", "end"].includes(key)) {
+        event.preventDefault();
+        const items = Array.from(filterMenu.querySelectorAll("button"));
+        const index = items.findIndex(item => item === document.activeElement);
+        const next = key === "home" || (index < 0 && key === "arrowdown") ? 0 :
+          key === "end" || index < 0 ? items.length - 1 :
+          (index + (key === "arrowdown" ? 1 : -1) + items.length) % items.length;
+        items[next]?.focus();
+        return;
+      }
+    }
+
     // A shortcut runs once for each press. Text boxes still repeat their own editing keys.
     if ((mod || event.altKey) && isHeldAction(event, inInput)) {
       event.preventDefault();
@@ -2976,22 +2995,6 @@ export default function App() {
                         e.relatedTarget !== moreFiltersTrigger.current) {
                         setMoreFiltersOpen(false);
                       }
-                    }}
-                    onKeyDown={e => {
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setMoreFiltersOpen(false);
-                        return;
-                      }
-                      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const items = Array.from(e.currentTarget.querySelectorAll("button"));
-                      const index = items.findIndex(item => item === document.activeElement);
-                      const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 :
-                        (index + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-                      items[next]?.focus();
                     }}
                   >
                     {overflowChips.map(chip => (

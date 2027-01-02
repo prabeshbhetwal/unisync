@@ -306,6 +306,19 @@ test("More filter keys move menu focus without changing the selected clip", asyn
     await press("ArrowUp");
     expect(document.activeElement).toBe(items[0]);
     expect(selectedClip()).toBe(selected);
+
+    // Shift+Tab can put focus on the trigger while the menu stays open.
+    await act(async () => trigger.focus());
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    await press("ArrowDown");
+    expect(document.activeElement).toBe(items[0]);
+    expect(selectedClip()).toBe(selected);
+
+    // A nonfocusable gap can leave the open menu without a focused item.
+    await act(async () => { items[0].blur(); });
+    await press("ArrowUp");
+    expect(document.activeElement).toBe(items.at(-1));
+    expect(selectedClip()).toBe(selected);
     await press("Escape");
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(trigger);
@@ -345,6 +358,33 @@ test("bulk move offers only destinations that change the selected clips", async 
     expect(callsWithArgs.filter(call => call.command === "set_clip_space")).toEqual([
       { command: "set_clip_space", args: { itemId: "personal-one", spaceId: "work" } },
     ]);
+  } finally {
+    replies.search_items_page = previous.history;
+    replies.get_spaces_state = previous.spaces;
+  }
+});
+
+test("bulk move in Work Safe never offers Personal or a no-op move to Work", async () => {
+  const previous = { history: replies.search_items_page, spaces: replies.get_spaces_state };
+  replies.get_spaces_state = { enabled: true, active_scope: "work", work_safe: true, device_roles: {}, routing_rules: [] };
+  const items = [
+    { ...clip, id: "work-one", space_id: "work" },
+    { ...clip, id: "work-two", space_id: "work" },
+    { ...clip, id: "personal-bridge", space_id: "personal", is_bridged: true },
+  ];
+  replies.search_items_page = { items, next_cursor: null, has_more: false, total_count: items.length };
+  const bulkMoves = () => [...document.querySelectorAll<HTMLButtonElement>("button")]
+    .filter(button => button.classList.contains("sm") && button.textContent?.trim().startsWith("Move to "));
+  const select = async (id: string) => {
+    await act(async () => document.querySelector<HTMLButtonElement>(`#clip-${id} .row-chk`)!.click());
+  };
+  try {
+    await mount(<App />);
+    await select("work-one");
+    await select("work-two");
+    expect(bulkMoves()).toEqual([]);
+    await select("personal-bridge");
+    expect(bulkMoves().map(button => button.textContent?.trim())).toEqual(["Move to Work"]);
   } finally {
     replies.search_items_page = previous.history;
     replies.get_spaces_state = previous.spaces;
@@ -987,6 +1027,55 @@ test("a click or Enter on a shortened Team text saves nothing, and the named act
     await act(async () => { await Bun.sleep(5); });
     expect(calls.filter(call => ["promote_team_item", "paste_item"].includes(call))).toEqual(["promote_team_item", "paste_item"]);
   } finally {
+    delete replies.list_team_inbox;
+    delete replies.promote_team_item;
+  }
+});
+
+test("Quick Shelf shows the chosen team save space and keeps saved labels tied to the saved clip", async () => {
+  const previous = replies.get_spaces_state;
+  replies.get_spaces_state = { enabled: true, active_scope: "personal", work_safe: false, device_roles: {}, routing_rules: [] };
+  const teamItem = { primary_type: "Text", preview_text: "Relayed text", received_at_ms: Date.now(), total_size_bytes: 12 };
+  replies.list_team_inbox = [{
+    team_circle_id: teamA.team_circle_id, team_circle_name: "Alpha", dispatch_id: "received", sender_display_name: "Ana",
+    items: [
+      { ...teamItem, team_item_id: "saved", promoted_paste_id: "personal-clip", promoted_space_id: "personal" },
+      { ...teamItem, team_item_id: "short" },
+      { ...teamItem, team_item_id: "long", preview_text: "a".repeat(160), total_size_bytes: 900 },
+    ],
+  }];
+  replies.promote_team_item = "workspace-clip";
+  try {
+    await openOverlay("shelf");
+    await act(async () => document.querySelector<HTMLButtonElement>(".qs-space-btn.personal")!.click());
+    expect(document.querySelector(".qs-space-btn.both")).not.toBeNull();
+    await act(async () => document.querySelector<HTMLButtonElement>(".team-tab")!.click());
+    const destination = document.querySelector<HTMLSelectElement>(".qs-row3 select")!;
+    expect(destination.value).toBe("personal");
+    await act(async () => {
+      destination.value = "work";
+      destination.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+    });
+
+    const cardButton = (id: string) => document.querySelector<HTMLButtonElement>(`[data-clip-id="${id}"] footer button`)!;
+    expect(cardButton("saved").textContent?.trim()).toBe("Saved to Personal");
+    expect(cardButton("short").textContent?.trim()).toBe("Save to Work");
+    await act(async () => cardButton("short").click());
+    expect(document.body.textContent).toContain("Saved to Work");
+
+    const long = document.querySelector('[data-clip-id="long"]')!;
+    await act(async () => long.dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event));
+    const copyAll = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find(entry => entry.textContent?.includes("Save to Work and copy all"));
+    expect(copyAll).toBeDefined();
+    await act(async () => copyAll!.click());
+    expect(callsWithArgs.filter(call => call.command === "promote_team_item")).toEqual([
+      { command: "promote_team_item", args: { teamItemId: "short", targetSpace: "work" } },
+      { command: "promote_team_item", args: { teamItemId: "long", targetSpace: "work" } },
+    ]);
+    expect(document.body.textContent).toContain("Saved to Work and copied");
+  } finally {
+    replies.get_spaces_state = previous;
     delete replies.list_team_inbox;
     delete replies.promote_team_item;
   }

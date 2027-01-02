@@ -31,7 +31,7 @@ import {
 } from "./icons";
 import { describeError } from "./errors";
 import { clampPreview } from "./preview-text";
-import { teamCopyLabel, teamExpiryLabel, teamTextIsCut, useUndoableDismiss, useVisibleBundles } from "./team-inbox";
+import { teamCopyLabel, teamExpiryLabel, teamSavedLabel, teamSpaceName, teamTextIsCut, useUndoableDismiss, useVisibleBundles } from "./team-inbox";
 import type { Notify } from "./toasts";
 import type { SpaceId, TeamInboxBundleDto, TeamInboxItemDto } from "./types";
 
@@ -77,6 +77,29 @@ export function resolveTeamCopyPayload(
   const value = explicitCopyValue ?? item.preview_text ?? "";
   if (!value.trim()) return null;
   return { value, toastTitle: item.primary_type === "Url" ? "Copied link" : "Copied" };
+}
+
+export function TeamSaveSpaceSelect({ target, workSafe, busy, onChange, className }: {
+  target: SpaceId;
+  workSafe: boolean;
+  busy?: boolean;
+  onChange: (space: SpaceId) => void;
+  className: string;
+}) {
+  return (
+    <label className={className}>
+      <span>Save to space</span>
+      <select
+        className="btn xs"
+        value={target}
+        disabled={workSafe || busy}
+        onChange={event => onChange(event.target.value === "work" ? "work" : "personal")}
+      >
+        {!workSafe && <option value="personal">Personal</option>}
+        <option value="work">Work</option>
+      </select>
+    </label>
+  );
 }
 
 export function TeamInbox({
@@ -134,7 +157,8 @@ export function TeamInbox({
 
   const [chosenPromoteSpace, setChosenPromoteSpace] = useState<SpaceId | null>(null);
   const promoteSpace = !spacesEnabled ? null : workSafe ? "work" : (chosenPromoteSpace ?? defaultPromoteSpace);
-  const saveDestination = promoteSpace === "work" ? "Work" : promoteSpace === "personal" ? "Personal" : undefined;
+  const saveDestination = promoteSpace ? teamSpaceName(promoteSpace) : undefined;
+  const savedTo = `Saved to ${saveDestination ?? "My Clips"}`;
   const ctxSections = useMemo(
     () =>
       ctxTargetItem
@@ -163,9 +187,9 @@ export function TeamInbox({
           onRefreshHistory();
         }
         await api.pasteItem(savedId, false, false);
-        notify(item.promoted_paste_id ? "Copied" : "Saved to My Clips and copied", from);
+        notify(item.promoted_paste_id ? "Copied" : `${savedTo} and copied`, from);
       } catch (err) {
-        notify(savedId ? "Couldn't copy item" : "Couldn't save to My Clips", describeError(err).message);
+        notify(savedId ? "Couldn't copy item" : `Couldn't save to ${saveDestination ?? "My Clips"}`, describeError(err).message);
       } finally {
         setBusyId(null);
         if (!item.promoted_paste_id) await onRefreshInbox();
@@ -192,25 +216,22 @@ export function TeamInbox({
         notify("Couldn't copy item", describeError(err).message);
       }
     }
-  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveToClips]);
+  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveDestination, savedTo, saveToClips]);
 
   const handlePromote = useCallback(async (item: TeamInboxItemDto) => {
     if (item.promoted_paste_id || busyId || (item.marked_sensitive && !revealedIds[item.team_item_id])) return;
     setBusyId(item.team_item_id);
     try {
       await saveToClips(item);
-      notify(
-        "Saved to My Clips",
-        saveDestination ? `Added to ${saveDestination} Space` : undefined,
-      );
+      notify(savedTo);
       await onRefreshInbox();
       onRefreshHistory();
     } catch (err) {
-      notify("Couldn't save to My Clips", describeError(err).message);
+      notify(`Couldn't save to ${saveDestination ?? "My Clips"}`, describeError(err).message);
     } finally {
       setBusyId(null);
     }
-  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveDestination, saveToClips]);
+  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveDestination, savedTo, saveToClips]);
 
   const handleSaveBundleAll = useCallback(async (bundle: TeamInboxBundleDto) => {
     if (busyId || bundle.items.some(i => i.marked_sensitive && !revealedIds[i.team_item_id])) return;
@@ -222,7 +243,7 @@ export function TeamInbox({
         await saveToClips(it);
         saved += 1;
       }
-      notify(`Saved ${saved} ${saved === 1 ? "item" : "items"} to My Clips`);
+      notify(`Saved ${saved} ${saved === 1 ? "item" : "items"} to ${saveDestination ?? "My Clips"}`);
     } catch (err) {
       notify(
         saved ? `Couldn't save ${unsaved.length - saved} of ${unsaved.length} items` : "Couldn't save these items",
@@ -235,7 +256,7 @@ export function TeamInbox({
         await onRefreshInbox();
       }
     }
-  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveToClips]);
+  }, [busyId, notify, onRefreshHistory, onRefreshInbox, revealedIds, saveDestination, saveToClips]);
 
   const handleDismiss = useCallback((item: TeamInboxItemDto) => {
     if (busyId) return;
@@ -403,19 +424,14 @@ export function TeamInbox({
           }
         }}
       >
-        {spacesEnabled && (
-          <label className="list-notice">
-            <span>Save to space</span>
-            <select
-              className="btn xs"
-              value={promoteSpace ?? ""}
-              disabled={workSafe || Boolean(busyId)}
-              onChange={e => setChosenPromoteSpace(e.target.value === "work" ? "work" : "personal")}
-            >
-              {!workSafe && <option value="personal">Personal</option>}
-              <option value="work">Work</option>
-            </select>
-          </label>
+        {promoteSpace && (
+          <TeamSaveSpaceSelect
+            target={promoteSpace}
+            workSafe={workSafe}
+            busy={Boolean(busyId)}
+            onChange={setChosenPromoteSpace}
+            className="dash-toolbar is-flexible"
+          />
         )}
         <div className="master-scroll">
           {visibleBundles.map(bundle => {
@@ -489,7 +505,7 @@ export function TeamInbox({
                             )}
                           </div>
                           <div className="trunc" style={{ fontSize: 12, color: "var(--ink-3)" }}>
-                            {formatSize(it.total_size_bytes)} · {it.promoted_paste_id ? "Saved to My Clips" : "Only in Teams"}
+                            {formatSize(it.total_size_bytes)} · {it.promoted_paste_id ? teamSavedLabel(it, spacesEnabled) : "Only in Teams"}
                           </div>
                         </div>
                         {it.promoted_paste_id ? (
@@ -660,7 +676,7 @@ export function TeamInbox({
               >
                 {sel.promoted_paste_id ? (
                   <>
-                    <CheckDoubleIcon size={13} /> Saved to My Clips
+                    <CheckDoubleIcon size={13} /> {teamSavedLabel(sel, spacesEnabled)}
                   </>
                 ) : (
                   <>

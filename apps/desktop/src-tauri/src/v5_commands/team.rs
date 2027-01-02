@@ -195,7 +195,10 @@ pub fn team_arrival_offer_to_dto(snap: TeamArrivalOfferSnapshot) -> TeamArrivalO
     }
 }
 
-fn team_inbox_item_to_dto(view: TeamInboxItemView) -> TeamInboxItemDto {
+fn team_inbox_item_to_dto(
+    view: TeamInboxItemView,
+    promoted_spaces: &HashMap<Uuid, (SpaceId, bool)>,
+) -> TeamInboxItemDto {
     let row = view.row;
     let payload = row.payload;
 
@@ -280,13 +283,20 @@ fn team_inbox_item_to_dto(view: TeamInboxItemView) -> TeamInboxItemDto {
         marked_sensitive: row.marked_sensitive,
         blake3_receipt: view.blake3_receipt,
         promoted_paste_id: row.promoted_paste_id.map(|u| u.to_string()),
+        promoted_space_id: row
+            .promoted_paste_id
+            .and_then(|id| promoted_spaces.get(&id))
+            .map(|(space, _)| SpaceIdDto::from(*space)),
         saved_file_dir: row.saved_file_dir,
         is_dismissed: row.is_dismissed,
         note: view.note,
     }
 }
 
-fn team_inbox_bundle_to_dto(bundle: TeamInboxBundle) -> TeamInboxBundleDto {
+fn team_inbox_bundle_to_dto(
+    bundle: TeamInboxBundle,
+    promoted_spaces: &HashMap<Uuid, (SpaceId, bool)>,
+) -> TeamInboxBundleDto {
     TeamInboxBundleDto {
         dispatch_id: bundle.dispatch_id.0.to_string(),
         team_circle_id: bundle.team_circle_id.to_hex(),
@@ -299,7 +309,11 @@ fn team_inbox_bundle_to_dto(bundle: TeamInboxBundle) -> TeamInboxBundleDto {
         received_at_ms: bundle.received_at_ms,
         expires_at_ms: bundle.expires_at_ms,
         note: bundle.note,
-        items: bundle.items.into_iter().map(team_inbox_item_to_dto).collect(),
+        items: bundle
+            .items
+            .into_iter()
+            .map(|item| team_inbox_item_to_dto(item, promoted_spaces))
+            .collect(),
         has_sensitive_items: bundle.has_sensitive_items,
         unread: bundle.unread,
     }
@@ -605,7 +619,22 @@ pub async fn list_team_inbox(
         let bundles = engine
             .list_team_inbox(circle_filter)
             .map_err(|e| e.to_string())?;
-        Ok(bundles.into_iter().map(team_inbox_bundle_to_dto).collect())
+        let promoted_ids = bundles
+            .iter()
+            .flat_map(|bundle| &bundle.items)
+            .filter_map(|item| item.row.promoted_paste_id)
+            .collect::<Vec<_>>();
+        let mut promoted_spaces = engine
+            .storage()
+            .get_items_spaces(&promoted_ids)
+            .unwrap_or_default();
+        if engine.get_spaces_state().work_safe {
+            promoted_spaces.retain(|_, (space, _)| *space == SpaceId::Work);
+        }
+        Ok(bundles
+            .into_iter()
+            .map(|bundle| team_inbox_bundle_to_dto(bundle, &promoted_spaces))
+            .collect())
     })
     .await
     .map_err(|e| e.to_string())?
