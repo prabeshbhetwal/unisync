@@ -116,6 +116,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published var statusToast: StatusToast?
     @Published var message: String?
     @Published var requestedTab: DockTab?
+    /// A search for Settings to open with, so a button elsewhere can land on one section.
+    @Published var requestedSettingsSearch: String?
     @Published var showCircle = false
     @Published private(set) var hapticSuccessCount = 0
     @Published private(set) var hapticSelectionCount = 0

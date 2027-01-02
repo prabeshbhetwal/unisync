@@ -50,7 +50,10 @@ struct VerificationCodesView: View {
         } description: {
             Text("Codes arrive from Shortcuts, your email or your other devices.").foregroundStyle(.secondaryText)
         } actions: {
-            Button("Set up codes") { store.requestedTab = .settings }
+            Button("Set up codes") {
+                store.requestedSettingsSearch = IOSSetting.codesSearch
+                store.requestedTab = .settings
+            }
                 .buttonStyle(UniSyncProminentButtonStyle(accent: appearance.accent, schemeOverride: appearance.effectiveScheme(for: scheme)))
                 .accessibilityIdentifier("codes.setUp")
         }

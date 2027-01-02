@@ -2627,6 +2627,8 @@ struct TeamDispatchView: View {
         )
     }
 
+    @State private var showingTeam = false
+
     init(initialIDs: [String] = []) {
         self.initialIDs = initialIDs
         _viewModel = StateObject(wrappedValue: TeamDispatchViewModel(initialIDs: initialIDs))
@@ -2752,6 +2754,11 @@ struct TeamDispatchView: View {
         }
         .refreshable {
             if pendingSend == nil { await viewModel.refreshAll() }
+        }
+        .navigationDestination(isPresented: $showingTeam) { TeamsView().navigationTitle("Team") }
+        .onChange(of: showingTeam) { _, showing in
+            // Pick up a team that was created or joined while Team was open.
+            if !showing, pendingSend == nil { Task { await viewModel.refreshAll() } }
         }
         .sheet(isPresented: $sharingWithSeveralTeams) {
             NavigationStack {
@@ -2961,6 +2968,11 @@ struct TeamDispatchView: View {
                     Text("Create or join a team to send clips.")
                         .font(.caption)
                         .foregroundStyle(UniSyncTokens.color("text.secondary", effectiveScheme))
+                    // Pushed on this stack, so Back returns to the clips already chosen.
+                    Button("Create or join a team") { showingTeam = true }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("dispatch.createOrJoinTeam")
                 }
             }
         }
@@ -4028,8 +4040,8 @@ struct TeamDispatchView: View {
                             .tint(UniSyncTokens.color("signal.team", effectiveScheme))
 
                         HStack {
-                            Text("Batch \(String(batch.batchID.prefix(12))) · \(batch.activeDevices) active / \(batch.totalDevices) total")
-                                .font(.system(.caption, design: .monospaced))
+                            Text("\(batch.activeDevices) of \(batch.totalDevices) \(batch.totalDevices == 1 ? "device" : "devices") active")
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(UniSyncTokens.color("text.tertiary", effectiveScheme))
                             Spacer()
                             Text(TeamDispatchWireCodec.formatTimestampMs(batch.createdAtMs))
@@ -4454,7 +4466,7 @@ struct TeamDispatchView: View {
                                     .foregroundStyle(UniSyncTokens.color("text.primary", effectiveScheme))
                                     .lineLimit(2)
                                 if !clip.readyForDispatch {
-                                    Text("Download in Clipboard first").font(.caption)
+                                    Text("Download it in Clips first").font(.caption)
                                 }
                                 Text("\(clip.originDeviceName) · \(clip.totalSizeBytes > 0 ? TeamDispatchWireCodec.formatBytes(clip.totalSizeBytes) : clip.primaryType)")
                                     .font(.caption)

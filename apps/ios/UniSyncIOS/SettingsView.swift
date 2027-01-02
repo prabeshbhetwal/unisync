@@ -119,8 +119,18 @@ struct SettingsView: View {
                 guard !Task.isCancelled, !requestingNotificationPermission else { return }
                 notificationPermissionDenied = denied
             }
+            .onChange(of: store.requestedSettingsSearch, initial: true) { _, term in
+                guard let term else { return }
+                search = term
+                store.requestedSettingsSearch = nil
+            }
             .onChange(of: active, initial: true) { _, visible in
-                guard visible else { relayTokenDraft = ""; return }
+                guard visible else {
+                    relayTokenDraft = ""
+                    // A search that a button typed should not still be there on the next visit.
+                    if search == IOSSetting.codesSearch { search = "" }
+                    return
+                }
                 syncDraftFromStore()
                 if deviceNameDraft.isEmpty { deviceNameDraft = store.deviceName }
                 if relayURLDraft.isEmpty { relayURLDraft = store.relayURL }
