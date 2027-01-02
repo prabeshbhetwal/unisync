@@ -189,13 +189,36 @@ test("native rejection on an offline target preserves staged UUIDs and recipient
 });
 
 test("sending to a chosen person starts with that person selected", async () => {
-  await render({ initialRecipientId: "alex" });
+  await render({ initialRecipient: { teamId: circle.team_circle_id, userId: "alex" } });
   await click("Send to 1 device");
   await expire();
   expect(plans[0].routes).toMatchObject([{ recipient_user_id: "alex", recipient_device_ids: ["pc"], item_ids: [clip.id] }]);
   // Someone who isn't in this team is not selected, and nobody else is chosen instead.
-  await render({ initialRecipientId: "stranger" });
+  await render({ initialRecipient: { teamId: circle.team_circle_id, userId: "stranger" } });
   expect(text()).not.toContain("Send to 1 device");
+});
+
+test("a shortcut recipient shared by two teams is never reapplied on a team switch", async () => {
+  const other = { ...circle, team_circle_id: "two", name: "Music" };
+  const initialRecipient = { teamId: circle.team_circle_id, userId: "alex" };
+  await render({ circles: [circle, other], initialRecipient });
+  expect(button("Send to 1 device").disabled).toBe(false);
+  await click("Clear recipients");
+  await click("Study · 1 online");
+  await click("Music1 online");
+  expect(button("Send").disabled).toBe(true);
+  expect(button("Clear recipients").disabled).toBe(true);
+  await click("Select Alex");
+  expect(button("Send to 1 device").disabled).toBe(false);
+  await click("Music · 1 online");
+  await click("Study1 online");
+  expect(button("Send").disabled).toBe(true);
+
+  await render({ open: false });
+  await render({ open: true, activeCircleId: other.team_circle_id });
+  expect(button("Send").disabled).toBe(true);
+  await render({ activeCircleId: circle.team_circle_id });
+  expect(button("Send").disabled).toBe(true);
 });
 
 test("failed or invalid file staging does not create a sendable placeholder", async () => {
