@@ -327,6 +327,11 @@ public struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
     public var isActive: Bool { status == "offered" || status == "transferring" }
     public var retainsStagedSources: Bool { direction == "outgoing" && (!isTerminal || needsSources) }
     public var resolvedSavedPaths: [String] { saved_paths ?? [] }
+
+    private static func isVisibleNoteScalar(_ scalar: Unicode.Scalar) -> Bool {
+        !scalar.properties.isWhitespace && !scalar.properties.isDefaultIgnorableCodePoint
+    }
+
     public var incomingNote: String? {
         guard direction == "incoming", let note else { return nil }
         let normalized = note.replacingOccurrences(of: "\r\n", with: "\n")
@@ -335,13 +340,14 @@ public struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
         let text = normalized.unicodeScalars.filter { scalar in
             switch scalar.properties.generalCategory {
             case .control: return scalar == "\n"
-            case .format: return scalar == "\u{200C}" || scalar == "\u{200D}"
+            case .format:
+                // Preserve the Arabic end-of-ayah mark, joiners and emoji tag sequences.
+                return scalar == "\u{06DD}" || scalar == "\u{200C}" || scalar == "\u{200D}"
+                    || (0xE0020...0xE007F).contains(scalar.value)
             default: return true
             }
         }
-        guard text.contains(where: { !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint }) else {
-            return nil
-        }
+        guard text.contains(where: Self.isVisibleNoteScalar) else { return nil }
         return String(text)
     }
 
@@ -357,7 +363,7 @@ public struct NativeFileTransfer: Decodable, Identifiable, Equatable, Sendable {
                 body.removeSubrange((newline ?? body.startIndex)...)
             }
         }
-        if !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if body.unicodeScalars.contains(where: Self.isVisibleNoteScalar) {
             parts.insert(body, at: 0)
         }
         return parts

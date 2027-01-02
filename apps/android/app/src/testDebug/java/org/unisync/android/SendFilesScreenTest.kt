@@ -147,6 +147,37 @@ class SendFilesScreenTest {
         assertEquals("A\u0000\u001b\u200b\u202eB\r\n👩‍💻", transfers[4].note)
     }
 
+    private fun noteParts(note: String): List<String> {
+        transfers(transfer("offer", note))
+        return UniSyncBridge.listTransfers().single().incomingNoteParts()
+    }
+
+    @Test
+    fun noteKeepsSubdivisionFlagTags() {
+        for (code in listOf("gbeng", "gbsct", "gbwls")) {
+            val flag = buildString {
+                appendCodePoint(0x1F3F4)
+                code.forEach { appendCodePoint(0xE0000 + it.code) }
+                appendCodePoint(0xE007F)
+            }
+            assertEquals(listOf(flag), noteParts(flag))
+        }
+    }
+
+    @Test
+    fun noteKeepsArabicMarkButDropsBidiOverride() {
+        assertEquals(listOf("\u06DD١"), noteParts("\u06DD١\u202E"))
+    }
+
+    @Test
+    fun noteSkipsInvisibleSenderBeforeNotice() {
+        val notice = "Renamed paths include: draft.txt"
+        for (invisible in listOf("\u200D", "\u3164")) {
+            assertTrue(noteParts(invisible).isEmpty())
+            assertEquals(listOf(notice), noteParts(invisible + "\n" + notice))
+        }
+    }
+
     @Test
     fun failedPreferenceCommitRestoresBothEngineAndSavedSetting() {
         val context = RuntimeEnvironment.getApplication()

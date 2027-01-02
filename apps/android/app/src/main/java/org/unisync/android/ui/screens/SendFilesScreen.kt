@@ -1,6 +1,8 @@
 package org.unisync.android.ui.screens
 
 import android.content.ActivityNotFoundException
+import android.icu.lang.UCharacter
+import android.icu.lang.UProperty
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -563,8 +565,13 @@ internal fun FileTransfer.statusLabel(): String = when (status) {
     else -> "Status unavailable"
 }
 
-private val noteControls = Regex("""[\p{Cc}\p{Cf}&&[^\n\u200C\u200D]]""")
-private val visibleNoteText = Regex("""[^\p{Z}\p{Cc}\p{Cf}\p{Mn}\p{Me}]""")
+// Keep line breaks, the Arabic end-of-ayah mark, joiners and emoji tag sequences.
+private val noteControls = Regex("""[\p{Cc}\p{Cf}&&[^\n\u06DD\u200C\u200D\x{E0020}-\x{E007F}]]""")
+
+private fun isVisibleNoteCodePoint(point: Int): Boolean =
+    !UCharacter.isUWhiteSpace(point) && !UCharacter.hasBinaryProperty(point, UProperty.DEFAULT_IGNORABLE_CODE_POINT) &&
+        Character.getType(point) != Character.NON_SPACING_MARK.toInt() &&
+        Character.getType(point) != Character.ENCLOSING_MARK.toInt()
 
 internal fun FileTransfer.incomingNoteParts(): List<String> {
     if (direction != "incoming" || note == null) return emptyList()
@@ -578,6 +585,6 @@ internal fun FileTransfer.incomingNoteParts(): List<String> {
             body = body.substringBeforeLast('\n', "")
         }
     }
-    if (visibleNoteText.containsMatchIn(body)) parts.add(0, body)
+    if (body.codePoints().anyMatch(::isVisibleNoteCodePoint)) parts.add(0, body)
     return parts
 }

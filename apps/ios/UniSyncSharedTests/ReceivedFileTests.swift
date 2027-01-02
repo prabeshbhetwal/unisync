@@ -41,6 +41,27 @@ final class ReceivedFileTests: XCTestCase {
         }
     }
 
+    func testNoteKeepsFlagTagsAndArabicMarksButSkipsInvisibleSenderBeforeNotice() {
+        func parts(_ note: String) -> [String] {
+            NativeFileTransfer(
+                transfer_id: "t", direction: "incoming", peer_device_id: "mac", peer_device_name: "Mac",
+                total_files: 1, completed_files: 0, total_bytes: 1, transferred_bytes: 0,
+                bytes_per_sec: 0, status: "offered", note: note
+            ).incomingNoteParts
+        }
+        for code in ["gbeng", "gbsct", "gbwls"] {
+            let tags = code.unicodeScalars.map { String(Unicode.Scalar(0xE0000 + $0.value)!) }.joined()
+            let flag = "\u{1F3F4}" + tags + "\u{E007F}"
+            XCTAssertEqual(parts(flag), [flag])
+        }
+        XCTAssertEqual(parts("\u{06DD}١\u{202E}"), ["\u{06DD}١"])
+        let notice = "Renamed paths include: draft.txt"
+        for invisible in ["\u{200D}", "\u{3164}"] {
+            XCTAssertEqual(parts(invisible), [])
+            XCTAssertEqual(parts(invisible + "\n" + notice), [notice])
+        }
+    }
+
     func testOnlyRegularFilesInsideTheReceivedFolderOpen() throws {
         let profile = try makeProfile("profile")
         let root = profile.appending(path: "received-files")

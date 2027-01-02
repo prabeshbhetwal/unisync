@@ -1238,6 +1238,25 @@ private struct InterruptedTransferRow: View {
     }
 }
 
+private struct TransferNotePart: View {
+    let text: String
+    @State private var height: CGFloat = 96
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: text)
+                .font(.subheadline)
+                .foregroundStyle(.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel(Text(verbatim: "Note: \(text)"))
+                .onGeometryChange(for: CGFloat.self) { min(96, ceil($0.size.height)) } action: { height = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: height)
+    }
+}
+
 private struct TransferRow: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
@@ -1266,17 +1285,7 @@ private struct TransferRow: View {
                 .foregroundStyle(.secondaryText)
 
             ForEach(Array(transfer.incomingNoteParts.enumerated()), id: \.offset) { _, part in
-                let text = Text(verbatim: part)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel(Text(verbatim: "Note: \(part)"))
-                ViewThatFits(in: .vertical) {
-                    text
-                    ScrollView { text.frame(maxWidth: .infinity, alignment: .leading) }
-                        .frame(height: 96)
-                }
-                .frame(maxHeight: 96)
+                TransferNotePart(text: part)
             }
 
             if let currentFile = transfer.current_file, !currentFile.isEmpty, transfer.status == "transferring" {
