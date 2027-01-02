@@ -93,7 +93,7 @@ internal fun captureDestinationLabel(role: String?, scope: String, workSafe: Boo
 internal fun deviceRoleLabel(role: String): String = when (role) {
     "personal" -> "Personal only"
     "work" -> "Work only"
-    else -> "Both spaces"
+    else -> "Both"
 }
 
 private fun String.spaceLabel() = replaceFirstChar { it.uppercase() }
@@ -316,7 +316,7 @@ fun SpacesScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                     SettingsDivider()
                     SpaceNote(when {
                         !state.enabled -> "Enable Spaces to use your rules."
-                        state.devices.any { it.local && it.role != "dual" } -> "Set this device’s role to Both spaces to use your rules."
+                        state.devices.any { it.local && it.role != "dual" } -> "Set this device’s role to Both to use your rules."
                         !state.autoDetect -> "App and domain matches are off. Schedules still run."
                         else -> "Lower priority numbers run first. A matching rule takes priority over automatic detection."
                     })

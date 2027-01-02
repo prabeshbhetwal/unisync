@@ -20,7 +20,7 @@ class SpacesLabelsTest {
     fun historyViewAndDeviceRoleUseDistinctLabels() {
         assertEquals("Work", spaceViewLabel("work"))
         assertEquals("Work only", deviceRoleLabel("work"))
-        assertEquals("Both spaces", deviceRoleLabel("dual"))
+        assertEquals("Both", deviceRoleLabel("dual"))
     }
 
     @Test

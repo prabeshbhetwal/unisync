@@ -237,7 +237,7 @@ internal enum class ShelfSpaceScope(val wireValue: String, val label: String) {
 internal enum class ShelfDeviceSpaceRole(val wireValue: String, val label: String) {
     PERSONAL("personal", "Personal"),
     WORK("work", "Work"),
-    DUAL("dual", "Dual");
+    DUAL("dual", "Both");
 
     companion object {
         fun fromWire(raw: String?): ShelfDeviceSpaceRole = when (raw?.trim()?.lowercase(Locale.ROOT)) {
