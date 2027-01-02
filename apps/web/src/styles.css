@@ -2789,9 +2789,24 @@ dialog::backdrop {
 .inspector-dialog .detail-hero-title {
   flex-basis: 100%;
 }
-.app button.tick-circle:not(.tick-static) {
+.app button.tick-circle.tick-hit {
   width: 24px;
   height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.app button.tick-circle.tick-hit::after {
+  display: none;
+}
+.app .tick-circle.tick-visual {
+  width: 12px;
+  height: 12px;
+  min-width: 12px;
+  min-height: 12px;
+  pointer-events: none;
 }
 .app .btn.icon-only {
   min-width: 24px;
@@ -2803,8 +2818,11 @@ dialog::backdrop {
 @media (pointer: coarse) {
   .app .row-quick-act,
   .app .btn.icon-only,
-  .app button.tick-circle:not(.tick-static) {
+  .app button.tick-circle.tick-hit {
     min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
   }
   .inspector-dialog .detail-hero-head {
     padding-right: 48px;
@@ -2840,4 +2858,33 @@ dialog::backdrop {
   .row-tag-hint {
     display: none;
   }
+}
+
+.capture-space-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--us-radius-full);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  background: rgba(255, 255, 255, 0.14);
+}
+.capture-space-tag.is-work {
+  background: var(--us-sig-work-sub, rgba(59, 130, 246, 0.22));
+}
+.page-back-bar {
+  display: flex;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.relay-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.relay-secret-row input {
+  flex: 1;
+  min-width: 0;
 }

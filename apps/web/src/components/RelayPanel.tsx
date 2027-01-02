@@ -80,6 +80,7 @@ export function RelayPanel({
 
   const [mode, setMode] = useState<"create" | "join" | "advanced">("create");
   const [joinLink, setJoinLink] = useState("");
+  const [showJoinLink, setShowJoinLink] = useState(false);
   const [setupError, setSetupError] = useState(false);
   const parsedLink = parseRelayLink(joinLink);
   const baseValid = validEndpoint(base);
@@ -105,7 +106,7 @@ export function RelayPanel({
       localStorage.setItem("unisync.relay.url", s.base);
       localStorage.setItem("unisync.relay.tag", s.tag);
       localStorage.setItem("unisync.relay.epoch", String(s.epoch));
-      setShareLink(mode === "create" ? makeRelayLink({ ...setup, base: s.base }) : "");
+      setShareLink(makeRelayLink({ ...setup, base: s.base }));
       onConnect(s);
       auth("");
       key("");
@@ -126,7 +127,7 @@ export function RelayPanel({
         <PlugIcon size={20} active />
       </div>
       <h1>Browser-to-browser relay</h1>
-      <p>Send clips between web browsers through a relay you host. Images and files may arrive as previews or details only. The desktop and phone apps can’t sync with this page yet.</p>
+      <p>Browser-only sync: send clips between web browsers through a relay you host. Images and files may arrive as previews or details only. Desktop and phone apps can’t sync with this page yet.</p>
       <div className="panel">
         <h2>
           <ShieldCheckIcon size={16} active color="var(--us-sig-em)" />
@@ -148,7 +149,7 @@ export function RelayPanel({
             </dl>
             {shareLink && (
               <p>
-                Keep the setup link private. Paste it into Relay in the other browser.
+                Keep the setup link private. Copy it before reloading this tab (keys stay in memory only) and paste it into Relay in the other browser.
                 <button
                   className="btn"
                   type="button"
@@ -198,14 +199,25 @@ export function RelayPanel({
             {mode === "join" ? (
               <label>
                 Setup link
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={joinLink}
-                  aria-invalid={Boolean(joinLink && !parsedLink)}
-                  aria-describedby="relay-link-help"
-                  onChange={(e) => setJoinLink(e.target.value)}
-                />
+                <div className="relay-secret-row">
+                  <input
+                    type={showJoinLink ? "text" : "password"}
+                    autoComplete="off"
+                    value={joinLink}
+                    aria-invalid={Boolean(joinLink && !parsedLink)}
+                    aria-describedby="relay-link-help"
+                    onChange={(e) => setJoinLink(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn sm"
+                    aria-pressed={showJoinLink}
+                    aria-label={showJoinLink ? "Hide setup link" : "Show setup link"}
+                    onClick={() => setShowJoinLink((v) => !v)}
+                  >
+                    {showJoinLink ? "Hide" : "Show"}
+                  </button>
+                </div>
                 <span id="relay-link-help" className="field-help">
                   {joinLink && !parsedLink ? "Enter a complete UniSync setup link." : "Paste the setup link from your other browser."}
                 </span>

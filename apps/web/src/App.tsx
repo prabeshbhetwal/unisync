@@ -141,7 +141,7 @@ function UndoToast({
   return (
     <div className="undo-toast">
       <span>
-        Clip removed · <span aria-hidden="true">{seconds}s</span>
+        Deleted · <span aria-hidden="true">{seconds}s</span>
       </span>
       <button type="button" className="btn sm" onClick={onUndo}>
         Undo
@@ -651,6 +651,7 @@ export default function App() {
     () => !localStorage.getItem("unisync.welcomed"),
   );
   const [confirmRemove, setConfirmRemove] = useState<Clip | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [pendingCopy, setPendingCopy] = useState<{
     items: Clip[];
     index: number;
@@ -659,6 +660,7 @@ export default function App() {
 
   const dialog = useRef<HTMLDialogElement>(null),
     confirmDialog = useRef<HTMLDialogElement>(null),
+    clearAllDialog = useRef<HTMLDialogElement>(null),
     inspectorDialog = useRef<HTMLDialogElement>(null),
     inspectorTrigger = useRef<HTMLElement | null>(null),
     moreFilterButton = useRef<HTMLButtonElement>(null),
@@ -907,6 +909,18 @@ export default function App() {
   }, [confirmRemove]);
 
   useEffect(() => {
+    const el = clearAllDialog.current;
+    if (confirmClearAll) {
+      if (el && !el.open) el.showModal();
+    } else if (el?.open) {
+      el.close();
+    }
+    return () => {
+      if (el?.open) el.close();
+    };
+  }, [confirmClearAll]);
+
+  useEffect(() => {
     const clearDrag = () => setDrag(false);
     window.addEventListener("dragend", clearDrag);
     window.addEventListener("blur", clearDrag);
@@ -1062,7 +1076,7 @@ export default function App() {
     if (expandedId === item.id) setExpandedId("");
     if (receiptOpenId === item.id) setReceiptOpenId("");
     setInspectorOpen(false);
-    setSrAnnouncement("Clip removed. Undo available for 60 seconds.");
+    setSrAnnouncement("Deleted. Undo available for 60 seconds.");
   }
   function remove(item: Clip) {
     if (item.pinned) {
@@ -1103,8 +1117,23 @@ export default function App() {
       expiresAtMs: undefined,
       otpDismissed: true,
     });
-    setSrAnnouncement("Marked as not an OTP.");
-    notify("Marked as not an OTP");
+    setSrAnnouncement("Marked as not a code.");
+    notify("Marked as not a code");
+  }
+  async function deleteAllSavedClips() {
+    const ids = items.filter((i) => !isExample(i)).map((i) => i.id);
+    if (!ids.length) return;
+    await transaction(async (latest) => {
+      const targetIds = latest.filter((i) => !isExample(i)).map((i) => i.id);
+      if (targetIds.length) await purge(targetIds);
+      return latest.filter(isExample);
+    });
+    setExpandedId("");
+    setReceiptOpenId("");
+    setOrdered([]);
+    setInspectorOpen(false);
+    setSrAnnouncement("Deleted saved clips.");
+    notify("Deleted saved clips");
   }
   function copyValue(value: string, label: string, item?: Clip) {
     navigator.clipboard.writeText(value).then(
@@ -1292,8 +1321,8 @@ export default function App() {
         go(page === "settings" ? "history" : "settings");
         return;
       }
-      // CD-18: Cmd+` / Ctrl+` cycles Space filter (Personal -> Work -> All)
-      if (mod && e.key === "`") {
+      // CD-18: Ctrl+` cycles Space filter (Personal -> Work -> All); never hijack macOS ⌘`
+      if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
         e.preventDefault();
         setPage("history");
         setSpaceFilter((prev) =>
@@ -1440,9 +1469,13 @@ export default function App() {
       ? `${relayProblem} Retrying automatically.`
       : `Connected to ${session.base}. Uploaded clips reach only browsers using the same ID and key.`;
 
-  const filterLimit = fullFilters ? contentFilters.length : narrow ? 2 : 4;
-  const primaryChips = contentFilters.slice(0, filterLimit);
-  const overflowChips = contentFilters.slice(filterLimit);
+  const availableFilters = useMemo(
+    () => contentFilters.filter(([id]) => id !== "codes" || filterCounts.codes > 0 || filter === "codes"),
+    [filterCounts.codes, filter],
+  );
+  const filterLimit = fullFilters ? availableFilters.length : narrow ? 2 : 4;
+  const primaryChips = availableFilters.slice(0, filterLimit);
+  const overflowChips = availableFilters.slice(filterLimit);
   const overflowActive = overflowChips.find(([id]) => id === filter);
   const hasFilters = Boolean(query || pinnedOnly || filter !== "all" || spaceFilter !== "all");
   const inspector = current && (
@@ -1462,6 +1495,7 @@ export default function App() {
         );
       }}
       copy={(i, p) => copy([i], p)}
+      copyAndBurnOtp={copyAndBurnOtp}
       promote={(i) => void promote(i)}
       remove={remove}
       burnOtp={burnOtp}
@@ -1585,10 +1619,11 @@ export default function App() {
         <div className="top-right">
           <button
             type="button"
-            className={"btn pill status-pill " + (session ? "em" : "")}
+            className={"btn pill status-pill " + (session ? "em" : "") + (page === "relay" ? " on-nav" : "")}
             title={statusDetail}
             aria-label={statusDetail}
-            onClick={() => go("relay")}
+            aria-current={page === "relay" ? "page" : undefined}
+            onClick={() => go(page === "relay" ? "history" : "relay")}
           >
             {session ? (
               <ShieldCheckIcon size={13} active />
@@ -1600,14 +1635,18 @@ export default function App() {
 
           <button
             type="button"
-            className={"btn pill" + (page === "history" ? " pri" : "")}
-            aria-label="Capture clipboard"
-            title="Capture clipboard"
+            className={"btn pill capture-btn" + (page === "history" ? " pri" : "")}
+            aria-label={`Capture clipboard to ${spaceLabels[captureSpace]}`}
+            title={`Capture clipboard to ${spaceLabels[captureSpace]} Space`}
             onClick={capture}
             disabled={!ready}
           >
             <BoltIcon size={13} active />
             <span className="hide-sm">Capture</span>
+            <span className={`capture-space-tag is-${captureSpace}`}>
+              <SpaceGlyph space={captureSpace} size={8} />
+              <span>{spaceLabels[captureSpace]}</span>
+            </span>
           </button>
 
           {session && (
@@ -1625,7 +1664,9 @@ export default function App() {
           )}
 
           <div className="top-nav-icons hide-mobile" role="navigation" aria-label="Workspace pages">
-            {destinations.map(({ id, name, Icon }) => {
+            {destinations
+              .filter(({ id }) => id !== "relay")
+              .map(({ id, name, Icon }) => {
               const isCurrent = page === id;
               return (
                 <button
@@ -2032,6 +2073,15 @@ export default function App() {
         </div>
       ) : (
         <main className="page-wrap">
+          <div className="page-back-bar">
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => go("history")}
+            >
+              Back to Clips
+            </button>
+          </div>
           {page === "relay" ? (
             <RelayPanel
               session={session}
@@ -2075,13 +2125,23 @@ export default function App() {
                       : "The browser may delete this data when space runs low."}
                   </p>
                 )}
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setWelcome(true)}
-                >
-                  About local storage
-                </button>
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setWelcome(true)}
+                  >
+                    About local storage
+                  </button>
+                  <button
+                    type="button"
+                    className="btn rose"
+                    disabled={realClips.length === 0}
+                    onClick={() => setConfirmClearAll(true)}
+                  >
+                    Delete saved clips
+                  </button>
+                </div>
               </div>
             </section>
           )}
@@ -2103,7 +2163,7 @@ export default function App() {
           </span>
         </span>
         <span className="status-bar-hints hide-md">
-          {MOD_GLYPH}K Search · {MOD_GLYPH}` Space · ↵ Copy
+          {MOD_GLYPH}K Search · {IS_MAC ? "⌃`" : "Ctrl+`"} Space · ↵ Copy
         </span>
         <span className="status-bar-right">UniSync Web</span>
       </footer>
@@ -2174,7 +2234,8 @@ export default function App() {
         <h1>Your private clipboard</h1>
         <p>
           Clips and attachments are saved in this browser. Organize them in
-          Personal and Work, or link another browser through a relay.
+          Personal and Work, or link another browser through a relay — desktop
+          and phone apps don&apos;t sync with this web page yet.
         </p>
         <p>
           Select a clip to see its details or move it between spaces.
@@ -2212,6 +2273,41 @@ export default function App() {
             }}
           >
             Delete
+          </button>
+        </div>
+      </dialog>
+
+      <dialog
+        ref={clearAllDialog}
+        onCancel={(e) => {
+          e.preventDefault();
+          setConfirmClearAll(false);
+        }}
+      >
+        <h1>Delete all clips saved in this browser?</h1>
+        <p>
+          This permanently deletes all {realClips.length} saved{" "}
+          {realClips.length === 1 ? "clip" : "clips"} from this browser profile,
+          including pinned clips.
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            className="btn"
+            autoFocus
+            onClick={() => setConfirmClearAll(false)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn rose confirm-delete"
+            onClick={() => {
+              setConfirmClearAll(false);
+              void deleteAllSavedClips().catch((e) => notify(String(e)));
+            }}
+          >
+            Delete clips
           </button>
         </div>
       </dialog>
