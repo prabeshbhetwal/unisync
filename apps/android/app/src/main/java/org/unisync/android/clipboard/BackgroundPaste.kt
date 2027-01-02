@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.Context
 import android.os.PersistableBundle
+import android.os.SystemClock
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.ui.theme.UniSyncPrefs
 
@@ -27,9 +28,25 @@ internal object LastLocalCopy {
     var incomingWriteMs = 0L
         private set
 
+    private var nextRequest = 0L
+    private var lastWritten = 0L
+
+    @Synchronized
+    fun beginCopy(): Long = ++nextRequest
+
+    // A later tap supersedes pending work only once its clipboard write succeeds.
+    @Synchronized
+    fun writeIfCurrent(request: Long?, write: () -> Unit): Boolean {
+        if (request != null && request <= lastWritten) return false
+        write()
+        lastWritten = maxOf(lastWritten, request ?: beginCopy())
+        return true
+    }
+
     @Synchronized
     fun noteIncomingWrite() {
         incomingWriteMs = System.currentTimeMillis()
+        lastWritten = beginCopy()
     }
 
     @Synchronized
@@ -45,9 +62,6 @@ internal object LastLocalCopy {
         incomingWriteMs = 0L
     }
 }
-
-internal val PendingRemotePaste.isJustCopied: Boolean
-    get() = arrivedMs - revision <= BACKGROUND_PASTE_MAX_AGE_MS
 
 /** Returns false when a newer copy that UniSync saw being made on this phone was kept instead. */
 internal fun Context.pasteIncomingWithoutReading(item: PasteItem, revision: Long): Boolean {
@@ -82,13 +96,19 @@ internal fun Context.settleIncomingInBackground(
     item: PasteItem,
     appInFocus: Boolean
 ): Boolean {
+    if (entry.revision <= LastLocalCopy.atMs(this)) return true
     if (!UniSyncPrefs.pasteIncomingClips(this)) {
+        entry.dismissPendingAlert()
         if (!appInFocus) IncomingClipNotification.post(this, item)
         return true
     }
-    if (isPhoneLocked(this) || !entry.isJustCopied) return false
+    if (isPhoneLocked(this)) return false
+    if (SystemClock.elapsedRealtime() > entry.backgroundPasteDeadlineElapsedMs) {
+        if (!appInFocus) entry.announceWhilePending(this)
+        return false
+    }
     val written = runCatching { pasteIncomingWithoutReading(item, entry.revision) }
-    if (written.isFailure && !appInFocus) IncomingClipNotification.post(this, item)
+    if (written.isFailure && !appInFocus) entry.announceWhilePending(this)
     if (written.getOrDefault(false)) IncomingClipNotification.cancel(this)
     return written.isSuccess
 }

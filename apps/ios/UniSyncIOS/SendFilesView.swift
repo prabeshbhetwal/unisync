@@ -37,13 +37,22 @@ struct SendFilesView: View {
     private var canQueueOffline: Bool {
         !store.nativeReady && UniSyncSharedContainer.isAvailable
     }
+    private var transfers: [NativeFileTransfer] {
+        #if DEBUG && targetEnvironment(simulator)
+        if let json = ProcessInfo.processInfo.environment["UNISYNC_UI_TEST_TRANSFERS"],
+           let fixture = try? JSONDecoder().decode([NativeFileTransfer].self, from: Data(json.utf8)) {
+            return fixture
+        }
+        #endif
+        return store.transfers
+    }
     private var standaloneTransfers: [NativeFileTransfer] {
         let tracked = store.trackedBatchTransferIDs
-        return store.transfers.filter {
+        return transfers.filter {
             !($0.direction == "outgoing" && tracked.contains($0.id)) && !$0.awaitsAnswer
         }
     }
-    private var requests: [NativeFileTransfer] { store.transfers.filter(\.awaitsAnswer) }
+    private var requests: [NativeFileTransfer] { transfers.filter(\.awaitsAnswer) }
 
     var body: some View {
         NavigationStack {
@@ -1229,6 +1238,25 @@ private struct InterruptedTransferRow: View {
     }
 }
 
+private struct TransferNotePart: View {
+    let text: String
+    @State private var height: CGFloat = 96
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: text)
+                .font(.subheadline)
+                .foregroundStyle(.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel(Text(verbatim: "Note: \(text)"))
+                .onGeometryChange(for: CGFloat.self) { min(96, ceil($0.size.height)) } action: { height = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: height)
+    }
+}
+
 private struct TransferRow: View {
     @EnvironmentObject private var appearance: UniSyncAppearance
     @EnvironmentObject private var store: UniSyncStore
@@ -1255,6 +1283,10 @@ private struct TransferRow: View {
             Text(summaryLine)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondaryText)
+
+            ForEach(Array(transfer.incomingNoteParts.enumerated()), id: \.offset) { _, part in
+                TransferNotePart(text: part)
+            }
 
             if let currentFile = transfer.current_file, !currentFile.isEmpty, transfer.status == "transferring" {
                 Label(currentFile, systemImage: "doc")

@@ -609,6 +609,11 @@ private fun SharePayload(
     val state = draft.state
     val session = draft.session
     val circleSession = draft.circleSession
+    var settingUpTeam by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    if (settingUpTeam) {
+        TeamSetupDialog { settingUpTeam = false }
+        return
+    }
     var existingDescription by remember { mutableStateOf<String?>(null) }
 
     val item = batch?.records?.singleOrNull()?.item
@@ -798,10 +803,11 @@ private fun SharePayload(
                         state = state,
                         itemIds = batch.itemIds,
                         repository = repository,
-                        session = session
+                        session = session,
+                        onSetUpTeam = { settingUpTeam = true }
                     )
                 } else {
-                    UnsavedTeamsDestination(state, repository) {
+                    UnsavedTeamsDestination(state, repository, onSetUpTeam = { settingUpTeam = true }) {
                         state.beginSend()
                         state.sendAfterReview = true
                         draft.scope.launch {
@@ -984,7 +990,8 @@ private fun TeamsDestination(
     state: ShareDraftState,
     itemIds: List<String>,
     repository: ShareSheetRepository,
-    session: TeamShareSession
+    session: TeamShareSession,
+    onSetUpTeam: () -> Unit
 ) {
     val colors = LocalUniSyncColors.current
     var attempt by remember { mutableIntStateOf(0) }
@@ -1061,10 +1068,11 @@ private fun TeamsDestination(
         }
         if (rosters.isEmpty()) {
             Text(
-                "No teams yet. Create a team from the Quick Shelf to share here.",
+                "No teams yet.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.text.secondary
             )
+            TextButton(onClick = onSetUpTeam, enabled = !busy) { Text("Create or join a team") }
         } else {
             rosters.forEach { roster ->
                 TeamShareRow(

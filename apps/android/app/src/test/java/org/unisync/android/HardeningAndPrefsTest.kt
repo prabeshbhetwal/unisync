@@ -137,7 +137,9 @@ class HardeningAndPrefsTest {
 
         assertTrue(state.updateRelay("https://relay.example.dev", "s3cr3t-token-value"))
         state.updateRelayActive(true)
-        state.updateAutoAcceptTransfers(false)
+        assertTrue(UniSyncPrefs.setAutoAcceptTransfers(context, false))
+        state.refreshAutoAcceptTransfers()
+        assertFalse(state.autoAcceptTransfers)
 
         // Raw SharedPreferences must NOT contain plaintext token.
         val rawStored = UniSyncPrefs.prefs(context).getString(UniSyncPrefs.KEY_RELAY_TOKEN_ENC, "").orEmpty()

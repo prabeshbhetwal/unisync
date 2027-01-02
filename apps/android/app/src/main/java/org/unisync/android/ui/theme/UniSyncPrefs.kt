@@ -233,9 +233,8 @@ object UniSyncPrefs {
     fun autoAcceptTransfers(context: Context): Boolean =
         prefs(context).getBoolean(KEY_AUTO_ACCEPT_TRANSFERS, true)
 
-    fun setAutoAcceptTransfers(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_AUTO_ACCEPT_TRANSFERS, enabled).apply()
-    }
+    fun setAutoAcceptTransfers(context: Context, enabled: Boolean): Boolean =
+        prefs(context).edit().putBoolean(KEY_AUTO_ACCEPT_TRANSFERS, enabled).commit()
 
     fun deviceName(context: Context): String =
         prefs(context).getString(KEY_DEVICE_NAME, null)?.trim()?.takeIf { it.isNotEmpty() }
@@ -502,9 +501,8 @@ class UniSyncPrefsState(private val appContext: Context) {
 
     internal fun readRelay(): SavedRelay = UniSyncPrefs.relay(appContext)
 
-    fun updateAutoAcceptTransfers(enabled: Boolean) {
-        autoAcceptTransfers = enabled
-        UniSyncPrefs.setAutoAcceptTransfers(appContext, enabled)
+    fun refreshAutoAcceptTransfers() {
+        autoAcceptTransfers = UniSyncPrefs.autoAcceptTransfers(appContext)
     }
 
     fun updateDeviceName(name: String) {

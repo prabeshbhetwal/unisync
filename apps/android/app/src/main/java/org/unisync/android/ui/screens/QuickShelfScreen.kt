@@ -2582,12 +2582,22 @@ internal fun QuickShelfContent(
     val c = UniSyncTheme.colors
     val scope = rememberCoroutineScope()
     val ui by controller.uiState.collectAsState()
-    var showingInbox by remember { mutableStateOf(false) }
-    if (showingInbox) {
-        BackHandler { showingInbox = false }
+    if (ui.isTeamView) {
+        fun closeInbox() {
+            scope.launch { controller.selectTab(TAB_ALL) }
+        }
+        BackHandler(onBack = ::closeInbox)
         Column(modifier.fillMaxSize()) {
-            TextButton(onClick = { showingInbox = false }) { Text("Back to Quick Shelf") }
-            TeamInboxScreen(actions, Modifier.weight(1f))
+            TextButton(onClick = ::closeInbox) { Text("Back to Quick Shelf") }
+            val sender = ui.activeDeviceTab?.let { device ->
+                device.teamId?.let { teamId ->
+                    val name = device.memberName?.takeIf { it.isNotBlank() }
+                    val rawName = device.rawDeviceName.takeIf { it.isNotBlank() }
+                    InboxSenderFilter(teamId, name, rawName, listOfNotNull(name, rawName)
+                        .distinct().joinToString(" · ").ifBlank { device.effectiveLabel })
+                }
+            }
+            TeamInboxScreen(actions, Modifier.weight(1f), initialSender = sender)
         }
         return
     }
@@ -2875,21 +2885,7 @@ internal fun QuickShelfContent(
                             }
                         }
 
-                        // Content: Team Inbox / Team Device vs Personal Clips
-                        if (ui.isTeamView) {
-                            item(key = "shelf-team-inbox") {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth().padding(20.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Text(ui.activeDeviceTab?.effectiveLabel ?: "Team Inbox",
-                                        style = MaterialTheme.typography.titleMedium, color = c.text.primary)
-                                    Text("Open Team Inbox to review shared clips and choose what to copy or save.",
-                                        style = MaterialTheme.typography.bodyMedium, color = c.text.secondary)
-                                    Button(onClick = { showingInbox = true }) { Text("Open Team Inbox") }
-                                }
-                            }
-                        } else {
+                        if (!ui.isTeamView) {
                             val clips = visibleClips
                             if (clips.isEmpty() && (ui.queryResult == null || ui.errorMessage != null)) {
                                 // Not loaded yet, or the load failed (the banner above says so and offers Retry).

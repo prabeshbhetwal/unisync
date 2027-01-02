@@ -68,10 +68,11 @@ import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.isPhoneLocked
 import org.unisync.android.clipboard.receivedFilesDirectory
 import org.unisync.android.clipboard.settleIncomingInBackground
-import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.EngineStatus
+import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.otp.OtpCaptureCoordinator
+import org.unisync.android.otp.OtpNotificationActionReceiver
 import org.unisync.android.otp.OtpNotificationManager
 import org.unisync.android.shizuku.ShizukuCapture
 import org.unisync.android.shizuku.ShizukuStatus
@@ -216,25 +217,31 @@ class UniSyncForegroundService : Service() {
         }
     }
 
-    private suspend fun reconcileOtpAlerts(syncIncoming: Boolean, localDeviceId: String? = null) {
-        val autoCopyCode = otpAlerts.withLock {
+    internal suspend fun reconcileOtpAlerts(
+        syncIncoming: Boolean,
+        localDeviceId: String? = null,
+        activeOtps: () -> List<PasteItem> = UniSyncBridge::listActiveOtps
+    ) {
+        otpAlerts.withLock {
             if (!syncIncoming || engineState.value != EngineState.READY) {
-                OtpNotificationManager.reconcile(this)
-                null
-            } else {
-                val posted = OtpNotificationManager.reconcileAndSyncIncoming(this, localDeviceId = localDeviceId)
-                if (posted.isNotEmpty()) powerLocks?.pulseSyncBurst(scope)
-                posted.lastOrNull()?.otpInfo?.normalizedCode
+                OtpNotificationManager.reconcile(this, activeOtps)
+                return
             }
-        }
-        // Android lets a background app write the clipboard; only reading needs focus.
-        if (!autoCopyCode.isNullOrBlank() &&
-            UniSyncPrefs.otpAutoCopyIncoming(this) &&
-            !isPhoneLocked(this)
-        ) {
+            val posted = OtpNotificationManager.reconcileAndSyncIncoming(this, activeOtps, localDeviceId)
+            if (posted.isEmpty() || localDeviceId.isNullOrBlank()) return
+            powerLocks?.pulseSyncBurst(scope)
+            if (!UniSyncPrefs.otpAutoCopyIncoming(this) || isPhoneLocked(this)) return
+
+            // A late arrival gets an alert without replacing a newer active code or replaying it.
+            val active = runCatching { activeOtps() }.getOrNull() ?: return
+            val newest = OtpNotificationManager.newestIncomingCode(active, localDeviceId) ?: return
+            if (posted.none { it.id == newest.id }) return
             withContext(Dispatchers.Main.immediate) {
-                runCatching {
-                    writeTextClip("UniSync Code", autoCopyCode, sensitive = true)
+                val service = this@UniSyncForegroundService
+                if (engineState.value == EngineState.READY && UniSyncPrefs.otpSyncEnabled(service) &&
+                    UniSyncPrefs.otpAutoCopyIncoming(service) && !isPhoneLocked(service)
+                ) {
+                    OtpNotificationActionReceiver.copyCode(service, newest)
                 }
             }
         }
@@ -437,26 +444,8 @@ class UniSyncForegroundService : Service() {
             UniSyncBridge.remotePastes.collect { item ->
                 powerLocks?.pulseSyncBurst(scope)
                 val now = System.currentTimeMillis()
-                if (item.isOtp) {
-                    if (item.isExpired(now)) return@collect
-                    val otpCode = otpAlerts.withLock {
-                        val active = withContext(Dispatchers.IO) {
-                            UniSyncBridge.listActiveOtps().firstOrNull { it.id == item.id }
-                                ?.takeIf { UniSyncBridge.visibleInWorkspace(it.id) }
-                        } ?: return@collect
-                        if (!OtpNotificationManager.postIncomingOtp(this@UniSyncForegroundService, active)) return@collect
-                        active.otpInfo?.normalizedCode
-                    }
-                    if (!otpCode.isNullOrBlank() &&
-                        UniSyncPrefs.otpAutoCopyIncoming(this@UniSyncForegroundService) &&
-                        !isPhoneLocked(this@UniSyncForegroundService)
-                    ) {
-                        runCatching {
-                            this@UniSyncForegroundService.writeTextClip("UniSync Code", otpCode, sensitive = true)
-                        }
-                    }
-                    return@collect
-                }
+                // Every live OTP advances stateVersion. Keep one serialized writer for live and recovered codes.
+                if (item.isOtp) return@collect
                 incomingPasteQueue.onRemotePaste(
                     item = item,
                     nowMs = now,
@@ -518,7 +507,7 @@ class UniSyncForegroundService : Service() {
                     },
                     apply = { _, revision, allowEmpty ->
                         runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty && access == clipboardAccessVersion.value) }
-                            .onFailure { if (!mainHasClipboardFocus.get()) IncomingClipNotification.post(this@UniSyncForegroundService, hydratedItem) }
+                            .onFailure { if (!mainHasClipboardFocus.get()) pending.announceWhilePending(this@UniSyncForegroundService) }
                             .getOrThrow()
                     }
                 )
@@ -1029,7 +1018,7 @@ class UniSyncForegroundService : Service() {
         internal fun isActiveDirectTransferStatus(status: String): Boolean =
             status.trim().lowercase() in ACTIVE_DIRECT_TRANSFER_STATUSES
 
-        private val nativeLifecycleDispatcher = Dispatchers.IO.limitedParallelism(1)
+        internal val nativeLifecycleDispatcher = Dispatchers.IO.limitedParallelism(1)
         private val nativeCleanupScope = CoroutineScope(SupervisorJob() + nativeLifecycleDispatcher)
         private val mutableEngineState = MutableStateFlow(EngineState.STOPPED)
         internal val engineState = mutableEngineState.asStateFlow()

@@ -6,6 +6,8 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -44,8 +46,12 @@ import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import org.unisync.android.clipboard.FixtureProvider
 import org.unisync.android.clipboard.ScreenshotStatus
+import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.registerProvider
+import org.unisync.android.nativebridge.OtpInfo
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.otp.OtpNotificationManager
+import org.unisync.android.testClip
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.theme.UniSyncPrefs
 import java.util.concurrent.atomic.AtomicInteger
@@ -82,6 +88,87 @@ class BackgroundSurvivalTest {
             "mutableEngineState"
         )
         flow.value = state
+    }
+
+    @Test
+    fun restartingAfterDismissingACodeDoesNotCopyItAgain() = runBlocking {
+        val service = Robolectric.buildService(UniSyncForegroundService::class.java).get()
+        setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setIsDeviceLocked(false)
+        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val now = System.currentTimeMillis()
+        val code = testClip("111222", now - 1_000, "one").copy(otpInfo = OtpInfo("111222", "111222"))
+        service.reconcileOtpAlerts(true, "phone") { listOf(code) }
+        val clipboard = clipboardManager(context)
+        assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)
+        notificationManager.cancelAll()
+        clipboard.setPrimaryClip(ClipData.newPlainText("local", "Keep this"))
+        OtpNotificationManager.resetAnnouncedForTesting()
+        service.reconcileOtpAlerts(true, "phone") { listOf(code) }
+        assertEquals("Keep this", clipboard.primaryClip?.getItemAt(0)?.text)
+        assertTrue(notificationManager.activeNotifications.isEmpty())
+        assertFalse(UniSyncPrefs.prefs(context).all.toString().contains("111222"))
+        val fresh = testClip("333444", now, "two").copy(otpInfo = OtpInfo("333444", "333444"))
+        service.reconcileOtpAlerts(true, "phone") { listOf(fresh, code) }
+        assertEquals("333444", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
+    fun olderCodeArrivingLateCannotOverwriteAnAlreadyAnnouncedCode() = runBlocking {
+        val service = Robolectric.buildService(UniSyncForegroundService::class.java).get()
+        setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setIsDeviceLocked(false)
+        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val now = System.currentTimeMillis()
+        val newer = testClip("111222", now - 1_000, "b").copy(otpInfo = OtpInfo("111222", "111222"))
+        val older = testClip("333444", now - 9_000, "a").copy(otpInfo = OtpInfo("333444", "333444"))
+        service.reconcileOtpAlerts(true, "phone") { listOf(newer) }
+        val clipboard = clipboardManager(context)
+        assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)
+        service.reconcileOtpAlerts(true, "phone") { listOf(newer, older) }
+        assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)
+        assertTrue(notificationManager.activeNotifications.any { it.tag == older.id })
+
+        clipboard.setPrimaryClip(ClipData.newPlainText("local", "Keep this"))
+        service.reconcileOtpAlerts(true, "phone") { listOf(older.copy(id = "late"), newer) }
+        assertEquals("Keep this", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
+    fun recoveryCopiesNewestEligibleCodeWithLogicalAndIdTieBreaks() = runBlocking {
+        val service = Robolectric.buildService(UniSyncForegroundService::class.java).get()
+        setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setIsDeviceLocked(false)
+        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val now = System.currentTimeMillis()
+        fun code(id: String, value: String, ms: Long, logical: Long) = testClip(value, ms, id).copy(
+            otpInfo = OtpInfo(value, value), expiresAtMs = now + 60_000, copiedLogical = logical
+        )
+        val newest = code("b", "111222", now - 1_000, 2)
+        val older = code("z", "333444", now - 2_000, 9).copy(updatedMs = now)
+        service.reconcileOtpAlerts(syncIncoming = true, localDeviceId = "phone") {
+            listOf(
+                code("expired", "888888", now, 0).copy(expiresAtMs = now - 1),
+                code("used", "777777", now, 0).copy(otpInfo = OtpInfo("777777", "777777", consumedAtMs = now)),
+                code("badge", "666666", now, 0).copy(
+                    expiresAtMs = null, otpInfo = OtpInfo("666666", "666666", badgeExpiresAtMs = now - 1)
+                ),
+                newest, older
+            )
+        }
+        val clipboard = clipboardManager(context)
+        assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)
+        assertTrue(clipboard.primaryClipDescription?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true)
+
+        service.reconcileOtpAlerts(syncIncoming = true, localDeviceId = "phone") {
+            listOf(
+                code("local", "111111", now, 0).copy(originDeviceId = "phone"),
+                code("a", "222222", now - 500, 2),
+                code("c", "444444", now - 500, 2),
+                code("y", "555555", now - 500, 1)
+            )
+        }
+        assertEquals("444444", clipboard.primaryClip?.getItemAt(0)?.text)
     }
 
     private fun sampleOfferJson(
