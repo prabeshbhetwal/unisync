@@ -110,8 +110,11 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     @Published var selected: [UUID] = []
     @Published private(set) var downloadingItemIDs: Set<UUID> = []
     @Published private(set) var extractingOcrIDs: Set<UUID> = []
-    @Published var pendingDeletes: [PendingDeleteToast] = []
-    @Published var visibleDeleteToast: PendingDeleteToast?
+    @Published private(set) var pendingDeletes: [PendingDeleteToast] = []
+    @Published private var deleteToastID: UUID?
+    var visibleDeleteToast: PendingDeleteToast? {
+        pendingDeletes.last { $0.id == deleteToastID && $0.expiresAt > deletionTime() }
+    }
     @Published var arrival: ArrivalToast?
     @Published var statusToast: StatusToast?
     @Published var message: String?
@@ -203,7 +206,13 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
     private var deletionWrites: [UUID: Task<Bool, Never>] = [:]
     private var removalReceipts: [UUID: ClipRemoval] = [:]
-    private var pendingDeleteAccess: WorkspaceSummary.Access?
+    private var retainedDeletes: [(toast: PendingDeleteToast, scope: DeleteScope?)] = []
+    private var deleteScope: DeleteScope?
+    #if UNISYNC_STORE_TESTS
+    var deletionTime: () -> Date = { Date() }
+    #else
+    private func deletionTime() -> Date { Date() }
+    #endif
     private var undoInProgress = Set<UUID>()
     private var deleteTasks: [UUID: Task<Void, Never>] = [:]
     private var arrivalDismissTask: Task<Void, Never>?
@@ -745,7 +754,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     func dismissDeleteToast() {
         deleteToastDismissTask?.cancel()
         deleteToastDismissTask = nil
-        visibleDeleteToast = nil
+        deleteToastID = nil
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -1310,6 +1319,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
 
                 guard !Task.isCancelled, self.nativeReady else { return }
                 let summary: WorkspaceSummary? = try? Self.decode(responses.7)
+                self.reconcileDeleteScope(summary.map { DeleteScope($0.access) })
                 if let summary, summary != self.workspaceSummary {
                     if summary.work_safe && self.workspaceSummary?.work_safe != true {
                         self.purgeMaterializedClips()
@@ -1317,7 +1327,6 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     if self.appActive, self.workspaceSummary?.mailPaused == true && !summary.mailPaused {
                         Task { await MailCodes.resume() }
                     }
-                    self.reconcileDeleteAccess(summary.access)
                     self.workspaceSummary = summary
                 }
 
@@ -3435,10 +3444,35 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    private func reconcileDeleteAccess(_ access: WorkspaceSummary.Access?) {
-        guard pendingDeleteAccess != access else { return }
-        for deletion in pendingDeletes { finishDeletion(deletion) }
-        pendingDeleteAccess = access
+    // Match the original effective Space, including the distinction between
+    // disabled Spaces and the combined feed. Work Safe always selects Work.
+    private struct DeleteScope: Equatable {
+        let name: String
+        let spaces: Bool
+        let workOnly: Bool
+
+        init(_ access: WorkspaceSummary.Access) {
+            spaces = access.spaces
+            name = !spaces ? "both" : (access.workSafe ? "work" : access.scope)
+            workOnly = access.workOnly && name != "work"
+        }
+    }
+
+    private func reconcileDeleteScope(_ scope: DeleteScope?) {
+        guard scope != deleteScope else { return }
+        deleteScope = scope
+        // Only filter what Clips can offer. The original receipt and timers
+        // keep running while the user is in a different Space.
+        let now = deletionTime()
+        pendingDeletes = retainedDeletes.compactMap {
+            $0.scope == scope && $0.toast.expiresAt > now ? $0.toast : nil
+        }
+    }
+
+    private func canUndo(_ deletion: PendingDeleteToast) -> Bool {
+        deletion.expiresAt > deletionTime() && pendingDeletes.contains {
+            $0.id == deletion.id && $0.expiresAt == deletion.expiresAt
+        }
     }
 
     func delete(_ item: PasteItem, shelfSpaces: ShelfSpacesInfo? = nil) {
@@ -3451,18 +3485,23 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         let index = items.firstIndex(where: { $0.id == item.id }) ?? items.count
         guard index < items.count || nativeReady else { return }
         // Quick Shelf can finish a Space change before the feed's next summary arrives.
-        let access = shelfSpaces.map {
-            WorkspaceSummary.Access(
-                scope: $0.effectiveScope.rawValue, spaces: $0.enabled,
-                workSafe: $0.workSafe, workOnly: workspaceSummary?.work_only ?? false
-            )
-        } ?? workspaceSummary?.access
-        reconcileDeleteAccess(access)
+        let scope = shelfSpaces.map {
+            DeleteScope(.init(scope: $0.effectiveScope.rawValue, spaces: $0.enabled,
+                              workSafe: $0.enabled && $0.workSafe, workOnly: workspaceSummary?.work_only ?? false))
+        } ?? workspaceSummary.map { DeleteScope($0.access) } ?? recentPage.map {
+            DeleteScope(.init(scope: $0.scope, spaces: $0.spaces, workSafe: $0.workSafe, workOnly: false))
+        }
+        guard !nativeMode || scope != nil else {
+            message = "Wait for your Space to load and try again."
+            return
+        }
+        reconcileDeleteScope(scope)
         if index < items.count { items.remove(at: index) }
         selected.removeAll { $0 == item.id }
-        let toast = PendingDeleteToast(item: item, index: index, expiresAt: Date().addingTimeInterval(60))
+        let toast = PendingDeleteToast(item: item, index: index, expiresAt: deletionTime().addingTimeInterval(60))
+        retainedDeletes.append((toast, scope))
         pendingDeletes.append(toast)
-        visibleDeleteToast = toast
+        deleteToastID = toast.id
         hapticWarningCount += 1
         Self.announce("Clip deleted. Undo available")
 
@@ -3470,8 +3509,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         // The deletion's own 60-second limit removes the toast when it is kept for assistive technology.
         deleteToastDismissTask = Self.keepsActionToasts ? nil : Task { [weak self] in
             try? await Task.sleep(for: .seconds(8))
-            guard !Task.isCancelled, let self, self.visibleDeleteToast?.id == toast.id else { return }
-            self.visibleDeleteToast = nil
+            guard !Task.isCancelled, let self, self.deleteToastID == toast.id else { return }
+            self.deleteToastID = nil
             self.deleteToastDismissTask = nil
         }
 
@@ -3484,7 +3523,6 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         if nativeMode {
             let itemID = item.id
             let localOnly = localOnlyDeletes
-            let scope = access?.scope ?? recentPage?.scope
             deletionWrites[itemID] = Task { [weak self] in
                 guard let self else { return false }
                 defer { self.deletionWrites[itemID] = nil }
@@ -3492,7 +3530,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                     guard let scope else { throw NativeError(message: "Wait for your Space to load and try again.") }
                     let id = itemID.uuidString.lowercased()
                     let result = try await ClipRemoval.delete(
-                        ids: [id], localOnly: localOnly, scope: scope, using: MobileWorkspace.request
+                        ids: [id], localOnly: localOnly, scope: scope.name, using: MobileWorkspace.request
                     )
                     guard let receipt = result.removals[id] else { throw NativeError(message: "The clip wasn’t deleted.") }
                     if self.deleteTasks[itemID] != nil { self.removalReceipts[itemID] = receipt }
@@ -3514,14 +3552,14 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         let id = deletion.id
         deleteTasks.removeValue(forKey: id)?.cancel()
         removalReceipts[id] = nil
+        retainedDeletes.removeAll { $0.toast.id == id }
         pendingDeletes.removeAll { $0.id == id }
-        if visibleDeleteToast?.id == id { dismissDeleteToast() }
+        if deleteToastID == id { dismissDeleteToast() }
     }
 
     func undo(_ deletion: PendingDeleteToast) {
         let itemID = deletion.id
-        guard deletion.expiresAt > Date(),
-              pendingDeletes.contains(where: { $0.id == itemID && $0.expiresAt == deletion.expiresAt }) else { return }
+        guard canUndo(deletion) else { return }
         guard nativeMode else {
             finishDeletion(deletion)
             if !items.contains(where: { $0.id == deletion.item.id }) {
@@ -3537,11 +3575,19 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
             guard let self else { return }
             defer { self.undoInProgress.remove(itemID) }
             if let write, await !write.value { return }
-            guard let receipt = self.removalReceipts[itemID] else { return }
+            guard self.canUndo(deletion), let receipt = self.removalReceipts[itemID] else { return }
+            // A Space change can reach the engine before the next feed refresh.
+            guard let access = await self.currentAccess(), DeleteScope(access) == self.deleteScope,
+                  self.canUndo(deletion) else {
+                self.refresh()
+                return
+            }
             do {
                 let result = try await receipt.undo(using: MobileWorkspace.request)
                 guard self.removalReceipts[itemID] === receipt else { self.refresh(); return }
+                let stillVisible = self.canUndo(deletion)
                 self.finishDeletion(deletion)
+                guard stillVisible else { self.refresh(); return }
                 guard result.affectedCount == 1 else {
                     self.message = "Undo unavailable. This clip changed or expired."
                     self.refresh()
@@ -3551,7 +3597,7 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
                 self.showToast("Item restored", symbol: "arrow.uturn.backward.circle.fill", kind: .success)
                 self.refresh()
             } catch {
-                guard self.removalReceipts[itemID] === receipt else { self.refresh(); return }
+                guard self.canUndo(deletion), self.removalReceipts[itemID] === receipt else { self.refresh(); return }
                 self.message = "Could not restore item: \(error.localizedDescription)"
                 self.refresh()
             }
