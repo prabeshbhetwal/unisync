@@ -71,7 +71,7 @@ struct RootTabView: View {
         .sheet(item: $navigation.panel, onDismiss: {
             guard navigation.panel == nil else { return }
             workspacePath = []
-            pairingHold.panelClosed()
+            releaseHeldPairing()
         }) { panel in
             Group {
                 switch panel {
@@ -123,10 +123,14 @@ struct RootTabView: View {
             store.requestedTab = nil
         }
         .onChange(of: store.nearbyPairing, initial: true) { _, prompt in
-            incomingPairing = prompt?.incoming == true && prompt?.approved != true ? prompt : nil
+            incomingPairing = prompt.flatMap { $0.needsAnswer() ? $0 : nil }
         }
         .onChange(of: store.pendingTeamInvite, initial: true) { _, invite in
             if invite != nil { pairingHold.teamInviteOpened(over: incomingPairing) }
+        }
+        // Back from Team leaves More open. Opening another page never shortens the path.
+        .onChange(of: workspacePath) { old, new in
+            if new.count < old.count { releaseHeldPairing() }
         }
         .modifier(ToastOverlay())
         .overlay {
@@ -202,6 +206,17 @@ struct RootTabView: View {
 
     private var shownPairing: NativeNearbyPairing? { pairingHold.shown(incomingPairing, contentHidden: contentHidden) }
 
+    /// The request can have ended while it waited, so the engine is asked before the question is shown again.
+    private func releaseHeldPairing() {
+        let hold = pairingHold
+        guard hold.heldID != nil else { return }
+        Task {
+            let open = await store.readNearbyPairing()
+            guard pairingHold.release(hold) else { return }
+            incomingPairing = open.flatMap { $0.needsAnswer() ? $0 : nil }
+        }
+    }
+
     private func pairingAlert(inPanel: Bool) -> NearbyPairingAlert {
         let ownsPrompt = inPanel ? navigation.panel != nil : navigation.panel == nil
         return NearbyPairingAlert(prompt: ownsPrompt && upgradeGuide == nil ? shownPairing : nil) { prompt, choice in
@@ -233,10 +248,10 @@ struct RootTabView: View {
         if contentHidden, let tool = environment["UNISYNC_UI_TEST_SHORTCUT_WHILE_HIDDEN"] {
             shortcuts.request = WorkspaceTool(rawValue: tool)
         }
-        // Stands in for a nearby device that asks to pair, which needs a second device.
-        if wasInBackground, let name = environment["UNISYNC_UI_TEST_NEARBY_PAIRING"] {
-            incomingPairing = NativeNearbyPairing(request_id: "ui-test", device_name: name, platform: "macOS",
-                                                  verification_code: "123456", incoming: true, approved: nil)
+        if wasInBackground, store.uiTestPairing == nil, let name = environment["UNISYNC_UI_TEST_NEARBY_PAIRING"] {
+            store.uiTestPairing = NativeNearbyPairing(
+                request_id: UUID().uuidString, device_name: name, platform: "macOS", verification_code: "123456",
+                incoming: true, approved: nil, expires_at_ms: UInt64(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000))
         }
         guard !seededUITestClipboard else { return }
 

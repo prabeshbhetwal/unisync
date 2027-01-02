@@ -115,8 +115,25 @@ final class TeamJoinStateTests: XCTestCase {
         hold.teamInviteOpened(over: request("a"))
         XCTAssertNil(hold.shown(request("a"), contentHidden: false))
         XCTAssertEqual(hold.shown(request("b"), contentHidden: false), request("b"), "A newer request is still asked")
-        hold.panelClosed()
+        let leaving = hold
+        hold.teamInviteOpened(over: request("a"))
+        XCTAssertFalse(hold.release(leaving), "A newer invite is open, and it still holds the request")
+        XCTAssertNil(hold.shown(request("a"), contentHidden: false))
+        XCTAssertTrue(hold.release(hold))
         XCTAssertEqual(hold.shown(request("a"), contentHidden: false), request("a"), "The request was not answered")
+    }
+
+    func testAnEndedPairingRequestIsNotAskedAgain() throws {
+        func request(_ extra: String) throws -> NativeNearbyPairing {
+            try JSONDecoder().decode(NativeNearbyPairing.self, from: Data("""
+            {"request_id":"a","device_name":"Mac","platform":"macOS","verification_code":"123456","incoming":true\(extra)}
+            """.utf8))
+        }
+        let now = Date(timeIntervalSince1970: 1_000)
+        let hold = NearbyPairingHold()
+        XCTAssertNotNil(hold.shown(try request(#","expires_at_ms":1000001"#), contentHidden: false, now: now))
+        XCTAssertNil(hold.shown(try request(#","expires_at_ms":1000000"#), contentHidden: false, now: now))
+        XCTAssertNil(hold.shown(try request(#","approved":true"#), contentHidden: false, now: now))
     }
 
     func testUnreadableLinksNeverOpenAScreen() throws {

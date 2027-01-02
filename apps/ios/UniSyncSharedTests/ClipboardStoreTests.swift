@@ -70,6 +70,25 @@ final class ClipboardStoreTests: XCTestCase {
         return store
     }
 
+    func testReadingTheOpenPairingRequestForgetsOneThatEnded() async {
+        let ended = OSAllocatedUnfairLock(initialState: false)
+        let store = store { operation, _ in
+            guard operation == "status" else { return nil }
+            let pairing = ended.withLock { $0 } ? "null" : """
+            {"request_id":"a","device_name":"Mac","platform":"macOS","verification_code":"123456",\
+            "incoming":true,"approved":false,"expires_at_ms":4000000000000}
+            """
+            return #"{"ok":true,"data":{"circle_epoch":0,"peers":[],"nearby_pairing":"# + pairing + "}}"
+        }
+        let open = await store.readNearbyPairing()
+        XCTAssertEqual(open?.request_id, "a")
+        XCTAssertEqual(open?.expires_at_ms, 4_000_000_000_000)
+        ended.withLock { $0 = true }
+        let after = await store.readNearbyPairing()
+        XCTAssertNil(after)
+        XCTAssertNil(store.nearbyPairing)
+    }
+
     func testSupersededShelfCopyBeforeDispatchIsSilent() async {
         let store = store()
         let clip = ShelfClip(id: code.id.uuidString, originDeviceId: "fixture", originDeviceName: "Fixture",

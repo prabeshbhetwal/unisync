@@ -1706,6 +1706,29 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    /// Reads which pairing request is open now. No answer counts as none, and the next status read brings it back.
+    func readNearbyPairing() async -> NativeNearbyPairing? {
+        statusGeneration += 1
+        let generation = statusGeneration
+        let response = await NativeCalls.run { UniSyncIOSBridge.shared.status() }
+        let status: NativeStatus? = try? Self.decode(response)
+        if let status, generation == statusGeneration { apply(status) }
+        nearbyPairing = status.flatMap(openPairing)
+        return nearbyPairing
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// Stands in for a nearby device that asks to pair, which needs a second device.
+    var uiTestPairing: NativeNearbyPairing? { didSet { refreshPresence() } }
+    #endif
+
+    private func openPairing(in status: NativeStatus) -> NativeNearbyPairing? {
+        #if DEBUG && targetEnvironment(simulator)
+        if let uiTestPairing { return uiTestPairing }
+        #endif
+        return status.nearby_pairing
+    }
+
     private func apply(_ status: NativeStatus) {
         if let id = status.device_id, !id.isEmpty {
             localDeviceID = id
@@ -1726,7 +1749,8 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
         if updatedCircle != circle { circle = updatedCircle }
         let updatedNearby = (status.nearby_unpaired ?? []).filter(\.supports_nearby_pairing)
         if updatedNearby != nearbyDevices { nearbyDevices = updatedNearby }
-        if status.nearby_pairing != nearbyPairing { nearbyPairing = status.nearby_pairing }
+        let pairing = openPairing(in: status)
+        if pairing != nearbyPairing { nearbyPairing = pairing }
         publishRuntimeSnapshot(active: appActive)
     }
 
@@ -2419,6 +2443,9 @@ struct InterruptedTransferRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     func respondToNearbyPairing(_ prompt: NativeNearbyPairing, approve: Bool) {
+        #if DEBUG && targetEnvironment(simulator)
+        uiTestPairing = nil
+        #endif
         Task { [weak self] in
             let response = await NativeCalls.run {
                 UniSyncIOSBridge.shared.respondToNearbyPairing(prompt.id, approve: approve)

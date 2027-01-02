@@ -172,6 +172,7 @@ struct NativeNearbyPairing: Decodable, Equatable, Identifiable, Sendable {
     let incoming: Bool
     /// This device approved and the other one has not answered yet.
     let approved: Bool?
+    var expires_at_ms: UInt64?
     var id: String { request_id }
 }
 

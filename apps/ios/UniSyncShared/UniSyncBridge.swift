@@ -334,6 +334,8 @@ public final class UniSyncIOSBridge: @unchecked Sendable {
     public func status() -> String {
         #if UNISYNC_FFI_LINKED
         return take(c_status())
+        #elseif UNISYNC_STORE_TESTS
+        return ClipboardFixture.request("status", "")
         #else
         return unavailable
         #endif

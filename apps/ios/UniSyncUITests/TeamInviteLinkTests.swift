@@ -67,6 +67,20 @@ final class TeamInviteLinkTests: XCTestCase {
         openFromOutside(invite, in: app)
         assertInviteIsReady(in: app)
         XCTAssertFalse(request.exists)
+
+        // Back leaves Team but keeps More open. The request was never answered, so it is asked again.
+        app.navigationBars["Team"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["More"].waitForExistence(timeout: 10))
+        XCTAssertTrue(request.waitForExistence(timeout: 10), "Leaving Team must bring the question back")
+        app.alerts.buttons["Deny"].tap()
+        XCTAssertTrue(request.waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testTeamLinkOpensFromClips() {
+        let app = launchAnimated()
+        openFromOutside(invite, in: app)
+        assertInviteIsReady(in: app)
     }
 
     @MainActor
