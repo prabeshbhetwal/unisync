@@ -483,7 +483,7 @@ function getSafeSingleHeader(item: PasteItemDto): ContextMenuHeader {
       title: safeService ? `${safeService} · ${maskedCode}` : `Verification code · ${maskedCode}`,
       subtitle: "Verification code · Hidden",
       sensitive: true,
-      shieldLabel: "2FA / OTP",
+      shieldLabel: "Verification code",
     };
   }
 
@@ -535,7 +535,7 @@ function getSafeSingleHeader(item: PasteItemDto): ContextMenuHeader {
         title: "Verification code · ••• •••",
         subtitle: "Deleted when it expires",
         sensitive: true,
-        shieldLabel: "2FA / OTP",
+        shieldLabel: "Verification code",
       };
     }
     return {

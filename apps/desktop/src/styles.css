@@ -1655,6 +1655,7 @@ kbd {
 }
 
 .row-chk {
+  position: relative;
   width: 16px;
   height: 16px;
   border-radius: 99px;
@@ -1664,10 +1665,15 @@ kbd {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  overflow: hidden;
+  overflow: visible;
   opacity: 0;
   transition: opacity 110ms, background 110ms, border-color 110ms;
   color: var(--us-accent-on-solid);
+}
+.row-chk::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
 }
 /* In the history list the checkbox sits on the corner of the type icon, so rows never move and the
    icon stays readable. */
@@ -3170,6 +3176,7 @@ kbd {
 }
 
 .qs-ord-chk {
+  position: relative;
   width: 18px;
   height: 18px;
   border-radius: 8px;
@@ -3183,6 +3190,51 @@ kbd {
   justify-content: center;
   color: var(--us-accent-on-solid);
 }
+.qs-ord-chk::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+}
+.btn.xs.qs-team-save-btn {
+  position: relative;
+  height: 18px;
+  min-height: 18px;
+  padding: 0 5px;
+  font-size: 12px;
+}
+.qs-team-save-btn::after {
+  content: "";
+  position: absolute;
+  inset: -4px -2px;
+}
+.btn.xs.icon-only.qs-preview-btn {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0;
+  border: none;
+  color: var(--ink-3);
+}
+.qs-preview-btn::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+}
+.btn.xs.icon-only.overlay-undo-dismiss {
+  position: relative;
+  width: 19px;
+  height: 19px;
+  min-width: 19px;
+  min-height: 19px;
+  padding: 0;
+}
+.overlay-undo-dismiss::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
 .qs-ord-chk.on {
   background: var(--us-accent-solid);
   border-color: var(--us-accent-solid);
@@ -3193,6 +3245,7 @@ kbd {
 .qs-card.selected .qs-keycap,
 .qs-has-sel .qs-keycap { display: none; }
 .qs-card:hover .qs-chk-wrap,
+.qs-card:focus-within .qs-chk-wrap,
 .qs-card.selected .qs-chk-wrap,
 .qs-has-sel .qs-chk-wrap { display: inline-flex; }
 
@@ -3776,7 +3829,7 @@ kbd {
   gap: 3px;
   flex-shrink: 0;
 }
-.recip-tag-remove { width: 20px; height: 24px; display: inline-flex; align-items: center; justify-content: center; }
+.recip-tag-remove { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; }
 .overlap-trigger {
   width: 24px;
   height: 24px;
