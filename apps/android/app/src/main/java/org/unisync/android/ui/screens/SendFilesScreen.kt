@@ -547,8 +547,10 @@ fun SendFilesScreen(
 
         if (otherTransfers.isEmpty()) {
             item(key = "empty-transfer-history") {
-                Text("Active and recent transfers", style = MaterialTheme.typography.titleSmall)
-                Text("No active or recent transfers.")
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Active and recent transfers", style = MaterialTheme.typography.titleSmall)
+                    Text("No active or recent transfers.", color = c.text.secondary)
+                }
             }
         } else {
             transferGroup("Active and recent transfers", otherTransfers)

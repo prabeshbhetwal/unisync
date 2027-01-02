@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -19,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.state.ClipActions
 import org.unisync.android.ui.theme.rememberUniSyncPrefsState
 
@@ -34,12 +36,16 @@ internal fun TeamSetupDialog(onBack: () -> Unit) {
     }
     Dialog(
         onDismissRequest = onBack,
-        properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+            securePolicy = SecureFlagPolicy.SecureOn
+        )
     ) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Column(Modifier.safeDrawingPadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
                 TextButton(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) { Text("Back") }
-                Text("Create or join a team", style = MaterialTheme.typography.titleLarge)
+                Text("Create or join a team", Modifier.asHeading(), style = MaterialTheme.typography.titleLarge)
                 TeamsScreen(actions, Modifier.weight(1f))
                 SnackbarHost(snackbar)
             }

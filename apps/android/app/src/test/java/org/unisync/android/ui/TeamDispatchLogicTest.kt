@@ -313,7 +313,7 @@ class TeamDispatchLogicTest {
         )
 
     @Test
-    fun parsesTeamsListExcludesLocalUserAndSelectsDefaultOnlineDevices() {
+    fun parsesTeamsListAndRetainsOnlyExplicitEligibleDevices() {
         val teams = TeamDispatchWireCodec.parseTeamsList(syntheticTeamsJson())
         assertEquals(2, teams.size)
         assertEquals(teamAId, teams[0].id)
@@ -323,11 +323,14 @@ class TeamDispatchLogicTest {
         assertTrue(TeamDispatchLogic.nonSelfMembers(teams[0], null).isEmpty())
         assertEquals(listOf(mayaUserId, arjunUserId), recipients.map { it.id })
 
-        val defaults = TeamDispatchLogic.defaultDevicesByMember(recipients)
-        // Maya has 1 online + 1 offline -> online selected by default.
-        assertEquals(setOf(mayaLaptopId), defaults[mayaUserId])
-        // Arjun has only offline devices -> fallback to first device.
-        assertEquals(setOf(arjunDeskId), defaults[arjunUserId])
+        assertTrue(TeamDispatchLogic.retainSelectedDevices(recipients, emptyMap()).isEmpty())
+        assertEquals(
+            mapOf(mayaUserId to setOf(mayaPhoneId)),
+            TeamDispatchLogic.retainSelectedDevices(
+                recipients,
+                mapOf(mayaUserId to setOf(mayaPhoneId, arjunDeskId), selfUserId to setOf(selfDeviceId))
+            )
+        )
     }
 
     @Test
@@ -415,6 +418,7 @@ class TeamDispatchLogicTest {
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
         controller.loadInitial(listOf(clipCleanId, clipSecretId), preferredTeamId = teamAId)
         controller.switchMode(DispatchMode.TEAM_SEND)
+        controller.toggleMemberDevice(mayaUserId, mayaLaptopId)
         controller.updateState { it.copy(ttlSecs = DispatchTtlPreset.PERSISTENT.secs) }
 
         // Blocked under default allow_override before 2-step confirmation.
@@ -489,8 +493,9 @@ class TeamDispatchLogicTest {
                 sendNote = "For review"
             )
         }
-        // Default selectedDevicesByMember has Maya Laptop (online) and Arjun Workstation (offline).
-        // With onlineOnly=true, only Maya Laptop is sent!
+        controller.toggleMemberDevice(mayaUserId, mayaLaptopId)
+        controller.toggleMemberDevice(arjunUserId, arjunDeskId)
+        // With onlineOnly=true, only Maya Laptop is sent.
         val reviewed = mapOf(clipCleanId to "1".repeat(64))
         assertTrue(controller.submitTeamSend(reviewed).isSuccess)
         val sendReq = captured.last { it.first == "dispatch.send" }.second
@@ -587,6 +592,7 @@ class TeamDispatchLogicTest {
                 syntheticBatchReceiptJson()
             }
             controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId)
+            controller.toggleMemberDevice(mayaUserId, mayaLaptopId)
             val preview = controller.state.clips.single()
             assertEquals("Synthetic release note", preview.previewText)
             assertNull(preview.reviewVersion)
@@ -613,6 +619,7 @@ class TeamDispatchLogicTest {
                 error("Clip changed")
             }
             controller.loadInitial(listOf(clipSecretId), preferredTeamId = teamAId)
+            controller.toggleMemberDevice(mayaUserId, mayaLaptopId)
             val original = mapOf(clipSecretId to requireNotNull(controller.state.clips.single().reviewVersion))
             assertFalse(controller.tapShieldOverride(clipSecretId))
             assertTrue(controller.tapShieldOverride(clipSecretId))
@@ -662,6 +669,7 @@ class TeamDispatchLogicTest {
             }
             val ids = listOf(clipSecretId)
             controller.loadInitial(ids, preferredTeamId = teamAId)
+            controller.toggleMemberDevice(mayaUserId, mayaLaptopId)
             assertFalse(controller.tapShieldOverride(clipSecretId))
             if (operation == "dispatch.send") assertTrue(controller.tapShieldOverride(clipSecretId))
             val action = async {
@@ -727,7 +735,7 @@ class TeamDispatchLogicTest {
     }
 
     @Test
-    fun choosingTheFirstTeamKeepsPreselectedClips() = runBlocking {
+    fun choosingTheFirstTeamKeepsTheDraftAndDoesNotWidenRecipients() = runBlocking {
         val controller = TeamDispatchController(TeamDispatchRepository(WorkspaceTransport { op, _ ->
             when (op) {
                 "teams.list" -> syntheticTeamsJson()
@@ -741,13 +749,62 @@ class TeamDispatchLogicTest {
                 else -> error("Unexpected op $op")
             }
         }))
-        controller.loadInitial(listOf(clipCleanId))
+        controller.loadInitial(listOf(clipCleanId, clipMissingId))
         assertNull(controller.state.activeTeam)
         assertEquals(setOf(clipCleanId), controller.state.selectedSendClipIds)
+        controller.updateState { it.copy(
+            sendNote = "For review",
+            sendOnlineOnly = true,
+            sendSelectedMemberIds = setOf(mayaUserId, selfUserId),
+            selectedDevicesByMember = mapOf(mayaUserId to setOf(mayaLaptopId), selfUserId to setOf(selfDeviceId))
+        ) }
 
-        controller.switchTeam(teamBId)
-        assertEquals(teamBId, controller.state.activeTeam?.id)
-        assertEquals(setOf(clipCleanId), controller.state.selectedSendClipIds)
+        controller.switchTeam(teamAId)
+        val draft = controller.state
+        assertEquals(teamAId, draft.activeTeam?.id)
+        assertEquals(setOf(clipCleanId), draft.selectedSendClipIds)
+        assertEquals(listOf(clipMissingId), draft.missingInitialIds)
+        assertEquals("For review", draft.sendNote)
+        assertTrue(draft.sendOnlineOnly)
+        assertEquals(TeamSendScope.INDIVIDUAL, draft.sendScope)
+        assertEquals(setOf(mayaUserId), draft.sendSelectedMemberIds)
+        assertEquals(mapOf(mayaUserId to setOf(mayaLaptopId)), draft.selectedDevicesByMember)
+    }
+
+    @Test
+    fun refreshAfterTeamSetupSelectsTheNewSingleTeamAndKeepsTheDraft() = runBlocking {
+        var joined = false
+        val controller = TeamDispatchController(TeamDispatchRepository(WorkspaceTransport { op, _ ->
+            when (op) {
+                "teams.list" -> if (joined) {
+                    syntheticTeamsJson().also { it.getJSONArray("teams").remove(1) }
+                } else {
+                    JSONObject().put("teams", JSONArray())
+                }
+                "dispatch.clips" -> JSONObject()
+                    .put("local_user_id", selfUserId)
+                    .put("local_device_id", selfDeviceId)
+                    .put("clips", JSONArray().put(clipJson(clipCleanId)))
+                "dispatch.screen" -> syntheticScreenJson(includeSecret = false)
+                "dispatch.receipts" -> JSONObject().put("batches", JSONArray())
+                "dispatch.history" -> JSONObject().put("dispatches", JSONArray())
+                else -> error("Unexpected op $op")
+            }
+        }))
+        val clips = listOf(clipCleanId)
+        controller.loadInitial(clips)
+        controller.updateState { it.copy(sendNote = "Please review") }
+
+        joined = true
+        controller.loadInitial(clips)
+        val draft = controller.state
+        assertEquals(teamAId, draft.activeTeam?.id)
+        assertEquals(clips.toSet(), draft.selectedSendClipIds)
+        assertEquals("Please review", draft.sendNote)
+        assertEquals(TeamSendScope.INDIVIDUAL, draft.sendScope)
+        assertTrue(draft.selectedDevicesByMember.isEmpty())
+        assertTrue(draft.sendSelectedMemberIds.isEmpty())
+        assertFalse(draft.validateTeamSend().isValid)
     }
 
     @Test
@@ -813,6 +870,7 @@ class TeamDispatchLogicTest {
         }
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
         controller.loadInitial(listOf(clipCleanId, clipPersonalId), preferredTeamId = teamAId)
+        controller.toggleMemberDevice(mayaUserId, mayaLaptopId)
         val routes = mapOf(clipCleanId to setOf(mayaUserId), clipPersonalId to setOf(mayaUserId))
         controller.updateState { it.copy(
             splitRoutesByClip = routes,
@@ -996,6 +1054,7 @@ class TeamDispatchLogicTest {
                 }
             }))
             controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId)
+            controller.toggleMemberDevice(mayaUserId, mayaLaptopId)
             val first = controller.submitTeamSend()
             assertTrue(first.isFailure)
             if (!receiptsFail) assertEquals(SEND_POSSIBLY_FOUND, controller.state.dispatchError)
@@ -1032,6 +1091,7 @@ class TeamDispatchLogicTest {
 
         val controller = TeamDispatchController(TeamDispatchRepository(transport))
         controller.loadInitial(listOf(clipCleanId), preferredTeamId = teamAId)
+        controller.toggleMemberDevice(mayaUserId, mayaLaptopId)
         val res = controller.submitTeamSend()
 
         assertTrue(res.isFailure)
