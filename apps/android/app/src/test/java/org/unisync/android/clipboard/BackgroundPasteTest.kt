@@ -99,6 +99,30 @@ class BackgroundPasteTest {
     }
 
     @Test
+    fun staleOnUnlockIsAnnouncedOnceWithoutWritingOrExposingText() {
+        val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
+        keyguard.setIsDeviceLocked(true)
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("Private words", now - 1_000), now, true, null)!!
+        assertFalse(process(queue, entry))
+        ShadowSystemClock.simulateDeepSleep(Duration.ofMinutes(6))
+        assertFalse(process(queue, entry))
+        assertEquals(0, alerts.size())
+
+        keyguard.setIsDeviceLocked(false)
+        assertFalse(process(queue, entry))
+        assertEquals("Old text", clipText)
+        assertEquals(1, alerts.size())
+        val alert = alerts.getNotification(IncomingClipNotification.NOTIFICATION_ID)
+        assertFalse(alert.extras.toString().contains("Private words"))
+        assertTrue(alert.actions.single().isAuthenticationRequired)
+        IncomingClipNotification.cancel(context)
+        assertFalse(process(queue, entry))
+        assertEquals(0, alerts.size())
+        assertEquals(entry, queue.pending.value)
+    }
+
+    @Test
     fun timeInTransitCountsAgainstTheRemainingBackgroundWindow() {
         val queue = IncomingPasteQueue()
         val entry = queue.onRemotePaste(testClip("Delayed", now - 299_000), now, true, null)!!

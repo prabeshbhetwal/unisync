@@ -139,7 +139,15 @@ object OtpNotificationManager {
     }
 
     private fun PasteItem.canNotify(nowMs: Long = System.currentTimeMillis()): Boolean =
-        otpInfo != null && otpInfo.consumedAtMs == null && !isExpired(nowMs)
+        otpInfo != null && otpInfo.consumedAtMs == null && !codeExpired(nowMs)
+
+    internal fun newestIncomingCode(active: List<PasteItem>, localDeviceId: String): PasteItem? {
+        val now = System.currentTimeMillis()
+        return active.asSequence()
+            .filter { it.originDeviceId != localDeviceId && it.canNotify(now) && !it.otpInfo?.normalizedCode.isNullOrBlank() }
+            .sortedWith(compareBy(PasteItem::copiedMs, PasteItem::copiedLogical, PasteItem::id).reversed())
+            .firstOrNull { UniSyncBridge.visibleInWorkspace(it.id) }
+    }
 
     /** Returns whether the item is eligible for incoming actions, even if Android blocks alerts. */
     fun postIncomingOtp(

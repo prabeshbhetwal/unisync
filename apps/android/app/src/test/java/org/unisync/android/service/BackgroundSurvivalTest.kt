@@ -6,6 +6,7 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.ClipData
 import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
@@ -89,6 +90,27 @@ class BackgroundSurvivalTest {
     }
 
     @Test
+    fun olderCodeArrivingLateCannotOverwriteAnAlreadyAnnouncedCode() = runBlocking {
+        val service = Robolectric.buildService(UniSyncForegroundService::class.java).get()
+        setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setIsDeviceLocked(false)
+        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val now = System.currentTimeMillis()
+        val newer = testClip("111222", now - 1_000, "b").copy(otpInfo = OtpInfo("111222", "111222"))
+        val older = testClip("333444", now - 9_000, "a").copy(otpInfo = OtpInfo("333444", "333444"))
+        service.reconcileOtpAlerts(true, "phone") { listOf(newer) }
+        val clipboard = clipboardManager(context)
+        assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)
+        service.reconcileOtpAlerts(true, "phone") { listOf(newer, older) }
+        assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)
+        assertTrue(notificationManager.activeNotifications.any { it.tag == older.id })
+
+        clipboard.setPrimaryClip(ClipData.newPlainText("local", "Keep this"))
+        service.reconcileOtpAlerts(true, "phone") { listOf(older.copy(id = "late"), newer) }
+        assertEquals("Keep this", clipboard.primaryClip?.getItemAt(0)?.text)
+    }
+
+    @Test
     fun recoveryCopiesNewestEligibleCodeWithLogicalAndIdTieBreaks() = runBlocking {
         val service = Robolectric.buildService(UniSyncForegroundService::class.java).get()
         setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
@@ -101,7 +123,14 @@ class BackgroundSurvivalTest {
         val newest = code("b", "111222", now - 1_000, 2)
         val older = code("z", "333444", now - 2_000, 9).copy(updatedMs = now)
         service.reconcileOtpAlerts(syncIncoming = true, localDeviceId = "phone") {
-            listOf(newest, older)
+            listOf(
+                code("expired", "888888", now, 0).copy(expiresAtMs = now - 1),
+                code("used", "777777", now, 0).copy(otpInfo = OtpInfo("777777", "777777", consumedAtMs = now)),
+                code("badge", "666666", now, 0).copy(
+                    expiresAtMs = null, otpInfo = OtpInfo("666666", "666666", badgeExpiresAtMs = now - 1)
+                ),
+                newest, older
+            )
         }
         val clipboard = clipboardManager(context)
         assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)

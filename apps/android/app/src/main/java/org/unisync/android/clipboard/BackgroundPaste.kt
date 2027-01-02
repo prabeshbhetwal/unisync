@@ -28,9 +28,25 @@ internal object LastLocalCopy {
     var incomingWriteMs = 0L
         private set
 
+    private var nextRequest = 0L
+    private var lastWritten = 0L
+
+    @Synchronized
+    fun beginCopy(): Long = ++nextRequest
+
+    // A later tap supersedes pending work only once its clipboard write succeeds.
+    @Synchronized
+    fun writeIfCurrent(request: Long?, write: () -> Unit): Boolean {
+        if (request != null && request <= lastWritten) return false
+        write()
+        lastWritten = maxOf(lastWritten, request ?: beginCopy())
+        return true
+    }
+
     @Synchronized
     fun noteIncomingWrite() {
         incomingWriteMs = System.currentTimeMillis()
+        lastWritten = beginCopy()
     }
 
     @Synchronized
@@ -84,7 +100,14 @@ internal fun Context.settleIncomingInBackground(
         if (!appInFocus) IncomingClipNotification.post(this, item)
         return true
     }
-    if (isPhoneLocked(this) || SystemClock.elapsedRealtime() > entry.backgroundPasteDeadlineElapsedMs) return false
+    if (isPhoneLocked(this)) return false
+    if (SystemClock.elapsedRealtime() > entry.backgroundPasteDeadlineElapsedMs) {
+        if (!appInFocus && !entry.staleAlertPosted) {
+            IncomingClipNotification.post(this, item)
+            entry.staleAlertPosted = true
+        }
+        return false
+    }
     val written = runCatching { pasteIncomingWithoutReading(item, entry.revision) }
     if (written.isFailure && !appInFocus) IncomingClipNotification.post(this, item)
     if (written.getOrDefault(false)) IncomingClipNotification.cancel(this)

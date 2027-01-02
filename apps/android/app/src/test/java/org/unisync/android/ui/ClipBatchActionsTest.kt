@@ -26,6 +26,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.unisync.android.clipboard.clipboardManager
+import org.unisync.android.clipboard.writeRemoteClip
+import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.ItemText
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.OtpInfo
@@ -99,13 +101,44 @@ class ClipBatchActionsTest {
     }
 
     @Test
-    fun slowFullTextCopyCannotOverwriteANewerCopy() {
+    fun slowFullTextCopyCannotOverwriteANewerCopy() = afterSlowCopy("Newer") {
+        it.copy(testClip("Newer", id = "fast"))
+    }
+
+    @Test
+    fun failedNewerCopyDoesNotDiscardThePendingCopy() = afterSlowCopy("First full text") {
+        it.copy(testClip("Broken", id = "broken").copy(textSpilled = true))
+    }
+
+    @Test
+    fun slowCopyPreservesANewerRemoteWrite() = afterSlowCopy("Remote") {
+        context.writeRemoteClip(testClip("Remote"), System.currentTimeMillis())
+    }
+
+    @Test
+    fun slowCopyPreservesANewerWriteFromAnotherScreen() = afterSlowCopy("Other screen") {
+        context.writeTextClip("UniSync", "Other screen")
+    }
+
+    @Test
+    fun slowCopyPreservesANewerBatch() = afterSlowCopy("One\nTwo") {
+        it.copyTogether(listOf(testClip("One", id = "1"), testClip("Two", id = "2")))
+    }
+
+    @Test
+    fun slowBatchPreservesANewerSingleCopy() = afterSlowCopy("Single", batch = true) {
+        it.copy(testClip("Single", id = "fast"))
+    }
+
+    private fun afterSlowCopy(expected: String, batch: Boolean = false, next: (ClipActions) -> Unit) {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
         UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val snackbar = SnackbarHostState()
         val actions = ClipActions(
-            context, scope, SnackbarHostState(), UniSyncPrefsState(context), { true },
-            loadText = {
+            context, scope, snackbar, UniSyncPrefsState(context), { true },
+            loadText = { id ->
+                if (id == "broken") return@ClipActions null
                 started.countDown()
                 check(release.await(10, TimeUnit.SECONDS))
                 ItemText("First full text", null, null)
@@ -121,17 +154,21 @@ class ClipBatchActionsTest {
             assertTrue(condition())
         }
 
-        actions.copy(testClip("First", id = "slow").copy(textSpilled = true))
+        val first = testClip("First", id = "slow").copy(textSpilled = true)
+        if (batch) actions.copyTogether(listOf(first, testClip("Second"))) else actions.copy(first)
         val slow = scope.coroutineContext.job.children.single()
         try {
             await { started.count == 0L }
-            actions.copy(testClip("Newer", id = "fast"))
-            await { clipboard.primaryClip?.getItemAt(0)?.text == "Newer" }
+            next(actions)
+            await {
+                clipboard.primaryClip?.getItemAt(0)?.text == expected ||
+                    snackbar.currentSnackbarData?.visuals?.message == "Couldn’t load the complete clip"
+            }
         } finally {
             release.countDown()
         }
         await { slow.isCompleted }
-        assertEquals("Newer", clipboard.primaryClip?.getItemAt(0)?.text)
+        assertEquals(expected, clipboard.primaryClip?.getItemAt(0)?.text)
     }
 
     @Test

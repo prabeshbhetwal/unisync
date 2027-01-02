@@ -198,26 +198,27 @@ internal object RecentClipboardWrites {
     }
 }
 
-internal fun Context.writeOwnedClip(clip: ClipData, sensitive: Boolean = false) {
-    clip.description.extras = PersistableBundle().apply {
-        putBoolean(OWN_CLIP_EXTRA, true)
-        if (sensitive) putBoolean(SENSITIVE_EXTRA, true)
+internal fun Context.writeOwnedClip(clip: ClipData, sensitive: Boolean = false, request: Long? = null): Boolean =
+    LastLocalCopy.writeIfCurrent(request) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(OWN_CLIP_EXTRA, true)
+            if (sensitive) putBoolean(SENSITIVE_EXTRA, true)
+        }
+        RecentClipboardWrites.remember(this, clip)
+        clipboardManager(this).setPrimaryClip(clip)
+        LastLocalCopy.note(System.currentTimeMillis())
     }
-    RecentClipboardWrites.remember(this, clip)
-    LastLocalCopy.note(System.currentTimeMillis())
-    clipboardManager(this).setPrimaryClip(clip)
-}
 
-internal fun Context.writeTextClip(label: String, text: String, html: String? = null, sensitive: Boolean = false) {
-    writeOwnedClip(
-        if (html == null) ClipData.newPlainText(label, text) else ClipData.newHtmlText(label, text, html),
-        sensitive
-    )
-}
+internal fun Context.writeTextClip(
+    label: String, text: String, html: String? = null, sensitive: Boolean = false, request: Long? = null
+) = writeOwnedClip(
+    if (html == null) ClipData.newPlainText(label, text) else ClipData.newHtmlText(label, text, html),
+    sensitive, request
+)
 
 /** Writes text taken from [item], hiding it from clipboard previews when the item is sensitive. */
-internal fun Context.writeItemClip(item: PasteItem, text: String, html: String? = null) =
-    writeTextClip("UniSync", text, html, sensitive = item.isOtp)
+internal fun Context.writeItemClip(item: PasteItem, text: String, html: String? = null, request: Long? = null) =
+    writeTextClip("UniSync", text, html, sensitive = item.isOtp, request = request)
 
 private fun List<LocalAttachment>.asClipData(context: Context): ClipData {
     val first = first()
@@ -230,9 +231,8 @@ private fun List<LocalAttachment>.asClipData(context: Context): ClipData {
     }
 }
 
-internal fun Context.copyAttachments(files: List<LocalAttachment>) {
-    writeOwnedClip(files.asClipData(this))
-}
+internal fun Context.copyAttachments(files: List<LocalAttachment>, request: Long? = null) =
+    writeOwnedClip(files.asClipData(this), request = request)
 
 
 internal val PasteItem.canPasteAsText: Boolean

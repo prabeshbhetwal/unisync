@@ -29,7 +29,9 @@ internal data class PendingRemotePaste(
     val revision: Long,
     val accessAtArrival: Long?,
     val backgroundPasteDeadlineElapsedMs: Long
-)
+) {
+    var staleAlertPosted = false
+}
 
 /**
  * Tracks the newest remote text item awaiting Android clipboard inspection for automatic Paste.
