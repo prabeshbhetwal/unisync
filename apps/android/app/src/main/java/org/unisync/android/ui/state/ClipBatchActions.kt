@@ -5,6 +5,7 @@ import androidx.compose.material3.SnackbarResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unisync.android.clipboard.LastLocalCopy
 import org.unisync.android.clipboard.writeTextClip
 import org.unisync.android.nativebridge.OtpConfig
 import org.unisync.android.nativebridge.PasteItem
@@ -15,17 +16,20 @@ import org.unisync.android.ui.WorkspaceSummary
 internal fun ClipActions.copyTogether(items: List<PasteItem>) {
     val single = items.singleOrNull()
     if (single != null) return copy(single)
+    if (items.isEmpty()) return
+    val request = LastLocalCopy.beginCopy()
     if (items.any { it.isAttachment }) {
-        if (items.all { it.isAttachment }) withAttachments(items) { performFileAction(it, FileAction.COPY) }
+        if (items.all { it.isAttachment }) withAttachments(items) {
+            performFileAction(it, FileAction.COPY, request = request)
+        }
         return
     }
     scope.launch {
         val parts = items.map { hydrateText(it)?.first ?: return@launch }
-        val ok = parts.isNotEmpty() && runCatching {
-            context.writeTextClip("UniSync", parts.joinToString("\n"), sensitive = items.any { it.isOtp })
-        }.isSuccess
-        if (ok) confirmFeedback() else rejectFeedback()
-        message(if (ok) "Copied ${parts.size} clips" else "Couldn't copy these clips")
+        val copied = tryCopy(request, "Couldn't copy these clips") {
+            context.writeTextClip("UniSync", parts.joinToString("\n"), sensitive = items.any { it.isOtp }, request = request)
+        }
+        if (copied) message("Copied ${parts.size} clips")
     }
 }
 

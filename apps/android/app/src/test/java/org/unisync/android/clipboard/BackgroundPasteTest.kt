@@ -19,8 +19,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.util.ReflectionHelpers
 import org.unisync.android.testClip
 import org.unisync.android.ui.theme.UniSyncPrefs
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -60,6 +63,114 @@ class BackgroundPasteTest {
     fun oldClipWaitsUntilTheClipboardCanBeRead() {
         assertFalse(arrive("Copied long ago", copiedMs = now - BACKGROUND_PASTE_MAX_AGE_MS - 1))
         assertEquals("Old text", clipText)
+    }
+
+    @Test
+    fun retryAfterDeepSleepWaitsForInspectionAndKeepsNewerLocalText() {
+        val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
+        keyguard.setIsDeviceLocked(true)
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("From the computer", now - 1_000), now, true, null)!!
+        assertFalse(process(queue, entry))
+
+        ShadowSystemClock.simulateDeepSleep(Duration.ofMinutes(10))
+        keyguard.setIsDeviceLocked(false)
+        clipboardManager(context).setPrimaryClip(ClipData.newPlainText("local", "Newer local text"))
+        // Robolectric stamps clips with uptime, while Android reports wall-clock milliseconds.
+        ReflectionHelpers.callInstanceMethod<Void>(
+            clipboardManager(context).primaryClipDescription, "setTimestamp",
+            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, now + 600_000)
+        )
+        assertFalse(process(queue, entry))
+        assertEquals("Newer local text", clipText)
+        assertEquals(entry, queue.pending.value)
+
+        runBlocking {
+            assertTrue(queue.processPending(
+                entry, currentAccessVersion = 2L,
+                automaticSyncEnabled = { true },
+                allowsTextPaste = { true },
+                canInspectClipboard = { true },
+                apply = { item, revision, allowEmpty -> context.applyIncomingClipboard(item, revision, allowEmpty) }
+            ))
+        }
+        assertNull(queue.pending.value)
+        assertEquals("Newer local text", clipText)
+    }
+
+    @Test
+    fun supersededStaleCopyClearsWithoutAnAlert() {
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("From PC", now - 1_000), now, true, null)!!
+        context.writeTextClip("Copied", "Already copied")
+        ShadowSystemClock.simulateDeepSleep(Duration.ofMinutes(6))
+        assertTrue(process(queue, entry))
+        assertNull(queue.pending.value)
+        assertEquals("Already copied", clipText)
+        assertEquals(0, alerts.size())
+    }
+
+    @Test
+    fun staleAlertIsDismissedWhenInspectedOrHidden() = runBlocking {
+        for (visible in listOf(true, false)) {
+            val queue = IncomingPasteQueue()
+            val entry = queue.onRemotePaste(testClip("Old", now - 400_000), now, true, null)!!
+            assertFalse(process(queue, entry))
+            assertEquals(1, alerts.size())
+            var applied = false
+            queue.processPending(entry, 2L, { true }, { visible }, { true }) { _, _, _ -> applied = true }
+            assertEquals(visible, applied)
+            assertNull(queue.pending.value)
+            assertEquals(0, alerts.size())
+        }
+    }
+
+    @Test
+    fun replacingOrDisablingSyncClearsThePendingAlert() {
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("One", now - 500_000), now, true, null)!!
+        assertFalse(process(queue, entry))
+        val next = queue.onRemotePaste(testClip("Two", now - 400_000), now, true, null)!!
+        assertEquals(0, alerts.size())
+        assertFalse(process(queue, next))
+        queue.clearIfCurrent(entry)
+        assertEquals(1, alerts.size())
+        queue.onAutomaticSyncChanged(false)
+        assertEquals(0, alerts.size())
+    }
+
+    @Test
+    fun staleOnUnlockIsAnnouncedOnceWithoutWritingOrExposingText() {
+        val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
+        keyguard.setIsDeviceLocked(true)
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("Private words", now - 1_000), now, true, null)!!
+        assertFalse(process(queue, entry))
+        ShadowSystemClock.simulateDeepSleep(Duration.ofMinutes(6))
+        assertFalse(process(queue, entry))
+        assertEquals(0, alerts.size())
+
+        keyguard.setIsDeviceLocked(false)
+        assertFalse(process(queue, entry))
+        assertEquals("Old text", clipText)
+        assertEquals(1, alerts.size())
+        val alert = alerts.getNotification(IncomingClipNotification.NOTIFICATION_ID)
+        assertFalse(alert.extras.toString().contains("Private words"))
+        assertTrue(alert.actions.single().isAuthenticationRequired)
+        IncomingClipNotification.cancel(context)
+        assertFalse(process(queue, entry))
+        assertEquals(0, alerts.size())
+        assertEquals(entry, queue.pending.value)
+    }
+
+    @Test
+    fun timeInTransitCountsAgainstTheRemainingBackgroundWindow() {
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("Delayed", now - 299_000), now, true, null)!!
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1_001))
+        assertFalse(process(queue, entry))
+        assertEquals("Old text", clipText)
+        assertEquals(entry, queue.pending.value)
     }
 
     @Test

@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
+import org.json.JSONException
 import org.unisync.android.R
 import org.unisync.android.nativebridge.PasteItem
 import org.unisync.android.nativebridge.UniSyncBridge
@@ -26,6 +28,7 @@ object OtpNotificationManager {
     private const val OTP_NOTIFICATION_BASE_ID = 14500
     private const val EXTRA_MASKED = "org.unisync.android.extra.OTP_MASKED"
     private const val MAX_ANNOUNCED_IDS = 512
+    private const val ANNOUNCED_IDS = "announcedOtpItemIds"
 
     private val announcedGuard = Any()
     private val announcedOtpIds = LinkedHashSet<String>()
@@ -109,6 +112,29 @@ object OtpNotificationManager {
         }
 
         if (localDeviceId.isNullOrBlank()) return emptyList()
+        // A restarted process must not replay a code over the user's newer clipboard.
+        // Keep only bounded item IDs, never the code or message, even after dismissal.
+        val prefs = UniSyncPrefs.prefs(appContext)
+        synchronized(announcedGuard) {
+            if (announcedOtpIds.isEmpty()) {
+                val saved = try {
+                    val ids = JSONArray(prefs.getString(ANNOUNCED_IDS, null) ?: "[]")
+                    List(ids.length()) { ids.getString(it) }
+                } catch (_: java.lang.ClassCastException) {
+                    // Older builds used an unordered StringSet. Preserve its IDs until the next write.
+                    val legacy = prefs.all[ANNOUNCED_IDS] as? Set<*>
+                    if (legacy == null) prefs.edit().remove(ANNOUNCED_IDS).apply()
+                    legacy.orEmpty().filterIsInstance<String>()
+                } catch (_: JSONException) {
+                    prefs.edit().remove(ANNOUNCED_IDS).apply()
+                    emptyList()
+                }
+                saved.takeLast(MAX_ANNOUNCED_IDS).forEach(::recordAnnounced)
+                posted.mapNotNull { it.notification.extras.getString(OtpNotificationActionReceiver.EXTRA_ITEM_ID) }
+                    .filterNot { it in announcedOtpIds }
+                    .forEach(::recordAnnounced)
+            }
+        }
         val newlyPosted = mutableListOf<PasteItem>()
         for (item in activeNotifiable) {
             if (item.originDeviceId == localDeviceId) continue
@@ -118,6 +144,11 @@ object OtpNotificationManager {
             if (postIncomingOtp(appContext, item, nowMs)) {
                 newlyPosted.add(item)
             }
+        }
+        if (newlyPosted.isNotEmpty()) {
+            // Reconciliation runs on the service IO dispatcher. Commit before allowing auto-copy.
+            val ids = synchronized(announcedGuard) { JSONArray(announcedOtpIds).toString() }
+            if (!prefs.edit().putString(ANNOUNCED_IDS, ids).commit()) return emptyList()
         }
         return newlyPosted
     }
@@ -140,7 +171,15 @@ object OtpNotificationManager {
     }
 
     private fun PasteItem.canNotify(nowMs: Long = System.currentTimeMillis()): Boolean =
-        otpInfo != null && otpInfo.consumedAtMs == null && !isExpired(nowMs)
+        otpInfo != null && otpInfo.consumedAtMs == null && !codeExpired(nowMs)
+
+    internal fun newestIncomingCode(active: List<PasteItem>, localDeviceId: String): PasteItem? {
+        val now = System.currentTimeMillis()
+        return active.asSequence()
+            .filter { it.originDeviceId != localDeviceId && it.canNotify(now) && !it.otpInfo?.normalizedCode.isNullOrBlank() }
+            .sortedWith(compareBy(PasteItem::copiedMs, PasteItem::copiedLogical, PasteItem::id).reversed())
+            .firstOrNull { UniSyncBridge.visibleInWorkspace(it.id) }
+    }
 
     /** Returns whether the item is eligible for incoming actions, even if Android blocks alerts. */
     fun postIncomingOtp(

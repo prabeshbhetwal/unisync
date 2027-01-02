@@ -3,6 +3,7 @@ package org.unisync.android.clipboard
 import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,8 +28,23 @@ internal data class PendingRemotePaste(
     val item: PasteItem,
     val revision: Long,
     val accessAtArrival: Long?,
-    val arrivedMs: Long = revision
-)
+    val backgroundPasteDeadlineElapsedMs: Long
+) {
+    private var alertContext: Context? = null
+
+    // This alert belongs to the pending entry. An ordinary notification when auto-paste is
+    // off must outlive the queue entry, so only track alerts that accompany a retry.
+    fun announceWhilePending(context: Context) {
+        if (alertContext != null) return
+        alertContext = context.applicationContext
+        IncomingClipNotification.post(context, item)
+    }
+
+    fun dismissPendingAlert() {
+        alertContext?.let { IncomingClipNotification.cancel(it) }
+        alertContext = null
+    }
+}
 
 /**
  * Tracks the newest remote text item awaiting Android clipboard inspection for automatic Paste.
@@ -63,18 +79,23 @@ internal class IncomingPasteQueue {
                 ) return null
             }
         }
-        val entry = PendingRemotePaste(item, revision, accessVersion, arrivedMs = nowMs)
+        // Count time already spent in transit, then age through deep sleep without wall-clock adjustments.
+        val remainingMs = BACKGROUND_PASTE_MAX_AGE_MS - (nowMs - revision)
+        val entry = PendingRemotePaste(item, revision, accessVersion, SystemClock.elapsedRealtime() + remainingMs)
         newestRemote = entry
+        mutablePending.value?.dismissPendingAlert()
         mutablePending.value = entry
         return entry
     }
 
     fun onAutomaticSyncChanged(enabled: Boolean) {
-        if (!enabled) mutablePending.value = null
+        if (!enabled) mutablePending.value?.let(::clearIfCurrent)
     }
 
     fun clearIfCurrent(entry: PendingRemotePaste) {
-        if (mutablePending.value === entry) mutablePending.value = null
+        if (mutablePending.value !== entry) return
+        entry.dismissPendingAlert()
+        mutablePending.value = null
     }
 
     suspend fun processPending(
