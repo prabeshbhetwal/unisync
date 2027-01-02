@@ -18,6 +18,8 @@ struct WorkspaceSummary: Decodable, Sendable, Equatable {
 
     var access: Access { Access(scope: scope, spaces: spaces, workSafe: work_safe, workOnly: work_only) }
     var pending: Int { unread + offers + requests }
+    /// Work Safe and a Work-only device both lock the space, so there is nothing to choose.
+    var canSwitchSpace: Bool { spaces && !work_safe && !work_only }
     var spaceTitle: String? {
         guard spaces else { return nil }
         if work_safe { return "Work Safe" }

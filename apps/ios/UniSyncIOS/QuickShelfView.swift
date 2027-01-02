@@ -2394,12 +2394,12 @@ private struct QuickShelfPreferencesSheet: View {
                 }
 
                 // Spaces Scope & Visibility Controls
-                TitledSection("Spaces and visibility") {
+                TitledSection("Spaces") {
                     if let error = controller.errorMessage {
                         Text(error).foregroundStyle(UniSyncTokens.color("status.danger.fg", effectiveScheme))
                     }
                     Toggle(
-                        "Enable UniSync Spaces",
+                        "Use Spaces",
                         isOn: Binding(
                             get: { controller.spacesEnabled },
                             set: { enabled in
@@ -2411,7 +2411,7 @@ private struct QuickShelfPreferencesSheet: View {
 
                     if controller.spacesEnabled {
                         Toggle(
-                            "Work Safe (lock Personal)",
+                            "Work Safe",
                             isOn: Binding(
                                 get: { controller.workSafe },
                                 set: { enabled in
