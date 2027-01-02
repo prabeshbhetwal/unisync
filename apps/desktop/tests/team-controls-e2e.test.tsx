@@ -398,6 +398,7 @@ test("Team Inbox shows the chosen save destination and limits both save actions 
   await mount(inbox(false));
   const destination = document.querySelector("select")!;
   expect(destination.value).toBe("work");
+  expect(document.querySelector('[role="note"]')?.textContent).toContain("Save it to Work");
   await change(destination, "personal");
   expect(button("Save to Personal and copy all")).toBeDefined();
   await click("Save to Personal");
@@ -416,6 +417,8 @@ test("Team Inbox shows the chosen save destination and limits both save actions 
   await mount(inbox(false, { ...cut, promoted_paste_id: "saved-clip", promoted_space_id: "work" }));
   expect(destination.value).toBe("personal");
   expect(button("Saved to Work").disabled).toBe(true);
+  await click("Dismiss");
+  expect(notify).toHaveBeenCalledWith("Dismissed from Team Inbox", "Your saved copy stays in Work", expect.any(Object));
 });
 
 test("Team Inbox Save all promotes each item into Personal and preserves history on native failure", async () => {

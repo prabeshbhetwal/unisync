@@ -20,7 +20,7 @@ use unisync_core::{
     CreateTeamCircleParams, TeamArrivalOfferSnapshot, TeamCircleStatus, TeamCircleView,
     TeamDispatchBatchReceipt, TeamDispatchDeviceReceipt, TeamDispatchPlan, TeamDispatchRoute,
     TeamDispatchStatus, TeamInboxBundle, TeamInboxItemView, TeamMemberDeviceView,
-    TeamMemberUserView, TeamNearbyJoinPrompt, TeamOfferAction,
+    TeamMemberUserView, TeamNearbyJoinPrompt, TeamOfferAction, UniSyncEngine,
 };
 use unisync_protocol::{
     DeviceId, DispatchId, PasteType, SpaceId, TeamCircleId, TeamJoinPolicy, TeamTtlMode, UserId,
@@ -316,6 +316,135 @@ fn team_inbox_bundle_to_dto(
             .collect(),
         has_sensitive_items: bundle.has_sensitive_items,
         unread: bundle.unread,
+    }
+}
+
+fn team_inbox_to_dtos(
+    engine: &UniSyncEngine,
+    bundles: Vec<TeamInboxBundle>,
+) -> Vec<TeamInboxBundleDto> {
+    let promoted_ids = bundles
+        .iter()
+        .flat_map(|bundle| &bundle.items)
+        .filter_map(|item| item.row.promoted_paste_id)
+        .collect::<Vec<_>>();
+    let mut promoted_spaces = engine
+        .storage()
+        .get_items_spaces(&promoted_ids)
+        .unwrap_or_default();
+    if engine.get_spaces_state().work_safe {
+        promoted_spaces.retain(|_, (space, _)| *space == SpaceId::Work);
+    }
+    bundles
+        .into_iter()
+        .map(|bundle| team_inbox_bundle_to_dto(bundle, &promoted_spaces))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_engine;
+    use unisync_core::{policy::ClipboardProbe, team_storage::TeamInboxItemRow};
+    use unisync_protocol::{PlatformKind, TeamItemPayload};
+
+    #[tokio::test]
+    async fn team_inbox_saved_space_hides_personal_destination_in_work_safe() {
+        let (_dir, engine) = test_engine("Inbox Space QA", PlatformKind::Windows).await;
+        let probe = ClipboardProbe::default();
+        let mut saved_ids = Vec::new();
+        for (text, space) in [
+            ("Work clip", SpaceId::Work),
+            ("Personal clip", SpaceId::Personal),
+        ] {
+            let record = engine
+                .capture_manual_text(text.into(), None, None, &probe)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(engine
+                .storage()
+                .set_item_space(record.id, space, false)
+                .unwrap());
+            saved_ids.push(record.id);
+        }
+
+        let dispatch_id = DispatchId(Uuid::new_v4());
+        let circle_id = TeamCircleId::from_hex(&"01".repeat(16)).unwrap();
+        let sender_id = engine.user_identity().user_id;
+        let items = saved_ids
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| {
+                let team_item_id = Uuid::new_v4();
+                TeamInboxItemView {
+                    row: TeamInboxItemRow {
+                        team_item_id,
+                        dispatch_id,
+                        team_circle_id: circle_id,
+                        sender_user_id: sender_id,
+                        sender_user_name: "Sender".into(),
+                        sender_device_name: "Device".into(),
+                        primary_type: PasteType::Text,
+                        title_preview: String::new(),
+                        content_hash: [0; 32],
+                        total_size_bytes: 0,
+                        marked_sensitive: false,
+                        is_read: true,
+                        is_dismissed: false,
+                        promoted_paste_id: Some(id),
+                        saved_file_dir: None,
+                        expires_at_ms: None,
+                        received_at_ms: 0,
+                        payload: TeamItemPayload {
+                            item_index: index as u32,
+                            team_item_id,
+                            primary_type: PasteType::Text,
+                            content_hash: [0; 32],
+                            representations: vec![],
+                            is_code_snippet: false,
+                            code_language: None,
+                            color_info: None,
+                            ocr_text: None,
+                            total_size_bytes: 0,
+                        },
+                    },
+                    team_circle_name: "Team".into(),
+                    team_circle_monogram: "T".into(),
+                    note: None,
+                    blake3_receipt: None,
+                }
+            })
+            .collect();
+        let bundle = TeamInboxBundle {
+            dispatch_id,
+            team_circle_id: circle_id,
+            team_circle_name: "Team".into(),
+            team_circle_monogram: "T".into(),
+            sender_user_id: sender_id,
+            sender_display_name: "Sender".into(),
+            sender_initials: "S".into(),
+            sender_device_name: "Device".into(),
+            received_at_ms: 0,
+            expires_at_ms: None,
+            note: None,
+            items,
+            has_sensitive_items: false,
+            unread: false,
+        };
+        let json = serde_json::to_value(team_inbox_to_dtos(&engine, vec![bundle.clone()])).unwrap();
+        assert_eq!(json[0]["items"][0]["promoted_space_id"], "work");
+        assert_eq!(json[0]["items"][1]["promoted_space_id"], "personal");
+
+        engine.set_work_safe(true).unwrap();
+        let json = serde_json::to_value(team_inbox_to_dtos(&engine, vec![bundle])).unwrap();
+        assert_eq!(json[0]["items"][0]["promoted_space_id"], "work");
+        assert!(json[0]["items"][1]["promoted_space_id"].is_null());
+        assert_eq!(
+            json[0]["items"][1]["promoted_paste_id"],
+            saved_ids[1].to_string()
+        );
+        engine.shutdown();
     }
 }
 
@@ -619,22 +748,7 @@ pub async fn list_team_inbox(
         let bundles = engine
             .list_team_inbox(circle_filter)
             .map_err(|e| e.to_string())?;
-        let promoted_ids = bundles
-            .iter()
-            .flat_map(|bundle| &bundle.items)
-            .filter_map(|item| item.row.promoted_paste_id)
-            .collect::<Vec<_>>();
-        let mut promoted_spaces = engine
-            .storage()
-            .get_items_spaces(&promoted_ids)
-            .unwrap_or_default();
-        if engine.get_spaces_state().work_safe {
-            promoted_spaces.retain(|_, (space, _)| *space == SpaceId::Work);
-        }
-        Ok(bundles
-            .into_iter()
-            .map(|bundle| team_inbox_bundle_to_dto(bundle, &promoted_spaces))
-            .collect())
+        Ok(team_inbox_to_dtos(&engine, bundles))
     })
     .await
     .map_err(|e| e.to_string())?

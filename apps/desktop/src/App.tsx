@@ -1705,7 +1705,7 @@ export default function App() {
     const key = event.key.toLowerCase();
 
     const filterMenu = moreFiltersMenu.current;
-    if (filterMenu) {
+    if (filterMenu && !inInput) {
       if (key === "escape") {
         event.preventDefault();
         setMoreFiltersOpen(false);
@@ -1732,6 +1732,7 @@ export default function App() {
     // ⌘K / Ctrl+K or / focuses Search
     if ((mod && !event.shiftKey && !event.altKey && (key === "k" || key === "f")) || (!inInput && bare && key === "/")) {
       event.preventDefault();
+      setMoreFiltersOpen(false);
       setSplitScope("clips");
       window.requestAnimationFrame(() => {
         searchRef.current?.focus();
@@ -1750,6 +1751,7 @@ export default function App() {
     // ⌘D / Ctrl+D toggles Blip-style Devices Popover
     if (mod && !event.shiftKey && !event.altKey && key === "d") {
       event.preventDefault();
+      setMoreFiltersOpen(false);
       setDevicesOpen(v => !v);
       return;
     }

@@ -5,6 +5,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -375,6 +376,9 @@ function VisibleQuickShelf({
 
   const effectiveSpace: SpaceScope = workSafe ? "work" : spaceScope;
   const [chosenTeamSaveSpace, setChosenTeamSaveSpace] = useState<SpaceId | null>(null);
+  useLayoutEffect(() => {
+    setChosenTeamSaveSpace(null);
+  }, [effectiveSpace, sessionNonce, workSafe]);
   const teamSaveSpace = !spacesEnabled ? null : workSafe ? "work" :
     (chosenTeamSaveSpace ?? (effectiveSpace === "work" ? "work" : "personal"));
   const teamSaveDestination = teamSaveSpace ? teamSpaceName(teamSaveSpace) : undefined;

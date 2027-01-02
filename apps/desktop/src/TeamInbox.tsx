@@ -200,7 +200,7 @@ export function TeamInbox({
     if (!payload) {
       notify(
         item.primary_type === "Image"
-          ? "Save the image to My Clips to copy it"
+          ? `Save the image to ${saveDestination ?? "My Clips"} to copy it`
           : "Nothing to copy",
       );
       return;
@@ -261,12 +261,18 @@ export function TeamInbox({
   const handleDismiss = useCallback((item: TeamInboxItemDto) => {
     if (busyId) return;
     dismissal.start(item.team_item_id);
-    notify("Dismissed from Team Inbox", item.promoted_paste_id ? "Your saved copy stays in My Clips" : undefined, {
+    const savedLocation = spacesEnabled
+      ? item.promoted_space_id && teamSpaceName(item.promoted_space_id)
+      : "My Clips";
+    const detail = item.promoted_paste_id
+      ? savedLocation ? `Your saved copy stays in ${savedLocation}` : "Your saved copy is kept"
+      : undefined;
+    notify("Dismissed from Team Inbox", detail, {
       tone: "info",
       actionLabel: "Undo",
       onAction: () => dismissal.undo(item.team_item_id),
     });
-  }, [busyId, dismissal.start, dismissal.undo, notify]);
+  }, [busyId, dismissal.start, dismissal.undo, notify, spacesEnabled]);
 
   const handleContextMenuSelect = useCallback((entry: ContextMenuEntry<TeamContextActionId>) => {
     if (!ctxTargetItem) return;
@@ -630,7 +636,7 @@ export function TeamInbox({
               <p role="note" style={{ margin: 0, fontSize: 12, color: "var(--ink-2)" }}>
                 {savedCutId
                   ? "This is only the beginning. Copy copies all of it."
-                  : "This is only the beginning. Save it to My Clips to see all of it."}
+                  : `This is only the beginning. Save it to ${saveDestination ?? "My Clips"} to see all of it.`}
               </p>
             )}
             {!isBlurred && wholeText && shownText.note && (

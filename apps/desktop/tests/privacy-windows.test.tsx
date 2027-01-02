@@ -300,32 +300,32 @@ test("More filter keys move menu focus without changing the selected clip", asyn
     await clickButton("More");
     const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
     expect(items.length).toBeGreaterThan(1);
-    expect(document.activeElement).toBe(items[0]);
+    expect(document.activeElement === items[0]).toBe(true);
     await press("ArrowDown");
-    expect(document.activeElement).toBe(items[1]);
+    expect(document.activeElement === items[1]).toBe(true);
     await press("ArrowUp");
-    expect(document.activeElement).toBe(items[0]);
+    expect(document.activeElement === items[0]).toBe(true);
     expect(selectedClip()).toBe(selected);
 
     // Shift+Tab can put focus on the trigger while the menu stays open.
     await act(async () => trigger.focus());
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
     await press("ArrowDown");
-    expect(document.activeElement).toBe(items[0]);
+    expect(document.activeElement === items[0]).toBe(true);
     expect(selectedClip()).toBe(selected);
 
     // A nonfocusable gap can leave the open menu without a focused item.
     await act(async () => { items[0].blur(); });
     await press("ArrowUp");
-    expect(document.activeElement).toBe(items.at(-1));
+    expect(document.activeElement === items.at(-1)).toBe(true);
     expect(selectedClip()).toBe(selected);
     await press("Escape");
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
-    expect(document.activeElement).toBe(trigger);
+    expect(document.activeElement === trigger).toBe(true);
     await clickButton("More");
     await act(async () => document.querySelector<HTMLButtonElement>('[role="menuitemradio"]')!.click());
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
-    expect(document.activeElement).toBe(trigger);
+    expect(document.activeElement === trigger).toBe(true);
   } finally {
     replies.search_items_page = previous;
   }
@@ -344,6 +344,29 @@ test("More closes when focus leaves its button, so search keeps its own keys", a
   expect(document.activeElement === search).toBe(true);
   expect((await press("Home")).defaultPrevented).toBe(false);
   expect(document.activeElement === search).toBe(true);
+});
+
+test("More closes before clipboard and device search shortcuts move focus from the page", async () => {
+  win.happyDOM.setViewport({ width: 800 });
+  await mount(<App />);
+  const trigger = document.querySelector<HTMLButtonElement>('.filter-strip [aria-haspopup="menu"]')!;
+  const shortcuts = [
+    { key: "k", label: "Search clipboard history", editKey: "Home" },
+    { key: "d", label: "Search your devices", editKey: "ArrowDown" },
+  ];
+  for (const { key, label, editKey } of shortcuts) {
+    await clickButton("More");
+    await act(async () => { (document.activeElement as HTMLElement).blur(); });
+    expect(document.activeElement === document.body).toBe(true);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    await press(key, { ctrlKey: true });
+    await act(async () => { await Bun.sleep(25); });
+    const search = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement === search).toBe(true);
+    expect((await press(editKey)).defaultPrevented).toBe(false);
+    expect(document.activeElement === search).toBe(true);
+  }
 });
 
 test("bulk move offers only destinations that change the selected clips", async () => {
@@ -397,7 +420,7 @@ test("bulk move in Work Safe never offers Personal or a no-op move to Work", asy
     await mount(<App />);
     await select("work-one");
     await select("work-two");
-    expect(bulkMoves()).toEqual([]);
+    expect(bulkMoves().map(button => button.textContent?.trim())).toEqual([]);
     await select("personal-bridge");
     expect(bulkMoves().map(button => button.textContent?.trim())).toEqual(["Move to Work"]);
   } finally {
@@ -1089,6 +1112,26 @@ test("Quick Shelf shows the chosen team save space and keeps saved labels tied t
       { command: "promote_team_item", args: { teamItemId: "long", targetSpace: "work" } },
     ]);
     expect(document.body.textContent).toContain("Saved to Work and copied");
+
+    const choosePersonal = async () => {
+      const picker = document.querySelector<HTMLSelectElement>(".qs-row3 select")!;
+      await act(async () => {
+        picker.value = "personal";
+        picker.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+      });
+      expect(cardButton("short").textContent?.trim()).toBe("Save to Personal");
+    };
+    await choosePersonal();
+    await act(async () => document.querySelector<HTMLButtonElement>(".qs-space-btn.both")!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>(".team-tab")!.click());
+    expect(cardButton("short").textContent?.trim()).toBe("Save to Work");
+
+    await choosePersonal();
+    await act(() => emit("unisync://overlay-open", { mode: "shelf", initial_space: "work", privacy_veil: false }));
+    if (!document.querySelector(".team-tab.on")) {
+      await act(async () => document.querySelector<HTMLButtonElement>(".team-tab")!.click());
+    }
+    expect(cardButton("short").textContent?.trim()).toBe("Save to Work");
   } finally {
     replies.get_spaces_state = previous;
     delete replies.list_team_inbox;
