@@ -296,6 +296,7 @@ private fun CameraScannerViewport(
         ) {
             Text(hint)
             OutlinedButton(onClick = onPasteLink) { Text("Paste link instead") }
+            OutlinedButton(onClick = onDismiss) { Text("Close scanner") }
         }
         return
     }

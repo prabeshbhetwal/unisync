@@ -1,6 +1,8 @@
 package org.unisync.android.ui.screens
 
 import android.app.Application
+import android.content.Intent
+import java.util.Base64
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -33,9 +35,15 @@ private fun teamErrorLabel(message: String): String = when (message) {
 
 private const val TEAM_INVITE_PREFIX = "unisync://team/v1/"
 
-internal fun teamInviteLink(input: String): String? = input.trim().takeIf {
-    it.startsWith(TEAM_INVITE_PREFIX) && it.length > TEAM_INVITE_PREFIX.length &&
-        it.encodeToByteArray().size <= 8192 && it.none(Char::isWhitespace)
+private val TEAM_INVITE_TOKEN = Regex("[A-Za-z0-9_-]+")
+
+internal fun teamInviteLink(input: String): String? {
+    val link = input.trim(' ')
+    if (!link.startsWith(TEAM_INVITE_PREFIX) || link.length > 8192) return null
+    val token = link.removePrefix(TEAM_INVITE_PREFIX)
+    if (!TEAM_INVITE_TOKEN.matches(token)) return null
+    val decoded = runCatching { Base64.getUrlDecoder().decode(token) }.getOrNull() ?: return null
+    return link.takeIf { Base64.getUrlEncoder().withoutPadding().encodeToString(decoded) == token }
 }
 
 internal sealed interface TeamJoinEntry {
@@ -162,8 +170,25 @@ internal class TeamsScreenModel(application: Application) : AndroidViewModel(app
 
     private var nearby = NearbyTeamJoin(prefs.getString(NEARBY_REQUEST, null), prefs.getBoolean(NEARBY_WAITING, false))
     private var cancelToCheck: String? = null
+    var pendingInvite by mutableStateOf<TeamJoinEntry.Invite?>(null)
+        private set
     var joinEntry by mutableStateOf<TeamJoinEntry?>(null)
         private set
+
+    fun receiveInviteIntent(intent: Intent?, ignoreHistory: Boolean) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.dataString
+        intent.data = null
+        if (ignoreHistory && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val link = uri?.let(::teamInviteLink) ?: return
+        pendingInvite = TeamJoinEntry.Invite(link)
+    }
+
+    fun takePendingInvite(invite: TeamJoinEntry.Invite): Boolean {
+        if (pendingInvite !== invite) return false
+        pendingInvite = null
+        return true
+    }
 
     fun openJoin(entry: TeamJoinEntry) {
         joinEntry = entry

@@ -66,6 +66,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -100,6 +101,7 @@ import org.unisync.android.nativebridge.UniSyncBridge
 import org.unisync.android.nativebridge.UpdateCheckInfo
 import org.unisync.android.ui.components.asHeading
 import org.unisync.android.ui.screens.NearbyPairingDialog
+import org.unisync.android.ui.screens.rememberVisiblePairingPrompt
 import org.unisync.android.ui.theme.UniSyncPrefs
 import org.unisync.android.otp.OtpCaptureCoordinator
 import org.unisync.android.service.UniSyncForegroundService
@@ -238,9 +240,7 @@ fun UniSyncApp(
     requestedTab: String? = null,
     onConsumeRequestedTab: () -> Unit = {},
     onEnsureProfile: () -> Unit = {},
-    onOpenMigration: (() -> Unit)? = null,
-    pendingTeamInvite: String? = null,
-    onConsumeTeamInvite: () -> Unit = {}
+    onOpenMigration: (() -> Unit)? = null
 ) {
     UniSyncTheme(themeMode = prefs.themeMode, accent = prefs.accent) {
         var tabOrdinal by rememberSaveable { mutableIntStateOf(AppTab.CLIPBOARD.ordinal) }
@@ -250,6 +250,9 @@ fun UniSyncApp(
         var deepLinkNonce by rememberSaveable { mutableIntStateOf(0) }
         var contentHidden by rememberSaveable { mutableStateOf(false) }
         val teams = viewModel<TeamsScreenModel>()
+        val pendingInvite = teams.pendingInvite
+        val activityLifecycle = LocalLifecycleOwner.current.lifecycle
+        val lifecycleState by activityLifecycle.currentStateAsState()
 
         fun openTeamJoin(entry: TeamJoinEntry) {
             teams.openJoin(entry)
@@ -258,10 +261,12 @@ fun UniSyncApp(
             deepLinkNonce++
         }
 
-        LaunchedEffect(profileReady, prefs.onboardingDone, pendingTeamInvite) {
-            if (profileReady && prefs.onboardingDone && pendingTeamInvite != null) {
-                openTeamJoin(TeamJoinEntry.Invite(pendingTeamInvite))
-                onConsumeTeamInvite()
+        LaunchedEffect(profileReady, prefs.onboardingDone, contentHidden, lifecycleState, pendingInvite) {
+            if (profileReady && prefs.onboardingDone && !contentHidden &&
+                activityLifecycle.currentState == Lifecycle.State.RESUMED &&
+                pendingInvite != null && teams.takePendingInvite(pendingInvite)
+            ) {
+                openTeamJoin(pendingInvite)
             }
         }
 
@@ -306,6 +311,7 @@ fun UniSyncApp(
                 deepLinkNonce = deepLinkNonce,
                 consumeWorkspaceRequest = { workspaceRequest = null },
                 openTeamJoin = ::openTeamJoin,
+                teamInviteInFlight = pendingInvite != null || teams.joinEntry is TeamJoinEntry.Invite,
                 tab = AppTab.entries[tabOrdinal.coerceIn(0, AppTab.entries.size - 1)],
                 onTabChange = { tabOrdinal = it.ordinal },
                 openCodesRequested = openCodesRequested,
@@ -325,6 +331,7 @@ private fun MainScaffold(
     deepLinkNonce: Int,
     consumeWorkspaceRequest: () -> Unit,
     openTeamJoin: (TeamJoinEntry) -> Unit,
+    teamInviteInFlight: Boolean,
     tab: AppTab,
     onTabChange: (AppTab) -> Unit,
     openCodesRequested: Boolean = false,
@@ -586,13 +593,14 @@ private fun MainScaffold(
         }
     }
 
+    val pairingPrompt = rememberVisiblePairingPrompt(status?.nearbyPairing, teamInviteInFlight)
     UpgradeGuide(
-        blocked = status == null || status?.nearbyPairing?.incoming == true || showEncryption ||
+        blocked = status == null || status?.nearbyPairing?.incoming == true || teamInviteInFlight || showEncryption ||
             fileChoices.isNotEmpty() || deletion.confirming,
         onOpenSettings = { onTabChange(AppTab.SETTINGS) }
     )
 
-    status?.nearbyPairing?.takeIf { it.incoming }?.let { prompt ->
+    pairingPrompt?.let { prompt ->
         var responding by remember(prompt.requestId) { mutableStateOf(false) }
         fun respond(approve: Boolean, useTeams: Boolean = false) {
             responding = true

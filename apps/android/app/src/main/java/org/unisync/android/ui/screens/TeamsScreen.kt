@@ -143,24 +143,24 @@ internal fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
         onDispose { if (added) window?.clearFlags(secure) }
     }
 
-    LaunchedEffect(lifecycleState) {
+    val entry = model.joinEntry
+    LaunchedEffect(lifecycleState, entry) {
         if (lifecycleState < Lifecycle.State.STARTED) scanner = false
         if (!foreground) {
             refreshed = false
             invite = null
             credential = ""
             confirmation = null
+            return@LaunchedEffect
         }
-    }
-    val entry = model.joinEntry
-    LaunchedEffect(entry) {
-        if (entry == null) return@LaunchedEffect
+        if (entry == null || lifecycle.currentState != Lifecycle.State.RESUMED) return@LaunchedEffect
         form = "join"
         credential = (entry as? TeamJoinEntry.Invite)?.credential.orEmpty()
         nearbyTarget = entry as? TeamJoinEntry.NearbyDevice
         joinPath = if (nearbyTarget == null) "invite" else "nearby"
         roomId = ""
         scanner = false
+        focusInvite = false
         scroll.requestScrollToItem(0)
         model.consumeJoin(entry)
     }
@@ -263,6 +263,8 @@ internal fun TeamsScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             teamInvite = true,
             onPasteLink = {
                 scanner = false
+                credential = ""
+                roomId = ""
                 joinPath = "invite"
                 focusInvite = true
             }
@@ -623,8 +625,8 @@ private fun TeamJoinForm(
             val requester = remember { FocusRequester() }
             val problem = if (tooLong) "Invite too long. Enter a code or scan the QR again."
                 else teamInviteProblem(credential, selectedRoom != null)
-            LaunchedEffect(focusInvite, enabled) {
-                if (focusInvite && enabled) {
+            LaunchedEffect(focusInvite, enabled, isLink) {
+                if (focusInvite && enabled && !isLink) {
                     requester.requestFocus()
                     onInviteFocused()
                 }

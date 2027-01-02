@@ -9,6 +9,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -17,6 +22,19 @@ import org.unisync.android.nativebridge.NearbyPairingPrompt
 import org.unisync.android.ui.state.platformLabel
 import org.unisync.android.ui.theme.UniSyncPin
 import org.unisync.android.ui.theme.UniSyncTheme
+
+@Composable
+internal fun rememberVisiblePairingPrompt(
+    prompt: NearbyPairingPrompt?,
+    suspendForTeams: Boolean
+): NearbyPairingPrompt? {
+    var dismissedRequestId by rememberSaveable { mutableStateOf<String?>(null) }
+    val incoming = prompt?.takeIf { it.incoming }
+    LaunchedEffect(incoming?.requestId, suspendForTeams) {
+        if (suspendForTeams && incoming != null) dismissedRequestId = incoming.requestId
+    }
+    return incoming?.takeUnless { suspendForTeams || it.requestId == dismissedRequestId }
+}
 
 /**
  * Another device asks to pair. Says what pairing does, and a stray tap outside answers nothing.
