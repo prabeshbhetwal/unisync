@@ -53,6 +53,7 @@ import org.unisync.android.ui.screens.MailCodesScreen
 import org.unisync.android.ui.screens.QuickShelfScreen
 import org.unisync.android.ui.screens.RemoteComputersScreen
 import org.unisync.android.ui.screens.SpacesScreen
+import org.unisync.android.ui.screens.WORK_SAFE_LABEL
 import org.unisync.android.ui.screens.StorageControlsScreen
 import org.unisync.android.ui.screens.TeamDispatchScreen
 import org.unisync.android.ui.screens.TeamInboxScreen
@@ -84,7 +85,7 @@ internal data class WorkspaceSummary(
             mailPaused = data.optBoolean("work_safe") || data.optBoolean("work_only"),
             space = when {
                 !data.optBoolean("spaces") -> null
-                data.optBoolean("work_safe") -> "Work Safe"
+                data.optBoolean("work_safe") -> WORK_SAFE_LABEL
                 data.optString("scope") == "work" -> "Work"
                 data.optString("scope") == "personal" -> "Personal"
                 else -> "Both spaces"

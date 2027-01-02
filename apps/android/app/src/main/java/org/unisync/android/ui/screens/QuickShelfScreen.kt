@@ -5209,7 +5209,7 @@ private fun SpacesConfigSheet(
                 if (spaces.enabled) {
                     SettingsDivider()
                     SwitchRow(
-                        title = "Work Safe Lock",
+                        title = WORK_SAFE_LABEL,
                         subtitle = "Strictly hides Personal clips and personal-only devices.",
                         checked = spaces.workSafe,
                         onCheckedChange = { onSetSpaces(null, it, null, null, null, null) }
@@ -5225,16 +5225,20 @@ private fun SpacesConfigSheet(
             }
 
             if (spaces.enabled) {
-                SectionLabel("Active space scope")
+                SectionLabel(SPACE_VIEW_LABEL)
+                Text(captureDestinationLabel(
+                    personalDevices.firstOrNull { it.isSelf }?.let { (spaces.deviceRoles[it.deviceId] ?: it.spaceRole).wireValue },
+                    spaces.effectiveScope.wireValue, spaces.workSafe
+                ), style = MaterialTheme.typography.bodySmall)
                 SegmentedControl(
                     options = listOf(ShelfSpaceScope.WORK, ShelfSpaceScope.PERSONAL, ShelfSpaceScope.BOTH),
                     selected = spaces.effectiveScope,
-                    label = { it.label },
-                    onSelect = { onSetSpaces(null, null, it, null, null, null) }
+                    label = { spaceViewLabel(it.wireValue) },
+                    onSelect = { if (!spaces.workSafe) onSetSpaces(null, null, it, null, null, null) }
                 )
 
                 if (personalDevices.isNotEmpty()) {
-                    SectionLabel("Device space roles")
+                    SectionLabel(DEVICE_ROLES_LABEL)
                     UniSyncCard(modifier = Modifier.fillMaxWidth()) {
                         personalDevices.forEachIndexed { idx, dev ->
                             if (idx > 0) SettingsDivider()
@@ -5250,7 +5254,7 @@ private fun SpacesConfigSheet(
                                 SegmentedControl(
                                     options = ShelfDeviceSpaceRole.entries.toList(),
                                     selected = spaces.deviceRoles[dev.deviceId] ?: dev.spaceRole,
-                                    label = { it.label },
+                                    label = { deviceRoleLabel(it.wireValue) },
                                     onSelect = { role -> onSetSpaces(null, null, null, null, dev.deviceId, role) }
                                 )
                             }
