@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { Brand } from "./brand";
 import { platformName } from "./clips";
@@ -43,6 +43,15 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
   // What was typed is kept with the answer about it, so only what was reviewed can be joined.
   const [review, setReview] = useState<{ details: PairingJoinDetails; address: string; pin: string } | null>(null);
   const reviewRequest = useRef(0);
+  const prevTeamReady = useRef(teamReady);
+  useEffect(() => {
+    const justJoinedTeam = !prevTeamReady.current && teamReady;
+    prevTeamReady.current = teamReady;
+    if (justJoinedTeam && (step === "welcome" || step === "pair")) {
+      setCameFromPairing(step === "pair");
+      setStep("device");
+    }
+  }, [teamReady, step]);
   useLayoutEffect(() => {
     reviewRequest.current += 1;
     setReview(null);
@@ -189,7 +198,7 @@ export function OnboardingFlow({ status, nearby, onRefreshNearby, onComplete, on
               )}
               {showAddress && !review && (
                 <form className="setup-pin" onSubmit={event => { event.preventDefault(); void reviewJoin(); }}>
-                  <p>On the other device, open Settings, choose Devices, then show a PIN. Enter both values here.</p>
+                  <p>On the other device, click Devices → Pair a device → Show PIN / QR, then enter the address and 6-digit PIN here.</p>
                   <label>
                     <span>Address</span>
                     <input className="focusable-input" value={address} autoComplete="off" spellCheck={false}

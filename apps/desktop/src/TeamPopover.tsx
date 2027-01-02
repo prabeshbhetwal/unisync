@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { api } from "./api";
 import { platformName } from "./clips";
@@ -179,20 +179,47 @@ export function TeamCircleModal({
   const [stealthMdns, setStealthMdns] = useState(false);
   const [joinCode, setJoinCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const [scanning, setScanning] = useState(false);
   const [qr, setQr] = useState<{ payload: string; url: string } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   const activeCircle =
     circles.find(c => c.team_circle_id === activeCircleId) ?? circles[0] ?? null;
+  const canInvite = Boolean(
+    activeCircle && (activeCircle.local_role === "host" || activeCircle.local_role === "co_host"),
+  );
+  const canInviteRef = useRef(canInvite);
+  canInviteRef.current = canInvite;
+
+  const refreshNearbyList = useCallback(async () => {
+    setScanning(true);
+    try {
+      await onRefreshNearby();
+    } finally {
+      setScanning(false);
+    }
+  }, [onRefreshNearby]);
 
   useEffect(() => {
     if (open) {
-      setTab(initialTab);
+      setTab(initialTab === "invite" && !canInviteRef.current ? "join" : initialTab);
       setJoinCode("");
       setError("");
-      if (initialTab === "join") void onRefreshNearby();
     }
-  }, [open, initialTab, onRefreshNearby]);
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (open && tab === "invite" && !canInvite) {
+      setTab("join");
+    }
+  }, [open, tab, canInvite]);
+
+  useEffect(() => {
+    if (open && tab === "join") {
+      void refreshNearbyList();
+    }
+  }, [open, tab, refreshNearbyList]);
 
   const dialog = useRef<HTMLDivElement>(null);
   useDialog(dialog, { open, onClose: () => onClose() });
@@ -202,7 +229,8 @@ export function TeamCircleModal({
     const payload = activeCircle?.qr_uri;
     setQr(null);
     setCopiedCode(false);
-    if (open && tab === "invite" && payload) {
+    setCopiedLink(false);
+    if (open && tab === "invite" && canInvite && payload) {
       void QRCode.toDataURL(payload, {
         width: 148,
         margin: 2,
@@ -216,7 +244,7 @@ export function TeamCircleModal({
       setQr(null);
     }
     return () => { active = false; };
-  }, [open, tab, activeCircle?.team_circle_id, activeCircle?.qr_uri, activeCircle?.room_code]);
+  }, [open, tab, canInvite, activeCircle?.team_circle_id, activeCircle?.qr_uri, activeCircle?.room_code]);
 
   if (!open) return null;
 
@@ -276,6 +304,26 @@ export function TeamCircleModal({
     window.setTimeout(() => setCopiedCode(false), 1500);
   }
 
+  async function handleCopyLink(value: string) {
+    try {
+      await api.copyValue(value);
+    } catch {
+      try {
+        await navigator.clipboard.writeText(value);
+      } catch {
+        setError("Couldn’t copy the invite link.");
+        return;
+      }
+    }
+    setCopiedLink(true);
+    notify("Invite link copied");
+    window.setTimeout(() => setCopiedLink(false), 1500);
+  }
+
+  const joinableNearby = nearby.filter(
+    peer => !circles.some(c => c.members.some(m => m.is_self && m.devices.some(d => d.device_id === peer.device_id))),
+  );
+
   return (
     <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Team setup" ref={dialog} onClick={() => onClose()}>
       <div
@@ -286,7 +334,7 @@ export function TeamCircleModal({
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
             <TeamDiamondMark size={11} />
-            <strong style={{ fontSize: 15 }}>{tab === "invite" && activeCircle ? `Invite to ${activeCircle.name}` : tab === "join" ? "Join a team" : "Create a team"}</strong>
+            <strong style={{ fontSize: 15 }}>{tab === "invite" && canInvite && activeCircle ? `Invite to ${activeCircle.name}` : tab === "join" ? "Join a team" : "Create a team"}</strong>
           </div>
           <button type="button" className="btn xs icon-only" aria-label="Close" onClick={() => onClose()}>
             <CloseIcon size={13} />
@@ -297,7 +345,7 @@ export function TeamCircleModal({
           <button type="button" role="tab" aria-selected={tab === "create"} className={tab === "create" ? "on" : ""} onClick={() => setTab("create")}>
             Create a team
           </button>
-          {activeCircle && (
+          {canInvite && (
             <button type="button" role="tab" aria-selected={tab === "invite"} className={tab === "invite" ? "on" : ""} onClick={() => setTab("invite")}>
               Invite
             </button>
@@ -421,7 +469,7 @@ export function TeamCircleModal({
           </form>
         )}
 
-        {tab === "invite" && activeCircle && (
+        {tab === "invite" && canInvite && activeCircle && (
           <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
             <div
               style={{
@@ -473,7 +521,17 @@ export function TeamCircleModal({
               <span style={{ fontSize: 12, color: "var(--ink-3)" }}>
                 {activeCircle.lan_only ? "Same network only" : "Same network and VPN"} · {formatTtlRemaining(activeCircle.expires_at_ms, activeCircle.ttl_mode)}
               </span>
-              <div style={{ display: "flex", gap: 6 }}>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {activeCircle.qr_uri && (
+                  <button
+                    type="button"
+                    className={`btn sm${!activeCircle.room_code ? " pri" : ""}`}
+                    onClick={() => handleCopyLink(activeCircle.qr_uri!)}
+                  >
+                    {copiedLink ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                    {copiedLink ? "Copied link" : "Copy invite link"}
+                  </button>
+                )}
                 {activeCircle.room_code && (
                   <button
                     type="button"
@@ -514,7 +572,13 @@ export function TeamCircleModal({
               </div>
             </div>
             <div style={{ maxHeight: 160, overflowY: "auto" }}>
-              {nearby.filter(peer => !circles.some(c => c.members.some(m => m.is_self && m.devices.some(d => d.device_id === peer.device_id)))).map(peer => (
+              {joinableNearby.length === 0 ? (
+                <p className="radar-peer" role="status">
+                  {scanning
+                    ? "Looking for devices on this network…"
+                    : "No nearby devices found yet. Make sure UniSync is open on the other device on the same network, or enter an invite code or link below."}
+                </p>
+              ) : joinableNearby.map(peer => (
                 <div className="radar-peer" key={peer.device_id}>
                   <span className="trunc">{peer.device_name} · {platformName(peer.platform)}</span>
                   <button type="button" className="btn sm" disabled={busy} onClick={async () => {
@@ -528,7 +592,9 @@ export function TeamCircleModal({
                   }}>Ask to join</button>
                 </div>
               ))}
-              <button type="button" className="btn xs" disabled={busy} onClick={() => void onRefreshNearby()}>Look again</button>
+              <button type="button" className="btn xs" disabled={busy || scanning} onClick={() => void refreshNearbyList()}>
+                {scanning ? "Looking…" : "Look again"}
+              </button>
             </div>
             <div style={{ display: "flex", gap: 6 }}>
               <input
