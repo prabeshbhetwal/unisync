@@ -411,11 +411,7 @@ struct TeamsView: View {
                 }
             }
             Button("Join team") {
-                var args: [String: Any] = ["credential": input]
-                if !link {
-                    guard let selectedRoom else { return }
-                    args["id"] = selectedRoom.id
-                }
+                guard let args = TeamInviteLink.joinArguments(for: input, room: selectedRoom?.id) else { return }
                 perform("join", args, "Joined team")
             }
             .buttonStyle(primary)

@@ -123,6 +123,13 @@ enum TeamInviteLink {
         }
         return token.isEmpty || !allowed ? nil : prefix + token
     }
+
+    /// What Join sends. A link goes in the exact form the engine accepts, whatever was pasted. A code needs its team.
+    static func joinArguments(for text: String, room: String?) -> [String: String]? {
+        if let invite = credential(from: text) { return ["credential": invite] }
+        guard let room else { return nil }
+        return ["credential": text.trimmingCharacters(in: .whitespacesAndNewlines), "id": room]
+    }
 }
 
 /// What a unisync:// link opened from another app asks for.

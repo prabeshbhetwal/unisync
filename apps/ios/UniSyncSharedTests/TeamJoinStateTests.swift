@@ -95,6 +95,30 @@ final class TeamJoinStateTests: XCTestCase {
         }
     }
 
+    func testAPastedInviteIsSentInTheFormTheEngineAccepts() {
+        XCTAssertEqual(TeamInviteLink.joinArguments(for: " UniSync://TEAM/v1/AbC-1\n", room: nil),
+                       ["credential": "unisync://team/v1/AbC-1"])
+        // A link already names its team, so a team picked for a code is not sent with it.
+        XCTAssertEqual(TeamInviteLink.joinArguments(for: "unisync://team/v1/AbC", room: "r1"),
+                       ["credential": "unisync://team/v1/AbC"])
+        XCTAssertEqual(TeamInviteLink.joinArguments(for: " 123456 ", room: "r1"), ["credential": "123456", "id": "r1"])
+        XCTAssertNil(TeamInviteLink.joinArguments(for: "123456", room: nil))
+    }
+
+    func testAPairingRequestWaitsBehindATeamInviteAndWhileContentIsHidden() {
+        func request(_ id: String) -> NativeNearbyPairing {
+            .init(request_id: id, device_name: "Mac", platform: "macOS", verification_code: "", incoming: true, approved: nil)
+        }
+        var hold = NearbyPairingHold()
+        XCTAssertEqual(hold.shown(request("a"), contentHidden: false), request("a"))
+        XCTAssertNil(hold.shown(request("a"), contentHidden: true))
+        hold.teamInviteOpened(over: request("a"))
+        XCTAssertNil(hold.shown(request("a"), contentHidden: false))
+        XCTAssertEqual(hold.shown(request("b"), contentHidden: false), request("b"), "A newer request is still asked")
+        hold.panelClosed()
+        XCTAssertEqual(hold.shown(request("a"), contentHidden: false), request("a"), "The request was not answered")
+    }
+
     func testUnreadableLinksNeverOpenAScreen() throws {
         func route(_ link: String) throws -> IncomingLink { IncomingLink(try XCTUnwrap(URL(string: link))) }
         XCTAssertEqual(try route("unisync://team/v1/AbC"), .team("unisync://team/v1/AbC"))

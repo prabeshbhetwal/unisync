@@ -57,14 +57,50 @@ final class TeamInviteLinkTests: XCTestCase {
     }
 
     @MainActor
-    func testUnreadableLinksOpenNothing() throws {
+    func testTeamLinkOpensInFrontOfANearbyPairingRequest() {
+        let app = UITestApp.launch(self, environment: ["UNISYNC_UI_TEST_SKIP_ANIMATIONS": "0",
+                                                       "UNISYNC_UI_TEST_NEARBY_PAIRING": "Studio Mac"])
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        let request = app.alerts.buttons["Send to them in a team instead"]
+        XCTAssertTrue(request.waitForExistence(timeout: 15))
+        openFromOutside(invite, in: app)
+        assertInviteIsReady(in: app)
+        XCTAssertFalse(request.exists)
+    }
+
+    @MainActor
+    func testPairingLinkWaitsWhileContentIsHidden() throws {
         let app = UITestApp.launch(self)
-        // The setting is saved, so a failure here would keep every later test behind the cover.
+        showContentAfterwards(app)
+        app.buttons["clipboard.actions"].tap()
+        app.buttons["Hide content"].tap()
+        let show = app.buttons["Show content"]
+        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        openFromOutside(try XCTUnwrap(URL(string: "unisync://pair/v1/pin?addr=127.0.0.1:9&pin=000000")), in: app)
+        let confirm = app.buttons["pairing.confirm"]
+        XCTAssertFalse(confirm.waitForExistence(timeout: 5), "Join and Cancel do nothing while content is hidden")
+        show.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        XCTAssertTrue(confirm.isEnabled)
+        app.buttons["pairing.cancel"].tap()
+        XCTAssertTrue(confirm.waitForNonExistence(timeout: 5))
+    }
+
+    /// The setting is saved, so a failure would keep every later test behind the cover.
+    @MainActor
+    private func showContentAfterwards(_ app: XCUIApplication) {
         addTeardownBlock { @MainActor in
             app.activate()
             let show = app.buttons["Show content"]
             if show.waitForExistence(timeout: 2) { show.tap() }
         }
+    }
+
+    @MainActor
+    func testUnreadableLinksOpenNothing() throws {
+        let app = UITestApp.launch(self)
+        showContentAfterwards(app)
         let alert = app.alerts["UniSync"]
         for link in ["unisync://team/v1/", "unisync://elsewhere/v1/AAAA", "unisync://team/v1/AAAA?from=mail"] {
             openFromOutside(try XCTUnwrap(URL(string: link)), in: app)
