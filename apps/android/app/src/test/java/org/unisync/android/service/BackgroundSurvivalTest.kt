@@ -50,6 +50,7 @@ import org.unisync.android.clipboard.clipboardManager
 import org.unisync.android.clipboard.registerProvider
 import org.unisync.android.nativebridge.OtpInfo
 import org.unisync.android.nativebridge.UniSyncBridge
+import org.unisync.android.otp.OtpNotificationManager
 import org.unisync.android.testClip
 import org.unisync.android.ui.MainActivity
 import org.unisync.android.ui.theme.UniSyncPrefs
@@ -87,6 +88,29 @@ class BackgroundSurvivalTest {
             "mutableEngineState"
         )
         flow.value = state
+    }
+
+    @Test
+    fun restartingAfterDismissingACodeDoesNotCopyItAgain() = runBlocking {
+        val service = Robolectric.buildService(UniSyncForegroundService::class.java).get()
+        setEngineStateForTesting(UniSyncForegroundService.EngineState.READY)
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).setIsDeviceLocked(false)
+        UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
+        val now = System.currentTimeMillis()
+        val code = testClip("111222", now - 1_000, "one").copy(otpInfo = OtpInfo("111222", "111222"))
+        service.reconcileOtpAlerts(true, "phone") { listOf(code) }
+        val clipboard = clipboardManager(context)
+        assertEquals("111222", clipboard.primaryClip?.getItemAt(0)?.text)
+        notificationManager.cancelAll()
+        clipboard.setPrimaryClip(ClipData.newPlainText("local", "Keep this"))
+        OtpNotificationManager.resetAnnouncedForTesting()
+        service.reconcileOtpAlerts(true, "phone") { listOf(code) }
+        assertEquals("Keep this", clipboard.primaryClip?.getItemAt(0)?.text)
+        assertTrue(notificationManager.activeNotifications.isEmpty())
+        assertFalse(UniSyncPrefs.prefs(context).all.toString().contains("111222"))
+        val fresh = testClip("333444", now, "two").copy(otpInfo = OtpInfo("333444", "333444"))
+        service.reconcileOtpAlerts(true, "phone") { listOf(fresh, code) }
+        assertEquals("333444", clipboard.primaryClip?.getItemAt(0)?.text)
     }
 
     @Test

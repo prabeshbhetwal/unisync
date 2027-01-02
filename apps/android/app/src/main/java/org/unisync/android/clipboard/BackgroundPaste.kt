@@ -96,20 +96,19 @@ internal fun Context.settleIncomingInBackground(
     item: PasteItem,
     appInFocus: Boolean
 ): Boolean {
+    if (entry.revision <= LastLocalCopy.atMs(this)) return true
     if (!UniSyncPrefs.pasteIncomingClips(this)) {
+        entry.dismissPendingAlert()
         if (!appInFocus) IncomingClipNotification.post(this, item)
         return true
     }
     if (isPhoneLocked(this)) return false
     if (SystemClock.elapsedRealtime() > entry.backgroundPasteDeadlineElapsedMs) {
-        if (!appInFocus && !entry.staleAlertPosted) {
-            IncomingClipNotification.post(this, item)
-            entry.staleAlertPosted = true
-        }
+        if (!appInFocus) entry.announceWhilePending(this)
         return false
     }
     val written = runCatching { pasteIncomingWithoutReading(item, entry.revision) }
-    if (written.isFailure && !appInFocus) IncomingClipNotification.post(this, item)
+    if (written.isFailure && !appInFocus) entry.announceWhilePending(this)
     if (written.getOrDefault(false)) IncomingClipNotification.cancel(this)
     return written.isSuccess
 }

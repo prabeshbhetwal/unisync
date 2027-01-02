@@ -71,7 +71,7 @@ class ClipActions internal constructor(
             message(failure)
             return false
         }
-        if (copied) hapticConfirm()
+        if (copied) hapticConfirm() else message("A newer clip was copied")
         return copied
     }
 
@@ -432,8 +432,7 @@ class ClipActions internal constructor(
                 FileAction.SAVE -> chooseFile(files, action)
                 FileAction.SHARE -> context.shareAttachments(files)
                 FileAction.COPY -> {
-                    if (!context.copyAttachments(files, request)) return
-                    hapticConfirm()
+                    if (!tryCopy("Couldn't copy this file") { context.copyAttachments(files, request) }) return
                     sourceItem?.let { promoteInBackground(it) }
                     message(if (files.size == 1) "File copied" else "${files.size} files copied")
                 }

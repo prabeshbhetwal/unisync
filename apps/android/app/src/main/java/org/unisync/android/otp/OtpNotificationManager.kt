@@ -25,6 +25,7 @@ object OtpNotificationManager {
     private const val OTP_NOTIFICATION_BASE_ID = 14500
     private const val EXTRA_MASKED = "org.unisync.android.extra.OTP_MASKED"
     private const val MAX_ANNOUNCED_IDS = 512
+    private const val ANNOUNCED_IDS = "announcedOtpItemIds"
 
     private val announcedGuard = Any()
     private val announcedOtpIds = LinkedHashSet<String>()
@@ -108,6 +109,16 @@ object OtpNotificationManager {
         }
 
         if (localDeviceId.isNullOrBlank()) return emptyList()
+        // A restarted process must not replay a code over the user's newer clipboard.
+        // Keep only bounded item IDs, never the code or message, even after dismissal.
+        val prefs = UniSyncPrefs.prefs(appContext)
+        synchronized(announcedGuard) {
+            if (announcedOtpIds.isEmpty()) {
+                announcedOtpIds.addAll(prefs.getStringSet(ANNOUNCED_IDS, null).orEmpty())
+                posted.mapNotNull { it.notification.extras.getString(OtpNotificationActionReceiver.EXTRA_ITEM_ID) }
+                    .forEach(::recordAnnounced)
+            }
+        }
         val newlyPosted = mutableListOf<PasteItem>()
         for (item in activeNotifiable) {
             if (item.originDeviceId == localDeviceId) continue
@@ -117,6 +128,11 @@ object OtpNotificationManager {
             if (postIncomingOtp(appContext, item, nowMs)) {
                 newlyPosted.add(item)
             }
+        }
+        if (newlyPosted.isNotEmpty()) {
+            // Reconciliation runs on the service IO dispatcher. Commit before allowing auto-copy.
+            val ids = synchronized(announcedGuard) { announcedOtpIds.toSet() }
+            if (!prefs.edit().putStringSet(ANNOUNCED_IDS, ids).commit()) return emptyList()
         }
         return newlyPosted
     }

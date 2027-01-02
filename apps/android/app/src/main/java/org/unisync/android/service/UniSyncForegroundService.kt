@@ -507,7 +507,7 @@ class UniSyncForegroundService : Service() {
                     },
                     apply = { _, revision, allowEmpty ->
                         runCatching { applyIncomingClipboard(hydratedItem, revision, allowEmpty && access == clipboardAccessVersion.value) }
-                            .onFailure { if (!mainHasClipboardFocus.get()) IncomingClipNotification.post(this@UniSyncForegroundService, hydratedItem) }
+                            .onFailure { if (!mainHasClipboardFocus.get()) pending.announceWhilePending(this@UniSyncForegroundService) }
                             .getOrThrow()
                     }
                 )

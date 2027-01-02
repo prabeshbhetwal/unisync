@@ -111,7 +111,7 @@ class ClipBatchActionsTest {
     }
 
     @Test
-    fun slowCopyPreservesANewerRemoteWrite() = afterSlowCopy("Remote") {
+    fun slowCopyPreservesANewerRemoteWrite() = afterSlowCopy("Remote", notice = "A newer clip was copied") {
         context.writeRemoteClip(testClip("Remote"), System.currentTimeMillis())
     }
 
@@ -130,7 +130,12 @@ class ClipBatchActionsTest {
         it.copy(testClip("Single", id = "fast"))
     }
 
-    private fun afterSlowCopy(expected: String, batch: Boolean = false, next: (ClipActions) -> Unit) {
+    private fun afterSlowCopy(
+        expected: String,
+        batch: Boolean = false,
+        notice: String? = null,
+        next: (ClipActions) -> Unit
+    ) {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
         UniSyncBridge.workspaceInvokerForTesting = { _, _ -> """{"ok":true,"data":{"visible":true}}""" }
@@ -169,6 +174,10 @@ class ClipBatchActionsTest {
         }
         await { slow.isCompleted }
         assertEquals(expected, clipboard.primaryClip?.getItemAt(0)?.text)
+        if (notice != null) {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(notice, snackbar.currentSnackbarData?.visuals?.message)
+        }
     }
 
     @Test

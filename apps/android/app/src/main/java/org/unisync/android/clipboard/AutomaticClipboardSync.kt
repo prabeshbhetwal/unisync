@@ -30,7 +30,20 @@ internal data class PendingRemotePaste(
     val accessAtArrival: Long?,
     val backgroundPasteDeadlineElapsedMs: Long
 ) {
-    var staleAlertPosted = false
+    private var alertContext: Context? = null
+
+    // This alert belongs to the pending entry. An ordinary notification when auto-paste is
+    // off must outlive the queue entry, so only track alerts that accompany a retry.
+    fun announceWhilePending(context: Context) {
+        if (alertContext != null) return
+        alertContext = context.applicationContext
+        IncomingClipNotification.post(context, item)
+    }
+
+    fun dismissPendingAlert() {
+        alertContext?.let { IncomingClipNotification.cancel(it) }
+        alertContext = null
+    }
 }
 
 /**
@@ -70,16 +83,19 @@ internal class IncomingPasteQueue {
         val remainingMs = BACKGROUND_PASTE_MAX_AGE_MS - (nowMs - revision)
         val entry = PendingRemotePaste(item, revision, accessVersion, SystemClock.elapsedRealtime() + remainingMs)
         newestRemote = entry
+        mutablePending.value?.dismissPendingAlert()
         mutablePending.value = entry
         return entry
     }
 
     fun onAutomaticSyncChanged(enabled: Boolean) {
-        if (!enabled) mutablePending.value = null
+        if (!enabled) mutablePending.value?.let(::clearIfCurrent)
     }
 
     fun clearIfCurrent(entry: PendingRemotePaste) {
-        if (mutablePending.value === entry) mutablePending.value = null
+        if (mutablePending.value !== entry) return
+        entry.dismissPendingAlert()
+        mutablePending.value = null
     }
 
     suspend fun processPending(

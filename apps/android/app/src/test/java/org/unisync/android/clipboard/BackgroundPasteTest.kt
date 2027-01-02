@@ -99,6 +99,47 @@ class BackgroundPasteTest {
     }
 
     @Test
+    fun supersededStaleCopyClearsWithoutAnAlert() {
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("From PC", now - 1_000), now, true, null)!!
+        context.writeTextClip("Copied", "Already copied")
+        ShadowSystemClock.simulateDeepSleep(Duration.ofMinutes(6))
+        assertTrue(process(queue, entry))
+        assertNull(queue.pending.value)
+        assertEquals("Already copied", clipText)
+        assertEquals(0, alerts.size())
+    }
+
+    @Test
+    fun staleAlertIsDismissedWhenInspectedOrHidden() = runBlocking {
+        for (visible in listOf(true, false)) {
+            val queue = IncomingPasteQueue()
+            val entry = queue.onRemotePaste(testClip("Old", now - 400_000), now, true, null)!!
+            assertFalse(process(queue, entry))
+            assertEquals(1, alerts.size())
+            var applied = false
+            queue.processPending(entry, 2L, { true }, { visible }, { true }) { _, _, _ -> applied = true }
+            assertEquals(visible, applied)
+            assertNull(queue.pending.value)
+            assertEquals(0, alerts.size())
+        }
+    }
+
+    @Test
+    fun replacingOrDisablingSyncClearsThePendingAlert() {
+        val queue = IncomingPasteQueue()
+        val entry = queue.onRemotePaste(testClip("One", now - 500_000), now, true, null)!!
+        assertFalse(process(queue, entry))
+        val next = queue.onRemotePaste(testClip("Two", now - 400_000), now, true, null)!!
+        assertEquals(0, alerts.size())
+        assertFalse(process(queue, next))
+        queue.clearIfCurrent(entry)
+        assertEquals(1, alerts.size())
+        queue.onAutomaticSyncChanged(false)
+        assertEquals(0, alerts.size())
+    }
+
+    @Test
     fun staleOnUnlockIsAnnouncedOnceWithoutWritingOrExposingText() {
         val keyguard = shadowOf(context.getSystemService(KeyguardManager::class.java))
         keyguard.setIsDeviceLocked(true)
