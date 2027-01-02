@@ -114,7 +114,9 @@ fun SendFilesScreen(
     actions: ClipActions,
     modifier: Modifier = Modifier,
     onPairDevice: () -> Unit = {},
-    listState: LazyListState = rememberLazyListState()
+    listState: LazyListState = rememberLazyListState(),
+    openHistory: Boolean = false,
+    onHistoryOpened: () -> Unit = {}
 ) {
     val c = UniSyncTheme.colors
     val context = LocalContext.current
@@ -130,6 +132,7 @@ fun SendFilesScreen(
     }
     var pickerIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var transfers by remember { mutableStateOf<List<FileTransfer>>(emptyList()) }
+    var transferListLoaded by remember { mutableStateOf(false) }
     var pendingTransferIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var note by rememberSaveable { mutableStateOf("") }
     val model = viewModel<SendFilesModel>()
@@ -185,7 +188,10 @@ fun SendFilesScreen(
             do {
                 withContext(Dispatchers.IO) {
                     SendStageManager.refreshTransfers(context)
-                }?.let { transfers = it }
+                }?.let {
+                    transfers = it
+                    transferListLoaded = true
+                }
                 delay(400L)
             } while (transfers.any { it.status == "transferring" })
         }
@@ -349,6 +355,12 @@ fun SendFilesScreen(
     }
 
     val (incomingOffers, otherTransfers) = transfers.partition { it.isIncomingOffer() }
+    LaunchedEffect(openHistory, transferListLoaded, incomingOffers.size) {
+        if (openHistory && transferListLoaded) {
+            listState.scrollToItem(transferHistoryIndex(incomingOffers.size))
+            onHistoryOpened()
+        }
+    }
     LazyColumn(
         state = listState,
         modifier = modifier
@@ -533,11 +545,24 @@ fun SendFilesScreen(
             }
         }
 
-        transferGroup("Active and recent transfers", otherTransfers)
+        if (otherTransfers.isEmpty()) {
+            item(key = "empty-transfer-history") {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Active and recent transfers", style = MaterialTheme.typography.titleSmall)
+                    Text("No active or recent transfers.", color = c.text.secondary)
+                }
+            }
+        } else {
+            transferGroup("Active and recent transfers", otherTransfers)
+        }
 
     }
 }
 
+
+// Incoming offers have a heading when present, followed by the Send and Receiving sections.
+internal fun transferHistoryIndex(incomingOffers: Int): Int =
+    2 + if (incomingOffers == 0) 0 else incomingOffers + 1
 
 internal fun FileTransfer.isIncomingOffer(): Boolean = direction == "incoming" && status == "offered"
 

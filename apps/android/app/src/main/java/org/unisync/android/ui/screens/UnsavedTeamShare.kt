@@ -33,6 +33,7 @@ internal data class ShareRosters(val teams: List<TeamRoster>, val selfUserId: St
 internal fun UnsavedTeamsDestination(
     state: ShareDraftState,
     repository: ShareSheetRepository,
+    onSetUpTeam: () -> Unit,
     onContinue: () -> Unit
 ) {
     val colors = LocalUniSyncColors.current
@@ -60,10 +61,11 @@ internal fun UnsavedTeamsDestination(
     }
     if (loaded.teams.isEmpty()) {
         Text(
-            "No teams yet. Create a team from the Quick Shelf to share here.",
+            "No teams yet.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.text.secondary
         )
+        TextButton(onClick = onSetUpTeam, enabled = !state.busy) { Text("Create or join a team") }
         return
     }
     val recipients = ShareSheetLogic.recipientCount(state.teamSelections, loaded.teams, loaded.selfUserId)

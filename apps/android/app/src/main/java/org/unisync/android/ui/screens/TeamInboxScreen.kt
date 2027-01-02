@@ -265,14 +265,31 @@ private object InboxImages {
     }
 }
 
+internal data class InboxSenderFilter(
+    val teamId: String,
+    val sender: String?,
+    val device: String?,
+    val label: String
+) {
+    fun matches(teamId: String, sender: String, device: String): Boolean =
+        this.teamId == teamId && (this.sender == null || this.sender == sender) &&
+            (this.device == null || this.device == device)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
+internal fun TeamInboxScreen(
+    actions: ClipActions,
+    modifier: Modifier = Modifier,
+    initialSender: InboxSenderFilter? = null
+) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var tab by remember { mutableStateOf(InboxTab.INBOX) }
     var team by remember { mutableStateOf<String?>(null) }
+    var senderCleared by androidx.compose.runtime.saveable.rememberSaveable(initialSender) { mutableStateOf(false) }
+    val senderFilter = initialSender.takeUnless { senderCleared }
     var snapshot by remember { mutableStateOf(InboxSnapshot()) }
     var detail by remember { mutableStateOf<InboxDetail?>(null) }
     var inspected by remember { mutableStateOf<Delivery?>(null) }
@@ -284,6 +301,19 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
     var refresh by remember { mutableIntStateOf(0) }
 
     val version by UniSyncBridge.stateVersion.collectAsStateWithLifecycle()
+    var showTeamSetup by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var hasMembership by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(version, refresh, showTeamSetup) {
+        if (showTeamSetup) return@LaunchedEffect
+        hasMembership = try {
+            teamsCall("state").getJSONArray("teams").length() > 0
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+    if (showTeamSetup) TeamSetupDialog { showTeamSetup = false }
     var privacyEpoch by remember { mutableIntStateOf(0) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
@@ -395,9 +425,13 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
 
     val teams = (snapshot.offers + snapshot.bundles + snapshot.history).associate { it.teamId to it.team }
     val selected = team?.takeIf { it in teams }
-    val offers = snapshot.offers.filter { selected == null || selected == it.teamId }
-    val bundles = snapshot.bundles.filter { selected == null || selected == it.teamId }
-    val history = snapshot.history.filter { selected == null || selected == it.teamId }
+    fun includes(delivery: Delivery): Boolean =
+        (selected == null || selected == delivery.teamId) &&
+            (senderFilter?.matches(delivery.teamId, delivery.sender, delivery.device) != false)
+
+    val offers = snapshot.offers.filter(::includes)
+    val bundles = snapshot.bundles.filter(::includes)
+    val history = snapshot.history.filter(::includes)
     val unread = bundles.sumOf { d -> d.items.count { !it.read } }
 
     LazyColumn(
@@ -423,13 +457,21 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
                 )
                 TextButton(enabled = !busy, onClick = { loading = true; refresh++ }) { Text("Refresh") }
             }
-            if (teams.size > 1) {
+            if (senderFilter != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("From ${senderFilter.label}", modifier = Modifier.weight(1f))
+                    TextButton(onClick = { senderCleared = true }) { Text("Clear filter") }
+                }
+            } else if (teams.size > 1) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected == null, { team = null }, { Text("All teams") })
                     teams.forEach { (id, name) ->
                         FilterChip(selected == id, { team = id }, { Text(name) })
                     }
                 }
+            }
+            if (hasMembership == false) {
+                TextButton(onClick = { showTeamSetup = true }) { Text("Create or join a team") }
             }
             if (busy || loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
@@ -439,9 +481,15 @@ fun TeamInboxScreen(actions: ClipActions, modifier: Modifier = Modifier) {
             item {
                 UniSyncCard(Modifier.fillMaxWidth()) {
                     Icon(UniSyncIcons.ShieldIdle, null, tint = UniSyncTheme.colors.accent.fg)
-                    Text(if (tab == InboxTab.INBOX) "You’re all caught up" else "No transfers yet",
-                        Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleMedium)
-                    Text("Items your teammates send to this device will appear here.", style = MaterialTheme.typography.bodyMedium)
+                    Text(when {
+                        hasMembership == false -> "No teams yet"
+                        senderFilter != null -> "No items match this sender"
+                        tab == InboxTab.INBOX -> "You’re all caught up"
+                        else -> "No transfers yet"
+                    }, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleMedium)
+                    if (hasMembership != false && senderFilter == null) {
+                        Text("Items your teammates send to this device will appear here.", style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
             }
         }

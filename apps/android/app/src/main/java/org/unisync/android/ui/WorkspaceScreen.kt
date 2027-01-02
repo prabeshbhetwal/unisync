@@ -154,6 +154,7 @@ internal fun WorkspaceDetail(
     actions: ClipActions,
     hideContent: () -> Unit,
     onPairDevice: () -> Unit,
+    onOpenTransfers: () -> Unit,
     back: () -> Unit
 ) {
     BackHandler(onBack = back)
@@ -188,7 +189,7 @@ internal fun WorkspaceDetail(
             WorkspacePage.STACK -> CopiedStackScreen(actions, content, initialIds = initialIds)
             WorkspacePage.BACKUP -> VaultBackupScreen(actions, content)
             WorkspacePage.MAIL -> MailCodesScreen(actions, content)
-            WorkspacePage.STORAGE -> StorageControlsScreen(actions, content)
+            WorkspacePage.STORAGE -> StorageControlsScreen(actions, content, onOpenTransfers)
             WorkspacePage.COMPUTERS -> RemoteComputersScreen(actions, content, onPairDevice = onPairDevice)
         }
     }
